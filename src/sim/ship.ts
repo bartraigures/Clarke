@@ -368,7 +368,7 @@ export class Ship {
   crashed = false;
   /** What the ship was wrecked against, if it was a structure and not a planet. */
   wreckedOn: string | null = null;
-  /** Hull integrity, 1 sound to 0 destroyed. Knocks against structures wear it down; a dock repairs it. */
+  /** Hull integrity, 1 sound to 0 destroyed. Knocks against structures wear it down; a station yard repairs it, for a price (src/sim/trade.ts). */
   hull = 1;
   /** Bumps whenever the orbit changes, so views know to redraw. */
   version = 0;

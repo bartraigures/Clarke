@@ -187,7 +187,6 @@ export function contact(ship: Ship, station: Body, only?: Port): Contact {
     ship.q = qFromAxes(nose, side, up);
     const tip = qrotate(ship.q, SHIP_PORT.pos, vec3());
     ship.dock(station, vec3(ap.port.pos.x - tip.x, ap.port.pos.y - tip.y, ap.port.pos.z - tip.z));
-    ship.hull = 1; // the yard makes good any knocks
     return 'docked';
   }
   // Too fast or too crooked: the ship rebounds, keeping a third of its speed.

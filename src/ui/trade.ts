@@ -1,0 +1,322 @@
+// Station services: the market, fuel and repairs, shown while docked. Opens by
+// itself on docking, closes on undocking, and b toggles it. The figures all
+// come from the economy model (src/sim/trade.ts); the wording is in
+// src/ui/tradeview.ts.
+//
+// Element ids, for driving it from a script:
+//   #trade                       the panel        #trade-close       its close button
+//   #trade-buy-<good>-<1|10|max> buy buttons      #trade-sell-<good>-<1|10|max>  sell buttons (max sells all held)
+//   #trade-qty, #trade-qbuy, #trade-qsell        a typed quantity of the selected good (click a row to select it)
+//   #trade-fuel10, #trade-fuelfill               fuel: +10% of tanks, fill
+//   #trade-rep10, #trade-repfull                 repairs: +10% of hull, to full
+//   #trade-quote                 the live quote / last result line   #trade-account, #trade-hints, #trade-perf
+import type { Ship } from '../sim/ship';
+import {
+  GOODS, PACKET_TANK, accountSummary, bestSells, bestTrades, buy, buyRepair, cargoMass, marketView, maxBuy, quoteBuy, quoteSell,
+  repairQuote, sell, type Economy, type GoodId,
+} from '../sim/trade';
+import { shipFuel } from '../sim/loading';
+import { fmtSpeed } from './format';
+import {
+  fmtCr, fmtTonnes, fuelLine, marketRows, repairLine, sellHintLines, tradeIdeaLines, tradeLine, type RouteIdea,
+} from './tradeview';
+
+export interface TradeHooks {
+  econ(): Economy;
+  /** Home clock, s. */
+  now(): number;
+  ship: Ship;
+  /** Where the ship is docked, or null. */
+  dockedAt(): { id: string; name: string; body: string; system: string } | null;
+  /** The other stations in this system, with a guessed travel time to each, s. */
+  peers(): { id: string; name: string; travel: number }[];
+  /** Cargo has come aboard or gone ashore (the ship's drive and tanks follow it). */
+  cargoChanged(): void;
+  /** Berthed on a carrier: a line about passage and fares, if any. */
+  passage(): string | null;
+}
+
+type Side = 'buy' | 'sell';
+type Msg = { ok: boolean; text: string };
+const NS = ['1', '10', 'max'] as const;
+
+const esc = (s: string) => s.replace(/[<&>]/g, (c) => (c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&amp;'));
+
+export function createTradeUi(hooks: TradeHooks) {
+  const { ship } = hooks;
+  const el = document.createElement('div');
+  el.id = 'trade';
+  el.style.display = 'none';
+  const btns = (side: Side, g: string) =>
+    NS.map((n) => `<td><button id="trade-${side}-${g}-${n}" data-side="${side}" data-good="${g}" data-n="${n}" title="${side === 'buy' ? 'Buy' : 'Sell'} ${n === 'max' ? (side === 'buy' ? 'as many as you can' : 'all you hold') : n}">${n === 'max' ? (side === 'buy' ? 'max' : 'all') : n}</button></td>`).join('');
+  el.innerHTML = `
+    <div class="row"><span class="title" id="trade-title"></span><span id="trade-where"></span><button class="close" id="trade-close" title="Close (b)">×</button></div>
+    <div id="trade-account"></div>
+    <table id="trade-market">
+      <thead><tr><th class="name">Goods</th><th title="Tonnes per unit">t/unit</th><th>Stock</th><th title="Price to buy one unit">Buy</th><th title="Price for selling one unit">Sell</th>
+        <th title="Price over the next week">Tr</th><th title="P: produced here (cheap); C: consumed here (dear)">P/C</th><th>Held</th>
+        <th colspan="3" class="grp">buy</th><th colspan="3" class="grp">sell</th></tr></thead>
+      <tbody>${GOODS.map((g) => `<tr data-good="${g.id}"><td class="name">${esc(g.name)}</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>${btns('buy', g.id)}${btns('sell', g.id)}</tr>`).join('')}</tbody>
+    </table>
+    <div class="row"><label>Quantity</label><input id="trade-qty" type="number" min="1" step="1" value="1">
+      <span id="trade-sel"></span><button id="trade-qbuy">Buy</button><button id="trade-qsell">Sell</button></div>
+    <div id="trade-qquote" class="out"></div>
+    <div id="trade-quote" class="out"></div>
+    <div class="sub">SHIP SERVICES</div>
+    <div class="row"><span id="trade-fuel" class="grow"></span><button id="trade-fuel10" title="Buy 10% of full tanks">+10%</button><button id="trade-fuelfill" title="Fill the tanks">Fill</button></div>
+    <div class="row"><span id="trade-hull" class="grow"></span><button id="trade-rep10" title="Repair 10% of the hull">+10%</button><button id="trade-repfull" title="Repair the hull fully">Full</button></div>
+    <div id="trade-perf" class="out"></div>
+    <div id="trade-carrier" class="out"></div>
+    <div class="sub">HINTS</div>
+    <div id="trade-hints" class="out"></div>`;
+  document.body.append(el);
+
+  const $ = <T extends HTMLElement>(id: string) => el.querySelector<T>(`#${id}`)!;
+  const title = $('trade-title'), where = $('trade-where'), account = $('trade-account');
+  const table = $('trade-market'), quoteOut = $('trade-quote'), qquote = $('trade-qquote'), selOut = $('trade-sel');
+  const qty = $<HTMLInputElement>('trade-qty');
+  const fuelOut = $('trade-fuel'), hullOut = $('trade-hull'), perfOut = $('trade-perf'), carrierOut = $('trade-carrier'), hintsOut = $('trade-hints');
+  const rows = new Map<string, HTMLTableRowElement>();
+  for (const tr of el.querySelectorAll<HTMLTableRowElement>('tbody tr')) rows.set(tr.dataset.good!, tr);
+
+  let open = false;
+  let dockedId: string | null = null;
+  let selected: GoodId = 'water';
+  let hover: HTMLButtonElement | null = null;
+  let last: Msg | null = null;
+  let lastRefresh = -Infinity, lastHints = -Infinity;
+
+  const show = (out: HTMLElement, m: Msg | null) => {
+    out.textContent = m ? m.text : '';
+    out.classList.toggle('bad', !!m && !m.ok);
+  };
+  const station = () => hooks.dockedAt();
+  const held = (g: GoodId) => hooks.econ().account.hold.find((l) => l.good === g)?.units ?? 0;
+  const goodName = (g: GoodId) => GOODS.find((x) => x.id === g)!.name;
+
+  /** How many units a button means: 1, 10, or the most there can be. */
+  function unitsFor(side: Side, g: GoodId, n: string): number {
+    const at = station();
+    if (!at || n !== 'max') return Number(n);
+    return side === 'buy' ? maxBuy(hooks.econ(), at.id, g, hooks.now()).units : held(g);
+  }
+
+  function quote(side: Side, g: GoodId, units: number): Msg {
+    const at = station();
+    if (!at) return { ok: false, text: 'Not docked' };
+    const econ = hooks.econ(), t = hooks.now();
+    // Nothing to buy or sell at all: let the model say why, as it would for one unit.
+    const n = Math.max(1, units);
+    const r = side === 'buy' ? quoteBuy(econ, at.id, g, n, t) : quoteSell(econ, at.id, g, n, t);
+    return tradeLine(side, r, goodName(g));
+  }
+
+  function trade(side: Side, g: GoodId, units: number): void {
+    const at = station();
+    if (!at) return;
+    const econ = hooks.econ(), t = hooks.now();
+    const n = Math.max(1, units);
+    const r = side === 'buy' ? buy(econ, at.id, g, n, t) : sell(econ, at.id, g, n, t);
+    if (r.ok) hooks.cargoChanged();
+    last = tradeLine(side, r, goodName(g), true);
+    lastHints = -Infinity;
+    refresh();
+  }
+
+  const fuelTarget = (plus: boolean) => (plus ? Math.min(1, ship.propellant + 0.1) : 1);
+  const hullTarget = (plus: boolean) => (plus ? Math.min(1, ship.hull + 0.1) : 1);
+
+  function serviceQuote(id: string): Msg | null {
+    const at = station();
+    if (!at) return null;
+    const econ = hooks.econ(), t = hooks.now();
+    if (id === 'trade-fuel10' || id === 'trade-fuelfill') {
+      const plus = id === 'trade-fuel10';
+      return fuelLine(shipFuel(econ, at.id, t, ship, fuelTarget(plus)), plus ? 'Fuel +10%' : 'Fill');
+    }
+    if (id === 'trade-rep10' || id === 'trade-repfull') {
+      const plus = id === 'trade-rep10';
+      return repairLine(repairQuote(econ, at.id, t, ship.hull, hullTarget(plus)), plus ? 'Repair +10%' : 'Repair in full');
+    }
+    return null;
+  }
+
+  function service(id: string): void {
+    const at = station();
+    if (!at) return;
+    const econ = hooks.econ(), t = hooks.now();
+    if (id === 'trade-fuel10' || id === 'trade-fuelfill') {
+      const plus = id === 'trade-fuel10';
+      const q = shipFuel(econ, at.id, t, ship, fuelTarget(plus), true);
+      const m = fuelLine(q, plus ? 'Bought fuel' : 'Filled');
+      if (q.ok && q.caloricTonnes > 0) ship.dvSpent = q.dvSpent;
+      last = m;
+    } else {
+      const plus = id === 'trade-rep10';
+      const q = buyRepair(econ, at.id, t, ship.hull, hullTarget(plus));
+      const m = repairLine(q, plus ? 'Repaired' : 'Repaired in full');
+      if (q.ok && q.percent > 0) ship.hull = q.hull;
+      last = m;
+    }
+    refresh();
+  }
+
+  /** The quote for whatever the pointer is over, or the last result. */
+  function showQuote() {
+    if (hover && hover.isConnected) {
+      const d = hover.dataset;
+      if (d.side) return show(quoteOut, quote(d.side as Side, d.good as GoodId, unitsFor(d.side as Side, d.good as GoodId, d.n!)));
+      const m = serviceQuote(hover.id);
+      if (m) return show(quoteOut, m);
+    }
+    show(quoteOut, last);
+  }
+
+  function typedQuote() {
+    const n = Math.floor(Number(qty.value));
+    selOut.textContent = goodName(selected);
+    if (!(n >= 1)) return show(qquote, { ok: false, text: 'Type a whole number of units' });
+    const b = quote('buy', selected, n), s = quote('sell', selected, n);
+    qquote.innerHTML = `<span class="${b.ok ? '' : 'bad'}">${esc(b.text)}</span><br><span class="${s.ok ? '' : 'bad'}">${esc(s.text)}</span>`;
+  }
+
+  function hints(at: { id: string }) {
+    const econ = hooks.econ(), t = hooks.now();
+    const peers = hooks.peers().filter((p) => p.id !== at.id && econ.sites.has(p.id));
+    const lines = sellHintLines(bestSells(econ, peers.map((p) => p.id), t, 2), 2);
+    const ideas: RouteIdea[] = peers.flatMap((p) => bestTrades(econ, at.id, p.id, t, t + p.travel, { limit: 1 }).map((idea) => ({ to: p.name, travel: p.travel, idea })));
+    lines.push(...tradeIdeaLines(ideas, 2));
+    if (!lines.length) lines.push(peers.length ? 'No profitable cargo from here to the other stations, with this purse and hold.' : 'No other station in this system to trade with.');
+    hintsOut.textContent = lines.join('\n');
+  }
+
+  function refresh() {
+    lastRefresh = performance.now();
+    const at = station();
+    if (!at) return;
+    const econ = hooks.econ(), t = hooks.now();
+    title.textContent = at.name.toUpperCase();
+    where.textContent = `${at.body} · ${at.system}`;
+    const sum = accountSummary(econ, t, at.id);
+    account.innerHTML = `Credits <b>${fmtCr(sum.credits)}</b>   Hold <b>${fmtTonnes(sum.holdUsed)} / ${fmtTonnes(sum.holdCapacity)} t</b> (${fmtTonnes(sum.holdFree)} t free)` +
+      (sum.lots.length ? `   cargo would fetch ${fmtCr(sum.cargoValue ?? 0)} here` : '');
+
+    const v = marketView(econ, at.id, t);
+    table.style.display = v ? '' : 'none';
+    if (v) {
+      for (const r of marketRows(v)) {
+        const tr = rows.get(r.good)!;
+        const c = tr.cells;
+        c[1].textContent = r.perUnit;
+        c[2].textContent = r.stock;
+        c[3].textContent = r.buy;
+        c[4].textContent = r.sell;
+        c[5].textContent = r.trend;
+        c[5].title = r.trendTitle;
+        c[5].className = r.trend === '▲' ? 'up' : r.trend === '▼' ? 'down' : '';
+        c[6].textContent = r.role;
+        c[6].title = r.roleTitle;
+        c[6].className = r.role === 'P' ? 'prod' : r.role === 'C' ? 'cons' : '';
+        c[7].textContent = r.held;
+        tr.classList.toggle('off', !r.traded);
+        tr.classList.toggle('sel', r.good === selected);
+        for (const b of tr.querySelectorAll('button')) b.style.visibility = r.traded ? '' : 'hidden';
+      }
+    }
+
+    // Ship services.
+    const fill = shipFuel(econ, at.id, t, ship, 1);
+    fuelOut.innerHTML = `Fuel <b>${(ship.propellant * 100).toFixed(1)}%</b>   Δv left ${fmtSpeed(ship.dvLeft)}   ` +
+      (fill.to - fill.from < 1e-6 ? 'tanks full' : fill.ok ? `fill ${fmtCr(fill.cost)}` : esc(fill.reason ?? ''));
+    const rep = repairQuote(econ, at.id, t, ship.hull, 1);
+    hullOut.innerHTML = `Hull <b>${(ship.hull * 100).toFixed(1)}%</b>   ${fmtCr(rep.perPercent)} per %   ` + (rep.percent > 0 ? `full ${fmtCr(rep.cost)}` : 'sound');
+    const cargo = cargoMass(econ.account);
+    perfOut.textContent = `Laden with ${fmtTonnes(cargo)} t: drive ${(ship.accel / 9.80665).toFixed(3)} g, Δv ${fmtSpeed(ship.dvCapacity)} on full tanks` +
+      (cargo > 0 ? ` (empty hold: ${fmtSpeed(PACKET_TANK.dvCapacity)})` : '');
+    if (v?.kind === 'carrier') {
+      const kept = v.lines.filter((l) => l.traded).map((l) => l.name).join(', ');
+      const pass = hooks.passage();
+      carrierOut.textContent = `A carrier's chandlery: only ${kept}; repairs at half again a yard's price.${pass ? `\n${pass}` : ''}`;
+    } else carrierOut.textContent = '';
+
+    if (performance.now() - lastHints > 3000) {
+      lastHints = performance.now();
+      hints(at);
+    }
+    showQuote();
+    typedQuote();
+  }
+
+  function setOpen(on: boolean) {
+    open = on && !!station();
+    el.style.display = open ? '' : 'none';
+    if (open) {
+      last = null;
+      lastHints = -Infinity;
+      refresh();
+    }
+  }
+
+  // Pointer over a button: quote it. Click: do it.
+  el.addEventListener('mouseover', (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
+    if (b === hover) return;
+    hover = b && (b.dataset.side || b.id.startsWith('trade-fuel') || b.id.startsWith('trade-rep')) ? b : null;
+    showQuote();
+  });
+  el.addEventListener('mouseleave', () => {
+    hover = null;
+    showQuote();
+  });
+  el.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement;
+    const b = target.closest<HTMLButtonElement>('button');
+    if (!b) {
+      // A row picks the good for the typed quantity.
+      const tr = target.closest<HTMLTableRowElement>('tbody tr');
+      if (tr && !tr.classList.contains('off')) {
+        selected = tr.dataset.good as GoodId;
+        refresh();
+      }
+      return;
+    }
+    b.blur(); // hand the keyboard back to the game
+    const d = b.dataset;
+    if (b.id === 'trade-close') return setOpen(false);
+    if (d.side) {
+      selected = d.good as GoodId;
+      return trade(d.side as Side, d.good as GoodId, unitsFor(d.side as Side, d.good as GoodId, d.n!));
+    }
+    if (b.id === 'trade-qbuy' || b.id === 'trade-qsell') {
+      const n = Math.floor(Number(qty.value));
+      if (!(n >= 1)) return show(quoteOut, (last = { ok: false, text: 'Type a whole number of units' }));
+      return trade(b.id === 'trade-qbuy' ? 'buy' : 'sell', selected, n);
+    }
+    if (b.id.startsWith('trade-fuel') || b.id.startsWith('trade-rep')) service(b.id);
+  });
+  qty.addEventListener('input', typedQuote);
+  qty.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === 'Escape') qty.blur();
+  });
+
+  return {
+    get open() {
+      return open;
+    },
+    /** Open or close; returns false if there is nothing to open (not docked). */
+    toggle(): boolean {
+      if (!station()) return false;
+      setOpen(!open);
+      return true;
+    },
+    /** Every frame: opens on docking, closes on undocking, keeps the figures fresh while open. */
+    update() {
+      const id = station()?.id ?? null;
+      if (id !== dockedId) {
+        dockedId = id;
+        setOpen(!!id);
+      }
+      if (open && performance.now() - lastRefresh > 500) refresh();
+    },
+  };
+}

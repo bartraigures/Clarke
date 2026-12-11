@@ -26,13 +26,17 @@ import { qrotate } from './sim/quat';
 import { isCarrier } from './sim/carrier';
 import { C, G0 } from './sim/voyage';
 import { Starship, type Goal } from './sim/starflight';
-import { applyCore, defaultSections, placesOf, resolveSnapshot, SaveError, SaveStore, takeSnapshot, memoryStore, type BerthSnap, type CrossSnap, type Slot, type Snapshot } from './save';
+import { applyCore, defaultSections, placesOf, registerSaveSection, resolveSnapshot, SaveError, SaveStore, takeSnapshot, memoryStore, type BerthSnap, type CrossSnap, type Slot, type Snapshot } from './save';
 import { createSaveUi } from './ui/saves';
 import { buildStarSystem, estimateStar, parkingOrbit } from './sim/starsystem';
 import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
+import { addSites, carrierPassage, cargoMass, createEconomy, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
+import { applyCargo, setLoaded } from './sim/loading';
+import { createTradeUi } from './ui/trade';
+import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
 const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
@@ -564,11 +568,22 @@ const sysOf = (b: Body) => {
 const here = () => sysOf(ship.parent);
 cross.frame = SOLSYS;
 
+// ---------- trade (src/sim/trade.ts; the panel is src/ui/trade.ts) ----------
+/** The economy: markets, credits and the hold. Replaced when a save is loaded. */
+let econ = createEconomy();
+/** The ship's drive with an empty hold; cargo scales it down (src/sim/loading.ts). */
+const BASE_ACCEL = ship.accel;
+/** Market sites of each generated system made so far, to add again to an economy restored from a save. */
+const tradeSites: StationSite[][] = [];
+
 /** Bring a star's planets and stations into being, the first time anyone goes there. */
 function ensureSystem(s: Star): Sys {
   let S = systems.find((x) => x.star === s);
   if (S) return S;
   const defs = buildStarSystem(catalogue, s);
+  const sites = sitesFromDefs(defs, s);
+  tradeSites.push(sites);
+  addSites(econ, sites);
   const made = sys.add(defs);
   sys.update(state.t);
   const d = s.pc! * PARSEC, pk = parkingOrbit(defs);
@@ -645,8 +660,43 @@ function setStar(s: Star | null) {
 
 
 type StarOrder = { kind: 'star'; star: Star } | { kind: 'sol' } | { kind: 'stop' } | { kind: 'burn'; way: 'ahead' | 'astern' | 'bow' | 'star'; toward: Sys | null; dv: number };
+/** The voyage on a carrier already paid for (cleared once she is no longer under way). */
+let paidPassage: { carrier: string; star: number | null } | null = null;
+/** The last fare paid, for the HUD. */
+let farePaid = { text: '', until: 0 };
+/**
+ * The fare for a berth on a carrier to the system a star or Sol order names,
+ * from where she is now (carrierPassage, with the hold's cargo as freight).
+ * Null when nothing is due: another kind of order, the Packet under her own
+ * drive, or a voyage there already paid for.
+ */
+function passageFare(order: StarOrder, cruise: number): { cost: number; carrier: Body; to: string; star: number | null } | null {
+  if (!cross.ship) paidPassage = null; // a voyage paid for ends when she is no longer under way
+  if (order.kind !== 'star' && order.kind !== 'sol') return null;
+  const st = ship.docked?.station;
+  const carrier = cross.ship ? cross.carrier : st && isCarrier(st) ? st : null;
+  if (!carrier) return null;
+  const star = order.kind === 'star' ? order.star : null;
+  if (star && star.pc === null) return null;
+  const index = star ? star.index : null;
+  if (cross.ship && paidPassage && paidPassage.carrier === carrier.def.id && paidPassage.star === index) return null;
+  const d = star ? star.pc! * PARSEC : 0;
+  const from = shipFromSol(vec3());
+  const dist = star ? Math.hypot(star.dir[0] * d - from.x, star.dir[1] * d - from.y, star.dir[2] * d - from.z) : Math.hypot(from.x, from.y, from.z);
+  const { cost } = carrierPassage(dist, cruise, cargoMass(econ.account));
+  return { cost, carrier, to: star ? starLabel(star) : 'Sol', star: index };
+}
+
 /** Give the carrier an order. `cruise` is the fastest speed to use, as a fraction of light speed. */
 function orderCarrier(order: StarOrder, cruise: number): void {
+  // Passage on a carrier is paid for when she is sent to a star or to Sol; never for Stop or a burn.
+  const fare = passageFare(order, cruise);
+  if (fare) {
+    if (fare.cost > econ.account.credits) return void say(`Passage to ${fare.to} aboard ${fare.carrier.def.name} is ${fmtCr(fare.cost)}; you have ${fmtCr(econ.account.credits)}`, 8000);
+    econ.account.credits -= fare.cost;
+    paidPassage = { carrier: fare.carrier.def.id, star: fare.star };
+    farePaid = { text: `fare ${fmtCr(fare.cost)} paid to ${fare.carrier.def.name}`, until: performance.now() + 12000 };
+  }
   let ss = cross.ship;
   if (!ss) {
     const st = ship.docked?.station;
@@ -1084,7 +1134,11 @@ const starUi = createStarUi(catalogue, sky, {
   departLabel: (s) => {
     if (s.pc === null) return null;
     const st = cross.carrier ?? ship.docked?.station;
-    if (st && isCarrier(st)) return `Set course for ${starLabel(s)} aboard ${st.def.name}`;
+    if (st && isCarrier(st)) {
+      const fare = passageFare({ kind: 'star', star: s }, 1);
+      const cost = !fare ? 'paid' : `fare ${fmtCr(fare.cost)}${fare.cost > econ.account.credits ? ` (you have ${fmtCr(econ.account.credits)})` : ''}`;
+      return `Set course for ${starLabel(s)} aboard ${st.def.name}: ${cost}`;
+    }
     if (ship.docked || ship.crashed) return null;
     // The ship herself: say how long her tanks make it.
     const o = shipFromSol({ x: 0, y: 0, z: 0 }), d = s.pc * PARSEC;
@@ -1257,6 +1311,7 @@ addEventListener('keydown', (e) => {
     flight.on = true;
     return say('Undocked');
   }
+  if (key === 'b') return void (tradeUi.toggle() || say('Station services: dock at a station first'));
   if (flight.on) {
     if (key === 't') return void (ship.controls.hold = !ship.controls.hold);
     if (key === 'shift' || FLIGHT_KEYS.has(key)) {
@@ -1330,6 +1385,72 @@ const nodeScreen = { x: 0, y: 0, visible: false };
 let last = performance.now();
 let wasFlying = false;
 let attitudeSet = false;
+
+// ---------- station services ----------
+/** Cargo has come aboard or gone ashore: drive and tanks follow it, with the same propellant aboard. */
+const cargoChanged = () => applyCargo(ship, cargoMass(econ.account), BASE_ACCEL);
+const tradeUi = createTradeUi({
+  econ: () => econ,
+  now: () => state.t,
+  ship,
+  dockedAt: () => {
+    const st = ship.docked?.station;
+    if (!st) return null;
+    return {
+      id: st.def.id, name: st.def.name,
+      body: away() ? 'under way' : st.parent ? `orbiting ${st.parent.def.name}` : 'in deep space',
+      system: away() ? 'between the stars' : here().name,
+    };
+  },
+  // The other stations round this star, and a fast (flip-and-burn) trip to each at the ship's present drive.
+  peers: () => {
+    const st = ship.docked?.station;
+    if (!st || away()) return [];
+    const H = here();
+    return stations.filter((b) => b !== st && sysOf(b) === H).map((b) => ({
+      id: b.def.id, name: b.def.name,
+      travel: travelGuess(Math.hypot(b.pos.x - st.pos.x, b.pos.y - st.pos.y, b.pos.z - st.pos.z), ship.accel),
+    }));
+  },
+  cargoChanged,
+  passage: () => {
+    if (away()) return paidPassage ? `Passage paid${cross.dest ? ` to ${cross.dest.name}` : ''}.` : null;
+    // An example fare: home to Sol, or from Sol to the nearest named star.
+    const o = here() !== SOLSYS ? starOrders[0].order : starOrders[2]?.order;
+    if (!o) return null;
+    const fast = passageFare(o, 1), half = passageFare(o, 0.5);
+    if (!fast || !half) return null;
+    const freight = cargoMass(econ.account) > 0 ? 'with freight for the hold' : 'cargo adds freight';
+    return `Passage to ${fast.to}: ${fmtCr(fast.cost)} flat out, ${fmtCr(half.cost)} at half light speed (${freight}). A star's Set course button shows its fare.`;
+  },
+});
+
+// The economy in every save; generated systems' market sites are added again after a load.
+registerSaveSection('trade', {
+  save: () => ({ economy: snapshotEconomy(econ), paidPassage }),
+  load: (data) => {
+    try {
+      const d = data as { economy: Parameters<typeof restoreEconomy>[0]; paidPassage?: typeof paidPassage };
+      const next = restoreEconomy(d.economy);
+      for (const s of tradeSites) addSites(next, s);
+      econ = next;
+      const p = d.paidPassage;
+      paidPassage = p && typeof p.carrier === 'string' && (p.star === null || Number.isInteger(p.star)) ? { carrier: p.carrier, star: p.star } : null;
+      // The ship's dvSpent was saved with this cargo aboard: set the capacity to match, converting nothing.
+      setLoaded(ship, cargoMass(econ.account), BASE_ACCEL);
+    } catch (e) {
+      resetTrade();
+      throw e;
+    }
+  },
+  reset: () => resetTrade(),
+});
+function resetTrade() {
+  econ = createEconomy();
+  for (const s of tradeSites) addSites(econ, s);
+  paidPassage = null;
+  setLoaded(ship, 0, BASE_ACCEL);
+}
 
 // ---------- saved games ----------
 // One autosave slot and one quick-save slot (src/save.ts). Autosaves every 30 s of
@@ -1580,8 +1701,7 @@ renderer.setAnimationLoop(() => {
   if (docking) {
     if (docking.flyTo(state.t)) {
       state.warp = 0;
-      ship.refuel();
-      say('Docked. Tanks refilled');
+      say(`Docked at ${ship.docked?.station.def.name ?? 'the station'}. Station services: b`);
     }
     if (docking.phase === 'docked' || ship.crashed) docking = null;
   } else {
@@ -1606,12 +1726,10 @@ renderer.setAnimationLoop(() => {
   const near = ship.free || ship.docked ? nearStation() : null;
   if (near && ship.free && !docking && near.range < 50) {
     const hit = contact(ship, near.station);
-    if (hit === 'docked') {
-      ship.refuel();
-      say('Docked. Tanks refilled');
-    } else if (hit === 'bumped') say('HARD CONTACT');
+    if (hit === 'docked') say(`Docked at ${near.station.def.name}. Station services: b`); else if (hit === 'bumped') say('HARD CONTACT');
   }
   autopilotTick();
+  tradeUi.update(); // opens on docking, closes on undocking
   // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
   const flying = ship.nodes.length > 0 || !!ship.burn || !!auto.target;
   if (wasFlying && !flying) state.warp = 0;
@@ -1757,6 +1875,7 @@ renderer.setAnimationLoop(() => {
   const date = new Date((state.t + J2000_UNIX) * 1000).toISOString().replace('T', ' ').slice(0, 19);
   const lines = [
     `${date} UTC${clockLag > 60 ? `   ship ${new Date((state.t - clockLag + J2000_UNIX) * 1000).toISOString().replace('T', ' ').slice(0, 16)}` : ''}   <b>${state.paused ? 'PAUSED' : `x${WARPS[warp].toLocaleString('en')}`}</b>${warp < state.warp && !state.paused ? `  (${cross.ship ? 'easing down' : 'holding for burn'}; set x${WARPS[state.warp].toLocaleString('en')})` : ''}`,
+    purseLine(econ.account.credits, cargoMass(econ.account), econ.account.holdCapacity) + (performance.now() < farePaid.until ? `   (${farePaid.text})` : ''),
     `focus   <b>${f.name}</b>   camera ${fmtDist(state.dist - f.radius)} away`,
   ];
   if (f.body?.parent && !(away() && rides(f))) {
@@ -1792,7 +1911,7 @@ renderer.setAnimationLoop(() => {
     if (clockLag > 1) lines.push(`clock   ship's clock is <b>${fmtDuration(clockLag)}</b> behind home`);
     else if (docking) lines.push(`<b>AUTO DOCKING</b>   ${docking.status.replace(/^Docking at [^:]*: /, '')}   (g: cancel)`);
     else if (flight.on) lines.push(`<b>HAND CONTROL</b>   thrusters ${ship.controls.fine ? 'fine' : 'coarse'}   hold ${ship.controls.hold ? 'on' : 'off'}`);
-    if (ship.hull < 1 && !ship.crashed) lines.push(`hull    <b>${(ship.hull * 100).toFixed(0)}%</b>   (repaired on docking)`);
+    if (ship.hull < 1 && !ship.crashed) lines.push(`hull    <b>${(ship.hull * 100).toFixed(0)}%</b>   (repairs at a station's yard: b when docked)`);
     if (ship.crashed) lines.push(ship.wreckedOn ? `<b>WRECKED</b> in collision with ${ship.wreckedOn}` : `<b>IMPACT</b> on ${ship.parent.def.name}`);
     else if (ship.burn) lines.push(`<b>BURNING</b>   ${fmtSpeed(ship.burn.remaining)} to go`);
     else if (ev.kind === 'enter') lines.push(`next    ${ev.body!.def.name} encounter in ${fmtDuration(ev.t - state.t)}`);
@@ -1812,4 +1931,4 @@ renderer.setAnimationLoop(() => {
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged } } });
