@@ -5,8 +5,8 @@ import { SOL } from './sol';
 import {
   BoulderField, CLAMP, TUG, TUG_LAYOUT, boulderOmega, boulderState, clampCheck, deliver, deltaVAvailable,
   despin, destinationFor, ellipsoidInertia, generateBoulders, hazardCheck, makeBoulder, pairComX,
-  pairPitchInertia, planDelivery, poleStation, propellantFor, propellantFromShip, rollTorque, thrustTrim,
-  towAccel, towShipParams, tugMassModel, type Boulder,
+  pairPitchInertia, planDelivery, poleStation, propellantFor, propellantFromShip, rollTorque, teamPlan, thrustTrim,
+  towAccel, towShipParams, tugMassModel, tugTeam, type Boulder,
 } from './tug';
 
 const AU = 1.495978707e11;
@@ -175,29 +175,36 @@ describe('despin', () => {
     // A 500 t rock, semi-axes 4 x 4 x 3 m, turning once in 10 minutes.
     //   I_rock = m (a^2 + b^2) / 5 = 5e5 x 32 / 5 = 3.2e6 kg m^2
     //   w = 2 pi / 600 = 0.0104720 rad/s
-    // The tug, full tanks, rolling with it: I_tug,roll from its parts list (~4.9e8 kg m^2).
-    // Roll lever: four bow quads at 19.94 m, four stern at 14.0 m: mean 16.97 m;
-    // torque 150 kN x (4 x 19.94 + 4 x 14.0) = 2.04e7 N m, capped at the clamp's 8e6 N m.
-    //   L = (3.2e6 + I_tug) w;  time = L / 8e6;  impulse = L / 16.97;  propellant = impulse / 4000.
+    // The tug, full tanks, rolling with it: I_tug,roll from its parts list (~4.7e6 kg m^2,
+    // as much as the rock: a small tug's own spin is a real share of the cost).
+    // Roll lever: four bow quads at 5.0 m, four stern at 4.0 m: mean 4.5 m;
+    // torque 10 kN x (4 x 5.0 + 4 x 4.0) = 3.6e5 N m, capped at the clamp's 2e5 N m.
+    //   L = (3.2e6 + I_tug) w = ~8.2e4 N m s;  time = L / 2e5 = ~0.41 s;
+    //   impulse = L / 4.5 = ~1.8e4 N s;  plus the tug's spin-up I_tug w / 4.5 = ~1.1e4 N s;
+    //   propellant = (1.8e4 + 1.1e4) / 4000 = ~7 kg of water.
     const rock = makeBoulder({ id: 'hand', type: 'S', diameter: 2 * Math.cbrt(48), ratios: [1, 0.75], density: 5e5 / ((4 / 3) * Math.PI * 48), elements: NEAR, period: 600 });
     expect(rock.mass).toBeCloseTo(5e5, 0);
     expect(rock.axes.x).toBeCloseTo(4, 9);
     expect(rock.axes.z).toBeCloseTo(3, 9);
     expect(ellipsoidInertia(rock.mass, rock.axes).z).toBeCloseTo(3.2e6, 0);
     const Itug = tugMassModel(TUG.propellantMass).roll;
-    expect(Itug).toBeGreaterThan(4e8);
-    expect(Itug).toBeLessThan(6e8);
+    expect(Itug).toBeGreaterThan(4e6);
+    expect(Itug).toBeLessThan(5.5e6);
     const w = (2 * Math.PI) / 600;
     const L = (3.2e6 + Itug) * w;
-    const lever = (4 * Math.hypot(14.1, 14.1) + 4 * Math.hypot(9.9, 9.9)) / 8;
-    expect(rollTorque()).toBeCloseTo(150e3 * 8 * lever, 0);
+    const lever = (4 * Math.hypot(3.54, 3.54) + 4 * Math.hypot(2.83, 2.83)) / 8;
+    expect(lever).toBeCloseTo(4.5, 2);
+    expect(rollTorque()).toBeCloseTo(10e3 * 8 * lever, 0);
     const r = despin(rock);
-    expect(r.angularMomentum).toBeCloseTo(L, 0);
-    expect(r.torque).toBe(8e6);
-    expect(r.time).toBeCloseTo(L / 8e6, 6);
+    expect(r.angularMomentum).toBeCloseTo(L, 3);
+    expect(r.torque).toBe(2e5);
+    expect(r.time).toBeCloseTo(L / 2e5, 6);
     expect(r.impulse).toBeCloseTo(L / lever, 3);
     expect(r.propellant).toBeCloseTo((L / lever + (Itug * w) / lever) / 4000, 3);
-    // With I_tug ~ 4.9e8: L ~ 5.2e6 N m s, a 0.65 s despin, ~150 kg of water (mostly the tug's own spin).
+    expect(r.time).toBeGreaterThan(0.35);
+    expect(r.time).toBeLessThan(0.5);
+    expect(r.propellant).toBeGreaterThan(5);
+    expect(r.propellant).toBeLessThan(10);
   });
 
   it('charges a tumbler half as much again', () => {
@@ -210,11 +217,20 @@ describe('despin', () => {
 });
 
 describe('towing', () => {
+  const { dryMass: DRY, propellantMass: PROP, thrust: F } = TUG;
+
+  it('is a small boat', () => {
+    expect(TUG_LAYOUT.length).toBeGreaterThan(35);
+    expect(TUG_LAYOUT.length).toBeLessThan(45);
+    expect(DRY).toBeGreaterThanOrEqual(100e3);
+    expect(DRY).toBeLessThanOrEqual(250e3);
+    expect(tugMassModel(0).mass).toBeCloseTo(DRY, 3); // the parts list adds up
+  });
+
   it('accelerates the pair at thrust over total mass', () => {
-    const rock = 5e5;
-    expect(towAccel(rock)).toBeCloseTo(60e6 / (1.8e6 + 5.4e6 + 5e5), 9);
-    expect(towAccel(3e8)).toBeCloseTo(60e6 / (1.8e6 + 5.4e6 + 3e8), 9);
-    expect(towAccel(0)).toBeCloseTo(60e6 / 7.2e6, 9);
+    expect(towAccel(5e5)).toBeCloseTo(F / (DRY + PROP + 5e5), 9);
+    expect(towAccel(3e8)).toBeCloseTo(F / (DRY + PROP + 3e8), 9);
+    expect(towAccel(0)).toBeCloseTo(F / (DRY + PROP), 9);
     expect(towAccel(0, 0)).toBe(TUG.maxAccel); // alone and light it throttles to 1 g
   });
 
@@ -222,18 +238,30 @@ describe('towing', () => {
     const rock = 5e5, dv = 5000;
     const used = propellantFor(dv, rock);
     // m0 / m1 = exp(dv / ve)
-    const m0 = 1.8e6 + 5.4e6 + rock;
+    const m0 = DRY + PROP + rock;
     expect(m0 / (m0 - used)).toBeCloseTo(Math.exp(dv / 120e3), 12);
-    expect(deltaVAvailable(rock, 5.4e6 - used) + dv).toBeCloseTo(deltaVAvailable(rock), 6);
+    expect(deltaVAvailable(rock, PROP - used) + dv).toBeCloseTo(deltaVAvailable(rock), 6);
     // Ship settings round-trip the propellant aboard.
-    const p = towShipParams(rock, 3e6);
-    expect(propellantFromShip(p.dvCapacity, p.dvSpent, rock)).toBeCloseTo(3e6, 0);
-    expect(p.accel).toBe(TUG.maxAccel); // 11.3 m/s^2 would be possible: held to 1 g
-    expect(towShipParams(3e7).accel).toBeCloseTo(60e6 / (1.8e6 + 5.4e6 + 3e7), 9);
+    const p = towShipParams(rock, PROP / 2);
+    expect(propellantFromShip(p.dvCapacity, p.dvSpent, rock)).toBeCloseTo(PROP / 2, 0);
+    expect(p.accel).toBeCloseTo(F / (DRY + PROP / 2 + rock), 9);
+    expect(towShipParams(0, 0).accel).toBe(TUG.maxAccel);
+  });
+
+  it('adds up a team of tugs', () => {
+    const t3 = tugTeam(3);
+    expect(t3.count).toBe(3);
+    expect(t3.dryMass).toBe(3 * DRY);
+    expect(t3.propellantMass).toBe(3 * PROP);
+    expect(t3.thrust).toBe(3 * F);
+    expect(t3.exhaustVelocity).toBe(TUG.exhaustVelocity);
+    expect(tugTeam(2, tugTeam(2)).count).toBe(4);
+    // Three tugs push a heavy rock three times as hard.
+    expect(towAccel(1e7, t3.propellantMass, t3) / towAccel(1e7)).toBeCloseTo(3 * (DRY + PROP + 1e7) / (3 * (DRY + PROP) + 1e7), 9);
   });
 
   it('turns when the thrust line misses the centre of mass', () => {
-    const rock = makeBoulder({ id: 'off', type: 'S', diameter: 20, elements: NEAR });
+    const rock = makeBoulder({ id: 'off', type: 'S', diameter: 10, elements: NEAR });
     const offset = 2; // rock's centre 2 m off the tug's axis
     const tr = thrustTrim(rock.mass, offset, TUG.propellantMass, TUG, rock);
     const M = tugMassModel(TUG.propellantMass).mass + rock.mass;
@@ -284,9 +312,45 @@ describe('planning', () => {
     const q = planDelivery(big, highdock, T0);
     expect(q.feasible).toBe(false);
     expect(q.verdict).toBe('needs-more-propellant');
-    expect(q.tugLoads).toBeGreaterThan(1);
+    expect(q.tugLoads).toBeGreaterThan(10);
     // Towing so slowly, the capture cannot use a quick burn low down: the low-thrust penalty shows.
     expect(q.dvTotal).toBeGreaterThan(q.dvImpulsive * 1.2);
+  });
+
+  it('needs a team for a big rock, and none can bring a 60 m one', () => {
+    const mid = makeBoulder({ id: 'mid', type: 'S', diameter: 22, elements: NEAR, period: 1800 });
+    expect(planDelivery(mid, tranquil, T0).feasible).toBe(false);
+    const team = teamPlan(mid, tranquil, T0);
+    expect(team.feasible).toBe(true);
+    expect(team.tugs).toBeGreaterThan(1);
+    expect(team.tugsNeeded).toBe(team.tugs);
+    // One fewer is not enough.
+    const fewer = planDelivery(mid, tranquil, T0, { tug: tugTeam(team.tugs - 1) });
+    expect(fewer.feasible).toBe(false);
+    const big = makeBoulder({ id: 'big', type: 'S', diameter: 60, elements: NEAR, period: 3600 });
+    const t60 = teamPlan(big, highdock, T0);
+    expect(t60.feasible).toBe(false);
+    expect(t60.tugsNeeded).toBeGreaterThan(12);
+  });
+
+  it('finds the largest rock one tug can bring in', () => {
+    // Stony rocks on the same easy near-Earth orbit, delivered to each station.
+    const largest = (dest: typeof highdock) => {
+      let lo = 3, hi = 60;
+      while (hi - lo > 0.25) {
+        const d = (lo + hi) / 2;
+        const ok = planDelivery(makeBoulder({ id: 'L', type: 'S', diameter: d, elements: NEAR, period: 1800 }), dest, T0).feasible;
+        if (ok) lo = d; else hi = d;
+      }
+      return lo;
+    };
+    const hd = largest(highdock), tq = largest(tranquil);
+    const t = (d: number) => Math.round(makeBoulder({ id: 'L', type: 'S', diameter: d, elements: NEAR }).mass / 1000);
+    console.log(`\nLargest stony rock one tug can deliver from a = 1.1 AU, e = 0.1, i = 2 deg: High Dock ${hd.toFixed(1)} m (${t(hd)} t), Port Tranquil ${tq.toFixed(1)} m (${t(tq)} t)`);
+    expect(hd).toBeGreaterThan(8);
+    expect(hd).toBeLessThan(16);
+    expect(tq).toBeGreaterThan(hd);
+    expect(tq).toBeLessThan(20);
   });
 
   it('reports what a delivery yields', () => {
@@ -316,6 +380,8 @@ describe('planning', () => {
     const rows = sample.map((b) => {
       const p = planDelivery(b, highdock, T0);
       const l = planDelivery(b, tranquil, T0);
+      const team = p.feasible ? null : teamPlan(b, highdock, T0);
+      const tugs = p.feasible ? 1 : team!.tugsNeeded;
       return {
         id: b.id, orbit: b.orbit, type: b.type,
         'a AU': +(b.elements.a / AU).toFixed(2), e: +b.elements.e.toFixed(2), 'i deg': +(b.elements.i / D).toFixed(1),
@@ -325,8 +391,11 @@ describe('planning', () => {
         'dv HighDock km/s': Number.isFinite(p.dvTotal) ? +(p.dvTotal / 1000).toFixed(2) : '-',
         'prop t': Number.isFinite(p.propellant) ? Math.round(p.propellant / 1000) : '-',
         'trip d': Number.isFinite(p.tripTime) ? Math.round(p.tripTime / DAY) : '-',
-        verdict: p.verdict + (p.tugLoads > 1 && Number.isFinite(p.tugLoads) ? ` x${p.tugLoads}` : ''),
+        verdict: p.verdict + (p.tugLoads > 1 && Number.isFinite(p.tugLoads) ? ` (${p.tugLoads} loads)` : ''),
+        'tugs': Number.isFinite(tugs) ? (tugs > 12 ? `>12 (~${tugs})` : tugs) : '-',
+        'team trip d': team?.feasible ? Math.round(team.tripTime / DAY) : '',
         'dv Tranquil km/s': Number.isFinite(l.dvTotal) ? +(l.dvTotal / 1000).toFixed(2) : '-',
+        'Tranquil 1 tug': l.feasible ? 'yes' : 'no',
         'water t': Math.round(b.resources.volatiles), 'PGM kg': +(b.resources.platinumGroup * 1000).toFixed(1),
       };
     });

@@ -450,39 +450,40 @@ export class BoulderField {
  * these, divided by its SCALE.
  */
 export const TUG_LAYOUT = {
-  /** Overall, stern nozzle exits to the grapple pads' reach. */
-  length: 158,
+  /** Overall, stern nozzle exits to the grapple pads at full reach. */
+  length: 41,
   /** Docking port at the centre of the capture ring, facing forward. */
-  port: { pos: vec3(66, 0, 0), axis: vec3(1, 0, 0) },
+  port: { pos: vec3(17, 0, 0), axis: vec3(1, 0, 0) },
   /** Centre of the plane the grapple pads close on; a clamped boulder's surface touches here. */
-  grapple: vec3(71, 0, 0),
-  /** Radius of the ring the grapple arms hang from. */
-  ringRadius: 12,
-  /** Main engine: centre of the nozzle exit plane. Thrust acts along +x through the spine. */
-  engine: vec3(-82, 0, 0),
-  /** Manoeuvring-thruster quads: [x, y, z]. Four at the bow on booms, four at the stern, on the diagonals. */
+  grapple: vec3(19.5, 0, 0),
+  /** Radius of the ring the grapple arms hang from (the arms reach 11 m out when folded wide). */
+  ringRadius: 5,
+  /** Main engines: centre of the nozzle exit plane. Thrust acts along +x through the spine. */
+  engine: vec3(-20, 0, 0),
+  /** Manoeuvring-thruster quads: [x, y, z]. Four at the bow on booms 5 m out, four at the stern 4 m out, on the diagonals. */
   rcsQuads: [
-    ...[[1, 1], [-1, 1], [-1, -1], [1, -1]].map(([y, z]) => vec3(52, 14.1 * y, 14.1 * z)),
-    ...[[1, 1], [-1, 1], [-1, -1], [1, -1]].map(([y, z]) => vec3(-58, 9.9 * y, 9.9 * z)),
+    ...[[1, 1], [-1, 1], [-1, -1], [1, -1]].map(([y, z]) => vec3(11, 3.54 * y, 3.54 * z)),
+    ...[[1, 1], [-1, 1], [-1, -1], [1, -1]].map(([y, z]) => vec3(-14, 2.83 * y, 2.83 * z)),
   ],
 } as const;
 
 /**
  * The tug's working parts as point-ish masses (tonnes, x position, mean square
- * distance from the spine, own length along x). Totals 1,800 t dry.
+ * distance from the spine, own length along x). Totals 150 t dry.
  */
 const DRY_PARTS: { t: number; x: number; r2: number; len: number }[] = [
-  { t: 180, x: 62, r2: 90, len: 10 }, // capture ring, arms, pads, docking port
-  { t: 260, x: 17, r2: 17, len: 18 }, // crew module: three decks, galley, workshop, shelter
-  { t: 240, x: -2, r2: 6, len: 120 }, // spine truss, cabling, plumbing
-  { t: 160, x: -21, r2: 53, len: 50 }, // eight tank shells and their insulation
-  { t: 220, x: -21.5, r2: 673, len: 37 }, // two radiator wings, 13 to 37 m out to port and starboard
-  { t: 640, x: -68, r2: 16, len: 20 }, // reactor, drive, shadow shield
-  { t: 50, x: 52, r2: 400, len: 4 }, // bow thruster quads and booms
-  { t: 50, x: -58, r2: 196, len: 4 }, // stern thruster quads and booms
+  { t: 18, x: 16, r2: 18, len: 4 }, // capture ring, six arms, pads, docking port
+  { t: 22, x: 3.5, r2: 2.7, len: 5.5 }, // crew module: one deck for three, airlock, workshop
+  { t: 12, x: -1, r2: 0.55, len: 30 }, // spine truss, cabling, plumbing
+  { t: 10, x: -6, r2: 10.3, len: 11 }, // four tank shells and their insulation
+  { t: 14, x: -6, r2: 55, len: 10 }, // two radiator wings, 4.6 to 10 m out to port and starboard
+  { t: 66, x: -16.5, r2: 2, len: 6 }, // reactor, drive, shadow shield
+  { t: 4, x: 11, r2: 25, len: 1.5 }, // bow thruster quads and booms
+  { t: 4, x: -14, r2: 16, len: 1.5 }, // stern thruster quads and booms
 ];
-/** Propellant (water) sits in eight tanks, four round the spine at x = -35 and four at x = -8. */
-const PROP_X = -21.5, PROP_R2 = 52.7, PROP_SPREAD2 = 13.5 * 13.5 + (23 * 23) / 12;
+const DRY_REF = 150e3;
+/** Propellant (water) sits in four tanks on the diagonals round the spine, 3 m out, centred at x = -6. */
+const PROP_X = -6, PROP_R2 = 3 * 3 + 0.5 * 1.6 * 1.6, PROP_SPREAD2 = (11.2 * 11.2) / 12;
 
 export interface TugSpec {
   name: string;
@@ -504,43 +505,72 @@ export interface TugSpec {
   clampTorque: number;
   /** Fastest the tug will roll (radiator tips, crew), rad/s. */
   maxRollRate: number;
+  /** How many tugs this stands for (see tugTeam). 1 for a single tug. */
+  count?: number;
 }
 
 /**
- * The tug, justified against the Packet (9.81 m/s^2 and 8,000 km/s, for the ship
- * alone, from a 10,000 km/s exhaust):
+ * The tug: a compact working boat, 41 m from nozzles to grapple pads (the
+ * Packet is 112 m), crewed by two to four for stints of days to weeks. Justified
+ * against the Packet (9.81 m/s^2 and 8,000 km/s, for the ship alone, from a
+ * 10,000 km/s exhaust):
  *  - The Packet's torch is all exhaust speed. Thrust is 2 x jet power / exhaust
  *    velocity, so a drive that runs "wet" (flooding extra water through the
- *    chamber) trades speed for push. The tug's drive does that all the time:
- *    120 km/s exhaust, 60 MN thrust, 3.6 TW of jet power. A ~2,000 t Packet at
- *    1 g needs ~20 MN at 10,000 km/s, about 100 TW: the tug has a far smaller,
- *    cheaper reactor but three times the push.
- *  - 1,800 t dry, 5,400 t of water (mass ratio 4). Alone that is 166 km/s of
- *    delta-v, against the Packet's 8,000: plenty for any tow, useless for a fast
- *    crossing. It flies the slow 'now' / 'cheapest' transfers, not torch runs.
- *  - Alone on full tanks it could pull 8.3 m/s^2; it is held to 1 g like the
- *    Packet. With a 500 t rock it still does 7.8 m/s^2; with a 60 m rock
- *    (~300,000 t) only 0.2 m/s^2.
- *  - Thruster nozzles of 150 kN (the Packet's whole thruster push is ~500 kN for
- *    an assumed ~2,000 t), fed from the main water tanks through reactor-heated
+ *    chamber) trades speed for push. The tug's small drive does that all the
+ *    time: 120 km/s exhaust, 4 MN, 0.24 TW of jet power, against roughly
+ *    20 MN and 100 TW for a ~2,000 t Packet at 1 g.
+ *  - 150 t dry, 300 t of water (mass ratio 3). Alone: 132 km/s of delta-v,
+ *    against the Packet's 8,000. Ample for towing, useless for a fast crossing:
+ *    it flies the slow 'now' / 'cheapest' transfers, never torch runs.
+ *  - Alone on full tanks it pulls 8.9 m/s^2 (held to 1 g when light). With a
+ *    500 t rock (7 m) 4.2 m/s^2; with 3,000 t (13 m) 1.2 m/s^2; with a 60 m
+ *    rock (~300,000 t) 0.013 m/s^2. The tanks, not the drive, set the limit:
+ *    300 t of water moves a few thousand tonnes of rock home. Bigger rocks
+ *    need several tugs clamped on together (tugTeam) or many tank-loads.
+ *  - Thruster nozzles of 10 kN on quads 4 to 5 m from the spine: 0.36 MN m of
+ *    roll torque, more than the pads' 0.2 MN m grip, so the clamp is what
+ *    limits a despin. Fed from the main water tanks through reactor-heated
  *    chambers at 4 km/s.
  */
 export const TUG: TugSpec = {
   name: 'tug',
-  dryMass: 1.8e6,
-  propellantMass: 5.4e6,
-  thrust: 60e6,
+  dryMass: 150e3,
+  propellantMass: 300e3,
+  thrust: 4e6,
   exhaustVelocity: 120e3,
   maxAccel: 9.81,
-  rcsThrust: 150e3,
+  rcsThrust: 10e3,
   rcsExhaustVelocity: 4000,
-  clampTorque: 8e6,
-  maxRollRate: 0.1,
+  clampTorque: 2e5,
+  maxRollRate: 0.15,
+  count: 1,
 };
+
+/**
+ * n tugs clamped to one rock round its pole, firing together, treated as one
+ * big tug: masses, propellant, thrust, thruster push and clamp grip all n
+ * times one tug's; exhaust speeds and rate limits unchanged. Approximate: the
+ * real team's roll inertia and thruster levers depend on how they sit on the
+ * rock; this keeps one tug's geometry scaled by n.
+ */
+export function tugTeam(n: number, tug: TugSpec = TUG): TugSpec {
+  const k = (tug.count ?? 1) * n;
+  const one = (tug.count ?? 1);
+  return {
+    ...tug,
+    name: n * one === 1 ? tug.name : `${k} tugs`,
+    dryMass: (tug.dryMass / one) * k,
+    propellantMass: (tug.propellantMass / one) * k,
+    thrust: (tug.thrust / one) * k,
+    rcsThrust: (tug.rcsThrust / one) * k,
+    clampTorque: (tug.clampTorque / one) * k,
+    count: k,
+  };
+}
 
 /** Mass, centre of mass (x, m) and moments of inertia (roll about x; transverse about y/z) of the tug alone. */
 export function tugMassModel(propellant: number, tug: TugSpec = TUG): { mass: number; comX: number; roll: number; transverse: number } {
-  const k = tug.dryMass / 1.8e6; // scale the parts list for a variant tug
+  const k = tug.dryMass / DRY_REF; // scale the parts list for a variant tug, or a team
   let m = propellant, mx = propellant * PROP_X, roll = propellant * PROP_R2;
   for (const p of DRY_PARTS) {
     const kg = p.t * 1000 * k;
@@ -939,8 +969,10 @@ export interface DeliveryPlan {
   despin: DespinResult;
   /** Propellant the whole job takes (despin + towing), kg, starting with the tanks given. If not enough, the least it would take. */
   propellant: number;
-  /** Tug tank-loads of propellant the job needs (1 if it fits in one). */
+  /** Tank-loads of propellant (for this tug, or team) the job needs (1 if it fits in one). */
   tugLoads: number;
+  /** Tugs clamped on together for this plan (1 unless planned with tugTeam / teamPlan). */
+  tugs: number;
 }
 
 /** Towing slower than this the estimate means nothing (and the burns would last months). m/s^2. */
@@ -1005,6 +1037,7 @@ export function planDelivery(
   const empty = (verdict: Verdict, message: string): DeliveryPlan => ({
     feasible: false, verdict, message, depart: t0, arrive: t0, tripTime: Infinity, dvDepart: NaN, vInf: NaN,
     dvCapture: NaN, dvTotal: NaN, dvImpulsive: NaN, accel, burnTime: NaN, despin: ds, propellant: NaN, tugLoads: Infinity,
+    tugs: tug.count ?? 1,
   });
   const m = canMatchSpin(b, tug);
   if (!m.ok) return empty('cannot-clamp', m.reason);
@@ -1061,16 +1094,58 @@ export function planDelivery(
   const used = fits ? propellantFor(dvTotal, b.mass, prop, tug) + ds.propellant : needed;
   const days = (s: number) => (s / DAY).toFixed(0);
   const kt = (kg: number) => (kg / 1e6).toFixed(kg < 1e7 ? 2 : 0);
+  const n = tug.count ?? 1;
+  const who = n === 1 ? 'one tug' : `${n} tugs`;
   return {
     feasible: fits,
     verdict: fits ? 'feasible' : 'needs-more-propellant',
     message: fits
-      ? `${b.name} to ${dest.name}: ${(dvTotal / 1000).toFixed(2)} km/s, ${kt(used)} kt of propellant, ${days(tripTime)} days`
-      : `${b.name} is too heavy for one tug: ${(dvTotal / 1000).toFixed(2)} km/s takes ${kt(needed)} kt of propellant, ${loads} tank-loads`,
+      ? `${b.name} to ${dest.name} with ${who}: ${(dvTotal / 1000).toFixed(2)} km/s, ${kt(used)} kt of propellant, ${days(tripTime)} days`
+      : `${b.name} is too heavy for ${who}: ${(dvTotal / 1000).toFixed(2)} km/s takes ${kt(needed)} kt of propellant, ${loads} tank-loads`,
     depart: c.dep, arrive: c.dep + c.tof, tripTime,
     dvDepart: c.dvDep, vInf: c.vInf, dvCapture: c.cap, dvTotal, dvImpulsive: c.dv1 + c.capImp,
-    accel, burnTime, despin: ds, propellant: used, tugLoads: loads,
+    accel, burnTime, despin: ds, propellant: used, tugLoads: loads, tugs: n,
   };
+}
+
+/**
+ * The fewest tugs (clamped on together, see tugTeam) that can bring the boulder
+ * to the destination on one fill of their tanks, up to maxTugs (default 12),
+ * and the plan for that team. If even maxTugs cannot, returns the plan for
+ * maxTugs (not feasible) with `tugsNeeded` estimated beyond it (Infinity if no
+ * number of tugs will do: the delta-v is more than a tug can give even itself
+ * plus its share of rock).
+ * Search: one plan for a single tug; from its delta-v, the rocket equation
+ * gives an upper bound on the team (more tugs push harder, so the low-thrust
+ * penalty, and the delta-v, can only fall); then bisect down to the fewest.
+ */
+export function teamPlan(
+  b: Boulder, dest: Destination, t0: number,
+  opts: { tug?: TugSpec; window?: number; timeValue?: number; maxTugs?: number } = {},
+): DeliveryPlan & { tugsNeeded: number } {
+  const one = opts.tug ?? TUG;
+  const max = opts.maxTugs ?? 12;
+  const plan = (n: number) => planDelivery(b, dest, t0, { window: opts.window, timeValue: opts.timeValue, tug: tugTeam(n, one) });
+  const p1 = plan(1);
+  if (p1.feasible || p1.verdict === 'cannot-clamp' || p1.verdict === 'no-transfer') return { ...p1, tugsNeeded: p1.feasible ? 1 : Infinity };
+  // n tugs suffice if n P >= (n D + M) f  (f = e^(dv/ve) - 1, despin aside), i.e. n >= M f / (P - D f).
+  const f = Math.exp(p1.dvTotal / one.exhaustVelocity) - 1;
+  const room = one.propellantMass - one.dryMass * f;
+  if (!(room > 0)) return { ...p1, tugsNeeded: Infinity };
+  const upper = Math.max(2, Math.ceil((b.mass * f + p1.despin.propellant) / room) + 1);
+  if (upper > max) {
+    const pm = plan(max);
+    if (pm.feasible) return { ...pm, tugsNeeded: max };
+    return { ...pm, tugsNeeded: upper };
+  }
+  let lo = 1, hi = upper, best = plan(upper);
+  if (!best.feasible) return { ...best, tugsNeeded: Infinity };
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    const pm = plan(mid);
+    if (pm.feasible) { hi = mid; best = pm; } else lo = mid;
+  }
+  return { ...best, tugsNeeded: hi };
 }
 
 // =================================================================== hazard
