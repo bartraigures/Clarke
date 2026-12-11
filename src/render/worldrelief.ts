@@ -1,5 +1,5 @@
-// Drawing the ground of worlds without height maps (sim/worldground.ts), two
-// ways, from the same field the physics uses:
+// Drawing the ground of the worlds a ship can land on (sim/worldground.ts),
+// two ways, from the same field the physics uses:
 //
 //  * The globe: a THREE.SphereGeometry pushed in and out by the COARSE field
 //    (the painted features: craters, maria, volcanoes, ice ridges, coasts),
@@ -13,9 +13,15 @@
 //    each further level twice the spacing, ~41 km across in all. Its level-0
 //    vertices ARE the physics lattice's vertices and its triangles are split
 //    the same way, so under the ship the drawn ground and groundFor() are the
-//    same surface (checked in worldground.test.ts by ray-casting the patch's
-//    triangles: within 0.2 mm). The outer levels ease to the coarse field so
-//    the patch's rim meets the displaced globe.
+//    same surface (ray-cast in worldground.test.ts and, for the Moon, in
+//    moonground.test.ts). The Moon too: its physics ground near the surface
+//    is its height map made smooth with fine detail on the same lattice
+//    (worldground.ts attachHeightMap), so it gets the same patch.
+//    Each level's outer band geomorphs into the next one's triangles (no
+//    cracks), the normals come from the lattice itself (no shading lines
+//    along the level boundaries or skirts), and the heights ease, by true
+//    distance from the centre, to the drawn globe's own surface, which they
+//    meet on a circle: the mask radius.
 //
 // Keeping drawn and physical ground identical, in use:
 //   1. groundFor(def, sites) for the physics, with the SAME `sites` that are
@@ -23,10 +29,10 @@
 //   2. Show the patch whenever the ship is within ~patchRadius / 2 of the
 //      ground; rebuild it when patchCentre() changes (every ~640 m of travel
 //      with the defaults), so the ship is always over level 0.
-//   3. Hide the globe's own triangles under the patch (its chords can lie
-//      above the full field): discard globe fragments within the patch's
-//      angular radius (a uniform with the patch centre's direction), or push
-//      the globe down by a few hundred metres while the patch shows.
+//   3. Cut the two along the mask circle: globeMask discards the globe's
+//      fragments inside the cone of the mask radius round the patch centre
+//      (its chords can lie hundreds of metres off the fine ground there), and
+//      the patch's material (render/grounddetail.ts) discards its own outside.
 //   4. Place the patch with surface.ts pointFrame(body, patch.lat, patch.lon,
 //      patch.r0, t): position = origin, quaternion = q, in the body's turning
 //      frame, exactly as the base model is placed.
@@ -34,15 +40,17 @@
 // As wired in main.ts: the globe is rebuilt by globeJob (a generator, a few
 // milliseconds a frame, with the sphere's own normals so the painted normal
 // map is not doubled) and swapped in when done; the patch is built by
-// patchJob (also a generator) ahead of need and swapped in whole; the globe's
-// fragments under the patch are discarded by globeMask (a TSL maskNode on
-// the globe's own material, set once, so no shader is rebuilt as the patch
-// moves); the patch is coloured by patchMaterial from the globe's own map.
+// patchJob (also a generator) ahead of need and swapped in whole; the
+// globe's mask is a TSL maskNode on its own material, set once, so no shader
+// is rebuilt as the patch moves; the patch is drawn with
+// render/grounddetail.ts groundMaterial (the globe's own map with close-range
+// detail), and render/rockfield.ts puts rocks on it. patchMaterial below is
+// the plain version (the globe's map only).
 import * as THREE from 'three/webgpu';
-import { dot, float, fract, normalize, positionGeometry, texture, uniform, uv, vec2, vec4 } from 'three/tsl';
+import { cross, dot, float, fract, length, normalize, positionGeometry, texture, uniform, uv, vec2, vec4 } from 'three/tsl';
 import type { BodyDef } from '../sim/sol';
 import type { SurfaceSite } from '../sim/surface';
-import { globeFactors, latticePatch, latticePatchJob, worldOf, type PatchData } from '../sim/worldground';
+import { globeFactors, latticePatch, latticePatchJob, worldOf, type PatchData, type PatchOptions, type PatchShape } from '../sim/worldground';
 
 /**
  * A relief globe for a body: SphereGeometry(1, segW, segH) displaced by the
@@ -112,21 +120,26 @@ export function* globeJob(def: BodyDef, sites: readonly SurfaceSite[] = [], segW
  * as the globe's geometry has it): where the terrain patch lies, so the
  * globe's chords, which can stand above the true ground, never poke through
  * it. Set once on the globe's material (it compiles once); `show` moves the
- * hole each frame by uniforms only; `hide` closes it.
+ * hole each frame by uniforms only; `hide` closes it. The test is on the
+ * tangent of the angle (sideways over along, both small numbers well
+ * resolved in float32), the very test the patch's own material makes the
+ * other way round (render/grounddetail.ts), so the two meet on one circle.
  */
 export function globeMask(material: THREE.MeshStandardMaterial) {
   const dir = uniform(new THREE.Vector3(1, 0, 0));
-  const cosAngle = uniform(2); // > 1: nothing is discarded
-  material.maskNode = dot(normalize(positionGeometry), dir).lessThan(cosAngle);
+  const tanAngle = uniform(-1); // < 0: nothing is discarded
+  const p = normalize(positionGeometry);
+  const along = dot(p, dir), across = length(cross(p, dir));
+  material.maskNode = along.lessThanEqual(0).or(across.greaterThanEqual(along.mul(tanAngle)));
   return {
     /** Hole round (lat, lon), degrees, of `angle` rad. */
     show(lat: number, lon: number, angle: number) {
       const la = (lat * Math.PI) / 180, lo = (lon * Math.PI) / 180, cl = Math.cos(la);
       dir.value.set(cl * Math.cos(lo), Math.sin(la), -cl * Math.sin(lo)); // sphere-local (surface.ts)
-      cosAngle.value = Math.cos(angle);
+      tanAngle.value = Math.tan(angle);
     },
     hide() {
-      cosAngle.value = 2;
+      tanAngle.value = -1;
     },
   };
 }
@@ -159,23 +172,28 @@ export function patchMaterial() {
  * building ahead of need without a hitch: returns the patch, its mesh made
  * with `material`.
  */
-export function* patchJob(def: BodyDef, lat: number, lon: number, material: THREE.Material, opts: { sites?: readonly SurfaceSite[]; cells?: number; levels?: number; skirt?: number } = {}): Generator<void, TerrainPatch, void> {
+export function* patchJob(def: BodyDef, lat: number, lon: number, material: THREE.Material, opts: PatchOptions = {}): Generator<void, TerrainPatch, void> {
   const cells = opts.cells ?? PATCH.cells, levels = opts.levels ?? PATCH.levels;
-  const data: PatchData = yield* latticePatchJob(def, lat, lon, { sites: opts.sites, cells, levels, skirt: opts.skirt ?? PATCH.skirt });
+  const data: PatchData = yield* latticePatchJob(def, lat, lon, { ...opts, cells, levels, skirt: opts.skirt ?? PATCH.skirt });
   return patchFrom(def, data, material, cells, levels);
 }
 
 function patchFrom(def: BodyDef, data: PatchData, material: THREE.Material, cells: number, levels: number): TerrainPatch {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
   geo.setAttribute('uv', new THREE.BufferAttribute(data.uvs, 2));
+  geo.setAttribute('ground', new THREE.BufferAttribute(data.ground, 4));
+  geo.setAttribute('detail', new THREE.BufferAttribute(data.detail.length ? data.detail : new Float32Array(data.count * 2), 2));
   geo.setIndex(new THREE.BufferAttribute(data.indices, 1));
-  geo.computeVertexNormals();
   geo.computeBoundingSphere();
   const mesh = new THREE.Mesh(geo, material);
   mesh.name = `terrain-${def.id}`;
   const w = worldOf(def)!;
-  return { mesh, lat: data.lat, lon: data.lon, r0: data.r0, radius: (cells / 2) * 2 ** (levels - 1) * w.lattice.spacing };
+  return {
+    mesh, lat: data.lat, lon: data.lon, r0: data.r0, radius: (cells / 2) * 2 ** (levels - 1) * w.lattice.spacing,
+    maskRadius: data.shape.maskRadius, shape: data.shape, detailOffset: data.detailOffset, detailAxes: data.detailAxes,
+  };
 }
 
 export interface TerrainPatch {
@@ -184,8 +202,15 @@ export interface TerrainPatch {
   lat: number;
   lon: number;
   r0: number;
-  /** Half-width of the whole patch, m (the outermost level's reach). */
+  /** Half-width of the whole patch north to south, m (the outermost level's reach). */
   radius: number;
+  /** Radius along the ground of the circle where the patch hands over to the globe, m (globeMask and the patch's own mask). */
+  maskRadius: number;
+  /** Its drawn shape, for seating rocks on it. */
+  shape: PatchShape;
+  /** See PatchData. */
+  detailOffset: [number, number];
+  detailAxes: [number, number, number, number];
 }
 
 /** Patch defaults: 64 cells a level, 6 levels: level 0 is 1.28 km across at 20 m, the whole 41 km. */
@@ -208,10 +233,10 @@ export function patchCentre(def: BodyDef, lat: number, lon: number, levels = PAT
  */
 export function buildTerrainPatch(
   def: BodyDef, lat: number, lon: number,
-  opts: { sites?: readonly SurfaceSite[]; map?: THREE.Texture | null; material?: THREE.Material; cells?: number; levels?: number; skirt?: number } = {},
+  opts: PatchOptions & { map?: THREE.Texture | null; material?: THREE.Material } = {},
 ): TerrainPatch {
   const cells = opts.cells ?? PATCH.cells, levels = opts.levels ?? PATCH.levels;
-  const data: PatchData = latticePatch(def, lat, lon, { sites: opts.sites, cells, levels, skirt: opts.skirt ?? PATCH.skirt });
+  const data: PatchData = latticePatch(def, lat, lon, { ...opts, cells, levels, skirt: opts.skirt ?? PATCH.skirt });
   const material = opts.material ?? new THREE.MeshStandardMaterial({ color: opts.map ? 0xffffff : def.color, map: opts.map ?? null, roughness: 1, metalness: 0 });
   return patchFrom(def, data, material, cells, levels);
 }

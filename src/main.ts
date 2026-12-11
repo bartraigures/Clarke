@@ -39,16 +39,20 @@ import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
 // Surface landing (see the "surface" groups below).
 import {
-  RELIEF_SEGMENTS, bodyFrame, enu, heightMapRadius, levelled, levelledFor, noseOf, padAt, padLatLon, pointFrame, siteFrame,
-  smoothGround, surfaceReadout, terrainGround, toFixedAxes,
+  RELIEF_SEGMENTS, bodyFrame, enu, heightMapRadius, levelled, levelledFor, noseOf, offsetLatLon, padAt, padLatLon, pointFrame, siteFrame,
+  smoothGround, surfaceReadout, toFixedAxes,
   type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
 } from './sim/surface';
 import { PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, parkedAt } from './sim/surfacepilot';
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
-import { descentFor, generatedGround, knownSites, landingRule, registerSites, siteById, sitesOn, usesHeightMap } from './sim/landings';
+import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, usesHeightMap } from './sim/landings';
 import { paintedTypeOf, siteMarket, systemSites, type GeneratedSite } from './sim/worldground';
-import { PATCH, globeJob, globeMask, patchCentre, patchJob, patchMaterial, type TerrainPatch } from './render/worldrelief';
+import { PATCH, globeJob, globeMask, patchCentre, patchJob, type TerrainPatch } from './render/worldrelief';
+// Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
+import { DETAIL_PERIOD, detailAnchor, detailAtlasBytes, detailAtlasJob, groundMaterial, groundStyle } from './render/grounddetail';
+import { RockLayer } from './render/rockfield';
+import { HAZARD_SIZE, rocksNear } from './sim/rockfield';
 import { LANDER, buildLander, buildLandingLegs, setLegDeploy } from './render/ships/lander';
 import { createLandingDisplay, padMarks } from './ui/landing';
 
@@ -254,10 +258,13 @@ function dropFull(k: Skin) {
 // fetched ONCE, whatever the drawing's level of detail, and used twice: by
 // loadTerrain for the drawn relief mesh, and by groundFor for the physics
 // (Ship.groundOf). Both press the ground level under surface sites with the
-// same patches (sim/surface.ts levelledFor), and the physics reads the very
-// triangles the mesh is drawn with (terrainGround), so a pad the eye sees is
-// the pad the ship stands on. Until the map is in, the physics has the mean
-// radius with the sites' aprons (smoothGround).
+// same patches (sim/surface.ts levelledFor). The physics reads the map
+// smoothly interpolated, with fine detail, on the 20 m lattice
+// (sim/landings.ts heightMapGround); near the ground the close-up terrain
+// patch draws exactly that, and blends at its rim into the relief mesh's own
+// triangles, so a pad the eye sees is the pad the ship stands on. Until the
+// map is in, the physics has the mean radius with the sites' aprons
+// (smoothGround).
 const TERRAIN_BODIES = new Set(['moon']);
 const heightMaps = new Map<string, Promise<HeightMap | null>>();
 function heightMap(name: string): Promise<HeightMap | null> {
@@ -289,7 +296,13 @@ function groundFor(b: Body): Ground | null {
   const g = grounds.get(id);
   if (g) return g;
   if (!heightMaps.has(id)) {
-    void heightMap(id).then((map) => grounds.set(id, map ? terrainGround(map, b.def.radius, levelledFor(id)) : smoothGround(b, levelledFor(id))));
+    // The map made smooth, with fine detail, on the 20 m lattice (sim/landings.ts heightMapGround), levelled as the drawn globe is.
+    void heightMap(id).then((map) => {
+      const g = map ? heightMapGround(b.def, map) : smoothGround(b, levelledFor(id));
+      grounds.set(id, g);
+      // A ship standing there (a saved game) stands on the ground as it is now.
+      if (ship.landed && ship.landed.body === id) ship.resettle(g);
+    });
   }
   let sg = smoothGrounds.get(id);
   if (!sg) smoothGrounds.set(id, (sg = smoothGround(b, levelledFor(id))));
@@ -428,6 +441,8 @@ interface Relief {
   mask: ReturnType<typeof globeMask>;
   smooth?: THREE.BufferGeometry;
   relief?: THREE.BufferGeometry;
+  /** A height-map body (the Moon): its relief mesh is loadTerrain's, not rebuilt here; only the hole is used. */
+  fixed?: boolean;
 }
 const reliefs = new Map<Body, Relief>();
 let reliefJob: { k: Relief; job: Generator<void, THREE.BufferGeometry, void> } | null = null;
@@ -438,6 +453,7 @@ const reliefSegments = (R: number) => Math.min(1536, Math.max(768, 128 * Math.ro
 function updateReliefs(pxOf: (b: Body) => number) {
   let want: Relief | null = null, wantPx = 0;
   for (const k of reliefs.values()) {
+    if (k.fixed) continue;
     const px = pxOf(k.body);
     if (reliefJob?.k === k && px < 120) reliefJob = null; // no longer worth finishing
     if (k.relief && px < 120) {
@@ -528,6 +544,10 @@ function makeView(target: Target): View {
       if (landingRule(def).landable && !usesHeightMap(def)) {
         const m = material as THREE.MeshStandardMaterial;
         reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m) });
+      } else if (landingRule(def).landable && usesHeightMap(def)) {
+        // The Moon: its relief is loadTerrain's; the close-up patch is drawn in a hole in it as on the generated worlds.
+        const m = material as THREE.MeshStandardMaterial;
+        reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m), fixed: true });
       }
     }
     if (def.id === 'earth') {
@@ -1644,22 +1664,37 @@ let lastTouchdown = -Infinity;
 const bases = new Map<string, THREE.Group>();
 
 /**
- * The close-up ground (render/worldrelief.ts): below PATCH_ALT over generated
- * ground, a patch of the physics' own lattice (20 m cells under the ship,
- * coarser outwards, 41 km across) is drawn round the point below her, in the
- * globe's own colours, the globe's fragments under it discarded. Built a few
+ * The close-up ground (render/worldrelief.ts): below PATCH_ALT over any
+ * ground a ship can land on (the generated worlds, and the Moon once its
+ * height map is in and its relief mesh shown), a patch of the physics' own
+ * lattice (20 m cells under the ship, coarser outwards, 41 km across) is drawn
+ * round the point below her, in the globe's own colours with close-range
+ * detail over them (render/grounddetail.ts), the globe's fragments under it
+ * discarded and the patch's own outside the same circle. Built a few
  * milliseconds a frame (patchJob) whenever the point below moves to another
  * patch centre (every 640 m of ground), and swapped in whole when done; a
  * build under way is always finished (then the next is begun), so a fast
- * ship is never left without one.
+ * ship is never left without one. Rocks (render/rockfield.ts) ride on it.
  */
 const PATCH_ALT = 25e3;
 const PATCH_MS = 5;
-const patchMat = patchMaterial();
+const patchMat = groundMaterial();
+const rockLayer = new RockLayer();
 const closeUp = {
   body: null as Body | null,
   patch: null as TerrainPatch | null,
-  job: null as { body: Body; lat: number; lon: number; gen: Generator<void, TerrainPatch, void> } | null,
+  job: null as { body: Body; lat: number; lon: number; gen: Generator<void, TerrainPatch, void>; t0: number; ms: number } | null,
+  /** The detail frame's anchor (render/grounddetail.ts detailAnchor) and its body. */
+  anchor: null as { lat: number; lon: number } | null,
+  anchorBody: null as Body | null,
+  /** The detail atlas: being made, then made. */
+  atlasJob: null as Generator<void, THREE.DataTexture[], void> | null,
+  atlas: null as THREE.DataTexture[] | null,
+  atlasMs: 0,
+  /** Last patch build: wall time from start to swap (s), and the main-thread time it took (ms). */
+  lastBuild: { ms: 0, wall: 0, vertices: 0, triangles: 0 },
+  /** Debug: the eye a few metres over the ground beside the ship (space.surface.eye). */
+  eye: null as { east: number; north: number; height: number } | null,
 };
 function dropPatch() {
   const p = closeUp.patch;
@@ -1670,24 +1705,65 @@ function dropPatch() {
   if (closeUp.body) reliefs.get(closeUp.body)?.mask.hide();
   closeUp.patch = null;
   closeUp.body = null;
+  rockLayer.group.removeFromParent();
+  rockLayer.clear();
+}
+/** A height-map body's patch waits for its ground and for its relief mesh to be the one drawn (the patch blends into it). */
+function patchReady(b: Body, k: Relief): boolean {
+  if (!k.fixed) return true;
+  if (groundPending(b)) return false;
+  const sk = skins.find((x) => x.body === b && x.terrain);
+  return !!sk?.relief && sk.mesh.geometry === sk.relief;
 }
 /** Each frame, after the landing figures: begin, carry on or drop the patch. */
 function updatePatch(): void {
   const b = ship.parent, k = reliefs.get(b);
   const where = ship.landed ? { lat: ship.landed.lat, lon: ship.landed.lon } : sread;
-  const low = !cross.ship && !!k && !ship.crashed && !!where && (!!ship.landed || (!!sread && sread.altitude < PATCH_ALT));
-  if (!low || !where) {
+  const low = !cross.ship && !!k && !ship.crashed && !!where && (!!ship.landed || (!!sread && sread.altitude < PATCH_ALT)) && patchReady(b, k!);
+  if (!low || !where || !k) {
     if (closeUp.patch) dropPatch();
     closeUp.job = null;
     return;
   }
+  // The detail atlas, made once, a few milliseconds a frame, while there is ground to put it on.
+  if (!closeUp.atlas) {
+    closeUp.atlasJob ??= detailAtlasJob();
+    const t0 = performance.now();
+    while (performance.now() - t0 < 3) {
+      const step = closeUp.atlasJob.next();
+      if (!step.done) continue;
+      closeUp.atlas = step.value;
+      closeUp.atlasJob = null;
+      patchMat.atlas(step.value);
+      break;
+    }
+    closeUp.atlasMs += performance.now() - t0;
+  }
+  if (closeUp.anchorBody !== b) {
+    closeUp.anchor = null;
+    closeUp.anchorBody = b;
+  }
   const c = patchCentre(b.def, where.lat, where.lon)!;
   const have = closeUp.patch && closeUp.body === b && closeUp.patch.lat === c.lat && closeUp.patch.lon === c.lon;
   if (closeUp.job && closeUp.job.body !== b) closeUp.job = null;
-  if (!closeUp.job && !have) closeUp.job = { body: b, lat: c.lat, lon: c.lon, gen: patchJob(b.def, c.lat, c.lon, patchMat.material, { sites: sitesOn(b.def.id), skirt: PATCH.skirt }) };
+  if (!closeUp.job && !have) {
+    closeUp.anchor = detailAnchor(b.def.radius, c.lat, c.lon, closeUp.anchor);
+    const style = groundStyle(b.def);
+    const seg = reliefSegments(b.def.radius);
+    closeUp.job = {
+      body: b, lat: c.lat, lon: c.lon, t0: performance.now(), ms: 0,
+      gen: patchJob(b.def, c.lat, c.lon, patchMat.material, {
+        sites: sitesOn(b.def.id), skirt: PATCH.skirt,
+        // Ease the rim into the globe's very triangles (the Moon's are known to its world: sim/worldground.ts World.globe).
+        globeSegments: !k.fixed && k.relief && k.mesh.geometry === k.relief ? { w: seg, h: seg / 2 } : undefined,
+        detail: { lat: closeUp.anchor.lat, lon: closeUp.anchor.lon, period: DETAIL_PERIOD },
+        secondary: style.secondaryMaterial,
+      }),
+    };
+  }
   const job = closeUp.job;
   if (!job) return;
-  const end = performance.now() + PATCH_MS;
+  const start = performance.now(), end = start + PATCH_MS;
   while (performance.now() < end) {
     const step = job.gen.next();
     if (!step.done) continue;
@@ -1700,10 +1776,18 @@ function updatePatch(): void {
     }
     closeUp.patch = step.value;
     closeUp.body = b;
+    patchMat.style(groundStyle(b.def));
     step.value.mesh.frustumCulled = false; // placed afresh each frame, camera-relative
+    step.value.mesh.add(rockLayer.group);
     scene.add(step.value.mesh);
+    const g = step.value.mesh.geometry;
+    closeUp.lastBuild = {
+      ms: job.ms + performance.now() - start, wall: (performance.now() - job.t0) / 1000,
+      vertices: g.getAttribute('position').count, triangles: g.index!.count / 3,
+    };
     break;
   }
+  job.ms += performance.now() - start;
 }
 /** Put the patch where its ground is, for a camera at (cx, cy, cz), and open the globe's hole under it. */
 function placePatch(cx: number, cy: number, cz: number): void {
@@ -1715,9 +1799,27 @@ function placePatch(cx: number, cy: number, cz: number): void {
   p.mesh.quaternion.set(fr.q[0], fr.q[1], fr.q[2], fr.q[3]);
   p.mesh.visible = viewOfBody.get(b)?.object.visible ?? false;
   patchMat.set(k.material.map, k.material.color);
-  // The hole: the circle the square patch's sides touch, a little inside them (its corners lie over the globe, on the same ground).
-  if (p.mesh.visible) k.mask.show(p.lat, p.lon, (0.98 * p.radius) / b.def.radius);
+  patchMat.patch({ r0: p.r0, maskRadius: p.maskRadius, R: b.def.radius, detailAxes: p.detailAxes });
+  rockLayer.setMap(k.material.map, k.material.color);
+  // The sun in the patch's axes.
+  const sun = here().root.pos;
+  let sx = sun.x - b.pos.x - fr.origin.x, sy = sun.y - b.pos.y - fr.origin.y, sz = sun.z - b.pos.z - fr.origin.z;
+  const sm = Math.hypot(sx, sy, sz) || 1;
+  sx /= sm; sy /= sm; sz /= sm;
+  patchMat.sun(sx * fr.east.x + sy * fr.east.y + sz * fr.east.z, sx * fr.north.x + sy * fr.north.y + sz * fr.north.z, sx * fr.up.x + sy * fr.up.y + sz * fr.up.z);
+  // The hole: the circle where the patch has eased into the globe's own surface (the patch draws only inside it).
+  if (p.mesh.visible) k.mask.show(p.lat, p.lon, p.maskRadius / b.def.radius);
   else k.mask.hide();
+}
+const qInv = new THREE.Quaternion(), eyeLocal = new THREE.Vector3();
+/** Each frame, once the patch is placed for the main camera: the rocks near the eye. */
+function updateRocks(): void {
+  const p = closeUp.patch, b = closeUp.body;
+  if (!p || !b || !p.mesh.visible) return;
+  // The camera sits at the origin: its place in the patch's axes.
+  qInv.copy(p.mesh.quaternion).invert();
+  eyeLocal.copy(p.mesh.position).negate().applyQuaternion(qInv);
+  rockLayer.update(b.def, sitesOn(b.def.id), p.shape, [eyeLocal.x, eyeLocal.y, eyeLocal.z]);
 }
 
 const fmtLatLon = (lat: number, lon: number) =>
@@ -2095,6 +2197,44 @@ const surfaceApi = {
   },
   patch: () => ({ shown: !!closeUp.patch?.mesh.visible, centre: closeUp.patch ? { lat: closeUp.patch.lat, lon: closeUp.patch.lon } : null, building: !!closeUp.job, body: closeUp.body?.def.id ?? null }),
   relief: () => [...reliefs.values()].map((k) => ({ body: k.body.def.id, built: !!k.relief, shown: k.mesh.geometry === k.relief, building: reliefJob?.k === k })),
+  /**
+   * The close-up ground: patch, detail and rocks, with their costs. Draw calls
+   * added: 1 for the patch, up to 12 for the rocks (6 shapes x 2 levels of
+   * detail; empty ones are skipped).
+   */
+  ground: () => {
+    const p = closeUp.patch, g = p?.mesh.geometry;
+    return {
+      body: closeUp.body?.def.id ?? null,
+      patch: p ? { centre: { lat: p.lat, lon: p.lon }, maskRadius: Math.round(p.maskRadius), vertices: g!.getAttribute('position').count, triangles: g!.index!.count / 3 } : null,
+      lastBuild: closeUp.lastBuild,
+      detail: { ready: !!closeUp.atlas, atlasMs: Math.round(closeUp.atlasMs), atlasMB: +(detailAtlasBytes() / 2 ** 20).toFixed(1), anchor: closeUp.anchor, style: closeUp.body ? groundStyle(closeUp.body.def) : null },
+      rocks: { ...rockLayer.stats, enabled: rockLayer.enabled, triangles: rockLayer.triangles(), drawCalls: rockLayer.group.children.filter((m) => (m as THREE.InstancedMesh).count > 0).length },
+    };
+  },
+  /** Close-range detail on the ground on or off (off: the globe's colours and the patch's own shading). */
+  detail: (on = true) => (patchMat.detail(on), on),
+  /** Grey ground: the detail's own shading and albedo without the globe's colours (to judge the detail). */
+  grey: (on = true) => (patchMat.grey(on), on),
+  /** Rocks on or off. */
+  rocks: (on = true) => {
+    rockLayer.enabled = on;
+    rockLayer.group.visible = on;
+    return on;
+  },
+  /** The rocks (pure: sim/rockfield.ts rocksNear) within `radius` m of the ship's point on the ground, at least `minSize` m, nearest first; `hazard` marks those of HAZARD_SIZE and over. */
+  rocksNear: (radius = 100, minSize = 0.3) => {
+    const b = ship.parent, at = ship.landed ?? sread;
+    if (!at) return 'Not over known ground';
+    return rocksNear(b.def, sitesOn(b.def.id), at.lat, at.lon, radius, minSize).map((r) => ({
+      size: +r.size.toFixed(2), range: +r.range!.toFixed(1), lat: r.lat, lon: r.lon, ground: +(r.ground - b.def.radius).toFixed(2), hazard: r.size >= HAZARD_SIZE,
+    }));
+  },
+  /** Put the eye `height` m over the ground, `east`/`north` m from the ship, looking at her (null: back to the usual camera). */
+  eye: (height: number | null = 2, east = 40, north = 0) => {
+    closeUp.eye = height === null ? null : { east, north, height };
+    return closeUp.eye ?? 'usual camera';
+  },
   landAtPad,
   landHere,
   landAt,
@@ -2518,6 +2658,16 @@ renderer.setAnimationLoop(() => {
     portEye.set(SHIP_PORT.pos.x + 0.6, SHIP_PORT.pos.y, SHIP_PORT.pos.z).applyQuaternion(camera.quaternion);
     cx = shipTarget.pos.x + portEye.x; cy = shipTarget.pos.y + portEye.y; cz = shipTarget.pos.z + portEye.z;
     camera.quaternion.multiply(PORT_LOOK);
+  } else if (closeUp.eye && f === shipTarget && (ship.landed || sread)) {
+    // Debug (space.surface.eye): a few metres over the ground beside the ship, looking at her.
+    const b = ship.parent, at = ship.landed ?? sread!;
+    const q = offsetLatLon(at.lat, at.lon, closeUp.eye.east, closeUp.eye.north, b.def.radius);
+    const drawn = closeUp.patch && closeUp.body === b ? closeUp.patch.shape.radiusAt(q.lat, q.lon) : NaN;
+    const gr = Number.isFinite(drawn) ? drawn : groundFor(b)?.(q.lat, q.lon) ?? b.def.radius;
+    const fr = pointFrame(b, q.lat, q.lon, gr + closeUp.eye.height, state.t);
+    cx = b.pos.x + fr.origin.x; cy = b.pos.y + fr.origin.y; cz = b.pos.z + fr.origin.z;
+    camera.up.set(fr.up.x, fr.up.y, fr.up.z);
+    camera.lookAt(shipTarget.pos.x - cx, shipTarget.pos.y - cy, shipTarget.pos.z - cz);
   } else {
     // Low over a surface, or standing on one, the horizon is kept level: "up" is away from the ground.
     const rl = Math.hypot(ship.r.x, ship.r.y, ship.r.z);
@@ -2547,6 +2697,7 @@ renderer.setAnimationLoop(() => {
     }
   }
   placeWorld(cx, cy, cz);
+  updateRocks(); // the rocks near the eye, on the patch just placed
   updateSkins((b) => viewOfBody.get(b)!.object);
   // The lamps stay in the scene and are dimmed to nothing when off.
   for (const lamp of lamps) lamp.intensity = flight.lights ? FLOOD_POWER : 0;

@@ -325,6 +325,21 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
         for (let s = 0; s < 6; s++) pts.push([rr * Math.cos(a0 + s * 0.25) + (r() - 0.5) * 30, rr * Math.sin(a0 + s * 0.25) + (r() - 0.5) * 30]);
         track(pts);
       }
+      // Round each pad the exhaust has swept the regolith: a bright blast halo (as round the Apollo landers) out to ~250 m, sooty next to the berm.
+      for (const p of site.pads) {
+        const x = C + p.east * PX, y = C - p.north * PX;
+        const halo = cg.createRadialGradient(x, y, (p.radius + 10) * PX, x, y, (p.radius + 250) * PX);
+        halo.addColorStop(0, 'rgba(255, 250, 240, 0.10)');
+        halo.addColorStop(0.5, 'rgba(255, 250, 240, 0.05)');
+        halo.addColorStop(1, 'rgba(255, 250, 240, 0)');
+        cg.fillStyle = halo;
+        cg.fillRect(x - (p.radius + 250) * PX, y - (p.radius + 250) * PX, 2 * (p.radius + 250) * PX, 2 * (p.radius + 250) * PX);
+        const soot = cg.createRadialGradient(x, y, p.radius * PX, x, y, (p.radius + 45) * PX);
+        soot.addColorStop(0, 'rgba(22, 20, 18, 0.32)');
+        soot.addColorStop(1, 'rgba(22, 20, 18, 0)');
+        cg.fillStyle = soot;
+        cg.fillRect(x - (p.radius + 45) * PX, y - (p.radius + 45) * PX, 2 * (p.radius + 45) * PX, 2 * (p.radius + 45) * PX);
+      }
       // Fade the apron's edge into the ground around it.
       const fade = cg.createRadialGradient(C, C, 0.85 * C, C, C, C);
       fade.addColorStop(0, `rgba(${gr}, ${gg}, ${gb}, 0)`);

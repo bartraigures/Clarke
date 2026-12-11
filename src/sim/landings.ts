@@ -18,10 +18,10 @@
 import type { BodyDef } from './sol';
 import {
   MIDBAY, MOON_TERRAIN, PACKET_GEAR, classifyTouchdown, minSafeOrbitHeight,
-  type Contact, type Gear, type Ground, type SurfaceSite, type TerrainRange, type Touchdown,
+  type Contact, type Gear, type Ground, type HeightMap, type SurfaceSite, type TerrainRange, type Touchdown,
 } from './surface';
 import type { Body } from './system';
-import { descentOptions, groundFor, judgeTouchdown, landability, surfaceAt, terrainRangeOf, type Landability, type SurfaceInfo } from './worldground';
+import { attachHeightMap, descentOptions, groundFor, judgeTouchdown, landability, surfaceAt, terrainRangeOf, type Landability, type SurfaceInfo } from './worldground';
 
 /** Bodies whose ground is a measured height map (main.ts fetches it): their bases and terrain are set here by hand. */
 export const HEIGHT_MAP_BODIES = new Set(['moon']);
@@ -76,6 +76,26 @@ export function generatedGround(def: BodyDef): Ground | null {
     grounds.set(def.id, g);
   }
   return g;
+}
+
+const mapGrounds = new Map<string, { map: HeightMap; sites: SurfaceSite[]; ground: Ground }>();
+/**
+ * The physics' ground of a height-map body (the Moon) once its map is in:
+ * the map interpolated smoothly plus seeded small craters and roughness, on
+ * the 20 m lattice (worldground.ts attachHeightMap), levelled under its sites
+ * exactly as the drawn globe is, each site's apron its plane. It replaces the
+ * relief mesh's 7 km triangles (surface.ts terrainGround, still what the
+ * globe is drawn with far off), so the close-up terrain patch can be drawn
+ * from it as on every other world. Memoised per body, map and site list.
+ */
+export function heightMapGround(def: BodyDef, map: HeightMap): Ground {
+  const sites = sitesOn(def.id);
+  const hit = mapGrounds.get(def.id);
+  if (hit && hit.map === map && hit.sites === sites) return hit.ground;
+  attachHeightMap(def.id, map);
+  const ground = groundFor(def, sites);
+  mapGrounds.set(def.id, { map, sites, ground });
+  return ground;
 }
 
 const infos = new Map<string, (lat: number, lon: number) => SurfaceInfo>();

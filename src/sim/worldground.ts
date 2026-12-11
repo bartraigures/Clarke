@@ -39,7 +39,10 @@
 //           same surface under the ship (see latticePatch).
 //
 // Units: metres; latitude and longitude in degrees, east positive (surface.ts).
-import { apronGround, levelled, levelledFor, classifyTouchdown, offsetLatLon, PACKET_GEAR, TOUCHDOWN, type Contact, type Gear, type Ground, type Levelled, type Pad, type SurfaceSite, type TerrainRange, type Touchdown, type VertexRadius } from './surface';
+import {
+  apronGround, heightMapRadius, levelled, levelledFor, classifyTouchdown, meshGroundRadius, offsetLatLon, rangeBearing, PACKET_GEAR, RELIEF_SEGMENTS, TOUCHDOWN,
+  type Contact, type Gear, type Ground, type HeightMap, type Levelled, type Pad, type SurfaceSite, type TerrainRange, type Touchdown, type VertexRadius,
+} from './surface';
 import { AU, type BodyDef } from './sol';
 import { BASE_KEEPOUT } from './baseworks';
 import { SOL_SURFACE, cellEdge, clamp01, craterScales, fbm, hash4, makeNoise, quantile, remix, ridged, rng, seedOf, smooth, surfaceTypeFor, type Noise, type SurfaceType } from './paintcore';
@@ -77,7 +80,7 @@ const pick = (r: () => number) => { r(); };
 // =====================================================================
 
 /** Accumulator for one point: painted relief (planettex C.h), physical metres, and the deepest crater floor it lies in. */
-interface Acc { paint: number; m: number; floor: number; floorR: number }
+interface Acc { paint: number; m: number; floor: number; floorR: number; rim: number }
 
 /** Physical crater rules for a body. */
 interface CraterPhys {
@@ -149,6 +152,11 @@ function craters(x: number, y: number, z: number, scale: number, density: number
           }
         }
         const Rc = (rad / scale) * P.R;
+        // Ejecta: blocks lie thickest on and just outside a fresh rim (sim/rockfield.ts reads this); nothing else uses it.
+        if (d > 0.6) {
+          const k = Math.exp(-(((d - 1.05) / 0.3) ** 2)) * (0.25 + 0.75 * fresh) * Math.min(1, Rc / 120);
+          if (k > acc.rim) acc.rim = k;
+        }
         const dm = craterDepth(2 * Rc, P) * (0.35 + 0.65 * fresh);
         const rimm = 0.25 * dm;
         if (d < 1) {
@@ -183,6 +191,8 @@ export interface PointInfo {
   canyon: number;
   /** Temperate / ocean worlds: height of the painted field over its sea level (negative under the sea). */
   shore: number;
+  /** Near a fresh crater's rim (0..1), where ejecta blocks lie; filled only by World.at with fine detail. */
+  rim?: number;
 }
 
 /** Per-type evaluator: unit vector in planettex axes, fine detail or not, info or not. Sets painted relief in out.paint, returns metres. */
@@ -239,6 +249,15 @@ export interface World {
   /** planettex's own relief value o.h at a unit vector (unit radii): for the agreement test. */
   paintShape(x: number, y: number, z: number): number;
   lattice: Lattice;
+  /**
+   * The drawn globe's own ground, when the world knows it (a height-map body:
+   * the relief mesh main.ts builds, levelled under `patches`): what the
+   * terrain patch blends into at its rim. Generated worlds leave it out (the
+   * patch is told the globe's segments instead: PatchOptions.globeSegments).
+   */
+  globe?: (patches: readonly Levelled[]) => Ground;
+  /** Height-map worlds: the map. */
+  heightMap?: HeightMap;
 }
 
 /**
@@ -272,7 +291,7 @@ export function worldOf(def: BodyDef): World | null {
  */
 export function paintShapeOf(spec: { seed: number; type: GroundType; temp?: number | null }, width = PAINT_WIDTH): (x: number, y: number, z: number) => number {
   const ev = evaluator(spec.type, spec.seed, spec.temp ?? 250, width, 1e6, 1, 1e4, false);
-  const acc: Acc = { paint: 0, m: 0, floor: 0, floorR: 0 };
+  const acc: Acc = { paint: 0, m: 0, floor: 0, floorR: 0, rim: 0 };
   return (x, y, z) => {
     ev(x, y, z, false, acc, null);
     return acc.paint;
@@ -290,9 +309,16 @@ function makeWorld(def: BodyDef): World | null {
   const temp = painted?.temp ?? photo?.temp ?? 100;
   const H = reliefBudget(R, g, type);
   const isPhoto = !painted;
+  const hm = HEIGHT_MAPS.get(def.id);
+  if (hm) return heightMapWorld(def, hm, type, seed, R, g, temp, H);
   const ev = evaluator(type, seed, temp, PAINT_WIDTH, R, g, H, isPhoto);
-  const acc: Acc = { paint: 0, m: 0, floor: 0, floorR: 0 };
-  const at = (x: number, y: number, z: number, fine: boolean, info?: PointInfo) => ev(x, y, z, fine, acc, info ?? null);
+  const acc: Acc = { paint: 0, m: 0, floor: 0, floorR: 0, rim: 0 };
+  const at = (x: number, y: number, z: number, fine: boolean, info?: PointInfo) => {
+    acc.rim = 0;
+    const h = ev(x, y, z, fine, acc, info ?? null);
+    if (info) info.rim = acc.rim;
+    return h;
+  };
   const dir = (lat: number, lon: number): [number, number, number] => {
     const cl = Math.cos(lat * D);
     return [cl * Math.cos(lon * D), Math.sin(lat * D), -cl * Math.sin(lon * D)];
@@ -311,15 +337,124 @@ function makeWorld(def: BodyDef): World | null {
   return w;
 }
 
+// ---------------------------------------------------------------------
+// Height-map worlds (the Moon)
+// ---------------------------------------------------------------------
+//
+// A body with a measured height map (main.ts fetches public/textures/
+// <id>_height.*) keeps its drawn globe as it was (surface.ts: a 1536 x 768
+// mesh, each vertex the nearest sample), but its ground near the surface is
+// no longer that mesh's 7 km triangles: it is a smooth (Catmull-Rom bicubic)
+// interpolation of the samples plus the same kind of seeded small craters and
+// roughness the generated worlds carry, sampled on the same 20 m physics
+// lattice, so the close-up terrain patch is drawn from it exactly as for any
+// other world. Sites are levelled exactly as before (surface.ts levelled with
+// the same Levelled patches; the apron is the same plane), so Midbay Hard's
+// ground radius, pads and base do not move.
+
+const HEIGHT_MAPS = new Map<string, HeightMap>();
+
+/** Give a body its measured height map: from now on worldOf(def) is the smooth map plus fine detail (see above). */
+export function attachHeightMap(id: string, map: HeightMap): void {
+  if (HEIGHT_MAPS.get(id) === map) return;
+  HEIGHT_MAPS.set(id, map);
+  worlds.delete(id);
+  ranges.delete(id);
+}
+
+/**
+ * Radius from a height map at (lat, lon), m: Catmull-Rom bicubic through the
+ * samples (sample (x, y) stands for the middle of its texel, x + 0.5 of W
+ * along longitude from -180, y + 0.5 of H down from the north pole, as
+ * surface.ts heightMapRadius reads them), wrapping round in longitude,
+ * clamped at the poles. Continuous with a continuous slope everywhere.
+ */
+export function heightMapSmooth(map: HeightMap): (lat: number, lon: number) => number {
+  const W = map.width, Hh = map.height, data = map.data;
+  const cr = (p0: number, p1: number, p2: number, p3: number, t: number) =>
+    p1 + 0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)));
+  const row = [0, 0, 0, 0];
+  return (lat, lon) => {
+    const X = ((((lon + 180) / 360) % 1) + 1) % 1 * W - 0.5;
+    const Y = ((90 - lat) / 180) * Hh - 0.5;
+    const x0 = Math.floor(X), y0 = Math.floor(Y), tx = X - x0, ty = Y - y0;
+    const c0 = (((x0 - 1) % W) + W) % W, c1 = (c0 + 1) % W, c2 = (c0 + 2) % W, c3 = (c0 + 3) % W;
+    for (let r = 0; r < 4; r++) {
+      const y = Math.min(Hh - 1, Math.max(0, y0 - 1 + r)) * W;
+      row[r] = cr(data[y + c0], data[y + c1], data[y + c2], data[y + c3], tx);
+    }
+    return map.base + map.scale * cr(row[0], row[1], row[2], row[3], ty);
+  };
+}
+
+/** A VertexRadius with a cache (the globe's vertices are asked for again and again near the patch's rim). */
+function cachedVertexRadius(vr: VertexRadius): VertexRadius {
+  const cache = new Map<string, number>();
+  return (u, y) => {
+    const key = `${u},${y}`;
+    let v = cache.get(key);
+    if (v === undefined) {
+      if (cache.size > 50000) cache.clear();
+      v = vr(u, y);
+      cache.set(key, v);
+    }
+    return v;
+  };
+}
+
+function heightMapWorld(def: BodyDef, map: HeightMap, type: GroundType, seed: number, R: number, g: number, temp: number, H: number): World {
+  const smoothR = heightMapSmooth(map);
+  // Small craters, the largest 400 m in radius (about a pixel of the 16k photo, so none contradicts it), and
+  // roughness from the map's own sample spacing (3.8 km on the Moon) down to the lattice.
+  const fine = fineDetail(seed, R, g, H, type, (0.3 * R) / 400, 0.6, 0.8, true, map.width / TAU);
+  const acc: Acc = { paint: 0, m: 0, floor: 0, floorR: 0, rim: 0 };
+  // How level the broad ground is (a mare is level over 10 km; uplands are not): 1 level .. 0 rough.
+  const step = (3 * 360) / map.width;
+  const plainAt = (lat: number, lon: number, r0: number) => {
+    const k = step / Math.max(0.05, Math.cos(lat * D));
+    const dev = Math.max(
+      Math.abs(smoothR(Math.min(90, lat + step), lon) - r0), Math.abs(smoothR(Math.max(-90, lat - step), lon) - r0),
+      Math.abs(smoothR(lat, lon + k) - r0), Math.abs(smoothR(lat, lon - k) - r0),
+    );
+    return 1 - smooth(60, 400, dev);
+  };
+  const at = (x: number, y: number, z: number, f: boolean, info?: PointInfo) => {
+    const lat = Math.asin(Math.max(-1, Math.min(1, y))) / D, lon = Math.atan2(-z, x) / D;
+    const r0 = smoothR(lat, lon);
+    let h = r0 - R;
+    acc.rim = 0;
+    if (f) h += fine(x, y, z, acc);
+    if (info) Object.assign(info, { material: type === 'ice' ? 'ice' : 'regolith', craterFloor: 0, plain: plainAt(lat, lon, r0), volcano: 0, canyon: 0, shore: 1, rim: acc.rim });
+    return h;
+  };
+  const dir = (lat: number, lon: number): [number, number, number] => {
+    const cl = Math.cos(lat * D);
+    return [cl * Math.cos(lon * D), Math.sin(lat * D), -cl * Math.sin(lon * D)];
+  };
+  return {
+    def, type, seed, R, g, H, photo: true, sea: false, temp,
+    height: (lat, lon) => at(...dir(lat, lon), true),
+    coarse: (lat, lon) => smoothR(lat, lon) - R,
+    at,
+    paintShape: () => 0,
+    lattice: makeLattice(R),
+    heightMap: map,
+    globe: (patches) => {
+      const vr = cachedVertexRadius(levelled((u, y) => heightMapRadius(map, u, y), patches, R));
+      return (lat, lon) => meshGroundRadius(lat, lon, vr, RELIEF_SEGMENTS.w, RELIEF_SEGMENTS.h);
+    },
+  };
+}
+
 /** Fine detail shared by every type: small craters and roughness. */
-function fineDetail(seed: number, R: number, g: number, H: number, type: GroundType, startScale: number, craterDensity: number, rough: number, photo: boolean) {
+function fineDetail(seed: number, R: number, g: number, H: number, type: GroundType, startScale: number, craterDensity: number, rough: number, photo: boolean, from?: number) {
   const nf = makeNoise(seed + 77);
   const P: CraterPhys = { R, Dt: craterDt(g, type), cap: 0.45 * H };
   // Crater scales from startScale up, x2.4, until the largest crater of the scale is under FINEST.
   const scales: number[] = [];
   if (craterDensity > 0) for (let s = startScale; (0.3 / s) * R > FINEST && scales.length < 10; s *= 2.4) scales.push(s);
   // Roughness octaves: feature size R / f from where the painting (or photo) stops, down to FINEST.
-  const f0 = photo ? PHOTO_WIDTH / TAU : 200;
+  const f0 = from ?? (photo ? PHOTO_WIDTH / TAU : 200);
   const octs: [number, number][] = [];
   for (let f = f0; R / f > FINEST && octs.length < 14; f *= 2.03) octs.push([f, rough * 0.008 * (R / f)]);
   return (x: number, y: number, z: number, acc: Acc): number => {
@@ -641,7 +776,36 @@ export function worldVertexRadius(w: World, patches: readonly Levelled[], fine: 
     const lat = 90 - (1 - uvY) * 180, lon = u * 360 - 180;
     return w.R + (fine ? w.height(lat, lon) : w.coarse(lat, lon));
   };
-  return levelled(base, patches, w.R);
+  return aproned(levelled(base, patches, w.R), patches, w.R);
+}
+
+/** How far outside a site's apron its plane eases back into the levelled ground, m. */
+export const APRON_RAMP = 400;
+
+/**
+ * The apron's plane carried into the lattice: within a site's apron the
+ * lattice vertices lie on the site's tangent plane (which is the physics'
+ * ground there, surface.ts apronGround), and over APRON_RAMP outside it they
+ * ease back to the levelled sphere. Without this the physics' ground stepped
+ * down by the plane's rise over the sphere at the apron's edge (d^2 / 2R:
+ * 2.4 m on Ceres, 0.65 m on the Moon) and the drawn patch, which is the
+ * lattice, was a sphere under a flat base.
+ */
+function aproned(vr: VertexRadius, patches: readonly Levelled[], R: number): VertexRadius {
+  const ap = patches.filter((p) => p.apron);
+  if (!ap.length) return vr;
+  return (u, uvY) => {
+    const r = vr(u, uvY);
+    const lat = 90 - (1 - uvY) * 180, lon = u * 360 - 180;
+    for (const p of ap) {
+      const d = rangeBearing(p.lat, p.lon, lat, lon, R).range;
+      if (d >= p.apron! + APRON_RAMP) continue;
+      const plane = p.radius / Math.cos(d / R);
+      if (d <= p.apron!) return plane;
+      return plane + (r - plane) * smooth(0, 1, (d - p.apron!) / APRON_RAMP);
+    }
+    return r;
+  };
 }
 
 /** Radius at lattice vertex (i, j), levelled, with a small cache. */
@@ -1244,11 +1408,32 @@ export function siteMarket(site: GeneratedSite, defs: readonly BodyDef[], star?:
  * A terrain patch around (lat, lon): nested square windows of the physics
  * lattice, level k spaced 2^k lattice cells, each `cells` cells across, every
  * vertex a lattice vertex (on level k's own sub-lattice), level 0 exactly the
- * physics' triangles. Each level leaves a hole where the finer one lies; the
- * outer edge of each level carries a skirt (a strip hanging `skirt` m down)
- * that hides the cracks where levels meet. Beyond `blendFrom` (in level-0
- * cells from the centre) the heights ease from the full field to the coarse
- * one, so the outermost ring meets the coarse-displaced globe.
+ * physics' triangles. Each level leaves a hole where the finer one lies.
+ *
+ *   * Where levels meet, the finer level's last `cells / 16` cells are
+ *     morphed into the coarser level's triangles (its odd vertices slide onto
+ *     the coarse edges and diagonals), so the two meet without a crack or a
+ *     step; a small skirt (`skirt` m a level-0 cell) still hangs from each
+ *     level's edge against rounding. Level 0 is untouched within
+ *     (cells / 2 - cells / 16) cells of the centre (560 m by default): the
+ *     ship is always within 320 m of it.
+ *   * Normals are worked out from the lattice itself (central differences on
+ *     each level, eased to the coarser level's own across the morph band),
+ *     never from the mesh's triangles: the skirts and the levels' edges
+ *     cannot bend them, so shading is continuous across the levels (an edge
+ *     of each level used to average in its skirt's vertical faces, which drew
+ *     straight, stepped lines round the patch: worst on levelled ground round
+ *     a base, under a low sun).
+ *   * Out from `blendFrom` (default 0.45 of the mask radius) the heights ease,
+ *     by true distance along the ground, to the drawn globe's own surface
+ *     (World.globe, or the globe mesh of `globeSegments`, or the coarse field
+ *     at the vertex), reaching it by 0.93 of the mask radius. The mask radius
+ *     (`maskRadius`, 0.96 of the patch's smaller half-extent) is the cone the
+ *     renderer cuts both ways: the globe is not drawn inside it, the patch not
+ *     outside, so the two meet on a circle with no overlap and no gap.
+ *   * On a site's apron the drawn patch lies 0.5 m under the physics' plane
+ *     (easing back by 100 m outside it): the base model's own apron (at -0.15
+ *     m) is the ground seen there; everywhere else drawn and physics agree.
  *
  * Positions are in the point's local axes (x east, y north, z up, m) from the
  * ground point at radius r0 under (lat, lon) as surface.ts pointFrame makes
@@ -1262,10 +1447,192 @@ export interface PatchData {
   lon: number;
   r0: number;
   positions: Float32Array;
+  /** Unit normals, local axes (see above). */
+  normals: Float32Array;
   uvs: Float32Array;
+  /**
+   * Per vertex, 4 numbers for the ground's detail (render/grounddetail.ts):
+   * x the body's second ground (PatchOptions.secondary) 0..1; y steepness
+   * (0 under 18 deg .. 1 over 38 deg); z on a site's apron (1, easing to 0
+   * 300 m outside); w how level the broad ground is (World PointInfo.plain).
+   */
+  ground: Float32Array;
+  /** Detail coordinates, 2 per vertex (PatchOptions.detail; empty without): m east and north in the detail frame, less detailOffset. */
+  detail: Float32Array;
+  /** The whole periods taken off the detail coordinates (so they stay small), m. */
+  detailOffset: [number, number];
+  /** Detail frame to patch axes: d(detail east)/dx, d(detail east)/dy, d(detail north)/dx, d(detail north)/dy. */
+  detailAxes: [number, number, number, number];
   indices: Uint32Array;
   /** Number of vertices. */
   count: number;
+  /** The patch's shape: its drawn radius anywhere, for seating things on it. */
+  shape: PatchShape;
+}
+
+export interface PatchOptions {
+  sites?: readonly SurfaceSite[];
+  cells?: number;
+  levels?: number;
+  skirt?: number;
+  /** Where the heights begin to ease to the globe's, in level-0 cells from the centre (default 0.45 of the mask radius). */
+  blendFrom?: number;
+  /** The drawn globe is a SphereGeometry of these segments displaced by the coarse field (render/worldrelief.ts globeJob): ease to its very triangles. */
+  globeSegments?: { w: number; h: number };
+  /** Make detail coordinates in this frame (a point on the body and a period, m; see render/grounddetail.ts). */
+  detail?: DetailFrame;
+  /** The material that counts as the body's second ground (PatchData.ground x). */
+  secondary?: Material | null;
+}
+
+/** A tangent frame on the body for detail coordinates: east and north metres from (lat, lon), taken modulo `period`. */
+export interface DetailFrame {
+  lat: number;
+  lon: number;
+  period: number;
+}
+
+/** The drawn shape of a terrain patch (latticePatch's vertices, as functions). */
+export interface PatchShape {
+  lat: number;
+  lon: number;
+  r0: number;
+  ci: number;
+  cj: number;
+  cells: number;
+  levels: number;
+  /** Half the patch's extent east and north, m. */
+  halfEast: number;
+  halfNorth: number;
+  /** Radius along the ground of the cone the patch is drawn in (the globe outside it), m. */
+  maskRadius: number;
+  /** Drawn radius of level k's vertex (a, b), m. */
+  vertex(k: number, a: number, b: number): number;
+  /** Drawn radius at (lat, lon), m: on the patch's own triangle there (NaN off the patch). */
+  radiusAt(lat: number, lon: number): number;
+  /** The point (lat, lon, radius) in the patch's local axes, m. */
+  local(lat: number, lon: number, radius: number): [number, number, number];
+}
+
+/** How far the drawn patch lies under the physics' plane on a site's apron, m (the base's own apron is drawn at -0.15). */
+export const APRON_DROP = 0.5;
+
+/** The patch's shape (see latticePatch). Vertices are worked out when first asked for, and kept. */
+export function patchShape(def: BodyDef, lat: number, lon: number, opts: PatchOptions = {}): PatchShape {
+  const w = worldOf(def);
+  if (!w) throw new Error(`${def.id}: no ground`);
+  const Lt = w.lattice, R = w.R;
+  const cells = opts.cells ?? 64, levels = opts.levels ?? 6, half = cells / 2;
+  const top = 2 ** (levels - 1);
+  const band = Math.max(1, cells / 16);
+  const sitesL = levelledFor(def.id, opts.sites ?? []);
+  const aprons = sitesL.filter((p) => p.apron);
+  const vr = worldVertexRadius(w, sitesL, true);
+  const latticeCache = new Map<number, number>();
+  const lattice = (i: number, j: number): number => {
+    i = ((i % Lt.N) + Lt.N) % Lt.N;
+    j = Math.max(0, Math.min(Lt.M, j));
+    const key = j * Lt.N + i;
+    let v = latticeCache.get(key);
+    if (v === undefined) {
+      v = vr(i / Lt.N, j / Lt.M);
+      latticeCache.set(key, v);
+    }
+    return v;
+  };
+  // Centre on a vertex of the coarsest level's sub-lattice, so all levels nest.
+  const ci = Math.round((lon + 180) / Lt.dlon / top) * top, cj = Math.round((lat + 90) / Lt.dlat / top) * top;
+  const clat = -90 + cj * Lt.dlat, clon = -180 + ci * Lt.dlon;
+  const r0 = lattice(ci, cj);
+  const cosLat = Math.cos(clat * D), sinLat = Math.sin(clat * D), cosLon = Math.cos(clon * D), sinLon = Math.sin(clon * D);
+  const E = [-sinLon, cosLon, 0], Nn = [-sinLat * cosLon, -sinLat * sinLon, cosLat], U = [cosLat * cosLon, cosLat * sinLon, sinLat];
+  const halfNorth = half * top * Lt.dlat * D * R, halfEast = half * top * Lt.dlon * D * R * Math.max(1e-3, cosLat);
+  const inner = Math.min(halfNorth, halfEast);
+  const maskRadius = 0.96 * inner;
+  const b1 = 0.93 * inner;
+  // (Never inside level 0's corners: that is the physics' own ground.)
+  const b0 = Math.min(b1 - 1, opts.blendFrom !== undefined ? opts.blendFrom * Lt.spacing : Math.max(0.45 * inner, 1.5 * half * Lt.spacing));
+  // What the rim eases into: the drawn globe.
+  let globe: Ground;
+  if (w.globe) globe = w.globe(sitesL);
+  else {
+    const cvr = cachedVertexRadius(worldVertexRadius(w, sitesL, false));
+    const segs = opts.globeSegments;
+    globe = segs ? (la, lo) => meshGroundRadius(la, lo, cvr, segs.w, segs.h) : (la, lo) => cvr(((((lo + 180) / 360) % 1) + 1) % 1, (la + 90) / 180);
+  }
+  const apronDist = aprons.map((p) => rangeBearing(clat, clon, p.lat, p.lon, R).range);
+  const rawCache = new Map<number, number>();
+  /** Lattice ground at (i, j), eased to the globe outwards, lowered on aprons: the same at every level. */
+  const raw = (i: number, j: number): number => {
+    const jj = Math.max(0, Math.min(Lt.M, j));
+    const ii = ((i % Lt.N) + Lt.N) % Lt.N;
+    const key = jj * Lt.N + ii;
+    let v = rawCache.get(key);
+    if (v !== undefined) return v;
+    const la = -90 + jj * Lt.dlat, lo = -180 + i * Lt.dlon;
+    v = lattice(i, jj);
+    const cl = Math.cos(la * D);
+    const dx = cl * Math.cos(lo * D), dy = cl * Math.sin(lo * D), dz = Math.sin(la * D);
+    const c = dx * U[0] + dy * U[1] + dz * U[2];
+    const sx = dy * U[2] - dz * U[1], sy = dz * U[0] - dx * U[2], sz = dx * U[1] - dy * U[0];
+    const dist = Math.atan2(Math.hypot(sx, sy, sz), c) * R;
+    const t = smooth(b0, b1, dist);
+    if (t > 0) v += (globe(la, lo) - v) * t;
+    for (let q = 0; q < aprons.length; q++) {
+      const p = aprons[q];
+      if (dist > apronDist[q] + p.apron! + 100) continue;
+      const d = rangeBearing(p.lat, p.lon, la, lo, R).range;
+      if (d < p.apron! + 100) v -= APRON_DROP * (1 - smooth(p.apron!, p.apron! + 100, d));
+    }
+    rawCache.set(key, v);
+    return v;
+  };
+  const levelCache: Map<number, number>[] = Array.from({ length: levels }, () => new Map());
+  const keyOf = (a: number, b: number) => (a + 8192) * 16384 + (b + 8192);
+  const morphOf = (k: number, a: number, b: number) =>
+    k < levels - 1 ? clamp01((Math.max(Math.abs(a), Math.abs(b)) - (half - band)) / band) : 0;
+  /** Where (a, b) of level k lies on the next level's triangles (the pairs the morph and the normals ease to). */
+  const coarsePair = (a: number, b: number): [number, number, number, number] =>
+    (a & 1) && !(b & 1) ? [a - 1, b, a + 1, b] : !(a & 1) && (b & 1) ? [a, b - 1, a, b + 1] : [a + 1, b - 1, a - 1, b + 1];
+  const vertex = (k: number, a: number, b: number): number => {
+    const m = levelCache[k], key = keyOf(a, b);
+    let v = m.get(key);
+    if (v !== undefined) return v;
+    const s = 2 ** k;
+    v = raw(ci + a * s, cj + b * s);
+    const f = morphOf(k, a, b);
+    if (f > 0 && ((a & 1) || (b & 1))) {
+      const [a0, b0_, a1, b1_] = coarsePair(a, b);
+      const c = 0.5 * (raw(ci + a0 * s, cj + b0_ * s) + raw(ci + a1 * s, cj + b1_ * s));
+      v += (c - v) * f;
+    }
+    m.set(key, v);
+    return v;
+  };
+  const local = (la: number, lo: number, rad: number): [number, number, number] => {
+    const cl = Math.cos(la * D);
+    const px = cl * Math.cos(lo * D) * rad - U[0] * r0, py = cl * Math.sin(lo * D) * rad - U[1] * r0, pz = Math.sin(la * D) * rad - U[2] * r0;
+    return [px * E[0] + py * E[1] + pz * E[2], px * Nn[0] + py * Nn[1] + pz * Nn[2], px * U[0] + py * U[1] + pz * U[2]];
+  };
+  const radiusAt = (la: number, lo: number): number => {
+    let x = (lo + 180) / Lt.dlon - ci;
+    x -= Lt.N * Math.round(x / Lt.N);
+    const y = (la + 90) / Lt.dlat - cj;
+    const ext = Math.max(Math.abs(x), Math.abs(y));
+    let k = 0;
+    while (k < levels && ext > half * 2 ** k) k++;
+    if (k >= levels) return NaN;
+    const s = 2 ** k, X = x / s, Y = y / s;
+    const a = Math.max(-half, Math.min(half - 1, Math.floor(X))), b = Math.max(-half, Math.min(half - 1, Math.floor(Y)));
+    const fx = X - a, fy = Y - b;
+    if (fx + fy <= 1) {
+      const A = vertex(k, a, b), B = vertex(k, a + 1, b), C = vertex(k, a, b + 1);
+      return A + (B - A) * fx + (C - A) * fy;
+    }
+    const A = vertex(k, a + 1, b + 1), B = vertex(k, a, b + 1), C = vertex(k, a + 1, b);
+    return A + (B - A) * (1 - fx) + (C - A) * (1 - fy);
+  };
+  return { lat: clat, lon: clon, r0, ci, cj, cells, levels, halfEast, halfNorth, maskRadius, vertex, radiusAt, local };
 }
 
 export function latticePatch(def: BodyDef, lat: number, lon: number, opts: PatchOptions = {}): PatchData {
@@ -1275,58 +1642,138 @@ export function latticePatch(def: BodyDef, lat: number, lon: number, opts: Patch
   return s.value;
 }
 
-export interface PatchOptions { sites?: readonly SurfaceSite[]; cells?: number; levels?: number; skirt?: number; blendFrom?: number }
-
-/** latticePatch as a generator that yields every few rows (a 64-cell, 6-level patch takes 60-110 ms in all): spread it over frames. */
+/** latticePatch as a generator that yields every few rows (a 64-cell, 6-level patch takes some 100 ms in all): spread it over frames. */
 export function* latticePatchJob(def: BodyDef, lat: number, lon: number, opts: PatchOptions = {}): Generator<void, PatchData, void> {
   const w = worldOf(def);
   if (!w) throw new Error(`${def.id}: no ground`);
-  const Lt = w.lattice;
-  const cells = opts.cells ?? 64, levels = opts.levels ?? 6, skirt = opts.skirt ?? 0;
-  const patches = levelledFor(def.id, opts.sites ?? []);
-  const vertex = latticeVertex(w, patches);
-  const coarseVR = worldVertexRadius(w, patches, false);
-  const blendFrom = opts.blendFrom ?? (cells / 2) * 2 ** (levels - 2);
-  const blendTo = (cells / 2) * 2 ** (levels - 1);
-  // Centre on a vertex of the coarsest level's sub-lattice, so all levels nest.
-  const top = 2 ** (levels - 1);
-  const ci = Math.round((lon + 180) / Lt.dlon / top) * top, cj = Math.round((lat + 90) / Lt.dlat / top) * top;
-  const clat = -90 + cj * Lt.dlat, clon = -180 + ci * Lt.dlon;
-  const r0 = vertex(ci, cj);
+  const Lt = w.lattice, R = w.R;
+  const shape = patchShape(def, lat, lon, opts);
+  const { cells, levels, ci, cj, r0 } = shape;
+  const half = cells / 2, top = 2 ** (levels - 1), band = Math.max(1, cells / 16);
+  const skirt = opts.skirt ?? 0;
+  const clat = shape.lat, clon = shape.lon;
   const cosLat = Math.cos(clat * D), sinLat = Math.sin(clat * D), cosLon = Math.cos(clon * D), sinLon = Math.sin(clon * D);
-  // Local axes at the centre (body-fixed): east, north, up.
-  const E = [-sinLon, cosLon, 0], Nn = [-sinLat * cosLon, -sinLat * sinLon, cosLat], U = [cosLat * cosLon, cosLat * sinLon, sinLat];
-  const pos: number[] = [], uv: number[] = [], idx: number[] = [];
-  const put = (i: number, j: number, drop: number) => {
+  const E = [-sinLon, cosLon, 0], Nn = [-sinLat * cosLon, -sinLat * sinLon, cosLat];
+  // Broad facts about the ground (second material, level plains) on a 17 x 17 grid over the patch, bilinear between.
+  const G = 16, gStep = (cells * top) / G;
+  const gSec = new Float32Array((G + 1) * (G + 1)), gPlain = new Float32Array((G + 1) * (G + 1));
+  const info: PointInfo = { material: 'rock', craterFloor: 0, plain: 0, volcano: 0, canyon: 0, shore: 1 };
+  for (let q = 0; q <= G; q++) {
+    for (let p = 0; p <= G; p++) {
+      const i = ci + (p - G / 2) * gStep, j = Math.max(0, Math.min(Lt.M, cj + (q - G / 2) * gStep));
+      const la = -90 + j * Lt.dlat, lo = -180 + i * Lt.dlon, cl = Math.cos(la * D);
+      w.at(cl * Math.cos(lo * D), Math.sin(la * D), -cl * Math.sin(lo * D), false, info);
+      gSec[q * (G + 1) + p] = opts.secondary && info.material === opts.secondary ? 1 : 0;
+      gPlain[q * (G + 1) + p] = info.plain;
+    }
+    yield;
+  }
+  const grid = (arr: Float32Array, di: number, dj: number) => {
+    const X = Math.max(0, Math.min(G - 1e-9, di / gStep + G / 2)), Y = Math.max(0, Math.min(G - 1e-9, dj / gStep + G / 2));
+    const p = Math.floor(X), q = Math.floor(Y), fx = X - p, fy = Y - q, n = G + 1;
+    return (arr[q * n + p] * (1 - fx) + arr[q * n + p + 1] * fx) * (1 - fy) + (arr[(q + 1) * n + p] * (1 - fx) + arr[(q + 1) * n + p + 1] * fx) * fy;
+  };
+  // The detail frame.
+  const df = opts.detail;
+  let Ea = [0, 0, 0], Na = [0, 0, 0], A = [0, 0, 0], off: [number, number] = [0, 0], axes: [number, number, number, number] = [1, 0, 0, 1];
+  if (df) {
+    const la = df.lat * D, lo = df.lon * D;
+    Ea = [-Math.sin(lo), Math.cos(lo), 0];
+    Na = [-Math.sin(la) * Math.cos(lo), -Math.sin(la) * Math.sin(lo), Math.cos(la)];
+    A = [Math.cos(la) * Math.cos(lo) * R, Math.cos(la) * Math.sin(lo) * R, Math.sin(la) * R];
+    const C = [cosLat * cosLon * R - A[0], cosLat * sinLon * R - A[1], sinLat * R - A[2]];
+    off = [Math.round((C[0] * Ea[0] + C[1] * Ea[1] + C[2] * Ea[2]) / df.period) * df.period, Math.round((C[0] * Na[0] + C[1] * Na[1] + C[2] * Na[2]) / df.period) * df.period];
+    const d3 = (p: number[], q: number[]) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    axes = [d3(Ea, E), d3(Ea, Nn), d3(Na, E), d3(Na, Nn)];
+  }
+  const aprons = levelledFor(def.id, opts.sites ?? []).filter((p) => p.apron);
+  const pos: number[] = [], nrm: number[] = [], uv: number[] = [], idx: number[] = [], gnd: number[] = [], det: number[] = [];
+  // Local positions of level k's vertices (cached), for the normals.
+  const pcache: Map<number, [number, number, number]>[] = Array.from({ length: levels }, () => new Map());
+  const P = (k: number, a: number, b: number): [number, number, number] => {
+    const key = (a + 8192) * 16384 + (b + 8192);
+    let v = pcache[k].get(key);
+    if (!v) {
+      const s = 2 ** k, j = Math.max(0, Math.min(Lt.M, cj + b * s));
+      v = shape.local(-90 + j * Lt.dlat, -180 + (ci + a * s) * Lt.dlon, shape.vertex(k, a, b));
+      pcache[k].set(key, v);
+    }
+    return v;
+  };
+  const normalStep = (k: number, a: number, b: number, st: number): [number, number, number] => {
+    const x1 = P(k, a + st, b), x0 = P(k, a - st, b), y1 = P(k, a, b + st), y0 = P(k, a, b - st);
+    const tx = [x1[0] - x0[0], x1[1] - x0[1], x1[2] - x0[2]], ty = [y1[0] - y0[0], y1[1] - y0[1], y1[2] - y0[2]];
+    const n: [number, number, number] = [tx[1] * ty[2] - tx[2] * ty[1], tx[2] * ty[0] - tx[0] * ty[2], tx[0] * ty[1] - tx[1] * ty[0]];
+    const l = Math.hypot(n[0], n[1], n[2]) || 1;
+    return [n[0] / l, n[1] / l, n[2] / l];
+  };
+  const normalAt = (k: number, a: number, b: number): [number, number, number] => {
+    const n = normalStep(k, a, b, 1);
+    const f = k < levels - 1 ? clamp01((Math.max(Math.abs(a), Math.abs(b)) - (half - band)) / band) : 0;
+    if (f <= 0) return n;
+    // The next level's own normal here: at its vertices, its central differences; between them, the mean of the two it lies between.
+    let c: number[];
+    if (!(a & 1) && !(b & 1)) c = normalStep(k, a, b, 2);
+    else {
+      const pr = (a & 1) && !(b & 1) ? [a - 1, b, a + 1, b] : !(a & 1) && (b & 1) ? [a, b - 1, a, b + 1] : [a + 1, b - 1, a - 1, b + 1];
+      const p0 = normalStep(k, pr[0], pr[1], 2), p1 = normalStep(k, pr[2], pr[3], 2);
+      c = [p0[0] + p1[0], p0[1] + p1[1], p0[2] + p1[2]];
+      const l = Math.hypot(c[0], c[1], c[2]) || 1;
+      c = [c[0] / l, c[1] / l, c[2] / l];
+    }
+    const m = [n[0] + (c[0] - n[0]) * f, n[1] + (c[1] - n[1]) * f, n[2] + (c[2] - n[2]) * f];
+    const l = Math.hypot(m[0], m[1], m[2]) || 1;
+    return [m[0] / l, m[1] / l, m[2] / l];
+  };
+  const cos18 = Math.cos(18 * D), cos38 = Math.cos(38 * D);
+  const put = (k: number, a: number, b: number, drop: number, n: [number, number, number]) => {
+    const s = 2 ** k, i = ci + a * s, j = cj + b * s;
     const jj = Math.max(0, Math.min(Lt.M, j));
     const la = -90 + jj * Lt.dlat, lo = -180 + i * Lt.dlon;
-    const di = Math.max(Math.abs(i - ci), Math.abs(j - cj));
-    const t = clamp01((di - blendFrom) / Math.max(1, blendTo - blendFrom));
-    let rad = vertex(i, jj);
-    if (t > 0) rad += (coarseVR((((i % Lt.N) + Lt.N) % Lt.N) / Lt.N, jj / Lt.M) - rad) * t * t * (3 - 2 * t);
-    rad -= drop;
-    const cl = Math.cos(la * D);
-    const p = [cl * Math.cos(lo * D) * rad, cl * Math.sin(lo * D) * rad, Math.sin(la * D) * rad];
-    const d = [p[0] - U[0] * r0, p[1] - U[1] * r0, p[2] - U[2] * r0];
-    pos.push(d[0] * E[0] + d[1] * E[1] + d[2] * E[2], d[0] * Nn[0] + d[1] * Nn[1] + d[2] * Nn[2], d[0] * U[0] + d[1] * U[1] + d[2] * U[2]);
+    const rad = shape.vertex(k, a, b) - drop;
+    const p = shape.local(la, lo, rad);
+    pos.push(p[0], p[1], p[2]);
+    nrm.push(n[0], n[1], n[2]);
     uv.push((lo + 180) / 360, (la + 90) / 180);
+    // Steepness against the vertex's own up.
+    const ux = p[0], uy = p[1], uz = p[2] + r0, ul = Math.hypot(ux, uy, uz);
+    const cs = (n[0] * ux + n[1] * uy + n[2] * uz) / ul;
+    let apron = 0;
+    for (const q of aprons) {
+      const d = rangeBearing(q.lat, q.lon, la, lo, R).range;
+      apron = Math.max(apron, 1 - smooth(q.apron!, q.apron! + 300, d));
+    }
+    gnd.push(grid(gSec, i - ci, jj - cj), smooth(0, 1, (cos18 - cs) / (cos18 - cos38)), apron, grid(gPlain, i - ci, jj - cj));
+    if (df) {
+      // From the place alone (on the mean sphere), not the vertex's height: a vertex morphed or lowered differently by another patch keeps its detail.
+      const cl = Math.cos(la * D);
+      const bx = cl * Math.cos(lo * D) * R - A[0], by = cl * Math.sin(lo * D) * R - A[1], bz = Math.sin(la * D) * R - A[2];
+      det.push(bx * Ea[0] + by * Ea[1] + bz * Ea[2] - off[0], bx * Na[0] + by * Na[1] + bz * Na[2] - off[1]);
+    }
     return pos.length / 3 - 1;
   };
   for (let k = 0; k < levels; k++) {
-    const s = 2 ** k, half = cells / 2;
+    const s = 2 ** k;
     const map = new Map<number, number>();
+    const normals = new Map<number, [number, number, number]>();
+    const nAt = (a: number, b: number) => {
+      const key = (a + half) * (cells + 1) + (b + half);
+      let n = normals.get(key);
+      if (!n) normals.set(key, (n = normalAt(k, a, b)));
+      return n;
+    };
     const at = (a: number, b: number) => {
       const key = (a + half) * (cells + 1) + (b + half);
       let v = map.get(key);
       if (v === undefined) {
-        v = put(ci + a * s, cj + b * s, 0);
+        v = put(k, a, b, 0, nAt(a, b));
         map.set(key, v);
       }
       return v;
     };
     const inner = k === 0 ? -1 : half / 2; // the finer level covers |a|,|b| < half / 2 (in this level's cells)
     for (let b = -half; b < half; b++) {
-      if ((b & 3) === 0) yield;
+      yield;
       for (let a = -half; a < half; a++) {
         if (k > 0 && a >= -inner && a < inner && b >= -inner && b < inner) continue;
         // Same split as the physics: (a,b) (a+1,b) (a,b+1) and (a+1,b+1) (a,b+1) (a+1,b); counter-clockwise seen from above.
@@ -1335,16 +1782,16 @@ export function* latticePatchJob(def: BodyDef, lat: number, lon: number, opts: P
       }
     }
     if (skirt > 0) {
-      // A curtain round this level's outer edge.
+      // A curtain round this level's outer edge, lit as the ground above it.
       const edge: [number, number][] = [];
       for (let a = -half; a < half; a++) edge.push([a, -half]);
       for (let b = -half; b < half; b++) edge.push([half, b]);
       for (let a = half; a > -half; a--) edge.push([a, half]);
       for (let b = half; b > -half; b--) edge.push([-half, b]);
       edge.push(edge[0]);
-      let prevTop = at(edge[0][0], edge[0][1]), prevLow = put(ci + edge[0][0] * s, cj + edge[0][1] * s, skirt * s);
+      let prevTop = at(edge[0][0], edge[0][1]), prevLow = put(k, edge[0][0], edge[0][1], skirt * s, nAt(edge[0][0], edge[0][1]));
       for (let q = 1; q < edge.length; q++) {
-        const topV = at(edge[q][0], edge[q][1]), low = put(ci + edge[q][0] * s, cj + edge[q][1] * s, skirt * s);
+        const topV = at(edge[q][0], edge[q][1]), low = put(k, edge[q][0], edge[q][1], skirt * s, nAt(edge[q][0], edge[q][1]));
         idx.push(prevTop, prevLow, topV, topV, prevLow, low);
         prevTop = topV; prevLow = low;
       }
@@ -1353,7 +1800,11 @@ export function* latticePatchJob(def: BodyDef, lat: number, lon: number, opts: P
   // Unwrap u across the seam relative to the centre.
   const uc = (clon + 180) / 360;
   for (let k = 0; k < uv.length; k += 2) uv[k] -= Math.round(uv[k] - uc);
-  return { lat: clat, lon: clon, r0, positions: new Float32Array(pos), uvs: new Float32Array(uv), indices: new Uint32Array(idx), count: pos.length / 3 };
+  return {
+    lat: clat, lon: clon, r0, positions: new Float32Array(pos), normals: new Float32Array(nrm), uvs: new Float32Array(uv),
+    ground: new Float32Array(gnd), detail: new Float32Array(det), detailOffset: off, detailAxes: axes,
+    indices: new Uint32Array(idx), count: pos.length / 3, shape,
+  };
 }
 
 /** The globe's displacement: per-vertex radius / R for a THREE.SphereGeometry(1, segW, segH), coarse field, levelled under the sites, in three.js vertex order. A generator yielding after each row. */
