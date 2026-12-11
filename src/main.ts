@@ -1648,6 +1648,7 @@ addEventListener('keydown', (e) => {
   else if (e.key === 'l') starUi.cycleLabels();
   else if (e.key === 'Escape') starUi.select(null);
   else if (e.key === 'n') plan.newNode();
+  else if (e.key === 'c') setFocus(shipTarget); // back to the ship
   else if (e.key === '[' || e.key === ']') {
     const i = targets.indexOf(state.focus) + (e.key === ']' ? 1 : -1);
     setFocus(targets[(i + targets.length) % targets.length]);
