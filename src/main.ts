@@ -39,12 +39,16 @@ import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
 // Surface landing (see the "surface" groups below).
 import {
-  MIDBAY, RELIEF_SEGMENTS, SITES, bodyFrame, enu, heightMapRadius, levelled, levelledFor, noseOf, padAt, padLatLon, siteFrame,
+  RELIEF_SEGMENTS, bodyFrame, enu, heightMapRadius, levelled, levelledFor, noseOf, padAt, padLatLon, pointFrame, siteFrame,
   smoothGround, surfaceReadout, terrainGround, toFixedAxes,
   type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
 } from './sim/surface';
-import { PARKED, SurfacePilot, choosePad, landHereTarget, parkedAt } from './sim/surfacepilot';
-import { aimBaseSolar, buildBase, setBaseNight } from './render/base';
+import { PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, parkedAt } from './sim/surfacepilot';
+import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
+// Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
+import { descentFor, generatedGround, knownSites, landingRule, registerSites, siteById, sitesOn, usesHeightMap } from './sim/landings';
+import { paintedTypeOf, siteMarket, systemSites, type GeneratedSite } from './sim/worldground';
+import { PATCH, globeJob, globeMask, patchCentre, patchJob, patchMaterial, type TerrainPatch } from './render/worldrelief';
 import { LANDER, buildLander, buildLandingLegs, setLegDeploy } from './render/ships/lander';
 import { createLandingDisplay, padMarks } from './ui/landing';
 
@@ -274,10 +278,14 @@ function heightMap(name: string): Promise<HeightMap | null> {
   return p;
 }
 const grounds = new Map<string, Ground>(), smoothGrounds = new Map<string, Ground>();
-/** The physics' ground of a body, or null for one with none known (the old smooth-ball rule then holds). */
+/**
+ * The physics' ground of a body: the Moon's height map; every other body a
+ * ship can land on, its generated ground (sim/landings.ts); null for one with
+ * none (atmospheres, giants, lumpy rocks: the old smooth-ball rule then holds).
+ */
 function groundFor(b: Body): Ground | null {
   const id = b.def.id;
-  if (!TERRAIN_BODIES.has(id)) return null;
+  if (!TERRAIN_BODIES.has(id)) return generatedGround(b.def);
   const g = grounds.get(id);
   if (g) return g;
   if (!heightMaps.has(id)) {
@@ -404,13 +412,68 @@ function updatePaints(pxOf: (b: Body) => number) {
   }
 }
 
+/**
+ * Globes a ship can land on with generated ground (sim/landings.ts): when one
+ * looks big, its sphere is rebuilt finer (render/worldrelief.ts globeJob),
+ * pushed in and out by the same coarse field the physics' ground carries
+ * (painted globes; photographed ones stay smooth, their relief only near the
+ * ground), levelled under its bases, a few milliseconds a frame, and swapped
+ * in when done; dropped again when it looks small. Each also has a hole that
+ * the close-up terrain patch is drawn in (globeMask), shut until it is used.
+ */
+interface Relief {
+  body: Body;
+  mesh: THREE.Mesh;
+  material: THREE.MeshStandardMaterial;
+  mask: ReturnType<typeof globeMask>;
+  smooth?: THREE.BufferGeometry;
+  relief?: THREE.BufferGeometry;
+}
+const reliefs = new Map<Body, Relief>();
+let reliefJob: { k: Relief; job: Generator<void, THREE.BufferGeometry, void> } | null = null;
+const RELIEF_MS = 4;
+/** Segments round the relief globe: chords no more than about 5 m below the vertices' level, 768 to 1536 (the Moon's). */
+const reliefSegments = (R: number) => Math.min(1536, Math.max(768, 128 * Math.round((Math.PI * Math.sqrt(R / 10)) / 128)));
+
+function updateReliefs(pxOf: (b: Body) => number) {
+  let want: Relief | null = null, wantPx = 0;
+  for (const k of reliefs.values()) {
+    const px = pxOf(k.body);
+    if (reliefJob?.k === k && px < 120) reliefJob = null; // no longer worth finishing
+    if (k.relief && px < 120) {
+      if (k.smooth) k.mesh.geometry = k.smooth;
+      k.relief.dispose();
+      k.relief = undefined;
+    }
+    if (!k.relief && px > 300 && px > wantPx) [want, wantPx] = [k, px];
+  }
+  if (!reliefJob && want) {
+    const w: Relief = want, seg = reliefSegments(w.body.def.radius);
+    reliefJob = { k: w, job: globeJob(w.body.def, sitesOn(w.body.def.id), seg, seg / 2) };
+  }
+  if (!reliefJob) return;
+  const end = performance.now() + RELIEF_MS;
+  while (performance.now() < end) {
+    const step = reliefJob.job.next();
+    if (!step.done) continue;
+    const k = reliefJob.k;
+    reliefJob = null;
+    k.smooth = k.mesh.geometry;
+    k.relief = step.value;
+    k.mesh.geometry = step.value;
+    break;
+  }
+}
+
 /** Bring full-size surfaces in for globes that look big, and let them go when they look small. */
 function updateSkins(view: (b: Body) => THREE.Object3D) {
   const pxPerRadian = innerHeight / (2 * Math.tan((camera.fov * Math.PI) / 360));
-  updatePaints((b) => {
+  const pxOf = (b: Body) => {
     const o = view(b);
     return o.visible ? (b.def.radius / Math.max(1, o.position.length())) * pxPerRadian : 0;
-  });
+  };
+  updatePaints(pxOf);
+  updateReliefs(pxOf);
   for (const k of rocks) {
     if (k.built) continue;
     const px = (k.body.def.radius / Math.max(1, view(k.body).position.length())) * pxPerRadian;
@@ -461,6 +524,11 @@ function makeView(target: Target): View {
       const spec = surfaceFor(def);
       if (spec) paints.push({ body, mesh: sphere, material: material as THREE.MeshStandardMaterial, spec });
       else if (!/^s\d/.test(def.id)) addSkin({ body, mesh: sphere, material, slot: 'map', name: def.id, terrain: def.id === 'moon' });
+      // A world a ship can land on with generated ground: a finer globe when close, and a hole for the terrain patch.
+      if (landingRule(def).landable && !usesHeightMap(def)) {
+        const m = material as THREE.MeshStandardMaterial;
+        reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m) });
+      }
     }
     if (def.id === 'earth') {
       const clouds = new THREE.Mesh(
@@ -630,6 +698,15 @@ let econ = createEconomy();
 const BASE_ACCEL = ship.accel;
 /** Market sites of each generated system made so far, to add again to an economy restored from a save. */
 const tradeSites: StationSite[][] = [];
+// Sol's generated surface bases (Mars, Ceres, Callisto; Midbay Hard is the Moon's own): known to the
+// landing code, and markets like the stations.
+{
+  const solSites = systemSites({ defs: SOL });
+  registerSites(solSites);
+  const markets = solSites.map((s) => siteMarket(s, SOL));
+  tradeSites.push(markets);
+  addSites(econ, markets);
+}
 
 /** Bring a star's planets and stations into being, the first time anyone goes there. */
 function ensureSystem(s: Star): Sys {
@@ -637,6 +714,10 @@ function ensureSystem(s: Star): Sys {
   if (S) return S;
   const defs = buildStarSystem(catalogue, s);
   const sites = sitesFromDefs(defs, s);
+  // Its surface bases, chosen on the worlds a ship can land on: known to the landing code, and markets.
+  const bases = systemSites({ defs, star: { index: s.index, pc: s.pc } });
+  registerSites(bases);
+  sites.push(...bases.map((b) => siteMarket(b, defs, { index: s.index, pc: s.pc })));
   tradeSites.push(sites);
   addSites(econ, sites);
   const made = sys.add(defs);
@@ -1171,8 +1252,8 @@ function destinationList() {
     star: false,
     surface: false,
   }))
-    // Surface sites: fly to a low orbit over the equator, then land on a free pad.
-    .concat(landingSites().map((site) => ({ label: `${site.name} (${sys.get(site.body).def.name})`, station: false, ports: false, defaultAltitudeKm: 50, star: false, surface: true })))
+    // Surface sites: fly to a low orbit over its body (high enough to clear its peaks), then land on a free pad.
+    .concat(landingSites().map((site) => ({ label: `${site.name} (${sys.get(site.body).def.name})`, station: false, ports: false, defaultAltitudeKm: Math.round(siteOrbit(site) / 1e3), star: false, surface: true })))
     .concat(starOrders.map((o) => ({ label: o.label, station: false, ports: false, defaultAltitudeKm: 0, star: true, surface: false })));
 }
 /** The ship is round a different star: the autopilot's places and the stations within reach are that star's. */
@@ -1229,10 +1310,15 @@ const plan = createPlanPanel(ship, {
   landing: (what) => void (what === 'pad' ? landAtPad() : what === 'here' ? landHere() : climbToOrbit()),
 });
 
-/** Go to a surface site: by the ordinary autopilot to a 50 km orbit round its body, then down on a free pad. */
+/** The parking orbit for a surface site, m over its body's mean radius: 50 km, or higher over tall peaks (sim/landings.ts descentFor). */
+function siteOrbit(site: SurfaceSite): number {
+  return descentFor(sys.get(site.body), site.groundRadius, ship.accel).orbit;
+}
+
+/** Go to a surface site: by the ordinary autopilot to a low orbit round its body, then down on a free pad. */
 function goToSite(site: SurfaceSite, mode: PlanMode) {
   const body = sys.get(site.body);
-  const arrival = { altitude: 50e3, land: site.id };
+  const arrival = { altitude: siteOrbit(site), land: site.id };
   if (away()) {
     if (cross.carrier) return void say('Berthed on a carrier under way: choose a star, Sol, or stop');
     return comeInTo(body, mode, arrival);
@@ -1557,17 +1643,96 @@ let lastTouchdown = -Infinity;
 /** The bases, built the first time they come within sight. */
 const bases = new Map<string, THREE.Group>();
 
+/**
+ * The close-up ground (render/worldrelief.ts): below PATCH_ALT over generated
+ * ground, a patch of the physics' own lattice (20 m cells under the ship,
+ * coarser outwards, 41 km across) is drawn round the point below her, in the
+ * globe's own colours, the globe's fragments under it discarded. Built a few
+ * milliseconds a frame (patchJob) whenever the point below moves to another
+ * patch centre (every 640 m of ground), and swapped in whole when done; a
+ * build under way is always finished (then the next is begun), so a fast
+ * ship is never left without one.
+ */
+const PATCH_ALT = 25e3;
+const PATCH_MS = 5;
+const patchMat = patchMaterial();
+const closeUp = {
+  body: null as Body | null,
+  patch: null as TerrainPatch | null,
+  job: null as { body: Body; lat: number; lon: number; gen: Generator<void, TerrainPatch, void> } | null,
+};
+function dropPatch() {
+  const p = closeUp.patch;
+  if (p) {
+    scene.remove(p.mesh);
+    p.mesh.geometry.dispose();
+  }
+  if (closeUp.body) reliefs.get(closeUp.body)?.mask.hide();
+  closeUp.patch = null;
+  closeUp.body = null;
+}
+/** Each frame, after the landing figures: begin, carry on or drop the patch. */
+function updatePatch(): void {
+  const b = ship.parent, k = reliefs.get(b);
+  const where = ship.landed ? { lat: ship.landed.lat, lon: ship.landed.lon } : sread;
+  const low = !cross.ship && !!k && !ship.crashed && !!where && (!!ship.landed || (!!sread && sread.altitude < PATCH_ALT));
+  if (!low || !where) {
+    if (closeUp.patch) dropPatch();
+    closeUp.job = null;
+    return;
+  }
+  const c = patchCentre(b.def, where.lat, where.lon)!;
+  const have = closeUp.patch && closeUp.body === b && closeUp.patch.lat === c.lat && closeUp.patch.lon === c.lon;
+  if (closeUp.job && closeUp.job.body !== b) closeUp.job = null;
+  if (!closeUp.job && !have) closeUp.job = { body: b, lat: c.lat, lon: c.lon, gen: patchJob(b.def, c.lat, c.lon, patchMat.material, { sites: sitesOn(b.def.id), skirt: PATCH.skirt }) };
+  const job = closeUp.job;
+  if (!job) return;
+  const end = performance.now() + PATCH_MS;
+  while (performance.now() < end) {
+    const step = job.gen.next();
+    if (!step.done) continue;
+    closeUp.job = null;
+    if (closeUp.body !== b) dropPatch();
+    const old = closeUp.patch;
+    if (old) {
+      scene.remove(old.mesh);
+      old.mesh.geometry.dispose();
+    }
+    closeUp.patch = step.value;
+    closeUp.body = b;
+    step.value.mesh.frustumCulled = false; // placed afresh each frame, camera-relative
+    scene.add(step.value.mesh);
+    break;
+  }
+}
+/** Put the patch where its ground is, for a camera at (cx, cy, cz), and open the globe's hole under it. */
+function placePatch(cx: number, cy: number, cz: number): void {
+  const p = closeUp.patch, b = closeUp.body;
+  if (!p || !b) return;
+  const k = reliefs.get(b)!;
+  const fr = pointFrame(b, p.lat, p.lon, p.r0, state.t);
+  p.mesh.position.set(b.pos.x + fr.origin.x - cx, b.pos.y + fr.origin.y - cy, b.pos.z + fr.origin.z - cz);
+  p.mesh.quaternion.set(fr.q[0], fr.q[1], fr.q[2], fr.q[3]);
+  p.mesh.visible = viewOfBody.get(b)?.object.visible ?? false;
+  patchMat.set(k.material.map, k.material.color);
+  // The hole: the circle the square patch's sides touch, a little inside them (its corners lie over the globe, on the same ground).
+  if (p.mesh.visible) k.mask.show(p.lat, p.lon, (0.98 * p.radius) / b.def.radius);
+  else k.mask.hide();
+}
+
 const fmtLatLon = (lat: number, lon: number) =>
   `${Math.abs(lat).toFixed(3)}°${lat >= 0 ? 'N' : 'S'} ${Math.abs(lon).toFixed(3)}°${lon >= 0 ? 'E' : 'W'}`;
-/** Surface sites round the present star (only Sol has any). A declaration: the autopilot panel, made earlier, lists them. */
+/** Surface sites round the present star: Midbay and Sol's generated bases, or a generated system's. A declaration: the autopilot panel, made earlier, lists them. */
 function landingSites(): SurfaceSite[] {
-  return here() === SOLSYS && !cross.ship ? SITES : [];
+  if (cross.ship) return [];
+  const H = here();
+  return knownSites().filter((s) => sysOf(sys.get(s.body)) === H);
 }
 /** The site and pad she stands on, if she is landed on a pad. */
 function landedPad(): { site: SurfaceSite; pad: Pad } | null {
   const L = ship.landed;
   if (!L) return null;
-  const on = padAt(L.lat, L.lon, L.body, ship.gearNow.span);
+  const on = padAt(L.lat, L.lon, L.body, ship.gearNow.span, sitesOn(L.body));
   return on ? { site: on.site, pad: on.pad } : null;
 }
 /** Landed on a pad of a base: its market and yard, as tradeUi's dockedAt sees a station. */
@@ -1609,10 +1774,10 @@ function startSurface(make: () => SurfacePilot): string {
 function landAtPad(siteId?: string, padId?: string): string {
   const body = ship.parent;
   const ll = inertialLatLon();
-  const site = siteId ? SITES.find((s) => s.id === siteId) : SITES.filter((s) => s.body === body.def.id)
+  const site = siteId ? siteById(siteId) : [...sitesOn(body.def.id)]
     .sort((a, b) => Math.hypot(a.lat - ll.lat, a.lon - ll.lon) - Math.hypot(b.lat - ll.lat, b.lon - ll.lon))[0];
   if (!site || site.body !== body.def.id) {
-    const m = site ? `${site.name} is on the ${sys.get(site.body).def.name}: choose it in the autopilot's Go to list` : `No base on ${body.def.name}`;
+    const m = site ? `${site.name} is on ${sys.get(site.body).def.name}: choose it in the autopilot's Go to list` : `No base on ${body.def.name}`;
     return say(m), m;
   }
   const pad = padId ? site.pads.find((p) => p.id === padId) ?? null : choosePad(site, ship, body);
@@ -1621,12 +1786,20 @@ function landAtPad(siteId?: string, padId?: string): string {
   return startSurface(() => SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: pad.id }));
 }
 /** Down on the ground track ahead (from orbit), or below (hovering): anywhere, no services. */
+/** Why there is no landing here, when there is none: no ground, an atmosphere, no surface. */
+function noGround(): string | null {
+  if (groundFor(ship.parent)) return null;
+  const m = autopilotRefusal(ship.parent, ship.accel) ?? `No known ground on ${ship.parent.def.name}`;
+  return say(m, 7000), m;
+}
 function landHere(): string {
-  if (!groundFor(ship.parent)) return say(`No known ground on ${ship.parent.def.name}`), 'No ground';
+  const no = noGround();
+  if (no) return no;
   return startSurface(() => SurfacePilot.land(ship, ship.parent, landHereTarget(ship, ship.parent)));
 }
 function landAt(lat: number, lon: number): string {
-  if (!groundFor(ship.parent)) return say(`No known ground on ${ship.parent.def.name}`), 'No ground';
+  const no = noGround();
+  if (no) return no;
   return startSurface(() => SurfacePilot.land(ship, ship.parent, { kind: 'point', lat, lon }));
 }
 function climbToOrbit(heightKm?: number): string {
@@ -1713,7 +1886,7 @@ function updateSurface(dt: number): void {
   const ground = cross.ship ? null : groundFor(b);
   sread = null;
   if (ground && !ship.crashed && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - b.def.radius < 100e3) {
-    sread = surfaceReadout(b, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accel, gear: ship.gearNow, sites: SITES });
+    sread = surfaceReadout(b, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accel, gear: ship.gearNow, sites: sitesOn(b.def.id) });
   }
   const td = ship.touchdown;
   if (td && td.t !== lastTouchdown) {
@@ -1738,7 +1911,8 @@ function updateSurface(dt: number): void {
 
 /** Put each base where its site is, for a camera at (cx, cy, cz) (float64 here, small numbers to the GPU); seen within 400 km. */
 function placeSurface(cx: number, cy: number, cz: number): void {
-  for (const site of SITES) {
+  placePatch(cx, cy, cz); // the close-up ground under a low ship
+  for (const site of knownSites()) {
     const body = sys.get(site.body);
     let base = bases.get(site.id);
     const fr = siteFrame(body, site, state.t);
@@ -1748,7 +1922,11 @@ function placeSurface(cx: number, cy: number, cz: number): void {
       continue;
     }
     if (!base) {
-      base = buildBase(site);
+      // Midbay as built; a generated base by its kind and size, on ground of its own world's colour.
+      const gen = 'kind' in site ? (site as GeneratedSite) : null;
+      base = gen
+        ? buildBase(site, { seed: gen.seed, kind: gen.kind, size: gen.size, ground: groundColour(paintedTypeOf(body.def)?.type ?? landingRule(body.def).type, body.def.color) })
+        : buildBase(site);
       // Surface shuttles parked on the pads the autopilot leaves alone (sim/surfacepilot.ts PARKED).
       for (const pad of site.pads) {
         if (!PARKED[site.id]?.[pad.id]) continue;
@@ -1781,7 +1959,7 @@ function drawLanding(showDock: boolean): boolean {
   landDisplay.show(show);
   if (!show || !h) return false;
   const b = ship.parent;
-  const marks = padMarks(SITES, b.def.id, padLatLon, (s, p) => !!PARKED[s]?.[p]);
+  const marks = padMarks(sitesOn(b.def.id), b.def.id, padLatLon, (s, p) => !!PARKED[s]?.[p]);
   if (surface?.aim && surface.mode === 'land') marks.push({ lat: surface.aim.lat, lon: surface.aim.lon, label: 'aim', radius: 20, kind: 'aim' });
   const nose = toFixedAxes(bodyFrame(b, ship.t), noseOf(ship.q)), l = enu(h.lat, h.lon);
   const deg = (x: number) => (Math.asin(Math.max(-1, Math.min(1, x))) * 180) / Math.PI;
@@ -1810,26 +1988,56 @@ function surfaceHud(lines: string[]): void {
     lines.push(`        impact ${fmtDuration(h.timeToImpact)}   full-thrust burn ${h.burnIn <= 0 ? '<b>NOW</b>' : `in ${fmtDuration(h.burnIn)}`} at ${fmtDist(h.burnHeight)}   drive ${(ship.controls.main * 100).toFixed(0)}%   legs ${ship.gear ? 'down' : '<b>up</b>'}`);
     if (h.nearest) lines.push(`        ${h.nearest.site.name}${h.nearest.pad ? ` pad ${h.nearest.pad.id}` : ''}   ${fmtDist(h.nearest.range)}   bearing ${h.nearest.bearing.toFixed(0).padStart(3, '0')}°`);
     if (groundPending(ship.parent)) lines.push('        loading the ground…');
+    // Generated ground: what it is, and whether the autopilot may fly here.
+    const rule = landingRule(ship.parent.def, ship.accel);
+    const notes = [rule.thinAir ? 'thin air (ignored)' : '', !rule.autopilot ? `${(rule.gravity / 9.81).toFixed(2)} g: land by hand, no autopilot` : ''].filter(Boolean);
+    if (notes.length) lines.push(`        ${notes.join('   ')}`);
+  } else if (!cross.ship && !ship.crashed && !ship.docked) {
+    // Low over a body with no landing: say why, once she is within 100 km.
+    const b = ship.parent, alt = Math.hypot(ship.r.x, ship.r.y, ship.r.z) - b.def.radius;
+    if (alt < 100e3 && b.def.kind !== 'star' && b.def.kind !== 'station' && !groundFor(b)) lines.push(`        ${autopilotRefusal(b, ship.accel) ?? `no landing on ${b.def.name}`}`);
   }
   if (surface) lines.push(`<b>AUTO ${surface.mode === 'land' ? 'LANDING' : 'ASCENT'}</b>   ${surface.status}   (1/2/3 or r: take over)`);
 }
 
-/** For test scripts: put her in a circular orbit over the Moon's equator, `shortDeg` of longitude short of Midbay Hard, nose prograde. */
-function toLunarOrbit(heightKm = 50, shortDeg = 120): string {
+/**
+ * For test scripts: put her in a circular orbit `heightKm` over the mean
+ * radius of any body (by id), nose prograde, `shortDeg` of travel short of a
+ * surface site on it (the site given, else its first; with none, longitude
+ * 0), in the plane through the site whose pole is nearest the body's axis
+ * (the equator, for a site on it). Height by default the site's parking
+ * orbit (sim/landings.ts descentFor), or 50 km over the peaks. Moves her to
+ * that body's star system if she was elsewhere (make the system first with
+ * space.ensureSystem or space.surface.system).
+ */
+function toOrbit(bodyId: string, heightKm?: number, shortDeg = 120, siteId?: string): string {
   if (cross.ship) return 'In star flight';
+  let body: Body;
+  try {
+    body = sys.get(bodyId);
+  } catch {
+    return `No body ${bodyId} (make its system first: space.surface.system(name))`;
+  }
+  if (body.def.kind === 'star' || body.def.kind === 'station') return `${body.def.name}: not a body to orbit low`;
   stopSurface();
   stopDocking();
   auto.target = null;
   flight.on = flight.portView = false;
   held.clear();
-  const moon = sys.get('moon');
-  const f = bodyFrame(moon, state.t), site = siteFrame(moon, MIDBAY, state.t), up = site.up, z = f.z;
-  const e = { x: z.y * up.z - z.z * up.y, y: z.z * up.x - z.x * up.z, z: z.x * up.y - z.y * up.x }; // east along the equator
-  const a = (-shortDeg * Math.PI) / 180, ro = moon.def.radius + heightKm * 1e3, vc = Math.sqrt(moon.def.mu / ro);
+  const site = siteId ? siteById(siteId) : sitesOn(bodyId)[0];
+  if (site && site.body !== bodyId) return `${site.name} is not on ${body.def.name}`;
+  const h = heightKm !== undefined ? heightKm * 1e3 : descentFor(body, site?.groundRadius ?? body.def.radius, ship.accel).orbit;
+  const f = bodyFrame(body, state.t), up = pointFrame(body, site?.lat ?? 0, site?.lon ?? 0, 0, state.t).up, z = f.z;
+  let e = { x: z.y * up.z - z.z * up.y, y: z.z * up.x - z.x * up.z, z: z.x * up.y - z.y * up.x }; // east, along the site's great circle
+  const em = Math.hypot(e.x, e.y, e.z) || 1;
+  e = { x: e.x / em, y: e.y / em, z: e.z / em };
+  const a = (-shortDeg * Math.PI) / 180, ro = body.def.radius + h, vc = Math.sqrt(body.def.mu / ro);
   const c = Math.cos(a), s = Math.sin(a);
   const r = vec3((up.x * c + e.x * s) * ro, (up.y * c + e.y * s) * ro, (up.z * c + e.z * s) * ro);
   const v = vec3((-up.x * s + e.x * c) * vc, (-up.y * s + e.y * c) * vc, (-up.z * s + e.z * c) * vc);
-  ship.place(moon, r, v, state.t);
+  const before = here();
+  if (ship.docked) undock(ship);
+  ship.place(body, r, v, state.t);
   ship.gear = false;
   const fw = vec3(v.x / vc, v.y / vc, v.z / vc), ru = vec3(r.x / ro, r.y / ro, r.z / ro);
   const sd = vec3(ru.y * fw.z - ru.z * fw.y, ru.z * fw.x - ru.x * fw.z, ru.x * fw.y - ru.y * fw.x);
@@ -1838,13 +2046,55 @@ function toLunarOrbit(heightKm = 50, shortDeg = 120): string {
   trajectoryKey = '';
   state.warp = 0;
   placeShip();
-  groundFor(moon);
-  return `In a ${heightKm} km orbit over the Moon's equator, ${shortDeg}° short of Midbay Hard`;
+  groundFor(body);
+  const H = here();
+  if (H !== before) {
+    const o = H.origin;
+    sky.viewFrom(o.x, o.y, o.z);
+  }
+  listDestinations();
+  setFocus(shipTarget);
+  return `In a ${(h / 1e3).toFixed(0)} km orbit round ${body.def.name}${site ? `, ${shortDeg}° short of ${site.name}` : ''}`;
+}
+/** For test scripts: put her in a circular orbit over the Moon's equator, `shortDeg` of longitude short of Midbay Hard, nose prograde. */
+const toLunarOrbit = (heightKm = 50, shortDeg = 120): string => toOrbit('moon', heightKm, shortDeg, 'midbay');
+
+/** For test scripts: make a star's system (by catalogue name or index) and say what can be landed on there and where its bases are. */
+function systemInfo(star: string | number) {
+  const s = typeof star === 'number' ? catalogue.stars[star] : catalogue.stars.find((x) => x.name?.toLowerCase() === star.toLowerCase());
+  if (!s || s.pc === null) return `No star ${star} with a distance in the catalogue`;
+  const S = ensureSystem(s);
+  const bodies = sys.bodies.filter((b) => sysOf(b) === S && b.def.kind !== 'star' && b.def.kind !== 'station');
+  return {
+    star: S.name, index: s.index,
+    landable: bodies.filter((b) => landingRule(b.def).landable).map((b) => {
+      const L = landingRule(b.def, ship.accel);
+      return { id: b.def.id, name: b.def.name, g: +(L.gravity / 9.81).toFixed(3), autopilot: L.autopilot, thinAir: L.thinAir, type: L.type };
+    }),
+    sites: siteList(S),
+  };
+}
+/** The surface bases of a system (default: the one she is in). */
+function siteList(S: Sys = here()) {
+  return knownSites().filter((s) => sysOf(sys.get(s.body)) === S).map((s) => ({
+    id: s.id, name: s.name, body: s.body, bodyName: sys.get(s.body).def.name, lat: s.lat, lon: s.lon, pads: s.pads.map((p) => p.id),
+    kind: (s as GeneratedSite).kind ?? 'midbay', orbitKm: Math.round(siteOrbit(s) / 1e3),
+  }));
 }
 
 /** window.space.surface: for poking at from the console, and for test scripts. */
 const surfaceApi = {
   toLunarOrbit,
+  toOrbit,
+  system: systemInfo,
+  sites: () => siteList(),
+  landability: (bodyId?: string) => {
+    const b = bodyId ? sys.get(bodyId) : ship.parent;
+    const L = landingRule(b.def, ship.accel);
+    return { ...L, refusal: autopilotRefusal(b, ship.accel), ground: !!groundFor(b) };
+  },
+  patch: () => ({ shown: !!closeUp.patch?.mesh.visible, centre: closeUp.patch ? { lat: closeUp.patch.lat, lon: closeUp.patch.lon } : null, building: !!closeUp.job, body: closeUp.body?.def.id ?? null }),
+  relief: () => [...reliefs.values()].map((k) => ({ body: k.body.def.id, built: !!k.relief, shown: k.mesh.geometry === k.relief, building: reliefJob?.k === k })),
   landAtPad,
   landHere,
   landAt,
@@ -2022,6 +2272,11 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
   state.warp = 0;
   sys.update(state.t);
   applyCore(s, sys, ship, get);
+  // Standing on generated ground: on the ground as it is made now (it is derived, not saved; the Moon's map may still be loading).
+  if (ship.landed && !usesHeightMap(ship.parent.def)) {
+    const g = groundFor(ship.parent);
+    if (g) ship.resettle(g);
+  }
   for (const c of s.carriers) remakeOrbit(get(c.id));
   clockLag = s.clockLag;
   berths.clear();
@@ -2238,6 +2493,7 @@ renderer.setAnimationLoop(() => {
   wasFlying = flying;
   placeShip();
   updateSurface(dt); // landing figures, touchdown news, legs
+  updatePatch(); // the close-up ground under a low ship
 
   // A lone node left unarmed until its time has passed moves on to the next
   // orbit. A longer plan that has gone stale is dropped.

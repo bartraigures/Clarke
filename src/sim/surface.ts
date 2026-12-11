@@ -904,6 +904,35 @@ function brakingCommand(p: DescentPlan, s: GuideState, tf?: number) {
  * terminal 80 s; touchdown 0.7-0.8 m/s down, under 0.5 m/s across, under
  * 3.2 deg, within 2 m of the aim.
  */
+/**
+ * When guideDescent's de-orbit burn falls due, from a state on a roughly
+ * round orbit: `wait` s from s.t, then `half` s down the transfer orbit to
+ * the braking start (so braking starts at about s.t + wait + half). Half a
+ * transfer orbit before the braking start, which lies a braking distance
+ * short of where the aim point will be by then. (Exported for the landing
+ * autopilot's plane change, which must know where the aim will be then.)
+ */
+export function deorbitTiming(p: DescentPlan, s: GuideState): { wait: number; half: number } {
+  const mu = p.body.def.mu, A = p.accel;
+  const share = p.share ?? 0.6;
+  const rm = len(s.r);
+  const rp = p.aim.groundRadius + (p.periapsis ?? 15000);
+  const at = (rm + rp) / 2;
+  const h = cross(s.r, s.v), n = unit(h);
+  const e1 = unit(s.r), e2 = cross(n, e1);
+  const w0 = len(h) / (rm * rm);
+  const half = Math.PI * Math.sqrt(at ** 3 / mu);
+  const vp = Math.sqrt(mu * (2 / rp - 1 / at));
+  const lead = (vp * vp) / (2 * share * A) / rp;
+  let wait = 0;
+  for (let k = 0; k < 4; k++) {
+    const { r: ra } = aimPoint(p, s.t + wait + half, 0);
+    const th = Math.atan2(dot(ra, e2), dot(ra, e1));
+    wait = ((((th - Math.PI - lead) % TAU) + TAU) % TAU) / w0;
+  }
+  return { wait, half };
+}
+
 export function guideDescent(p: DescentPlan, phase: DescentPhase, s: GuideState, tf?: number): Command<DescentPhase> {
   const mu = p.body.def.mu, A = p.accel;
   const share = p.share ?? 0.6;
@@ -921,20 +950,7 @@ export function guideDescent(p: DescentPlan, phase: DescentPhase, s: GuideState,
       const dvLeft = vm - vWant;
       return { dir: retro, throttle: aligned(Math.min(1, dvLeft / (A * 0.5)), retro, s.nose), phase, status: `De-orbit burn, ${dvLeft.toFixed(0)} m/s to go`, wait: 0 };
     }
-    // When to burn: half a transfer orbit before the braking start, which lies
-    // a braking distance short of where the aim point will be by then.
-    const h = cross(s.r, s.v), n = unit(h);
-    const e1 = unit(s.r), e2 = cross(n, e1);
-    const w0 = len(h) / (rm * rm);
-    const half = Math.PI * Math.sqrt(at ** 3 / mu);
-    const vp = Math.sqrt(mu * (2 / rp - 1 / at));
-    const lead = (vp * vp) / (2 * share * A) / rp;
-    let wait = 0;
-    for (let k = 0; k < 4; k++) {
-      const { r: ra } = aimPoint(p, s.t + wait + half, 0);
-      const th = Math.atan2(dot(ra, e2), dot(ra, e1));
-      wait = ((((th - Math.PI - lead) % TAU) + TAU) % TAU) / w0;
-    }
+    const { wait } = deorbitTiming(p, s);
     if (wait < 1) return guideDescent(p, 'deorbit-burn', s);
     return { dir: retro, throttle: 0, phase, status: `De-orbit burn in ${fmtTime(wait)}`, wait: Math.max(0, wait - 60) };
   }

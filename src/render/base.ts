@@ -9,6 +9,13 @@
 // yellow and amber; pad numbers are the only lettering. Informed by
 // art/concepts/moonbase-a.png and moonbase-b.png.
 //
+// Generated bases (sim/worldground.ts) build less by kind and size
+// (sim/baseworks.ts worksFor: an outpost is a hut and a few masts; a mine
+// has its rail and mass driver; an ice works its tanks and ice hall), and
+// stand on graded ground of their own world's colour (groundColour), not the
+// Moon's grey. The footprint of every part is sim/baseworks.ts BASE_WORKS,
+// which the pad layouts keep clear of.
+//
 // LOCAL SITE AXES: x = east, y = north, z = up, metres, origin on the site's
 // level ground at its centre (sim/surface.ts siteFrame: place the group at
 // siteFrame(...).origin and turn it by siteFrame(...).q). Pad tops are at
@@ -18,6 +25,7 @@
 // MeshStandardMaterial, rough and mostly non-metallic, canvas textures.
 import * as THREE from 'three/webgpu';
 import type { SurfaceSite } from '../sim/surface';
+import { worksFor, type BaseKind } from '../sim/baseworks';
 import { buildLander, LANDER } from './ships/lander';
 
 function rng(seed: number) {
@@ -48,10 +56,40 @@ function dust(g: CanvasRenderingContext2D, w: number, h: number, rnd: () => numb
 }
 
 // ---------- materials ----------
-const REGOLITH = new THREE.MeshStandardMaterial({ color: 0x77746e, roughness: 1, metalness: 0 });
-const MOUND = new THREE.MeshStandardMaterial({ color: 0x6f6c66, roughness: 1, metalness: 0, flatShading: true });
-const BERM = new THREE.MeshStandardMaterial({ color: 0x6f6c66, roughness: 1, metalness: 0, flatShading: true, side: THREE.DoubleSide });
-const SINTER = new THREE.MeshStandardMaterial({ color: 0x5c5b58, roughness: 0.95, metalness: 0.02 });
+/** The lunar grey Midbay is graded from. */
+export const LUNAR_GROUND = 0x77746e;
+/** Ground-coloured materials: graded regolith, mounds and berms (a shade darker), sintered block (darker still). */
+interface Soil { REGOLITH: THREE.MeshStandardMaterial; MOUND: THREE.MeshStandardMaterial; BERM: THREE.MeshStandardMaterial; SINTER: THREE.MeshStandardMaterial }
+const soils = new Map<number, Soil>();
+function soilOf(hex: number): Soil {
+  let s = soils.get(hex);
+  if (s) return s;
+  const c = new THREE.Color(hex);
+  const lunar = hex === LUNAR_GROUND; // Midbay's own shades, exactly as first built
+  const mound = lunar ? new THREE.Color(0x6f6c66) : c.clone().multiplyScalar(0.86);
+  const sinter = lunar ? new THREE.Color(0x5c5b58) : c.clone().multiplyScalar(0.62);
+  s = {
+    REGOLITH: new THREE.MeshStandardMaterial({ color: c.clone(), roughness: 1, metalness: 0 }),
+    MOUND: new THREE.MeshStandardMaterial({ color: mound, roughness: 1, metalness: 0, flatShading: true }),
+    BERM: new THREE.MeshStandardMaterial({ color: mound.clone(), roughness: 1, metalness: 0, flatShading: true, side: THREE.DoubleSide }),
+    SINTER: new THREE.MeshStandardMaterial({ color: sinter, roughness: 0.95, metalness: 0.02 }),
+  };
+  soils.set(hex, s);
+  return s;
+}
+/** The soil of the base being built (buildBase sets it; the part builders read it). */
+let soil = soilOf(LUNAR_GROUND);
+
+/**
+ * The colour a base's graded ground takes on a world painted as `type`
+ * (worldground.ts GroundType), drawn a third of the way to the body's own
+ * colour so each world's bases look like its ground.
+ */
+export function groundColour(type: string | null, bodyColour: number): number {
+  const tone: Record<string, number> = { airless: 0x77746e, desert: 0x8a6a50, ice: 0xb4bec6, lava: 0x45403c, generic: 0x7a756e };
+  const a = new THREE.Color(tone[type ?? ''] ?? 0x77746e), b = new THREE.Color(bodyColour);
+  return a.lerp(b, 0.33).getHex();
+}
 const CONCRETE = new THREE.MeshStandardMaterial({ color: 0x9a978f, roughness: 0.95, metalness: 0.02 });
 const HULL = new THREE.MeshStandardMaterial({ color: 0xc9c7c0, roughness: 0.7, metalness: 0.15 });
 const STEEL = new THREE.MeshStandardMaterial({ color: 0x8c8f94, roughness: 0.5, metalness: 0.7 });
@@ -151,13 +189,13 @@ function berm(inner: number, gapAt: number): THREE.Mesh {
   // LatheGeometry sweeps from +z towards +x in the work frame: phi measured from work +z (= south).
   const start = gapAt + gap / 2;
   const geo = new THREE.LatheGeometry(prof, 48, start, Math.PI * 2 - gap);
-  return new THREE.Mesh(geo, BERM);
+  return new THREE.Mesh(geo, soil.BERM);
 }
 
 function buildPad(id: string, R: number, towardBase: number, lampWhite: THREE.MeshStandardMaterial, lampRed: THREE.MeshStandardMaterial, seed: number): THREE.Group {
   const g = new THREE.Group();
   // Sintered plinth, top at z = 0, with a skirt to bury its edge in uneven ground.
-  put(g, new THREE.Mesh(new THREE.CylinderGeometry(R + 1, R + 2.5, 4, 64, 1, true), SINTER), 0, 0, -2);
+  put(g, new THREE.Mesh(new THREE.CylinderGeometry(R + 1, R + 2.5, 4, 64, 1, true), soil.SINTER), 0, 0, -2);
   const face = new THREE.Mesh(new THREE.CircleGeometry(R + 1, 64), padFace(R, id, seed));
   face.rotation.x = -Math.PI / 2; // faces up; texture's top is north
   put(g, face, 0, 0, 0.02);
@@ -200,7 +238,7 @@ function mound(g: THREE.Object3D, r: number, h: number, e: number, n: number, rn
     p.setXYZ(k, p.getX(k) * f, y * (1 + (rnd() - 0.5) * 0.05), p.getZ(k) * f);
   }
   geo.computeVertexNormals();
-  const m = new THREE.Mesh(geo, MOUND);
+  const m = new THREE.Mesh(geo, soil.MOUND);
   m.scale.set(r, h, r);
   return put(g, m, e, n, -0.5);
 }
@@ -221,6 +259,11 @@ export interface BaseOptions {
   /** Real lights (one per pad, one over the habitat) as well as glowing lamps. Default true. */
   lights?: boolean;
   seed?: number;
+  /** A generated base's kind and size: how much it builds (sim/baseworks.ts worksFor). Leave out for Midbay Hard: everything. */
+  kind?: BaseKind;
+  size?: 1 | 2 | 3;
+  /** Colour of the graded ground (groundColour). Default the lunar grey. */
+  ground?: number;
 }
 
 /** Pad centres in the base's local axes (east, north, up = 0) — the site's own pad list, unchanged. */
@@ -230,6 +273,13 @@ export function basePads(site: SurfaceSite): { id: string; x: number; y: number;
 
 export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Group {
   const rnd = rng(opts.seed ?? 1871);
+  const works = worksFor(opts.kind, opts.size ?? 3);
+  const has = (p: Parameters<typeof works.parts.has>[0]) => works.parts.has(p);
+  const groundHex = opts.ground ?? LUNAR_GROUND;
+  soil = soilOf(groundHex);
+  const { REGOLITH, MOUND, SINTER } = soil;
+  const gc = new THREE.Color(groundHex);
+  const [gr, gg, gb] = [Math.round(gc.r * 255), Math.round(gc.g * 255), Math.round(gc.b * 255)];
   const root = new THREE.Group();
   root.name = `base-${site.id}`;
   const g = new THREE.Group();
@@ -250,7 +300,7 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
   {
     const S = 2048, PX = S / (2 * A), C = S / 2;
     const map = canvasTexture(S, S, (cg, r) => {
-      dust(cg, S, S, r, '#77746e', 60000);
+      dust(cg, S, S, r, `rgb(${gr}, ${gg}, ${gb})`, 60000);
       // Rover tracks: twin lines from the habitat to each pad and round the works.
       cg.lineCap = 'round';
       const track = (pts: [number, number][]) => {
@@ -277,8 +327,8 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
       }
       // Fade the apron's edge into the ground around it.
       const fade = cg.createRadialGradient(C, C, 0.85 * C, C, C, C);
-      fade.addColorStop(0, 'rgba(119, 116, 110, 0)');
-      fade.addColorStop(1, 'rgba(119, 116, 110, 1)');
+      fade.addColorStop(0, `rgba(${gr}, ${gg}, ${gb}, 0)`);
+      fade.addColorStop(1, `rgba(${gr}, ${gg}, ${gb}, 1)`);
       cg.fillStyle = fade;
       cg.fillRect(0, 0, S, S);
     }, (opts.seed ?? 1871) + 5);
@@ -305,12 +355,12 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
     { e: -40, n: 30, r: 34, h: 13 },
     { e: 45, n: 10, r: 30, h: 12 },
     { e: 0, n: -55, r: 26, h: 11 },
-  ];
+  ].slice(0, works.habitat === 1 ? 1 : 3);
   for (const m of hab) {
     mound(g, m.r, m.h, m.e, m.n, rnd);
     portal(g, m.e + (m.r - 2) * Math.sin(2.6), m.n + (m.r - 2) * Math.cos(2.6), 2.6, DOOR);
   }
-  for (const [a, b] of [[0, 1], [1, 2], [2, 0]] as const) {
+  for (const [a, b] of (hab.length === 3 ? [[0, 1], [1, 2], [2, 0]] as const : [])) {
     // Pressurised tunnels, half buried.
     pipe(g, HULL, 2.6, hab[a].e, hab[a].n, hab[b].e, hab[b].n, 1.8, 14);
     pipe(g, MOUND, 3.4, hab[a].e * 0.6 + hab[b].e * 0.4, hab[a].n * 0.6 + hab[b].n * 0.4, hab[a].e * 0.4 + hab[b].e * 0.6, hab[a].n * 0.4 + hab[b].n * 0.6, 0.6, 10);
@@ -326,18 +376,18 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
   for (let k = 0; k < 6; k++) box(g, DOOR, 1.6, 0.3, 0.9, -11 + k * 6, -104.4, 5.5);
 
   // ---- radiators: dark vertical panels north of the habitat
-  for (let k = 0; k < 4; k++) {
+  for (let k = 0; k < works.radiators; k++) {
     const e = -80 + k * 28, n = 115;
     box(g, RADIATOR, 24, 0.4, 10, e, n, 7);
     box(g, STEEL, 25, 0.8, 0.6, e, n, 12.2);
     post(g, STEEL, 0.4, 12, e - 12, n);
     post(g, STEEL, 0.4, 12, e + 12, n);
   }
-  pipe(g, STEEL, 0.5, -80, 108, 4, 108, 1.2, 8); // coolant header
+  pipe(g, STEEL, 0.5, -80, 108, -80 + 28 * works.radiators, 108, 1.2, 8); // coolant header
 
   // ---- solar arrays on masts, west of the habitat; panels stand vertical and turn to follow the low sun
   const solar: THREE.Object3D[] = [];
-  for (let k = 0; k < 6; k++) {
+  for (let k = 0; k < (has('solar') ? works.solar : 0); k++) {
     const e = -230 - (k % 3) * 55, n = 80 - Math.floor(k / 3) * 90;
     post(g, STEEL, 0.9, 42, e, n, 0, 10);
     const wing = new THREE.Group();
@@ -350,54 +400,67 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
   root.userData.solar = solar;
 
   // ---- tank farm, south-west: spheres for oxygen and water, cylinders for propellant
-  for (let k = 0; k < 6; k++) {
+  for (let k = 0; k < works.spheres; k++) {
     const e = -150 - (k % 3) * 20, n = -150 - Math.floor(k / 3) * 22;
     put(g, new THREE.Mesh(new THREE.SphereGeometry(7.5, 20, 14), TANK), e, n, 10);
     for (const [de, dn] of [[-4, -4], [4, -4], [-4, 4], [4, 4]]) post(g, STEEL, 0.35, 6, e + de, n + dn, 0, 6);
   }
-  for (let k = 0; k < 4; k++) {
+  for (let k = 0; k < works.cylinders; k++) {
     const n = -150 - k * 12;
     pipe(g, TANK, 4.2, -100, n, -70, n, 5, 18);
     for (const e of [-96, -74]) box(g, STEEL, 1, 8, 1.2, e, n, 0.6);
   }
   pipe(g, STEEL, 0.6, -70, -150, -20, -150, 1.5, 8);
   pipe(g, STEEL, 0.6, -20, -150, -20, -110, 1.5, 8);
-  // The ice works: a low processing hall with a hopper.
-  box(g, CONCRETE, 30, 20, 10, -110, -95, 5);
-  put(g, new THREE.Mesh(new THREE.ConeGeometry(7, 9, 12, 1, true), STEEL), -128, -95, 14.5).rotation.x = Math.PI;
+  if (works.iceHall) {
+    // The ice works: a low processing hall with a hopper.
+    box(g, CONCRETE, 30, 20, 10, -110, -95, 5);
+    put(g, new THREE.Mesh(new THREE.ConeGeometry(7, 9, 12, 1, true), STEEL), -128, -95, 14.5).rotation.x = Math.PI;
+  }
 
   // ---- cargo: a rail line east, a portal gantry crane over it, containers, and a short mass driver
-  for (const off of [-2, 2]) box(g, STEEL, 360, 0.5, 0.5, 220, -170 + off, 0.25);
-  const crane = new THREE.Group();
-  for (const de of [-22, 22]) {
-    for (const dn of [-6, 6]) post(crane, YELLOW, 0.8, 30, de, dn, 0, 8);
-    box(crane, YELLOW, 1.6, 14, 1.6, de, 0, 30);
+  if (has('cargo')) {
+    for (const off of [-2, 2]) box(g, STEEL, 360, 0.5, 0.5, 220, -170 + off, 0.25);
+    const crane = new THREE.Group();
+    for (const de of [-22, 22]) {
+      for (const dn of [-6, 6]) post(crane, YELLOW, 0.8, 30, de, dn, 0, 8);
+      box(crane, YELLOW, 1.6, 14, 1.6, de, 0, 30);
+    }
+    box(crane, YELLOW, 46, 2.2, 2.6, 0, -5, 31.5);
+    box(crane, YELLOW, 46, 2.2, 2.6, 0, 5, 31.5);
+    box(crane, DARK, 6, 12, 2, 4, 0, 29);
+    post(crane, STEEL, 0.12, 14, 4, 0, 15, 4);
+    box(crane, HULL, 6, 3, 3, 4, 0, 13.5);
+    const beacon = put(crane, new THREE.Mesh(new THREE.SphereGeometry(0.6, 8, 6), AMBER_LAMP), 0, 0, 33.5);
+    beacon.name = 'beacon';
+    put(g, crane, 180, -170, 0);
+    for (let k = 0; k < 10; k++) box(g, k % 3 ? HULL : YELLOW, 12, 3, 3, 150 + (k % 5) * 14, -150 + Math.floor(k / 5) * 5, 1.5 + (k % 2) * 3);
+    if (works.heaps) {
+      // A mine's ore heaps along the rail, waiting for the cars.
+      for (let k = 0; k < 4; k++) {
+        const heap = new THREE.Mesh(new THREE.ConeGeometry(14 + 4 * rnd(), 9 + 3 * rnd(), 9), MOUND);
+        put(g, heap, 262 + k * 34, -148, 4.5);
+      }
+    }
   }
-  box(crane, YELLOW, 46, 2.2, 2.6, 0, -5, 31.5);
-  box(crane, YELLOW, 46, 2.2, 2.6, 0, 5, 31.5);
-  box(crane, DARK, 6, 12, 2, 4, 0, 29);
-  post(crane, STEEL, 0.12, 14, 4, 0, 15, 4);
-  box(crane, HULL, 6, 3, 3, 4, 0, 13.5);
-  const beacon = put(crane, new THREE.Mesh(new THREE.SphereGeometry(0.6, 8, 6), AMBER_LAMP), 0, 0, 33.5);
-  beacon.name = 'beacon';
-  put(g, crane, 180, -170, 0);
-  for (let k = 0; k < 10; k++) box(g, k % 3 ? HULL : YELLOW, 12, 3, 3, 150 + (k % 5) * 14, -150 + Math.floor(k / 5) * 5, 1.5 + (k % 2) * 3);
   // Mass driver: an elevated rail 900 m long running east, coil rings every 30 m.
-  const MD0 = 420, MD1 = 1320, MDN = -240;
-  box(g, STEEL, MD1 - MD0, 3, 1.2, (MD0 + MD1) / 2, MDN, 6);
-  const rings = new THREE.InstancedMesh(new THREE.TorusGeometry(3.2, 0.5, 6, 16), DARK, 31);
-  const supports = new THREE.InstancedMesh(new THREE.BoxGeometry(1.2, 6, 4), CONCRETE, 31);
-  const m4 = new THREE.Matrix4(), turn = new THREE.Matrix4().makeRotationY(Math.PI / 2);
-  for (let k = 0; k < 31; k++) {
-    const e = MD0 + k * 30;
-    m4.makeTranslation(at(e, MDN, 7.5)).multiply(turn);
-    rings.setMatrixAt(k, m4);
-    m4.makeTranslation(at(e, MDN, 3));
-    supports.setMatrixAt(k, m4);
+  if (has('massdriver')) {
+    const MD0 = 420, MD1 = 1320, MDN = -240;
+    box(g, STEEL, MD1 - MD0, 3, 1.2, (MD0 + MD1) / 2, MDN, 6);
+    const rings = new THREE.InstancedMesh(new THREE.TorusGeometry(3.2, 0.5, 6, 16), DARK, 31);
+    const supports = new THREE.InstancedMesh(new THREE.BoxGeometry(1.2, 6, 4), CONCRETE, 31);
+    const m4 = new THREE.Matrix4(), turn = new THREE.Matrix4().makeRotationY(Math.PI / 2);
+    for (let k = 0; k < 31; k++) {
+      const e = MD0 + k * 30;
+      m4.makeTranslation(at(e, MDN, 7.5)).multiply(turn);
+      rings.setMatrixAt(k, m4);
+      m4.makeTranslation(at(e, MDN, 3));
+      supports.setMatrixAt(k, m4);
+    }
+    g.add(rings, supports);
+    box(g, CONCRETE, 40, 16, 9, MD0 - 25, MDN, 4.5); // loader house
+    box(g, DOOR, 0.3, 6, 3, MD0 - 45.2, MDN, 3);
   }
-  g.add(rings, supports);
-  box(g, CONCRETE, 40, 16, 9, MD0 - 25, MDN, 4.5); // loader house
-  box(g, DOOR, 0.3, 6, 3, MD0 - 45.2, MDN, 3);
 
   // ---- comms: two dishes pointed near the zenith (the Earth stands overhead at Midbay)
   for (const [e, n, size] of [[90, 90, 9], [120, 70, 5]] as const) {
@@ -426,7 +489,7 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
   }
 
   // ---- rovers parked by the garage and out on the tracks
-  for (const [e, n, a] of [[-52, -125, 0.2], [-30, -126, -0.1], [300, 140, 1.2], [-420, 210, 2.3]] as const) {
+  for (const [e, n, a] of ([[-52, -125, 0.2], [-30, -126, -0.1], [300, 140, 1.2], [-420, 210, 2.3]] as const).slice(0, works.habitat === 1 ? 2 : 4)) {
     const rv = new THREE.Group();
     box(rv, HULL, 7, 3.2, 2.2, 0, 0, 1.9);
     box(rv, DARK, 2, 3, 1.4, 2.4, 0, 3.4);
@@ -436,7 +499,7 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
   }
 
   // ---- surface shuttles on their stand, between the north pads
-  if (opts.shuttles !== false) {
+  if (opts.shuttles !== false && has('shuttles')) {
     for (const e of [-90, 90]) {
       put(g, new THREE.Mesh(new THREE.CylinderGeometry(26, 27, 1.2, 40), SINTER), e, 420, -0.6);
       const l = buildLander();

@@ -84,16 +84,16 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     <div class="row" data-for="surface"><label>On arrival</label>
       <span title="The autopilot flies to a 50 km orbit over the equator, then down on a free pad">50 km orbit, then down on a free pad</span>
     </div>
-    <div class="row" data-for="starburn"><label>Or burn</label>
-      <select id="plan-way" title="Point and burn, for flight between stars: the drive fires this much and she then coasts">
-        <option value="star">toward it</option><option value="ahead">along her motion</option><option value="astern">against her motion</option><option value="bow">as she lies</option></select>
-      <input id="plan-burndv" type="number" min="0" step="100" value="1000" title="Change of speed, km/s"> km/s
-      <button id="plan-burn">Burn</button>
-    </div>
-    <div class="row"><label></label>
+    <div class="row"><label>Fly there</label>
       <button data-act="fast" title="Burn all the way: thrust, flip, brake. Days, but heavy on propellant">Fast</button>
       <button data-act="go" title="Coasting transfer leaving now. Months, nearly free">Economy</button>
       <button data-act="cheap" title="Coasting transfer, waiting for the cheapest launch window">Wait for window</button>
+    </div>
+    <div class="row" data-for="starburn"><label>Or just burn</label>
+      <select id="plan-way" title="A manual burn instead of a full course: she turns this way, changes speed by this much, then coasts. No braking at the far end">
+        <option value="star">toward the destination</option><option value="ahead">forwards (speed up)</option><option value="astern">backwards (slow down)</option><option value="bow">the way she points now</option></select>
+      <input id="plan-burndv" type="number" min="0" step="100" value="1000" title="Change of speed, km/s"> km/s
+      <button id="plan-burn">Burn</button>
     </div>
     <div class="row" data-for="landing"><label>Surface</label>
       <button data-act="landpad" id="plan-land-pad" title="Land on the nearest free pad of a base on this body (1)">Land at pad</button>

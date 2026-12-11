@@ -5,10 +5,14 @@
 // (guideDescent, guideAscent); this file only drives the ship with it.
 //
 // Landing, from a low, roughly circular orbit:
-//   align     (only for a site on the equator, when the orbit is not
-//             equatorial) a plane-change burn at the next equator crossing,
-//             flown on rails as an ordinary planned burn, so the ground
-//             track passes over the site on every orbit;
+//   align     a plane-change burn flown on rails as an ordinary planned burn:
+//             for a site on the equator, when the orbit is not equatorial, at
+//             the next equator crossing, so the ground track passes over the
+//             site on every orbit; for a site off the equator (generated
+//             bases lie within 3 deg of it), when the ground track will miss
+//             it at the braking start, the least plane change that puts the
+//             site in the orbit's plane at that moment (the body turns
+//             beneath, so the moment is found with the descent's own timing);
 //   deorbit .. terminal   guideDescent in free flight;
 //   down      the ship's own touchdown rule (ship.ts checkGround) has her.
 // A ship already low and slow (hovering) starts straight in `terminal`.
@@ -16,21 +20,44 @@
 // Lifting off to orbit: guideAscent from where she stands (or from where she
 // is, as an abort from a descent), east, to a round orbit above the peaks;
 // the ship is handed back on rails.
+//
+// Any body (src/sim/landings.ts): the Moon with its height map and Midbay,
+// and every other body a ship can land on, with generated ground and bases.
+// The orbit heights, the descent orbit's low point and the braking share come
+// from landings.ts descentFor (the Moon's as tuned; others sized to their
+// peaks). Bodies the guidance cannot fly are refused with the reason:
+// atmospheres (entry is not modelled), no surface, or gravity too strong for
+// the autopilot's margin (worldground.ts landability: those may still be
+// flown down by hand where they are landable).
 import { elementsFromState, apoapsis, periapsis, period, stateAt, vec3, type Vec3 } from './kepler';
 import { qrotate, type Quat } from './quat';
 import { nodeFromDeltaV, type Ship } from './ship';
 import type { Body } from './system';
 import {
-  MOON_TERRAIN, PACKET_GEAR, SITES, aimAt, aimAtPad, bodyFrame, guideAscent, guideDescent, inertialToFixed, latLon, minSafeOrbitHeight,
+  PACKET_GEAR, aimAt, aimAtPad, bodyFrame, deorbitTiming, guideAscent, guideDescent, inertialToFixed, latLon, minSafeOrbitHeight,
   noseOf, padLatLon, planAscent, pointFrame, rangeBearing, surfaceReadout, toLocal,
   type Aim, type AscentPhase, type AscentPlan, type DescentPhase, type DescentPlan, type Pad, type SurfaceSite, type TerrainRange,
 } from './surface';
+import { descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
 
 // ---------- what stands where ----------
 
-/** Measured relief of bodies with height maps (for safe orbit heights). Others are taken as smooth. */
-export const TERRAIN: Record<string, TerrainRange> = { moon: MOON_TERRAIN };
-export const terrainOf = (b: Body): TerrainRange => TERRAIN[b.def.id] ?? { min: 0, max: 0 };
+/** Highest and lowest ground of a body (for safe orbit heights): the Moon's measured; others' generated (landings.ts). */
+export const terrainOf = (b: Body): TerrainRange => terrainOfDef(b.def);
+
+/**
+ * May the landing (or climbing) autopilot fly at this body? Null if so, else
+ * why not, for the pilot: no ground, an atmosphere, or gravity too strong
+ * for the guidance's margin (then she can still be flown by hand).
+ */
+export function autopilotRefusal(body: Body, accel: number): string | null {
+  const rule = landingRule(body.def, accel);
+  const name = body.def.name;
+  if (rule.needsAtmosphere) return `${name} has an atmosphere: entry is not modelled yet, so there is no landing guidance`;
+  if (!rule.landable) return `No landing on ${name}: ${rule.reason}`;
+  if (!rule.autopilot) return `${name} pulls ${(rule.gravity / 9.81).toFixed(2)} g, too much for the landing autopilot: fly her down by hand (r)`;
+  return null;
+}
 
 /**
  * Pads with a surface shuttle parked on them (drawn by main.ts): the
@@ -43,8 +70,7 @@ export const freePads = (site: SurfaceSite): Pad[] => site.pads.filter((p) => !P
 
 /** What is parked at (lat, lon), if anything: for Ship.obstacle. Anything within 30 m of a parked shuttle's centre. */
 export function parkedAt(bodyId: string, lat: number, lon: number): string | null {
-  for (const site of SITES) {
-    if (site.body !== bodyId) continue;
+  for (const site of sitesOn(bodyId)) {
     const parked = PARKED[site.id];
     if (!parked) continue;
     for (const pad of site.pads) {
@@ -80,6 +106,10 @@ export const SURFACE_TICK = 0.1;
 const MAX_TURN = 0.05;
 /** An orbit counts as equatorial within this, rad. */
 const EQUATORIAL = 0.2 * Math.PI / 180;
+/** A site off the equator: the ground track may pass this far from it at the braking start, m (the braking takes out the rest). */
+export const TRACK_MISS = 2000;
+/** The largest plane change the autopilot will plan to bring a ground track over a point (not a base: any for those), rad. */
+const MAX_PLANE_CHANGE = 10 * Math.PI / 180;
 /** Default height of the orbit the ascent makes for, m above the mean radius (at least 10 km above the safe height). */
 export const ASCENT_HEIGHT = 50e3;
 
@@ -92,7 +122,8 @@ const unit = (a: Vec3) => { const m = len(a) || 1; return vec3(a.x / m, a.y / m,
 /** Where a target is, and what to call it. */
 export function resolveTarget(target: SurfaceTarget, body: Body, ship: Ship): { aim: Aim; name: string } {
   if (target.kind === 'pad') {
-    const site = SITES.find((s) => s.id === target.site && s.body === body.def.id);
+    const s0 = siteById(target.site);
+    const site = s0 && s0.body === body.def.id ? s0 : undefined;
     const pad = site?.pads.find((p) => p.id === target.pad);
     if (!site || !pad) throw new Error(`No pad ${target.pad} at ${target.site} on ${body.def.name}`);
     return { aim: aimAtPad(site, pad), name: `${site.name} pad ${pad.id}` };
@@ -173,6 +204,8 @@ export class SurfacePilot {
     if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
     if (ship.landed) throw new Error('Already down: lift off first');
     if (ship.docked) throw new Error('Undock first');
+    const refused = autopilotRefusal(body, ship.accel);
+    if (refused) throw new Error(refused);
     const ground = ship.groundOf(body);
     if (!ground) throw new Error(`No ground model for ${body.def.name}`);
     const { aim, name } = resolveTarget(target, body, ship);
@@ -193,19 +226,16 @@ export class SurfacePilot {
       const n = unit(cross(ship.r, ship.v)), z = bodyFrame(body, ship.t).z;
       const equatorial = Math.abs(aim.lat) < 0.05;
       if (equatorial && Math.acos(Math.min(1, Math.abs(dot(n, z)))) > EQUATORIAL) phase = 'align';
+      else if (equatorial) phase = 'deorbit';
       else {
-        phase = 'deorbit';
-        if (!equatorial) {
-          // The ground track must pass over it: within 20 km over the next two orbits.
-          const P = period(el.a, mu);
-          let miss = Infinity;
-          for (let k = 0; k <= 240; k++) {
-            const t = ship.t + (k / 120) * P;
-            const a = fixedToSystemDir(body, t, aim.lat, aim.lon);
-            miss = Math.min(miss, Math.abs(Math.asin(clamp(dot(n, a), -1, 1))) * R);
-          }
-          if (miss > 20e3) throw new Error(`${name} is ${(miss / 1e3).toFixed(0)} km off the ground track: it needs a plane change first`);
-        }
+        // Off the equator: where will the site be when the braking starts, and how far off the ground track?
+        const probe = new SurfacePilot(ship, body, 'land', target, 'deorbit');
+        probe.aim = aim;
+        probe.makeDescent(null);
+        const off = probe.offTrack(ship.t, ship.r, ship.v);
+        if (off.miss <= TRACK_MISS) phase = 'deorbit';
+        else if (off.angle <= MAX_PLANE_CHANGE || target.kind === 'pad') phase = 'align'; // a base: whatever it takes
+        else throw new Error(`${name} is ${(off.miss / 1e3).toFixed(0)} km off the ground track: it needs a plane change first`);
       }
     }
     const p = new SurfacePilot(ship, body, 'land', target, phase);
@@ -221,6 +251,8 @@ export class SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
     if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
     if (ship.docked) throw new Error('Undock first');
+    const refused = autopilotRefusal(body, ship.accel);
+    if (refused) throw new Error(refused.replace('fly her down by hand', 'fly her up by hand'));
     const h = Math.max(height, minSafeOrbitHeight(body, terrainOf(body)) + 10e3);
     let lat: number, lon: number, groundRadius: number, azimuth = 90, phase: SurfacePhase = 'rise';
     if (ship.landed) {
@@ -278,12 +310,29 @@ export class SurfacePilot {
     };
   }
 
-  /** The descent plan. Over low ground the descent orbit's low point is raised to clear the highest peaks. */
+  /**
+   * The descent plan (landings.ts descentFor): over low ground the descent
+   * orbit's low point is raised to clear the highest peaks; on small slow
+   * worlds the braking is planned at a smaller share of thrust.
+   */
   private makeDescent(periapsis: number | null): void {
-    const aim = this.aim!, R = this.body.def.radius;
-    const clear = R + terrainOf(this.body).max + 3000 - aim.groundRadius;
+    const aim = this.aim!;
+    const opt = descentFor(this.body, aim.groundRadius, this.ship.accel);
     // The guidance measures the descent to the legs' feet: the legs go down on the way.
-    this.descent = { body: this.body, aim, accel: this.ship.accel, gear: PACKET_GEAR, periapsis: periapsis ?? Math.max(15000, clear) };
+    this.descent = { body: this.body, aim, accel: this.ship.accel, gear: PACKET_GEAR, periapsis: periapsis ?? opt.periapsis, share: opt.share };
+  }
+
+  /**
+   * From a state on a round orbit (r, v at t), when the descent's braking would
+   * start (guideDescent's own de-orbit timing) and how far the aim will then be
+   * from the orbit's plane: `miss` m along the ground, `angle` rad.
+   */
+  offTrack(t: number, r: Vec3, v: Vec3): { tb: number; miss: number; angle: number } {
+    const { wait, half } = deorbitTiming(this.descent!, { t, r, v });
+    const tb = t + wait + half;
+    const a = fixedToSystemDir(this.body, tb, this.aim!.lat, this.aim!.lon);
+    const angle = Math.abs(Math.asin(clamp(dot(unit(cross(r, v)), a), -1, 1)));
+    return { tb, miss: angle * this.body.def.radius, angle };
   }
 
   private begin(): void {
@@ -382,19 +431,26 @@ export class SurfacePilot {
     c.main = 0;
   }
 
-  /** On rails: fly a plane change at the next equator crossing, until the orbit lies over the equator. */
+  /**
+   * On rails: fly a plane change, until the orbit lies over the equator (a
+   * site on it) or its ground track passes over the site at the braking start
+   * (a site off it).
+   */
   private alignStep(t: number): void {
     const ship = this.ship;
     const c = ship.controls;
+    const overSite = !!this.aim && Math.abs(this.aim.lat) >= 0.05;
     c.torque.x = c.torque.y = c.torque.z = 0;
     c.main = 0;
     if (ship.free) ship.setFree(false);
     if (ship.burn || ship.nodes.length) {
       this.idle = ship.burn ? 0 : Math.max(0, ship.burnStart() - ship.t);
-      this.status = `${this.name}: ${ship.burn ? 'plane change burn' : `plane change to the equator in ${Math.round(this.idle)} s`}`;
+      const what = overSite ? 'to pass over the site' : 'to the equator';
+      this.status = `${this.name}: ${ship.burn ? 'plane change burn' : `plane change ${what} in ${Math.round(this.idle)} s`}`;
       ship.advance(t);
       return;
     }
+    if (overSite) return this.alignOverSite();
     const mu = this.body.def.mu;
     const z = bodyFrame(this.body, ship.t).z;
     const n = unit(cross(ship.r, ship.v));
@@ -434,6 +490,74 @@ export class SurfacePilot {
     ship.armed = true;
     this.aligns++;
     this.status = `${this.name}: plane change to the equator planned, ${len(dv).toFixed(0)} m/s`;
+  }
+
+  /**
+   * A site off the equator: if the ground track already passes over it when
+   * the braking would start, go on down; otherwise plan the least plane change
+   * that puts the site in the orbit's plane at that moment. The burn is at
+   * the line where the two planes cross; the braking start depends on the new
+   * plane (the descent's timing), and the plane on where the turning body has
+   * carried the site by then, so the two are found together (a few rounds).
+   */
+  private alignOverSite(): void {
+    const ship = this.ship, body = this.body, mu = body.def.mu;
+    const now = this.offTrack(ship.t, ship.r, ship.v);
+    if (now.miss <= TRACK_MISS) {
+      this.phase = 'deorbit';
+      ship.setFree(true);
+      return;
+    }
+    if (this.aligns >= 3) {
+      this.done = true;
+      this.failed = 'could not bring the ground track over the site';
+      this.status = `${this.name}: ${this.failed}`;
+      return;
+    }
+    const el = ship.el, P = period(el.a, mu), r = vec3(), v = vec3();
+    const n0 = unit(cross(ship.r, ship.v));
+    const planeThrough = (tb: number) => {
+      const a = fixedToSystemDir(body, tb, this.aim!.lat, this.aim!.lon);
+      const k = dot(n0, a);
+      return unit(vec3(n0.x - k * a.x, n0.y - k * a.y, n0.z - k * a.z));
+    };
+    let tb = now.tb, best: { tn: number; r: Vec3; v: Vec3; vNew: Vec3; miss: number } | null = null;
+    for (let round = 0; round < 8; round++) {
+      const nT = planeThrough(tb);
+      // The next crossing of the new plane, at least two minutes ahead (time to turn).
+      const f = (tt: number) => (stateAt(el, mu, tt, r), dot(r, nT));
+      let a = ship.t + 120, fa = f(a), b = a;
+      for (let k = 1; k <= 400; k++) {
+        b = ship.t + 120 + (k / 360) * P;
+        if (Math.sign(f(b)) !== Math.sign(fa)) break;
+        a = b; fa = f(a);
+      }
+      for (let k = 0; k < 60; k++) {
+        const m = (a + b) / 2;
+        if (Math.sign(f(m)) === Math.sign(fa)) { a = m; fa = f(m); } else b = m;
+      }
+      const tn = (a + b) / 2;
+      stateAt(el, mu, tn, r, v);
+      // Same radial and horizontal speeds, the horizontal turned into the new plane.
+      const ru = unit(r), vr = dot(v, ru);
+      const vh = Math.sqrt(Math.max(0, len(v) ** 2 - vr * vr));
+      const along = unit(cross(nT, ru));
+      const vNew = vec3(ru.x * vr + along.x * vh, ru.y * vr + along.y * vh, ru.z * vr + along.z * vh);
+      // Where the site will be at the braking start on the new orbit.
+      const el2 = elementsFromState(r, vNew, mu, tn), r2 = vec3(), v2 = vec3();
+      stateAt(el2, mu, tn + 1, r2, v2);
+      const off = this.offTrack(tn + 1, r2, v2);
+      if (!best || off.miss < best.miss) best = { tn, r: { ...r }, v: { ...v }, vNew, miss: off.miss };
+      const moved = Math.abs(off.tb - tb);
+      tb = off.tb;
+      if (moved < 1 && off.miss <= TRACK_MISS / 4) break;
+    }
+    const { tn, r: rn, v: vn, vNew } = best!;
+    const dv = vec3(vNew.x - vn.x, vNew.y - vn.y, vNew.z - vn.z);
+    ship.nodes = [nodeFromDeltaV(rn, vn, dv, tn)];
+    ship.armed = true;
+    this.aligns++;
+    this.status = `${this.name}: plane change to pass over the site planned, ${len(dv).toFixed(0)} m/s`;
   }
 
   /** Swing the nose towards dir with the attitude thrusters, no faster than MAX_TURN. */

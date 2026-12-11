@@ -9,9 +9,10 @@ import {
 import type { Body } from './system';
 import { qrotate, qturn, type Quat } from './quat';
 import {
-  PACKET_GEAR, bodyFrame, classifyTouchdown, contactState, latLon, liftOff, landedState, noseOf, settle, toFixedAxes,
-  type Gear, type Ground, type Landed, type Touchdown,
+  PACKET_GEAR, bodyFrame, contactState, latLon, liftOff, landedState, noseOf, settle, toFixedAxes,
+  type Contact, type Gear, type Ground, type Landed, type Touchdown,
 } from './surface';
+import { judgeLanding } from './landings';
 
 /** A planned burn: a time, and a delta-v in the orbit's own frame, m/s. */
 export interface ManeuverNode {
@@ -421,6 +422,8 @@ export class Ship {
   groundOf: (body: Body) => Ground | null = () => null;
   /** Something standing on the ground at (lat, lon) that a ship must not come down on, by name; null if clear. */
   obstacle: (bodyId: string, lat: number, lon: number) => string | null = () => null;
+  /** How a touchdown on a body is judged: by default src/sim/landings.ts (the Moon by its pads, generated ground by its slope and what it is made of). */
+  judge: (c: Contact, body: Body, gear: Gear) => Touchdown = judgeLanding;
   /** The last touchdown and how it was judged (for the HUD), with when it happened and how she was moving (m/s, rad, rad/s). */
   touchdown: (Touchdown & { t: number; down: number; side: number; tilt: number; rate: number }) | null = null;
 
@@ -631,7 +634,7 @@ export class Ship {
     if (tipH < cs.height) {
       td = { kind: 'crash', site: null, pad: null, damage: 1, impact: Math.hypot(Math.max(0, cs.down), 0.5 * cs.side), reason: 'came down nose first' };
     } else {
-      td = classifyTouchdown(cs, this.parent.def.id, gear);
+      td = this.judge(cs, this.parent, gear);
       if (!this.gear && td.kind !== 'crash') {
         const damage = Math.min(1, td.damage + 0.5);
         td = damage >= 1
@@ -684,6 +687,20 @@ export class Ship {
     this.w.x = this.w.y = this.w.z = 0;
     this.setOrbitFromState();
     this.event = findEvent(this.parent, this.el, this.t);
+  }
+
+  /**
+   * Standing on the ground: stand her on `ground` where she is (the ground
+   * may have been made afresh since she landed, after a load): her radius is
+   * read again, and she is carried from there.
+   */
+  resettle(ground: Ground): void {
+    if (!this.landed) return;
+    const g = ground(this.landed.lat, this.landed.lon);
+    if (!Number.isFinite(g)) return;
+    this.landed.groundRadius = g;
+    this.carryLanded();
+    this.setOrbitFromState();
   }
 
   /** While landed: is the drive pushing her up harder than the body pulls her down? */
