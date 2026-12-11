@@ -41,12 +41,37 @@ export interface ArrivalChoice {
   land?: string;
 }
 
+/** One entry of the "Go to" menu. `label` is its full name; in the menu it shows as `text` under the heading `group`. */
+export interface Destination {
+  label: string; station: boolean; ports: boolean; defaultAltitudeKm: number; star?: boolean; surface?: boolean;
+  /** Menu heading, the order of that heading among the others, and the order within it. */
+  group?: string; rank?: number; pos?: number;
+  /** What to show in the menu (the heading already says where it is). */
+  text?: string;
+}
+const esc = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+/** The menu's options, gathered under headings. Each option's value is still its place in the list. */
+export function menuHtml(list: Destination[]): string {
+  const order = list.map((_, i) => i).sort((a, b) => (list[a].rank ?? 0) - (list[b].rank ?? 0) || (list[a].pos ?? a) - (list[b].pos ?? b) || a - b);
+  let html = '', open = '';
+  for (const i of order) {
+    const d = list[i], g = d.group ?? '';
+    if (g !== open) {
+      if (open) html += '</optgroup>';
+      if (g) html += `<optgroup label="${esc(g).replace(/"/g, '&quot;')}">`;
+      open = g;
+    }
+    html += `<option value="${i}">${esc(d.text ?? d.label)}</option>`;
+  }
+  return html + (open ? '</optgroup>' : '');
+}
+
 export interface PlanPanelHooks {
   now: () => number;
   /** Run time warp up to the next burn. */
   warpToBurn: () => void;
   /** The places the autopilot can be sent, in menu order. */
-  destinations: { label: string; station: boolean; ports: boolean; defaultAltitudeKm: number; star?: boolean; surface?: boolean }[];
+  destinations: Destination[];
   /** Engage the autopilot for destinations[index]. */
   setCourse: (index: number, mode: 'fast' | 'now' | 'cheapest', arrival: ArrivalChoice) => void;
   cancelCourse: () => void;
@@ -69,7 +94,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
   el.innerHTML = `
     <div class="row"><span class="title">AUTOPILOT</span></div>
     <div class="row"><label>Go to</label>
-      <select id="plan-dest">${hooks.destinations.map((d, i) => `<option value="${i}">${d.label}</option>`).join('')}</select>
+      <select id="plan-dest">${menuHtml(hooks.destinations)}</select>
     </div>
     <div class="row" data-for="orbit"><label>Orbit</label>
       <select id="plan-shape"><option value="c">Circular</option><option value="e">Elliptical</option></select>
@@ -249,8 +274,12 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     newNode,
     /** The list of places has changed (a new star system, say): rebuild the menu. */
     setDestinations(list: typeof hooks.destinations) {
+      // Keep the same place chosen if it is still on the list.
+      const was = hooks.destinations[Number(dest.value)]?.label;
       hooks.destinations = list;
-      dest.innerHTML = list.map((d, i) => `<option value="${i}">${d.label}</option>`).join('');
+      dest.innerHTML = menuHtml(list);
+      const again = list.findIndex((d) => d.label === was);
+      if (again >= 0) dest.value = String(again);
       dest.dispatchEvent(new Event('change'));
     },
     /** Call every frame with the current prediction. */

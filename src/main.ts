@@ -10,7 +10,7 @@ import { Ship, predict, type Patch } from './sim/ship';
 import { parkingRadius, planLeg, type PlanMode } from './sim/autopilot';
 import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
 import { buildRcs } from './render/ships/rcs';
-import { createPlanPanel, type ArrivalChoice } from './ui/plan';
+import { createPlanPanel, type ArrivalChoice, type Destination } from './ui/plan';
 import { createSky } from './render/sky';
 import { buildStation, spinStation } from './render/station';
 import { createDockingDisplay } from './ui/docking';
@@ -1287,18 +1287,58 @@ function starAdvice(index: number): { html: string; burn: boolean; canGo: boolea
   };
 }
 /** The places the autopilot can be sent: everything round this star, then the orders that mean a flight between stars. */
-function destinationList() {
-  return destinations.map((b) => ({
-    label: b.parent && b.parent.def.kind !== 'star' ? `${b.def.name} (${b.parent.def.name})` : b.def.name,
-    station: !(b.soi > 0),
-    ports: canDock(b),
-    defaultAltitudeKm: Math.round((parkingRadius(b) - b.def.radius) / 1e4) * 10,
-    star: false,
-    surface: false,
-  }))
-    // Surface sites: fly to a low orbit over its body (high enough to clear its peaks), then land on a free pad.
-    .concat(landingSites().map((site) => ({ label: `${site.name} (${sys.get(site.body).def.name})`, station: false, ports: false, defaultAltitudeKm: Math.round(siteOrbit(site) / 1e3), star: false, surface: true })))
-    .concat(starOrders.map((o) => ({ label: o.label, station: false, ports: false, defaultAltitudeKm: 0, star: true, surface: false })));
+function destinationList(): Destination[] {
+  // Headings by where things are: each planet with its moons, stations and bases; then the small worlds; then the stars.
+  const top = (b: Body) => { while (b.parent && b.parent.def.kind !== 'star') b = b.parent; return b; };
+  const kids = new Map<Body, number>();
+  const sites = landingSites();
+  for (const b of destinations) if (top(b) !== b) kids.set(top(b), (kids.get(top(b)) ?? 0) + 1);
+  for (const s of sites) { const t = top(sys.get(s.body)); kids.set(t, (kids.get(t) ?? 0) + 1); }
+  const where = top(ship.parent); // the ship's own neighbourhood comes first
+  const far = (b: Body) => b.def.elements?.a ?? 0;
+  const heading = (t: Body): { group: string; rank: number } => {
+    const k = t.def.kind;
+    if (k === 'station' || k === 'ship') return { group: 'In orbit round the star', rank: 1 };
+    if (t === where && t.def.kind !== 'star') return { group: `${t.def.name}: where you are`, rank: 0 };
+    if (k === 'planet') return kids.get(t) ? { group: t.def.name, rank: 10 + far(t) / 1e14 } : { group: 'Planets on their own', rank: 5 };
+    if (k === 'dwarf') return { group: 'Dwarf planets', rank: 20 };
+    return { group: 'Asteroids', rank: 21 };
+  };
+  const mark = (b: Body) => (isCarrier(b) ? '➤ ' : b.def.kind === 'station' ? '⌂ ' : b.def.kind === 'moon' ? '○ ' : '');
+  // Within a heading: the world itself, then what is round it, nearest first; in the shared headings, by distance from the star.
+  const place = (b: Body) => {
+    const t = top(b), shared = !kids.get(t) || t.def.kind === 'dwarf' || t.def.kind === 'asteroid';
+    const base = shared ? far(t) / 1e9 : 0;
+    return b === t ? base : base + 1e-3 + (b.parent === t ? far(b) : far(b.parent!) + 1) / 1e15;
+  };
+  const list: Destination[] = destinations.map((b) => {
+    const t = top(b), sub = b !== t && (t.def.kind === 'dwarf' || t.def.kind === 'asteroid');
+    return {
+      label: b.parent && b.parent.def.kind !== 'star' ? `${b.def.name} (${b.parent.def.name})` : b.def.name,
+      station: !(b.soi > 0),
+      ports: canDock(b),
+      defaultAltitudeKm: Math.round((parkingRadius(b) - b.def.radius) / 1e4) * 10,
+      star: false,
+      surface: false,
+      ...heading(t),
+      pos: place(b),
+      text: `${b !== t ? '   ' : ''}${mark(b)}${b.def.name}${sub ? ` (${t.def.name})` : ''}`,
+    };
+  });
+  // Surface sites: fly to a low orbit over its body (high enough to clear its peaks), then land on a free pad.
+  for (const site of sites) {
+    const b = sys.get(site.body), t = top(b), shared = t.def.kind === 'dwarf' || t.def.kind === 'asteroid';
+    list.push({
+      label: `${site.name} (${b.def.name})`, station: false, ports: false, defaultAltitudeKm: Math.round(siteOrbit(site) / 1e3), star: false, surface: true,
+      ...heading(t), pos: place(b) + 1e-6,
+      text: `   ▽ ${site.name}${b !== t || shared ? ` (on ${b.def.name})` : ' (surface)'}`,
+    });
+  }
+  starOrders.forEach((o, n) => list.push({
+    label: o.label, station: false, ports: false, defaultAltitudeKm: 0, star: true, surface: false,
+    group: n < 2 ? 'Between the stars' : 'Stars within 25 light-years (by carrier)', rank: n < 2 ? 30 : 31, pos: n, text: o.label.replace(/^✦ /, ''),
+  }));
+  return list;
 }
 /** The ship is round a different star: the autopilot's places and the stations within reach are that star's. */
 function listDestinations() {
@@ -1666,6 +1706,7 @@ const nodeScreen = { x: 0, y: 0, visible: false };
 let last = performance.now();
 let wasFlying = false;
 let portWasDocked = false;
+let menuFor = '';
 let attitudeSet = false;
 
 // ---------- surface: landing, standing on the ground, lifting off ----------
@@ -2554,6 +2595,16 @@ renderer.setAnimationLoop(() => {
     if (!flight.portView) flight.lights = flight.portAuto = false;
   }
   portWasDocked = !!ship.docked;
+  // The "Go to" menu leads with wherever the ship now is: redo it when she comes under another world, or into another system.
+  {
+    let t = ship.parent;
+    while (t.parent && t.parent.def.kind !== 'star') t = t.parent;
+    const key = `${here().name}/${t.def.id}/${cross.ship ? 1 : 0}`;
+    if (key !== menuFor) {
+      menuFor = key;
+      listDestinations();
+    }
+  }
   autopilotTick();
   tradeUi.update(); // opens on docking, closes on undocking
   // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
