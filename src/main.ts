@@ -1227,6 +1227,20 @@ function autopilotTick() {
     auto.legs++;
   } else {
     const land = leg.status === 'arrived' ? auto.arrival.land : undefined;
+    // No transfer could be planned to another world's neighbourhood (too far for the tanks at full burn, or the
+    // coasting search found nothing): fly there directly instead, burning, coasting and braking within what the
+    // tanks allow, as a ship coming in from between the stars does, and let the autopilot finish the job there.
+    const top = (b: Body) => { while (b.parent && b.parent.def.kind !== 'star') b = b.parent; return b; };
+    if (leg.status !== 'arrived' && !ship.docked && !ship.landed && !ship.crashed && !cross.ship && top(auto.target) !== top(ship.parent)) {
+      const { target, mode, arrival } = auto, why = leg.message;
+      auto.target = null;
+      orderCarrier({ kind: 'burn', way: 'bow', toward: null, dv: 0 }, 1); // the ship alone, under her own guidance
+      if (cross.ship && !cross.carrier) {
+        comeInTo(target, mode, arrival);
+        say(`${why}. Flying direct instead, within what the tanks allow`, 9000);
+        return;
+      }
+    }
     auto.target = null;
     // Surface: in the low orbit asked for, go on down to a free pad of the site (src/sim/surfacepilot.ts).
     if (land) landAtPad(land);
