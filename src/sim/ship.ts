@@ -8,6 +8,10 @@ import {
 } from './kepler';
 import type { Body } from './system';
 import { qrotate, qturn, type Quat } from './quat';
+import {
+  PACKET_GEAR, bodyFrame, classifyTouchdown, contactState, latLon, liftOff, landedState, noseOf, settle, toFixedAxes,
+  type Gear, type Ground, type Landed, type Touchdown,
+} from './surface';
 
 /** A planned burn: a time, and a delta-v in the orbit's own frame, m/s. */
 export interface ManeuverNode {
@@ -221,7 +225,7 @@ function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: numb
   v.z += (dt / 6) * (k1.z + 2 * k2.z + 2 * k3.z + k4.z);
 }
 
-const rcsDir = vec3(1, 0, 0);
+const rcsDir = vec3(1, 0, 0), noseAxis = vec3(1, 0, 0), noseDir = vec3(), pushDir = vec3();
 
 /** A Ship's state as plain data (see Ship.snapshot). */
 export interface ShipSnapshot {
@@ -244,7 +248,18 @@ export interface ShipSnapshot {
   burn: { dir: Vec3; remaining: number } | null;
   hold: boolean;
   fine: boolean;
+  /** Standing on the ground (save version 2; absent in older saves). */
+  landed?: Landed | null;
+  /** Landing legs deployed (save version 2). */
+  gear?: boolean;
 }
+
+/** With the legs stowed she comes down on her drive bell's rim, 56.25 m aft of her origin. */
+export const BELLY_GEAR: Gear = { foot: 56.25, span: 9 };
+/** How far forward of her origin the tip of her nose is, m (the docking collar). */
+export const NOSE_TIP = 57;
+/** Above this height over the mean radius no ground is looked for: higher than any relief on a body with a height map. */
+const GROUND_CEILING = 30e3;
 
 /** A ship under thrust: which body it is near, and its state relative to that body. */
 export interface FlightState {
@@ -385,9 +400,11 @@ export class Ship {
   /**
    * Hand controls. thrust and torque are -1..1 along the ship's axes; fine
    * cuts both to a tenth; hold fires the thrusters to stop any turn the pilot
-   * is not commanding.
+   * is not commanding. main is the main drive's throttle, 0..1 of `accel`
+   * along the nose, used in free flight (landing and lifting off); it is cut
+   * by itself on touchdown.
    */
-  readonly controls = { thrust: vec3(), torque: vec3(), fine: false, hold: true };
+  readonly controls = { thrust: vec3(), torque: vec3(), fine: false, hold: true, main: 0 };
   /**
    * Free flight: the ship is stepped under real gravity and thruster push
    * instead of riding an exact orbit. Needed for hand flying, where pushes
@@ -396,6 +413,16 @@ export class Ship {
   free = false;
   /** Set while docked: the ship is carried by the station, at this position (system axes, from the station's centre). */
   docked: { station: Body; offset: Vec3 } | null = null;
+  /** Set while standing on the ground: carried round by the turning body (src/sim/surface.ts). */
+  landed: Landed | null = null;
+  /** Landing legs deployed. Without them a touchdown is on the drive bell: damage at the least. */
+  gear = false;
+  /** The true ground of a body, if known (main.ts gives the Moon's height map). Null: the old smooth-ball rule. */
+  groundOf: (body: Body) => Ground | null = () => null;
+  /** Something standing on the ground at (lat, lon) that a ship must not come down on, by name; null if clear. */
+  obstacle: (bodyId: string, lat: number, lon: number) => string | null = () => null;
+  /** The last touchdown and how it was judged (for the HUD), with when it happened and how she was moving (m/s, rad, rad/s). */
+  touchdown: (Touchdown & { t: number; down: number; side: number; tilt: number; rate: number }) | null = null;
 
   private event: Event;
 
@@ -419,6 +446,39 @@ export class Ship {
 
   refuel(): void {
     this.dvSpent = 0;
+  }
+
+  /** The ground of the body she is near, if it is known. */
+  get ground(): Ground | null {
+    return this.groundOf(this.parent);
+  }
+
+  /** What she would stand on: her legs, or with them stowed her drive bell. */
+  get gearNow(): Gear {
+    return this.gear ? PACKET_GEAR : BELLY_GEAR;
+  }
+
+  /**
+   * Put her somewhere outright: in orbit round `parent` at r, v (relative to
+   * it, system axes), on rails, nothing planned. For tests and test scripts.
+   */
+  place(parent: Body, r: Vec3, v: Vec3, t = this.t): void {
+    this.parent = parent;
+    this.t = t;
+    Object.assign(this.r, r);
+    Object.assign(this.v, v);
+    this.docked = null;
+    this.landed = null;
+    this.free = false;
+    this.burn = null;
+    this.nodes = [];
+    this.armed = false;
+    this.crashed = false;
+    this.wreckedOn = null;
+    this.w.x = this.w.y = this.w.z = 0;
+    this.controls.main = 0;
+    this.setOrbitFromState();
+    this.event = findEvent(this.parent, this.el, this.t);
   }
 
   /**
@@ -505,21 +565,142 @@ export class Ship {
     }
   }
 
-  /** One step of free flight: gravity plus whatever the translation thrusters are doing. */
+  /** One step of free flight: gravity plus whatever the translation thrusters and the main drive are doing. */
   private drift(dtMax: number): void {
     const { thrust, fine } = this.controls;
     const level = Math.hypot(thrust.x, thrust.y, thrust.z);
-    let a = 0;
+    let rcs = 0;
     if (level > 0 && this.dvLeft > 0) {
       qrotate(this.q, thrust, rcsDir);
       rcsDir.x /= level; rcsDir.y /= level; rcsDir.z /= level;
-      a = this.rcsAccel * Math.min(1, level) * (fine ? 0.1 : 1);
+      rcs = this.rcsAccel * Math.min(1, level) * (fine ? 0.1 : 1);
     }
-    this.dvSpent += thrustAdvance(this, rcsDir, a, Infinity, Math.min(dtMax, a > 0 ? 0.05 : 1));
-    if (Math.hypot(this.r.x, this.r.y, this.r.z) < this.parent.def.radius) {
+    // The main drive pushes along the nose; the two add as vectors, and each spends its own delta-v.
+    const main = this.dvLeft > 0 ? Math.min(1, Math.max(0, this.controls.main)) * this.accel : 0;
+    let a = rcs;
+    if (main > 0) {
+      qrotate(this.q, noseAxis, noseDir);
+      const x = noseDir.x * main + rcsDir.x * rcs, y = noseDir.y * main + rcsDir.y * rcs, z = noseDir.z * main + rcsDir.z * rcs;
+      a = Math.hypot(x, y, z);
+      if (a > 0) { pushDir.x = x / a; pushDir.y = y / a; pushDir.z = z / a; }
+    } else Object.assign(pushDir, rcsDir);
+    const ground = this.ground;
+    let cap = a > 0 ? 0.05 : 1;
+    // Coasting close over known ground: small steps, so touchdown is caught at the speed it happens.
+    if (ground && cap > 0.05 && this.groundClearance(ground) < 5000) cap = 0.05;
+    const t0 = this.t;
+    thrustAdvance(this, pushDir, a, Infinity, Math.min(dtMax, cap));
+    this.dvSpent += (main + rcs) * (this.t - t0);
+    if (ground) this.checkGround(ground);
+    else if (Math.hypot(this.r.x, this.r.y, this.r.z) < this.parent.def.radius) {
       this.crashed = true;
       this.free = false;
     }
+  }
+
+  /** Height of her lowest end (tail or nose tip) over the ground, m; Infinity when well clear of any relief. */
+  groundClearance(ground: Ground): number {
+    const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
+    if (rm - this.parent.def.radius > GROUND_CEILING) return Infinity;
+    const f = bodyFrame(this.parent, this.t);
+    const nose = noseOf(this.q);
+    let lo = Infinity;
+    for (const k of [-this.gearNow.foot, NOSE_TIP]) {
+      const p = toFixedAxes(f, vec3(this.r.x + nose.x * k, this.r.y + nose.y * k, this.r.z + nose.z * k));
+      const ll = latLon(p);
+      lo = Math.min(lo, ll.radius - ground(ll.lat, ll.lon));
+    }
+    return lo;
+  }
+
+  /** In free flight or under a planned burn over known ground: has she met it? If so, judge the touchdown. */
+  private checkGround(ground: Ground): void {
+    const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
+    if (rm - this.parent.def.radius > GROUND_CEILING) return;
+    const gear = this.gearNow;
+    const cs = contactState(this.parent, this.t, this.r, this.v, this.q, this.w, ground, gear);
+    const nose = noseOf(this.q);
+    const f = bodyFrame(this.parent, this.t);
+    const tip = latLon(toFixedAxes(f, vec3(this.r.x + nose.x * NOSE_TIP, this.r.y + nose.y * NOSE_TIP, this.r.z + nose.z * NOSE_TIP)));
+    const tipH = tip.radius - ground(tip.lat, tip.lon);
+    const low = Math.min(cs.height, tipH);
+    if (low > 0) return;
+    // Rising away from the ground (just lifted off): not a touchdown.
+    if (cs.down < 0 && low > -3) return;
+    let td: Touchdown;
+    if (tipH < cs.height) {
+      td = { kind: 'crash', site: null, pad: null, damage: 1, impact: Math.hypot(Math.max(0, cs.down), 0.5 * cs.side), reason: 'came down nose first' };
+    } else {
+      td = classifyTouchdown(cs, this.parent.def.id, gear);
+      if (!this.gear && td.kind !== 'crash') {
+        const damage = Math.min(1, td.damage + 0.5);
+        td = damage >= 1
+          ? { ...td, kind: 'crash', damage: 1, reason: 'came down on her drive bell with the legs stowed, and broke her back' }
+          : { ...td, kind: 'hard', damage, reason: 'came down on her drive bell with the legs stowed' };
+      }
+      const blocked = td.kind !== 'crash' ? this.obstacle(this.parent.def.id, cs.lat, cs.lon) : null;
+      if (blocked) td = { ...td, kind: 'crash', damage: 1, reason: `came down on ${blocked}` };
+    }
+    if (td.kind !== 'crash' && this.hull - td.damage <= 0) td = { ...td, kind: 'crash', damage: 1, reason: `${td.reason}: the damaged hull gave way` };
+    this.touchdown = { ...td, t: this.t, down: cs.down, side: cs.side, tilt: cs.tilt, rate: cs.rate };
+    if (td.kind === 'crash') {
+      this.hull = 0;
+      this.crashed = true;
+      this.free = false;
+      this.burn = null;
+      this.nodes = [];
+      this.armed = false;
+      this.controls.main = 0;
+      this.w.x = this.w.y = this.w.z = 0;
+      this.version++;
+      return;
+    }
+    this.hull = Math.max(0, this.hull - td.damage);
+    this.land(settle(this.parent, this.t, this.r, this.q, ground, gear));
+  }
+
+  /** Stand on the ground: the drive is cut and the turning body carries her. */
+  land(at: Landed): void {
+    this.landed = { ...at, q: [...at.q] as Quat };
+    this.free = false;
+    this.burn = null;
+    this.nodes = [];
+    this.armed = false;
+    this.controls.main = 0;
+    this.w.x = this.w.y = this.w.z = 0;
+    this.carryLanded();
+    this.setOrbitFromState();
+  }
+
+  /** Leave the ground: free flight from where she stands, with the ground's motion plus `rise` m/s straight up. */
+  liftOffNow(rise = 0): void {
+    if (!this.landed || this.crashed) return;
+    const s = liftOff(this.parent, this.landed, this.t, rise);
+    Object.assign(this.r, s.r);
+    Object.assign(this.v, s.v);
+    this.q = s.q;
+    this.landed = null;
+    this.free = true;
+    this.w.x = this.w.y = this.w.z = 0;
+    this.setOrbitFromState();
+    this.event = findEvent(this.parent, this.el, this.t);
+  }
+
+  /** While landed: is the drive pushing her up harder than the body pulls her down? */
+  private liftsOff(): boolean {
+    if (!this.landed || this.dvLeft <= 0) return false;
+    const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
+    const up = noseOf(this.q);
+    const along = (up.x * this.r.x + up.y * this.r.y + up.z * this.r.z) / rm;
+    return Math.min(1, this.controls.main) * this.accel * along > this.parent.def.mu / (rm * rm);
+  }
+
+  /** While landed the ground carries the ship. */
+  private carryLanded(): void {
+    const s = landedState(this.parent, this.landed!, this.t);
+    Object.assign(this.r, s.r);
+    Object.assign(this.v, s.v);
+    this.q = s.q;
   }
 
   /** The ship is destroyed against a structure. */
@@ -537,7 +718,13 @@ export class Ship {
 
   /** Switch between riding an exact orbit and stepping under real forces. */
   setFree(on: boolean): void {
-    if (on === this.free || this.docked || this.crashed) return;
+    if (on === this.free || this.docked || this.crashed || this.landed) return;
+    if (!on && this.ground) {
+      // Over known ground a ship on a path into the body stays in free flight, where the
+      // true ground is felt: on rails only the mean radius is (and Midbay is 680 m below it).
+      const el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
+      if (periapsis(el) < this.parent.def.radius) return;
+    }
     this.free = on;
     if (!on) {
       this.setOrbitFromState();
@@ -580,8 +767,24 @@ export class Ship {
       this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
       return;
     }
+    if (this.landed) {
+      // Opening the throttle past her weight is lifting off: free flight takes over for the rest of the step.
+      if (!this.liftsOff() || this.crashed) {
+        this.t = Math.max(this.t, tTarget);
+        this.carryLanded();
+        this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
+        return;
+      }
+      this.liftOffNow();
+    }
     if (tTarget > this.t) this.turn(tTarget - this.t);
     for (let guard = 0; this.t < tTarget && !this.crashed && guard < 20000; guard++) {
+      if (this.landed) {
+        // Touched down during this step: the ground has her for the rest of it.
+        this.t = tTarget;
+        this.carryLanded();
+        break;
+      }
       if (this.burn) {
         this.thrust(tTarget - this.t);
         continue;
@@ -598,7 +801,7 @@ export class Ship {
       else if (tNext === this.event.t) this.transition();
     }
     // Under thrust the orbit changes continuously; keep the instantaneous one for readouts.
-    if (this.burn || this.free) this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
+    if (this.burn || this.free || this.landed) this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
     if (this.burn) this.setOrbitFromState();
   }
 
@@ -618,7 +821,12 @@ export class Ship {
     const dv = thrustAdvance(this, burn.dir, this.accel, Math.min(burn.remaining, this.dvLeft), dtMax);
     burn.remaining -= dv;
     this.dvSpent += dv;
-    if (Math.hypot(this.r.x, this.r.y, this.r.z) < this.parent.def.radius) {
+    const ground = this.ground;
+    if (ground) {
+      // A planned burn low over known ground meets the true ground, not the mean radius.
+      this.checkGround(ground);
+      if (this.crashed || this.landed) return;
+    } else if (Math.hypot(this.r.x, this.r.y, this.r.z) < this.parent.def.radius) {
       this.burn = null;
       this.nodes = [];
       this.armed = false;
@@ -651,6 +859,8 @@ export class Ship {
       armed: this.armed,
       burn: this.burn ? { dir: c(this.burn.dir), remaining: this.burn.remaining } : null,
       hold: this.controls.hold, fine: this.controls.fine,
+      landed: this.landed ? { ...this.landed, q: [...this.landed.q] as Quat } : null,
+      gear: this.gear,
     };
   }
 
@@ -679,8 +889,13 @@ export class Ship {
     this.burn = s.burn ? { dir: { ...s.burn.dir }, remaining: s.burn.remaining } : null;
     const k = this.controls;
     k.thrust.x = k.thrust.y = k.thrust.z = k.torque.x = k.torque.y = k.torque.z = 0;
+    k.main = 0;
     k.hold = s.hold;
     k.fine = s.fine;
+    this.landed = s.landed ? { ...s.landed, q: [s.landed.q[0], s.landed.q[1], s.landed.q[2], s.landed.q[3]] } : null;
+    this.gear = s.gear ?? false;
+    this.touchdown = null;
+    if (this.landed) this.carryLanded();
     this.event = findEvent(this.parent, this.el, this.t);
     this.version++;
   }

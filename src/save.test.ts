@@ -331,3 +331,45 @@ describe('extra sections', () => {
     expect(ok).toBe(true);
   });
 });
+
+describe('landing (save version 2)', () => {
+  it('a version 1 save loads: nobody on the ground, legs stowed, no landing autopilot', () => {
+    const w = world();
+    const ship = new Ship(w.sys.get('earth'), { a: 7e6, e: 0, i: 0, lan: 0, argp: 0, M0: 0, epoch: T0 }, T0);
+    const v1 = JSON.parse(encode(snap(w, ship)));
+    v1.version = 1;
+    delete v1.ship.landed;
+    delete v1.ship.gear;
+    delete v1.surface;
+    const s = migrate(v1);
+    expect(s.version).toBe(SAVE_VERSION);
+    expect(s.ship.landed).toBeNull();
+    expect(s.ship.gear).toBe(false);
+    expect(s.surface).toBeNull();
+    const { ship: copy } = roundTrip(s);
+    expect(copy.landed).toBeNull();
+    expect(copy.gear).toBe(false);
+  });
+
+  it('a ship standing on the Moon stays there, and a landing autopilot in progress is kept', () => {
+    const w = world();
+    const moon = w.sys.get('moon');
+    const ship = new Ship(moon, { a: 1.8e6, e: 0, i: 0, lan: 0, argp: 0, M0: 0, epoch: T0 }, T0);
+    ship.gear = true;
+    ship.land({ body: 'moon', lat: 0.01, lon: 1.39, groundRadius: 1737400 - 680.3, height: 58.5, q: [0, 0, 0, 1] });
+    const surface = {
+      mode: 'ascend' as const, body: 'moon', phase: 'rise' as const, tf: null, target: null, aim: null, periapsis: null,
+      ascent: { normal: vec3(0, 0, 1), radius: 1787400, groundRadius: 1736719.7, accel: 9.81 }, aligns: 0,
+    };
+    const { back, ship: copy } = roundTrip(snap(w, ship, { surface }));
+    expect(copy.landed).toEqual(ship.landed);
+    expect(copy.gear).toBe(true);
+    expect(back.surface).toEqual(surface);
+    for (const x of [ship, copy]) x.advance(T0 + 86400);
+    close(copy.r, ship.r, 1e-6);
+    // Damaged landing data is refused.
+    const bad = JSON.parse(encode(snap(w, ship)));
+    bad.ship.landed.lat = 'x';
+    expect(() => migrate(bad)).toThrow(/ship\.landed/);
+  });
+});

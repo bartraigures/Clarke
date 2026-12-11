@@ -57,6 +57,13 @@
       #dock b { color: #ffcf8a; font-weight: 600; }
       #dock .ok { color: #7dffb0; }
       #dock .bad { color: #ff7d6a; }
+      /* Landing display (src/ui/landing.ts), in the docking display's place */
+      #land { position: fixed; right: 14px; bottom: 34px; width: 300px; padding: 6px; background: rgba(8, 16, 18, 0.88); border: 1px solid #2c4a45; pointer-events: none; }
+      #land canvas { width: 220px; height: 220px; display: block; margin: 0 auto; }
+      #land .read { white-space: pre; font-size: 11px; line-height: 1.45; margin-top: 4px; }
+      #land b { color: #ffcf8a; font-weight: 600; }
+      #land .ok { color: #7dffb0; }
+      #land .bad { color: #ff7d6a; }
       .label.node { color: #58c8ff; cursor: default; }
       /* Saved games */
       #savebar { position: fixed; right: 104px; bottom: 8px; display: flex; gap: 4px; }
@@ -74,7 +81,7 @@
       #wreck .text { color: #b9d7c8; margin: 8px 0 12px; }
       #wreck .row { display: flex; gap: 8px; justify-content: center; }
       /* Star map */
-      body.mapopen #labels, body.mapopen #inset, body.mapopen #reticle, body.mapopen #dock, body.mapopen #help { display: none !important; }
+      body.mapopen #labels, body.mapopen #inset, body.mapopen #reticle, body.mapopen #dock, body.mapopen #land, body.mapopen #help { display: none !important; }
       #map { position: fixed; inset: 0; cursor: grab; touch-action: none; }
       #map:active { cursor: grabbing; }
       #map .maplayer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
@@ -181,10 +188,11 @@
     <div id="plan"></div>
     <div id="starinfo" style="display:none"></div>
     <div id="dock" style="display:none"></div>
+    <div id="land" style="display:none"></div>
     <div id="inset" style="display:none"></div>
     <div id="reticle" style="display:none"></div>
     <button id="mapbtn" title="Star map (m)">Star map</button>
-    <div id="help">drag: look &nbsp; wheel: zoom &nbsp; click a label or [ ]: focus &nbsp; , . : time warp &nbsp; space: pause &nbsp; o: orbits &nbsp; n: new manoeuvre node &nbsp; l: star names &nbsp; click a star: facts &nbsp; m: star map (drag/wheel, click a star, double-click or c: centre on it, z: centre on ship, Esc: close)<br>g: dock automatically &nbsp; r: hand control &nbsp; then WASD QE: turn &nbsp; IJKL: slide up/left/down/right &nbsp; H N: forward/back &nbsp; shift: fine &nbsp; t: hold &nbsp; u: undock &nbsp; b: station services (docked) &nbsp; v: port view &nbsp; f: floodlights &nbsp; p: quick-save &nbsp; shift+P: quick-load</div>
+    <div id="help">drag: look &nbsp; wheel: zoom &nbsp; click a label or [ ]: focus &nbsp; , . : time warp &nbsp; space: pause &nbsp; o: orbits &nbsp; n: new manoeuvre node &nbsp; l: star names &nbsp; click a star: facts &nbsp; m: star map (drag/wheel, click a star, double-click or c: centre on it, z: centre on ship, Esc: close)<br>g: dock automatically &nbsp; r: hand control &nbsp; then WASD QE: turn &nbsp; IJKL: slide up/left/down/right &nbsp; H N: forward/back &nbsp; shift: fine &nbsp; t: hold &nbsp; u: undock &nbsp; b: station services (docked) &nbsp; v: port view &nbsp; f: floodlights &nbsp; p: quick-save &nbsp; shift+P: quick-load<br>landing (Moon): = -: main drive up/down (hand control) &nbsp; z: full &nbsp; x: cut &nbsp; y: legs &nbsp; u: lift off (landed) &nbsp; 1: land at a free pad &nbsp; 2: land here &nbsp; 3: climb to orbit &nbsp; b: services (on a pad) &nbsp; Go to: Midbay Hard flies there and lands</div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

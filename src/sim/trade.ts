@@ -66,6 +66,7 @@
 // but never absurd.
 import { C, G0 } from './voyage';
 import { DAY, SOL, type BodyDef } from './sol';
+import { SITES } from './surface';
 
 const YEAR = 365.25 * DAY;
 const LIGHT_YEAR = 9.4607304725808e15;
@@ -273,6 +274,14 @@ const SOL_TABLE: Record<string, { env: Environment; dev: number; a: Affinities }
   tranquil: { env: 'luna', dev: 0.7, a: {
     water: 0.4, caloric: 0.9, structural: 0.8, alloys: 0.3, rareearths: -0.1, fissiles: 0.2, food: -0.5,
     machinery: -0.3, instruments: -0.3, medicines: -0.4, seedstock: -0.4, finegoods: -0.3, art: -0.2, specimens: 0 } },
+  // Midbay Hard: the landing ground on the lunar equator (src/sim/surface.ts MIDBAY). Its fuel works
+  // melt ice hauled from the polar traps and distil caloric, and its yards sinter regolith block; like
+  // Port Tranquil it lives on imports, but it is a working field, not a port: water and fuel cheaper
+  // still, the core samples of the field crews for sale, and machinery, instruments and medicines
+  // dearer, with the night-long power of fissiles in demand. Smaller and thinner than Tranquil.
+  midbay: { env: 'luna', dev: 0.45, a: {
+    water: 0.7, caloric: 0.6, structural: 0.7, alloys: 0.1, rareearths: 0, fissiles: -0.3, food: -0.7,
+    machinery: -0.6, instruments: -0.6, medicines: -0.6, seedstock: -0.3, finegoods: -0.5, art: -0.3, specimens: 0.5 } },
   // Mars: mines, ice and reactors; a frontier town short of comforts.
   marsroads: { env: 'mars', dev: 0.6, a: {
     water: 0.6, caloric: -0.4, structural: 0.2, alloys: 0.7, rareearths: 0.8, fissiles: 0.6, food: -0.7,
@@ -398,6 +407,11 @@ function siteOf(def: BodyDef, defs: readonly BodyDef[], system: string, distance
   };
 }
 
+/** Markets on the ground (src/sim/surface.ts SITES): a ship landed on one of their pads trades there. */
+export function surfaceSites(): StationSite[] {
+  return SITES.map((s) => ({ id: s.id, name: s.name, system: 'sol', distancePc: 0, parent: SOL.find((d) => d.id === s.body), carrier: false }));
+}
+
 /**
  * Every station in a list of body definitions, as market sites. Pass the
  * catalogue star (index and distance) for a generated system; leave it out for Sol.
@@ -448,6 +462,7 @@ export function createEconomy(opts: { credits?: number; holdCapacity?: number; h
     profiles: new Map(),
   };
   addSites(econ, sitesFromDefs(SOL));
+  addSites(econ, surfaceSites());
   return econ;
 }
 

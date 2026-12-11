@@ -12,9 +12,14 @@ import type { StarshipSnapshot } from './sim/starflight';
 import type { Body, System } from './sim/system';
 import type { PlanMode } from './sim/autopilot';
 import type { ArrivalChoice } from './ui/plan';
+import type { SurfacePilotSnap } from './sim/surfacepilot';
 
-/** Bump when the shape changes, and add a migration from the old number below. */
-export const SAVE_VERSION = 1;
+/**
+ * Bump when the shape changes, and add a migration from the old number below.
+ *   2: surface landing. ship.landed (standing on the ground, or null), ship.gear
+ *      (legs out), and `surface`, the landing autopilot's progress (or null).
+ */
+export const SAVE_VERSION = 2;
 
 /** Where a body that can move between stars (a carrier) is: its parent and orbit. */
 export interface BodyPlace { id: string; parent: string; el: Elements }
@@ -71,6 +76,8 @@ export interface Snapshot {
   auto: AutoSnap | null;
   /** Station the docking autopilot was taking her in to; it starts its approach again on load. */
   docking: string | null;
+  /** The landing (or lift-off) autopilot's progress; it carries on from there on load. Version 2 on. */
+  surface?: SurfacePilotSnap | null;
   view: ViewSnap;
   /** Extra sections, by name (see registerSaveSection). */
   sections?: Record<string, unknown>;
@@ -86,7 +93,10 @@ export class SaveError extends Error {}
  * SAVE_VERSION becomes 2:
  *   1: (s) => ({ ...s, version: 2, newField: defaultValue }),
  */
-export const MIGRATIONS: Record<number, (s: any) => any> = {};
+export const MIGRATIONS: Record<number, (s: any) => any> = {
+  // Version 1 had no landing: nobody was on the ground, legs stowed, no landing autopilot.
+  1: (s) => ({ ...s, version: 2, ship: { ...s.ship, landed: null, gear: false }, surface: null }),
+};
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */
 export function migrate(raw: unknown, migrations = MIGRATIONS, current = SAVE_VERSION): Snapshot {
@@ -174,6 +184,16 @@ function check(s: any): void {
     vec(obj(sh.burn, 'ship.burn').dir, 'ship.burn');
     num(sh.burn.remaining, 'ship.burn');
   }
+  if (sh.landed !== undefined && sh.landed !== null) {
+    const L = obj(sh.landed, 'ship.landed');
+    str(L.body, 'ship.landed.body');
+    for (const k of ['lat', 'lon', 'groundRadius', 'height']) num(L[k], `ship.landed.${k}`);
+    const lq = arr(L.q, 'ship.landed.q');
+    if (lq.length !== 4) fail('ship.landed.q');
+    lq.forEach((k) => num(k, 'ship.landed.q'));
+    if (L.body !== sh.parent) fail('ship.landed.body');
+  }
+  if (sh.gear !== undefined) bool(sh.gear, 'ship.gear');
   for (const c of arr(s.carriers, 'carriers')) {
     str(obj(c, 'carriers').id, 'carriers'); str(c.parent, 'carriers'); elements(c.el, 'carriers');
   }
@@ -211,6 +231,23 @@ function check(s: any): void {
     obj(a.arrival, 'auto.arrival');
   }
   if (s.docking !== null) str(s.docking, 'docking');
+  if (s.surface !== undefined && s.surface !== null) {
+    const p = obj(s.surface, 'surface');
+    if (!['land', 'ascend'].includes(p.mode)) fail('surface.mode');
+    str(p.body, 'surface.body');
+    str(p.phase, 'surface.phase');
+    numOrNull(p.tf, 'surface.tf');
+    num(p.aligns, 'surface.aligns');
+    if (p.mode === 'land') {
+      const a = obj(p.aim, 'surface.aim');
+      for (const k of ['lat', 'lon', 'groundRadius']) num(a[k], 'surface.aim');
+      numOrNull(p.periapsis, 'surface.periapsis');
+    } else {
+      const a = obj(p.ascent, 'surface.ascent');
+      vec(a.normal, 'surface.ascent');
+      for (const k of ['radius', 'groundRadius', 'accel']) num(a[k], 'surface.ascent');
+    }
+  }
   const v = obj(s.view, 'view');
   if (v.focus !== null) str(v.focus, 'view.focus');
   num(v.dist, 'view.dist'); num(v.yaw, 'view.yaw'); num(v.pitch, 'view.pitch'); bool(v.orbits, 'view.orbits');
@@ -251,6 +288,7 @@ export function resolveSnapshot(s: Snapshot, world: SaveWorld): (id: string) => 
   if (s.cross?.goal?.kind === 'berth') ids.add(s.cross.goal.parent);
   if (s.auto) ids.add(s.auto.target);
   if (s.docking) ids.add(s.docking);
+  if (s.surface) ids.add(s.surface.body);
   if (s.view.focus) ids.add(s.view.focus);
   const missing = [...ids].filter((id) => !world.find(id));
   if (missing.length) throw new SaveError(`save names bodies that do not exist: ${missing.join(', ')}`);

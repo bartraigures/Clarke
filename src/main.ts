@@ -37,6 +37,16 @@ import { addSites, carrierPassage, cargoMass, createEconomy, restore as restoreE
 import { applyCargo, setLoaded } from './sim/loading';
 import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
+// Surface landing (see the "surface" groups below).
+import {
+  MIDBAY, RELIEF_SEGMENTS, SITES, bodyFrame, enu, heightMapRadius, levelled, levelledFor, noseOf, padAt, padLatLon, siteFrame,
+  smoothGround, surfaceReadout, terrainGround, toFixedAxes,
+  type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
+} from './sim/surface';
+import { PARKED, SurfacePilot, choosePad, landHereTarget, parkedAt } from './sim/surfacepilot';
+import { aimBaseSolar, buildBase, setBaseNight } from './render/base';
+import { LANDER, buildLander, buildLandingLegs, setLegDeploy } from './render/ships/lander';
+import { createLandingDisplay, padMarks } from './ui/landing';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
 const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
@@ -235,19 +245,64 @@ function dropFull(k: Skin) {
   }
 }
 
+// ---------- surface: the ground's truth, shared by drawing and physics ----------
+// Each body with a height map (public/textures/<id>_height.json + .bin) has it
+// fetched ONCE, whatever the drawing's level of detail, and used twice: by
+// loadTerrain for the drawn relief mesh, and by groundFor for the physics
+// (Ship.groundOf). Both press the ground level under surface sites with the
+// same patches (sim/surface.ts levelledFor), and the physics reads the very
+// triangles the mesh is drawn with (terrainGround), so a pad the eye sees is
+// the pad the ship stands on. Until the map is in, the physics has the mean
+// radius with the sites' aprons (smoothGround).
+const TERRAIN_BODIES = new Set(['moon']);
+const heightMaps = new Map<string, Promise<HeightMap | null>>();
+function heightMap(name: string): Promise<HeightMap | null> {
+  let p = heightMaps.get(name);
+  if (!p) {
+    p = (async () => {
+      try {
+        const info = await (await fetch(`${TEXTURES}${name}_height.json`)).json();
+        const data = new Uint16Array(await (await fetch(`${TEXTURES}${name}_height.bin`)).arrayBuffer());
+        if (data.length !== info.width * info.height) return null;
+        return { width: info.width, height: info.height, base: info.base, scale: info.scale, data };
+      } catch {
+        return null; // no terrain data installed
+      }
+    })();
+    heightMaps.set(name, p);
+  }
+  return p;
+}
+const grounds = new Map<string, Ground>(), smoothGrounds = new Map<string, Ground>();
+/** The physics' ground of a body, or null for one with none known (the old smooth-ball rule then holds). */
+function groundFor(b: Body): Ground | null {
+  const id = b.def.id;
+  if (!TERRAIN_BODIES.has(id)) return null;
+  const g = grounds.get(id);
+  if (g) return g;
+  if (!heightMaps.has(id)) {
+    void heightMap(id).then((map) => grounds.set(id, map ? terrainGround(map, b.def.radius, levelledFor(id)) : smoothGround(b, levelledFor(id))));
+  }
+  let sg = smoothGrounds.get(id);
+  if (!sg) smoothGrounds.set(id, (sg = smoothGround(b, levelledFor(id))));
+  return sg;
+}
+/** True while a body's real ground is still on its way. */
+const groundPending = (b: Body) => TERRAIN_BODIES.has(b.def.id) && !grounds.has(b.def.id);
+
 /** Real relief: push the globe's surface in and out by measured heights, and light it with measured slopes. */
 async function loadTerrain(k: Skin) {
   try {
     if (!k.relief) {
-      const info = await (await fetch(`${TEXTURES}${k.name}_height.json`)).json();
-      const heights = new Uint16Array(await (await fetch(`${TEXTURES}${k.name}_height.bin`)).arrayBuffer());
-      const W: number = info.width, H: number = info.height;
-      const geo = new THREE.SphereGeometry(1, 1536, 768);
+      const map = await heightMap(k.name);
+      if (!map) return; // no terrain data installed
+      const R = k.body.def.radius;
+      // Levelled under surface sites exactly as the physics' ground is (groundFor).
+      const vr = levelled((u, y) => heightMapRadius(map, u, y), levelledFor(k.body.def.id), R);
+      const geo = new THREE.SphereGeometry(1, RELIEF_SEGMENTS.w, RELIEF_SEGMENTS.h);
       const pos = geo.attributes.position, uv = geo.attributes.uv;
       for (let n = 0; n < pos.count; n++) {
-        const x = Math.min(W - 1, Math.floor(uv.getX(n) * W)) % W;
-        const y = Math.min(H - 1, Math.floor((1 - uv.getY(n)) * H));
-        const f = (info.base + info.scale * heights[y * W + x]) / k.body.def.radius;
+        const f = vr(uv.getX(n), uv.getY(n)) / R;
         pos.setXYZ(n, pos.getX(n) * f, pos.getY(n) * f, pos.getZ(n) * f);
       }
       geo.computeBoundingSphere();
@@ -711,7 +766,9 @@ function orderCarrier(order: StarOrder, cruise: number): void {
     } else {
       // The ship herself. Nothing stops her setting out; her tanks decide how long it takes.
       if (st) return void say('Undock first, or berth on a carrier');
+      if (ship.landed) return void say('Standing on the ground: climb to orbit first (3)');
       if (ship.burn || ship.crashed) return;
+      stopSurface();
       stopDocking();
       flight.on = false;
       ship.setFree(false);
@@ -944,6 +1001,7 @@ const baseQ = new WeakMap<THREE.Object3D, THREE.Quaternion>();
 let turned = false;
 /** Put every drawn thing where it belongs for a camera at (cx, cy, cz); `aboard` if that point rides with the carrier. */
 function placeWorld(cx: number, cy: number, cz: number, aboard = rides(state.focus)) {
+  placeSurface(cx, cy, cz); // surface bases (landing)
   const ss = cross.ship, o = cross.off;
   if (!ss) {
     const H = here();
@@ -1041,7 +1099,7 @@ function refreshTrajectory() {
     scene.remove(line);
     line.geometry.dispose();
   }
-  patches = ship.crashed ? [] : predict(ship);
+  patches = ship.crashed || ship.landed ? [] : predict(ship); // (landing: no orbit to draw while she stands on the ground)
   trajectory = patches.map((p) => {
     const pts = p.path ?? samplePath(p.el, p.parent.def.mu, p.t0, p.t1, 512);
     const line = makeLine(pts, p.planned ? 0x58c8ff : 0xffa040, p.planned ? 0.9 : 0.75);
@@ -1087,7 +1145,10 @@ function autopilotTick() {
     ship.armed = true;
     auto.legs++;
   } else {
+    const land = leg.status === 'arrived' ? auto.arrival.land : undefined;
     auto.target = null;
+    // Surface: in the low orbit asked for, go on down to a free pad of the site (src/sim/surfacepilot.ts).
+    if (land) landAtPad(land);
   }
 }
 
@@ -1108,7 +1169,11 @@ function destinationList() {
     ports: canDock(b),
     defaultAltitudeKm: Math.round((parkingRadius(b) - b.def.radius) / 1e4) * 10,
     star: false,
-  })).concat(starOrders.map((o) => ({ label: o.label, station: false, ports: false, defaultAltitudeKm: 0, star: true })));
+    surface: false,
+  }))
+    // Surface sites: fly to a low orbit over the equator, then land on a free pad.
+    .concat(landingSites().map((site) => ({ label: `${site.name} (${sys.get(site.body).def.name})`, station: false, ports: false, defaultAltitudeKm: 50, star: false, surface: true })))
+    .concat(starOrders.map((o) => ({ label: o.label, station: false, ports: false, defaultAltitudeKm: 0, star: true, surface: false })));
 }
 /** The ship is round a different star: the autopilot's places and the stations within reach are that star's. */
 function listDestinations() {
@@ -1123,7 +1188,10 @@ const plan = createPlanPanel(ship, {
   destinations: destinationList(),
   setCourse: (index, mode, arrival) => {
     // Stars, and orders for a carrier: Fast is flat out; the others hold to half light speed.
-    if (index >= destinations.length) return orderCarrier(starOrders[index - destinations.length].order, mode === 'fast' ? 1 : 0.5);
+    const sites = landingSites(); // surface sites come after the bodies
+    if (index >= destinations.length + sites.length) return orderCarrier(starOrders[index - destinations.length - sites.length].order, mode === 'fast' ? 1 : 0.5);
+    if (index >= destinations.length) return goToSite(sites[index - destinations.length], mode);
+    if (ship.landed) return say('Standing on the ground: lift off first (3: climb to orbit)');
     if (away()) {
       // Aboard a carrier she goes where the carrier goes. Alone, the ship flies in to a parking orbit by the
       // place asked for, under the same guidance as any arrival, and the ordinary autopilot takes over there.
@@ -1134,13 +1202,16 @@ const plan = createPlanPanel(ship, {
     // The autopilot takes the ship back from hand control, letting go of the station first.
     if (ship.docked) undock(ship);
     stopDocking();
+    stopSurface();
     flight.on = false;
     ship.setFree(false);
+    if (ship.free) return void say('On a path into the ground: climb to orbit first (3)'); // (landing) rails would see only the mean radius
     ship.nodes = [];
     Object.assign(auto, { target: destinations[index], mode, legs: 0, status: 'Plotting…', arrival });
   },
   burn: (index, way, dvKms) => {
-    const o = index >= destinations.length ? starOrders[index - destinations.length].order : null;
+    const nb = destinations.length + landingSites().length;
+    const o = index >= nb ? starOrders[index - nb].order : null;
     const toward = o?.kind === 'star' ? ensureSystem(o.star) : o?.kind === 'sol' ? SOLSYS : null;
     orderCarrier({ kind: 'burn', way: way === 'star' && !toward ? 'bow' : way, toward, dv: dvKms * 1e3 }, 1);
   },
@@ -1151,9 +1222,44 @@ const plan = createPlanPanel(ship, {
     }
     if (auto.target) auto.status = 'Autopilot cancelled';
     auto.target = null;
+    stopSurface(); // and the landing autopilot
   },
-  status: () => (cross.ship ? cross.status : auto.status),
+  status: () => (cross.ship ? cross.status : surface ? surface.status : auto.status),
+  nearSurface: () => !!sread || !!ship.landed,
+  landing: (what) => void (what === 'pad' ? landAtPad() : what === 'here' ? landHere() : climbToOrbit()),
 });
+
+/** Go to a surface site: by the ordinary autopilot to a 50 km orbit round its body, then down on a free pad. */
+function goToSite(site: SurfaceSite, mode: PlanMode) {
+  const body = sys.get(site.body);
+  const arrival = { altitude: 50e3, land: site.id };
+  if (away()) {
+    if (cross.carrier) return void say('Berthed on a carrier under way: choose a star, Sol, or stop');
+    return comeInTo(body, mode, arrival);
+  }
+  if (ship.burn) return;
+  if (ship.landed) {
+    return void say(landedPad()?.site.id === site.id ? `Already down at ${site.name}` : 'Standing on the ground: lift off first (3: climb to orbit)');
+  }
+  if (ship.docked) undock(ship);
+  stopDocking();
+  stopSurface();
+  flight.on = false;
+  ship.setFree(false);
+  if (ship.free) return void say('On a path into the ground: climb to orbit first (3)');
+  ship.nodes = [];
+  ship.armed = false;
+  // Already round it in a low, round orbit: straight down. Otherwise the transfer first.
+  if (ship.parent === body) {
+    try {
+      surface = SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: choosePad(site, ship, body)?.id ?? '' });
+      return void say(surface.status);
+    } catch {
+      surface = null;
+    }
+  }
+  Object.assign(auto, { target: body, mode, legs: 0, status: 'Plotting…', arrival });
+}
 
 function minDist(t: Target) {
   return t.radius * (t.kind === 'ship' ? 1.5 : 1.15);
@@ -1176,7 +1282,7 @@ const starUi = createStarUi(catalogue, sky, {
       const cost = !fare ? 'paid' : `fare ${fmtCr(fare.cost)}${fare.cost > econ.account.credits ? ` (you have ${fmtCr(econ.account.credits)})` : ''}`;
       return `Set course for ${starLabel(s)} aboard ${st.def.name}: ${cost}`;
     }
-    if (ship.docked || ship.crashed) return null;
+    if (ship.docked || ship.crashed || ship.landed) return null;
     // The ship herself: say how long her tanks make it.
     const o = shipFromSol({ x: 0, y: 0, z: 0 }), d = s.pc * PARSEC;
     const dist = Math.hypot(s.dir[0] * d - o.x, s.dir[1] * d - o.y, s.dir[2] * d - o.z);
@@ -1281,8 +1387,9 @@ function stopDocking() {
 
 function setFlight(on: boolean) {
   if (on && (ship.burn || ship.crashed)) return;
-  const takeOver = !!docking;
+  const takeOver = !!docking || !!surface; // the landing autopilot too
   stopDocking();
+  stopSurface();
   if (takeOver && !on) on = true; // r during an automatic docking hands the ship to the pilot
   flight.on = on;
   held.clear();
@@ -1297,6 +1404,7 @@ function setFlight(on: boolean) {
     if (ap && ap.range < 5000) flight.portView = flight.lights = true;
   } else flight.portView = false;
   ship.setFree(on);
+  if (!on && ship.free) say('On a path into the ground: she stays in free flight'); // (landing) rails would see only the mean radius
 }
 
 /** The station nearest the ship, if they orbit the same body. */
@@ -1321,6 +1429,7 @@ function fly() {
   c.torque.y = on('w') - on('s'); // nose down / up
   c.torque.z = on('a') - on('d'); // nose left / right
   c.fine = flight.on && held.has('shift');
+  if (!flight.on) c.main = 0; // the main drive's throttle is set by its own keys (surface group)
 }
 
 addEventListener('keyup', (e) => held.delete(e.key.toLowerCase()));
@@ -1348,7 +1457,8 @@ addEventListener('keydown', (e) => {
     flight.on = true;
     return say('Undocked');
   }
-  if (key === 'b') return void (tradeUi.toggle() || say('Station services: dock at a station first'));
+  if (key === 'b') return void (tradeUi.toggle() || say('Station services: dock at a station, or land on a pad, first'));
+  if (surfaceKey(key, e.shiftKey)) return e.preventDefault(); // landing: throttle, legs, lift-off, landing autopilot
   if (flight.on) {
     if (key === 't') return void (ship.controls.hold = !ship.controls.hold);
     if (key === 'shift' || FLIGHT_KEYS.has(key)) {
@@ -1386,6 +1496,8 @@ const burnDir = vec3(), nodePos = vec3();
 /** Highest warp that will not rush the ship into an armed burn. */
 function warpLimit(): number {
   if (ship.burn) return BURN_MAX_WARP;
+  const sw = surfaceWarpLimit(); // low over the ground, or the landing autopilot waiting
+  if (sw !== null) return sw;
   if (ship.free) return 2; // stepping real forces: x100 at most
   if (cross.ship) {
     // Anything goes between stars, easing down as an order nears its end.
@@ -1423,6 +1535,332 @@ let last = performance.now();
 let wasFlying = false;
 let attitudeSet = false;
 
+// ---------- surface: landing, standing on the ground, lifting off ----------
+// The physics is src/sim/ship.ts (main drive throttle, touchdown, landed,
+// lift-off) over src/sim/surface.ts; the autopilot is src/sim/surfacepilot.ts.
+// Here: the ship's ground and obstacles, the bases drawn at their sites, the
+// Packet's legs, the keys, the HUD lines and landing display, the landing
+// autopilot's place in the frame, and the station services of a pad.
+ship.groundOf = groundFor;
+ship.obstacle = parkedAt;
+/** The landing (or lift-off) autopilot, while it has the ship. */
+let surface: SurfacePilot | null = null;
+/** This frame's landing figures, when within 100 km of known ground (else null). */
+let sread: SurfaceReadout | null = null;
+const landDisplay = createLandingDisplay();
+/** The Packet's landing legs, in her design units like the hull; how far out they are, 0..1. */
+const legs = buildLandingLegs();
+shipView.object.add(legs);
+let legDeploy = 0;
+/** When the last touchdown was reported. */
+let lastTouchdown = -Infinity;
+/** The bases, built the first time they come within sight. */
+const bases = new Map<string, THREE.Group>();
+
+const fmtLatLon = (lat: number, lon: number) =>
+  `${Math.abs(lat).toFixed(3)}°${lat >= 0 ? 'N' : 'S'} ${Math.abs(lon).toFixed(3)}°${lon >= 0 ? 'E' : 'W'}`;
+/** Surface sites round the present star (only Sol has any). A declaration: the autopilot panel, made earlier, lists them. */
+function landingSites(): SurfaceSite[] {
+  return here() === SOLSYS && !cross.ship ? SITES : [];
+}
+/** The site and pad she stands on, if she is landed on a pad. */
+function landedPad(): { site: SurfaceSite; pad: Pad } | null {
+  const L = ship.landed;
+  if (!L) return null;
+  const on = padAt(L.lat, L.lon, L.body, ship.gearNow.span);
+  return on ? { site: on.site, pad: on.pad } : null;
+}
+/** Landed on a pad of a base: its market and yard, as tradeUi's dockedAt sees a station. */
+function landedMarket() {
+  const lp = landedPad();
+  if (!lp || away()) return null;
+  return { id: lp.site.id, name: lp.site.name, body: `on the ${ship.parent.def.name}, pad ${lp.pad.id}`, system: here().name };
+}
+
+function stopSurface() {
+  surface?.letGo();
+  surface = null;
+}
+
+/** Hand the ship to the landing autopilot. Returns what it says (or why it will not). */
+function startSurface(make: () => SurfacePilot): string {
+  if (cross.ship) return say('In star flight: come in to an orbit first'), 'In star flight';
+  if (ship.burn) return say('Burning: wait for the burn to finish'), 'Burning';
+  if (ship.docked) return say('Undock first'), 'Docked';
+  stopDocking();
+  stopSurface();
+  auto.target = null;
+  ship.nodes = [];
+  ship.armed = false;
+  flight.on = flight.portView = false;
+  held.clear();
+  try {
+    surface = make();
+  } catch (e) {
+    const m = (e as Error).message;
+    say(m, 7000);
+    return m;
+  }
+  say(surface.status);
+  return surface.status;
+}
+
+/** Down on a free pad: of the site given, or the nearest base on the body she orbits. */
+function landAtPad(siteId?: string, padId?: string): string {
+  const body = ship.parent;
+  const ll = inertialLatLon();
+  const site = siteId ? SITES.find((s) => s.id === siteId) : SITES.filter((s) => s.body === body.def.id)
+    .sort((a, b) => Math.hypot(a.lat - ll.lat, a.lon - ll.lon) - Math.hypot(b.lat - ll.lat, b.lon - ll.lon))[0];
+  if (!site || site.body !== body.def.id) {
+    const m = site ? `${site.name} is on the ${sys.get(site.body).def.name}: choose it in the autopilot's Go to list` : `No base on ${body.def.name}`;
+    return say(m), m;
+  }
+  const pad = padId ? site.pads.find((p) => p.id === padId) ?? null : choosePad(site, ship, body);
+  if (!pad) return say(`No free pad at ${site.name}`), 'No free pad';
+  if (PARKED[site.id]?.[pad.id]) return say(`Pad ${pad.id} has a shuttle on it`), 'Pad taken';
+  return startSurface(() => SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: pad.id }));
+}
+/** Down on the ground track ahead (from orbit), or below (hovering): anywhere, no services. */
+function landHere(): string {
+  if (!groundFor(ship.parent)) return say(`No known ground on ${ship.parent.def.name}`), 'No ground';
+  return startSurface(() => SurfacePilot.land(ship, ship.parent, landHereTarget(ship, ship.parent)));
+}
+function landAt(lat: number, lon: number): string {
+  if (!groundFor(ship.parent)) return say(`No known ground on ${ship.parent.def.name}`), 'No ground';
+  return startSurface(() => SurfacePilot.land(ship, ship.parent, { kind: 'point', lat, lon }));
+}
+function climbToOrbit(heightKm?: number): string {
+  if (!ship.landed && !groundFor(ship.parent)) return say('Not near any ground'), 'Not near ground';
+  return startSurface(() => SurfacePilot.ascend(ship, ship.parent, heightKm === undefined ? undefined : heightKm * 1e3));
+}
+/** Lift off by hand: hand control, the drive at half again her weight; the pilot takes it from there. */
+function liftOffByHand(): void {
+  if (!ship.landed) return;
+  stopSurface();
+  setFlight(true);
+  const rm = Math.hypot(ship.r.x, ship.r.y, ship.r.z), g = ship.parent.def.mu / (rm * rm);
+  ship.controls.main = Math.min(1, Math.ceil((150 * g) / ship.accel) / 100);
+  say(`Lifting off: drive ${(ship.controls.main * 100).toFixed(0)}%. = - throttle, x cut, WASD steer, y legs`, 7000);
+}
+/** Where she is over the body she orbits, degrees. */
+function inertialLatLon(): { lat: number; lon: number } {
+  const f = bodyFrame(ship.parent, ship.t);
+  const p = toFixedAxes(f, ship.r), rm = Math.hypot(p.x, p.y, p.z) || 1;
+  return { lat: (Math.asin(p.z / rm) * 180) / Math.PI, lon: (Math.atan2(p.y, p.x) * 180) / Math.PI };
+}
+
+/** The surface keys. Returns true if the key was one of them. */
+function surfaceKey(key: string, shift: boolean): boolean {
+  if (key === 'y') {
+    if (ship.landed) return say('Standing on her legs: they stay down until she lifts off'), true;
+    ship.gear = !ship.gear;
+    return say(ship.gear ? 'Landing legs: down' : 'Landing legs: up'), true;
+  }
+  if (key === '=' || key === '+' || key === '-' || key === '_' || key === 'z' || key === 'x') {
+    if (!flight.on) return say('Main drive: take hand control first (r)'), true;
+    const c = ship.controls, step = (shift ? 0.01 : 0.05) * (key === '-' || key === '_' ? -1 : 1);
+    c.main = key === 'z' ? 1 : key === 'x' ? 0 : Math.min(1, Math.max(0, Math.round((c.main + step) * 100) / 100));
+    return true;
+  }
+  if (key === 'u' && ship.landed) return liftOffByHand(), true;
+  if (key === '1' || key === '2' || key === '3') {
+    if (surface) {
+      // Any of them again: the autopilot lets go, and the pilot has her.
+      stopSurface();
+      setFlight(true);
+      return say('Landing autopilot off: you have control'), true;
+    }
+    if (key === '1') landAtPad();
+    else if (key === '2') landHere();
+    else climbToOrbit();
+    return true;
+  }
+  return false;
+}
+
+/** The autopilot flies her on to the present. */
+function surfaceTick(): void {
+  if (!surface) return;
+  if (surface.flyTo(state.t)) {
+    say(surface.failed ? `Landing autopilot: ${surface.status}` : surface.status, 8000);
+    state.warp = 0;
+    surface = null;
+  }
+}
+
+/**
+ * Time warp low over the ground: x10 within 2 km of it; otherwise free flight's
+ * x100, or more while the landing autopilot is waiting for something. Null: no limit of its own.
+ */
+function surfaceWarpLimit(): number | null {
+  if (ship.burn) return null;
+  const low = !!sread && !ship.landed && sread.altitude < 2000;
+  if (surface && ship.free) {
+    let max = 4;
+    while (max > 2 && WARPS[max] * 0.5 > surface.idle) max--;
+    return low ? 1 : max;
+  }
+  if (ship.free && low) return 1;
+  return null;
+}
+
+/** Low over a body whose real ground is still loading: hold the clock, rather than fly over a smooth ball. */
+const surfaceHoldsTime = () => groundPending(ship.parent) && (ship.free || !!surface) && !!sread && sread.altitude < 20e3;
+
+/** Each frame, after the ship has moved: the landing figures, touchdown news, the legs. */
+function updateSurface(dt: number): void {
+  const b = ship.parent;
+  const ground = cross.ship ? null : groundFor(b);
+  sread = null;
+  if (ground && !ship.crashed && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - b.def.radius < 100e3) {
+    sread = surfaceReadout(b, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accel, gear: ship.gearNow, sites: SITES });
+  }
+  const td = ship.touchdown;
+  if (td && td.t !== lastTouchdown) {
+    lastTouchdown = td.t;
+    state.warp = 0;
+    if (td.kind === 'crash') {
+      say(`CRASHED: ${td.reason}`, 12000);
+      stopSurface();
+      flight.on = false;
+      auto.target = null;
+    } else {
+      const lp = landedPad();
+      say(`${td.kind === 'hard' ? 'HARD LANDING' : 'Touchdown'}: ${td.reason} (${td.down.toFixed(1)} m/s down, ${td.side.toFixed(1)} across)` +
+        `${td.damage > 0 ? `, hull ${(ship.hull * 100).toFixed(0)}%` : ''}${lp ? '. Station services: b' : '. Open ground: no services'}`, 9000);
+    }
+  }
+  // The legs swing out or in over four seconds.
+  const want = ship.gear ? 1 : 0;
+  legDeploy += Math.max(-dt * 0.25, Math.min(dt * 0.25, want - legDeploy));
+  setLegDeploy(legs, legDeploy);
+}
+
+/** Put each base where its site is, for a camera at (cx, cy, cz) (float64 here, small numbers to the GPU); seen within 400 km. */
+function placeSurface(cx: number, cy: number, cz: number): void {
+  for (const site of SITES) {
+    const body = sys.get(site.body);
+    let base = bases.get(site.id);
+    const fr = siteFrame(body, site, state.t);
+    const px = body.pos.x + fr.origin.x - cx, py = body.pos.y + fr.origin.y - cy, pz = body.pos.z + fr.origin.z - cz;
+    if (cross.ship || sysOf(body) !== here() || Math.hypot(px, py, pz) > 400e3) {
+      if (base) base.visible = false;
+      continue;
+    }
+    if (!base) {
+      base = buildBase(site);
+      // Surface shuttles parked on the pads the autopilot leaves alone (sim/surfacepilot.ts PARKED).
+      for (const pad of site.pads) {
+        if (!PARKED[site.id]?.[pad.id]) continue;
+        const l = buildLander();
+        l.rotation.y = -Math.PI / 2; // the lander's +X (its up) along the base's local up
+        l.position.set(pad.east, pad.north, LANDER.foot);
+        base.add(l);
+      }
+      scene.add(base);
+      bases.set(site.id, base);
+    }
+    base.visible = true;
+    base.position.set(px, py, pz);
+    base.quaternion.set(fr.q[0], fr.q[1], fr.q[2], fr.q[3]);
+    // Day and night: the sun's height over the site's horizon.
+    const sun = here().root.pos;
+    let sx = sun.x - body.pos.x - fr.origin.x, sy = sun.y - body.pos.y - fr.origin.y, sz = sun.z - body.pos.z - fr.origin.z;
+    const sm = Math.hypot(sx, sy, sz) || 1;
+    sx /= sm; sy /= sm; sz /= sm;
+    const elev = sx * fr.up.x + sy * fr.up.y + sz * fr.up.z;
+    setBaseNight(base, Math.min(1, Math.max(0, (0.05 - elev) / 0.1)));
+    aimBaseSolar(base, { x: sx * fr.east.x + sy * fr.east.y + sz * fr.east.z, y: sx * fr.north.x + sy * fr.north.y + sz * fr.north.z });
+  }
+}
+
+/** The landing display, when low over known ground (and the docking display is not up). Returns whether it is shown. */
+function drawLanding(showDock: boolean): boolean {
+  const h = sread;
+  const show = !showDock && !!h && !starMap.open && (h.altitude < 30e3 || !!ship.landed);
+  landDisplay.show(show);
+  if (!show || !h) return false;
+  const b = ship.parent;
+  const marks = padMarks(SITES, b.def.id, padLatLon, (s, p) => !!PARKED[s]?.[p]);
+  if (surface?.aim && surface.mode === 'land') marks.push({ lat: surface.aim.lat, lon: surface.aim.lon, label: 'aim', radius: 20, kind: 'aim' });
+  const nose = toFixedAxes(bodyFrame(b, ship.t), noseOf(ship.q)), l = enu(h.lat, h.lon);
+  const deg = (x: number) => (Math.asin(Math.max(-1, Math.min(1, x))) * 180) / Math.PI;
+  const rm = Math.hypot(ship.r.x, ship.r.y, ship.r.z), g = b.def.mu / (rm * rm);
+  const lp = landedPad(), L = ship.landed;
+  landDisplay.draw(h, marks, {
+    throttle: ship.controls.main, twr: ship.accel / g, gear: ship.gear, hold: ship.controls.hold,
+    leanEast: deg(nose.x * l.east.x + nose.y * l.east.y + nose.z * l.east.z),
+    leanNorth: deg(nose.x * l.north.x + nose.y * l.north.y + nose.z * l.north.z),
+    landed: L ? (lp ? `on ${lp.site.name} pad ${lp.pad.id}  b: services` : `on open ground, ${fmtLatLon(L.lat, L.lon)}`) : null,
+    auto: surface?.status ?? null,
+    note: performance.now() < flight.noteUntil ? flight.note : '',
+    bodyRadius: b.def.radius,
+  });
+  return true;
+}
+
+/** The ship-focus HUD's surface lines. */
+function surfaceHud(lines: string[]): void {
+  const L = ship.landed, h = sread;
+  if (L) {
+    const lp = landedPad();
+    lines.push(`<b>LANDED</b> ${lp ? `on ${lp.site.name}, pad ${lp.pad.id}` : 'on open ground'}, ${ship.parent.def.name}   ${fmtLatLon(L.lat, L.lon)}   ${lp ? 'b: station services   ' : ''}u: lift off   3: climb to orbit`);
+  } else if (h) {
+    lines.push(`surface alt <b>${fmtDist(h.altitude)}</b>   vertical ${fmtSpeed(h.vVert)}   across ${fmtSpeed(h.vHoriz)} to ${h.track.toFixed(0).padStart(3, '0')}°   tilt ${h.tilt.toFixed(1)}°`);
+    lines.push(`        impact ${fmtDuration(h.timeToImpact)}   full-thrust burn ${h.burnIn <= 0 ? '<b>NOW</b>' : `in ${fmtDuration(h.burnIn)}`} at ${fmtDist(h.burnHeight)}   drive ${(ship.controls.main * 100).toFixed(0)}%   legs ${ship.gear ? 'down' : '<b>up</b>'}`);
+    if (h.nearest) lines.push(`        ${h.nearest.site.name}${h.nearest.pad ? ` pad ${h.nearest.pad.id}` : ''}   ${fmtDist(h.nearest.range)}   bearing ${h.nearest.bearing.toFixed(0).padStart(3, '0')}°`);
+    if (groundPending(ship.parent)) lines.push('        loading the ground…');
+  }
+  if (surface) lines.push(`<b>AUTO ${surface.mode === 'land' ? 'LANDING' : 'ASCENT'}</b>   ${surface.status}   (1/2/3 or r: take over)`);
+}
+
+/** For test scripts: put her in a circular orbit over the Moon's equator, `shortDeg` of longitude short of Midbay Hard, nose prograde. */
+function toLunarOrbit(heightKm = 50, shortDeg = 120): string {
+  if (cross.ship) return 'In star flight';
+  stopSurface();
+  stopDocking();
+  auto.target = null;
+  flight.on = flight.portView = false;
+  held.clear();
+  const moon = sys.get('moon');
+  const f = bodyFrame(moon, state.t), site = siteFrame(moon, MIDBAY, state.t), up = site.up, z = f.z;
+  const e = { x: z.y * up.z - z.z * up.y, y: z.z * up.x - z.x * up.z, z: z.x * up.y - z.y * up.x }; // east along the equator
+  const a = (-shortDeg * Math.PI) / 180, ro = moon.def.radius + heightKm * 1e3, vc = Math.sqrt(moon.def.mu / ro);
+  const c = Math.cos(a), s = Math.sin(a);
+  const r = vec3((up.x * c + e.x * s) * ro, (up.y * c + e.y * s) * ro, (up.z * c + e.z * s) * ro);
+  const v = vec3((-up.x * s + e.x * c) * vc, (-up.y * s + e.y * c) * vc, (-up.z * s + e.z * c) * vc);
+  ship.place(moon, r, v, state.t);
+  ship.gear = false;
+  const fw = vec3(v.x / vc, v.y / vc, v.z / vc), ru = vec3(r.x / ro, r.y / ro, r.z / ro);
+  const sd = vec3(ru.y * fw.z - ru.z * fw.y, ru.z * fw.x - ru.x * fw.z, ru.x * fw.y - ru.y * fw.x);
+  ship.q = qFromAxes(fw, sd, vec3(fw.y * sd.z - fw.z * sd.y, fw.z * sd.x - fw.x * sd.z, fw.x * sd.y - fw.y * sd.x));
+  attitudeSet = true;
+  trajectoryKey = '';
+  state.warp = 0;
+  placeShip();
+  groundFor(moon);
+  return `In a ${heightKm} km orbit over the Moon's equator, ${shortDeg}° short of Midbay Hard`;
+}
+
+/** window.space.surface: for poking at from the console, and for test scripts. */
+const surfaceApi = {
+  toLunarOrbit,
+  landAtPad,
+  landHere,
+  landAt,
+  climbToOrbit,
+  liftOffByHand,
+  cancel: () => (stopSurface(), 'Landing autopilot off'),
+  pilot: () => (surface ? { mode: surface.mode, phase: surface.phase, status: surface.status, idle: surface.idle, aim: surface.aim, name: surface.name } : null),
+  readout: () => (sread ? { ...sread, nearest: sread.nearest ? { site: sread.nearest.site.id, pad: sread.nearest.pad?.id ?? null, range: sread.nearest.range, bearing: sread.nearest.bearing } : null } : null),
+  landed: () => (ship.landed ? { ...ship.landed, site: landedPad()?.site.id ?? null, pad: landedPad()?.pad.id ?? null } : null),
+  touchdown: () => (ship.touchdown ? { ...ship.touchdown, site: ship.touchdown.site?.id ?? null, pad: ship.touchdown.pad?.id ?? null } : null),
+  gear: (on?: boolean) => (on === undefined || ship.landed ? ship.gear : (ship.gear = on)),
+  throttle: (x?: number) => (x === undefined ? ship.controls.main : (ship.controls.main = Math.min(1, Math.max(0, x)))),
+  groundReady: () => !groundPending(ship.parent),
+  services: () => tradeUi.open || tradeUi.toggle(),
+};
+
 // ---------- station services ----------
 /** Cargo has come aboard or gone ashore: drive and tanks follow it, with the same propellant aboard. */
 const cargoChanged = () => applyCargo(ship, cargoMass(econ.account), BASE_ACCEL);
@@ -1432,7 +1870,8 @@ const tradeUi = createTradeUi({
   ship,
   dockedAt: () => {
     const st = ship.docked?.station;
-    if (!st) return null;
+    if (!st) return landedMarket(); // or landed on a base's pad
+
     return {
       id: st.def.id, name: st.def.name,
       body: away() ? 'under way' : st.parent ? `orbiting ${st.parent.def.name}` : 'in deep space',
@@ -1442,12 +1881,21 @@ const tradeUi = createTradeUi({
   // The other stations round this star, and a fast (flip-and-burn) trip to each at the ship's present drive.
   peers: () => {
     const st = ship.docked?.station;
-    if (!st || away()) return [];
+    const at = st ? st.pos : landedMarket() ? shipTarget.pos : null;
+    if (!at || away()) return [];
     const H = here();
-    return stations.filter((b) => b !== st && sysOf(b) === H).map((b) => ({
+    const list = stations.filter((b) => b !== st && sysOf(b) === H).map((b) => ({
       id: b.def.id, name: b.def.name,
-      travel: travelGuess(Math.hypot(b.pos.x - st.pos.x, b.pos.y - st.pos.y, b.pos.z - st.pos.z), ship.accel),
+      travel: travelGuess(Math.hypot(b.pos.x - at.x, b.pos.y - at.y, b.pos.z - at.z), ship.accel),
     }));
+    // Surface bases too: the trip there, and three hours for the descent.
+    const mine = landedMarket()?.id;
+    for (const site of landingSites()) {
+      if (site.id === mine) continue;
+      const b = sys.get(site.body);
+      list.push({ id: site.id, name: site.name, travel: travelGuess(Math.hypot(b.pos.x - at.x, b.pos.y - at.y, b.pos.z - at.z), ship.accel) + 3 * 3600 });
+    }
+    return list;
   },
   cargoChanged,
   passage: () => {
@@ -1506,7 +1954,7 @@ const saves = new SaveStore((() => {
 })());
 let leaving = false; // reloading on purpose: save nothing more
 let lastAutosave = performance.now();
-let wasDocked = !!ship.docked, wasAway = false;
+let wasDocked = !!ship.docked, wasAway = false, wasLanded = false;
 const starIndex = (S: Sys) => (S.star ? S.star.index : null);
 const sysByIndex = (i: number | null) => (i === null ? SOLSYS : ensureSystem(catalogue.stars[i]));
 const findBody = (id: string): Body | undefined => {
@@ -1543,6 +1991,7 @@ function snapshotGame(): Snapshot {
     cross: c,
     auto: auto.target ? { target: auto.target.def.id, mode: auto.mode, legs: auto.legs, arrival: { ...auto.arrival } } : null,
     docking: docking ? docking.station.def.id : null,
+    surface: surface ? surface.snapshot() : null,
     view: { focus: state.focus === shipTarget ? null : state.focus.body?.def.id ?? null, dist: state.dist, yaw: state.yaw, pitch: state.pitch, orbits: state.orbits },
   });
 }
@@ -1564,6 +2013,7 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
   });
   mid.changing = true;
   stopDocking();
+  stopSurface();
   flight.on = flight.portView = false;
   held.clear();
   Object.assign(cross, { ship: null, carrier: null, off: { x: 0, y: 0, z: 0 }, phase: 0, dest: null, berth: null, status: '', wasArrived: false, frame: SOLSYS });
@@ -1606,7 +2056,18 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
     : { target: null, legs: 0, status: 'No destination set' });
   listDestinations();
   const st = s.docking ? get(s.docking) : null;
+  // The landing autopilot carries on where it was (or, failing that, the pilot has her).
+  const sp = s.surface;
+  if (sp && !ship.crashed && !cross.ship && sp.body === ship.parent.def.id) {
+    try {
+      surface = SurfacePilot.restore(ship, ship.parent, sp);
+    } catch {
+      surface = null;
+    }
+  }
+  lastTouchdown = -Infinity;
   if (st && !ship.docked && !ship.crashed && !cross.ship && st.parent === ship.parent) startDocking(st);
+  else if (surface) flight.on = false;
   else if (ship.free && !ship.docked && !ship.crashed) flight.on = true; // drifting under real forces: the pilot has her
   state.focus = s.view.focus ? targets.find((t) => t.body === get(s.view.focus!)) ?? shipTarget : shipTarget;
   Object.assign(state, { dist: s.view.dist, yaw: s.view.yaw, pitch: s.view.pitch, orbits: s.view.orbits });
@@ -1617,6 +2078,7 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
   const o = cross.ship ? cross.frame.origin : here().origin, p = cross.ship ? cross.ship.pos : vec3();
   sky.viewFrom(o.x + p.x, o.y + p.y, o.z + p.z);
   wasDocked = !!ship.docked;
+  wasLanded = !!ship.landed;
   wasAway = !!cross.ship;
   return defaultSections.load(s.sections);
 }
@@ -1663,7 +2125,7 @@ function saveTo(slot: Slot): boolean {
 }
 
 /** Whether an autosave now would be one worth going back to. */
-const goodToSave = () => !ship.crashed && !(ship.nextEvent.kind === 'impact' && !cross.ship && !ship.docked);
+const goodToSave = () => !ship.crashed && !(ship.nextEvent.kind === 'impact' && !cross.ship && !ship.docked && !ship.landed && !surface);
 function autosave() {
   lastAutosave = performance.now();
   if (goodToSave()) saveTo('auto');
@@ -1678,11 +2140,12 @@ function newGame() {
 }
 /** Each frame: autosave when it is time, or when something has just happened. */
 function saveTick() {
-  const docked = !!ship.docked, isAway = !!cross.ship;
-  if (docked !== wasDocked || isAway !== wasAway || performance.now() - lastAutosave > AUTOSAVE_MS) autosave();
+  const docked = !!ship.docked, isAway = !!cross.ship, landed = !!ship.landed;
+  if (docked !== wasDocked || isAway !== wasAway || landed !== wasLanded || performance.now() - lastAutosave > AUTOSAVE_MS) autosave();
   wasDocked = docked;
+  wasLanded = landed;
   wasAway = isAway;
-  saveUi.update(ship.crashed, ship.wreckedOn ? `Wrecked in collision with ${ship.wreckedOn}` : `Crashed into ${ship.parent.def.name}`);
+  saveUi.update(ship.crashed, ship.wreckedOn ? `Wrecked in collision with ${ship.wreckedOn}` : `Crashed into ${ship.parent.def.name}${ship.touchdown?.kind === 'crash' ? `: ${ship.touchdown.reason}` : ''}`);
 }
 const saveUi = createSaveUi({
   quickSave,
@@ -1732,7 +2195,7 @@ renderer.setAnimationLoop(() => {
   // ahead of an ignition and is capped during a burn, then comes back by itself.
   const warp = Math.min(state.warp, warpLimit());
   const tBefore = state.t;
-  if (!state.paused) state.t += dt * WARPS[warp];
+  if (!state.paused && !surfaceHoldsTime()) state.t += dt * WARPS[warp]; // (landing: held while the ground loads)
   sys.update(state.t);
   stepCrossing(tBefore, state.t - tBefore);
   if (docking) {
@@ -1741,12 +2204,14 @@ renderer.setAnimationLoop(() => {
       say(`Docked at ${ship.docked?.station.def.name ?? 'the station'}. Station services: b`);
     }
     if (docking.phase === 'docked' || ship.crashed) docking = null;
+  } else if (surface) {
+    surfaceTick(); // the landing autopilot has her
   } else {
     fly();
     ship.advance(state.t);
   }
   // Structure is solid: check the ship against any station it shares an orbit with.
-  if (!ship.docked && !ship.crashed && !docking) {
+  if (!ship.docked && !ship.crashed && !ship.landed && !docking) {
     for (const st of stations) {
       const hit = st.parent === ship.parent ? collide(ship, st) : null;
       if (!hit) continue;
@@ -1768,10 +2233,11 @@ renderer.setAnimationLoop(() => {
   autopilotTick();
   tradeUi.update(); // opens on docking, closes on undocking
   // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
-  const flying = ship.nodes.length > 0 || !!ship.burn || !!auto.target;
+  const flying = ship.nodes.length > 0 || !!ship.burn || !!auto.target || !!surface;
   if (wasFlying && !flying) state.warp = 0;
   wasFlying = flying;
   placeShip();
+  updateSurface(dt); // landing figures, touchdown news, legs
 
   // A lone node left unarmed until its time has passed moves on to the next
   // orbit. A longer plan that has gone stale is dropped.
@@ -1840,7 +2306,7 @@ renderer.setAnimationLoop(() => {
     attitudeSet = true;
   }
   shipView.object.quaternion.set(ship.q[0], ship.q[1], ship.q[2], ship.q[3]);
-  plume.visible = !!ship.burn;
+  plume.visible = !!ship.burn || (ship.free && ship.controls.main > 0.005 && ship.dvLeft > 0); // or the main drive in free flight (landing)
   rcs.update(ship, performance.now() / 1000);
 
   const showDock = !!near && (near.range < 20e3 || !!ship.docked);
@@ -1851,6 +2317,7 @@ renderer.setAnimationLoop(() => {
       note: performance.now() < flight.noteUntil ? flight.note : '',
     });
   }
+  const showLand = drawLanding(showDock); // the landing display, low over known ground
 
   if (starMap.open) starMap.render(dt);
   else {
@@ -1925,8 +2392,8 @@ renderer.setAnimationLoop(() => {
   } else if (f === shipTarget) {
     const R = ship.parent.def.radius, el = ship.el;
     const r = Math.hypot(ship.r.x, ship.r.y, ship.r.z);
-    if (!away()) lines.push(`orbit   ${ship.parent.def.name}   alt ${fmtDist(r - R)}   ${fmtSpeed(Math.hypot(ship.v.x, ship.v.y, ship.v.z))}`);
-    if (!away()) lines.push(
+    if (!away() && !ship.landed) lines.push(`orbit   ${ship.parent.def.name}   alt ${fmtDist(r - R)}   ${fmtSpeed(Math.hypot(ship.v.x, ship.v.y, ship.v.z))}`);
+    if (!away() && !ship.landed) lines.push(
       el.e < 1
         ? `        Pe ${fmtDist(periapsis(el) - R)}   Ap ${fmtDist(apoapsis(el) - R)}   period ${fmtDuration(period(el.a, ship.parent.def.mu))}`
         : `        Pe ${fmtDist(periapsis(el) - R)}   escape trajectory`,
@@ -1934,6 +2401,7 @@ renderer.setAnimationLoop(() => {
     const ev = ship.nextEvent;
     lines.push(`fuel    ${(ship.propellant * 100).toFixed(1)}%   Δv left ${fmtSpeed(ship.dvLeft)}`);
     if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
+    surfaceHud(lines); // landed, or low over the ground
     const ss = cross.ship;
     if (ss) {
       const beta = ss.speed / C, gam = ss.gamma;
@@ -1949,7 +2417,8 @@ renderer.setAnimationLoop(() => {
     else if (docking) lines.push(`<b>AUTO DOCKING</b>   ${docking.status.replace(/^Docking at [^:]*: /, '')}   (g: cancel)`);
     else if (flight.on) lines.push(`<b>HAND CONTROL</b>   thrusters ${ship.controls.fine ? 'fine' : 'coarse'}   hold ${ship.controls.hold ? 'on' : 'off'}`);
     if (ship.hull < 1 && !ship.crashed) lines.push(`hull    <b>${(ship.hull * 100).toFixed(0)}%</b>   (repairs at a station's yard: b when docked)`);
-    if (ship.crashed) lines.push(ship.wreckedOn ? `<b>WRECKED</b> in collision with ${ship.wreckedOn}` : `<b>IMPACT</b> on ${ship.parent.def.name}`);
+    if (ship.crashed) lines.push(ship.wreckedOn ? `<b>WRECKED</b> in collision with ${ship.wreckedOn}` : `<b>IMPACT</b> on ${ship.parent.def.name}${ship.touchdown?.kind === 'crash' ? `: ${ship.touchdown.reason}` : ''}`);
+    else if (ship.landed || (ship.free && sread)) { /* landing: on the ground, or low in free flight, the rails' events do not apply */ }
     else if (ship.burn) lines.push(`<b>BURNING</b>   ${fmtSpeed(ship.burn.remaining)} to go`);
     else if (ev.kind === 'enter') lines.push(`next    ${ev.body!.def.name} encounter in ${fmtDuration(ev.t - state.t)}`);
     else if (ev.kind === 'exit') lines.push(`next    leaves ${ship.parent.def.name} in ${fmtDuration(ev.t - state.t)}`);
@@ -1963,9 +2432,9 @@ renderer.setAnimationLoop(() => {
     lines.push(`${H === SOLSYS ? 'sun    ' : 'star   '} ${fmtDist(Math.hypot(f.pos.x, f.pos.y, f.pos.z))}${H === SOLSYS ? '' : `   ${H.name}, ${fmtLy(Math.hypot(H.origin.x, H.origin.y, H.origin.z))} from Sol`}`);
   }
   // The message line, when the docking display (which shows it otherwise) is not up.
-  if (!showDock && performance.now() < flight.noteUntil) lines.push(`<b>${flight.note.replace(/[<&]/g, (ch) => (ch === '<' ? '&lt;' : '&amp;'))}</b>`);
+  if (!showDock && !showLand && performance.now() < flight.noteUntil) lines.push(`<b>${flight.note.replace(/[<&]/g, (ch) => (ch === '<' ? '&lt;' : '&amp;'))}</b>`);
   hud.innerHTML = lines.join('\n');
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi } });

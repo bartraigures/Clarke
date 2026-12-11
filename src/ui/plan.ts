@@ -37,6 +37,8 @@ export interface ArrivalChoice {
   circle?: boolean;
   /** Go on to dock, where the destination has ports. */
   dock?: boolean;
+  /** Go on down to a free pad of this surface site (src/sim/surface.ts SITES), from the orbit asked for. */
+  land?: string;
 }
 
 export interface PlanPanelHooks {
@@ -44,7 +46,7 @@ export interface PlanPanelHooks {
   /** Run time warp up to the next burn. */
   warpToBurn: () => void;
   /** The places the autopilot can be sent, in menu order. */
-  destinations: { label: string; station: boolean; ports: boolean; defaultAltitudeKm: number; star?: boolean }[];
+  destinations: { label: string; station: boolean; ports: boolean; defaultAltitudeKm: number; star?: boolean; surface?: boolean }[];
   /** Engage the autopilot for destinations[index]. */
   setCourse: (index: number, mode: 'fast' | 'now' | 'cheapest', arrival: ArrivalChoice) => void;
   cancelCourse: () => void;
@@ -52,6 +54,10 @@ export interface PlanPanelHooks {
   burn: (index: number, way: 'ahead' | 'astern' | 'bow' | 'star', dvKms: number) => void;
   /** Autopilot status line. */
   status: () => string;
+  /** Low over a body with known ground, or standing on it: show the landing buttons. */
+  nearSurface?: () => boolean;
+  /** Landing autopilot: down on the nearest free pad, down below (on the ground track), or back up to orbit. */
+  landing?: (what: 'pad' | 'here' | 'climb') => void;
 }
 
 export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
@@ -75,6 +81,9 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
         <option value="d">Dock, from</option><option value="h">Hold at</option><option value="c">Circle at</option></select>
       <input id="plan-standoff" type="number" min="0.2" step="0.5" value="2" title="Distance from its surface"> km
     </div>
+    <div class="row" data-for="surface"><label>On arrival</label>
+      <span title="The autopilot flies to a 50 km orbit over the equator, then down on a free pad">50 km orbit, then down on a free pad</span>
+    </div>
     <div class="row" data-for="starburn"><label>Or burn</label>
       <select id="plan-way" title="Point and burn, for flight between stars: the drive fires this much and she then coasts">
         <option value="star">toward it</option><option value="ahead">along her motion</option><option value="astern">against her motion</option><option value="bow">as she lies</option></select>
@@ -85,6 +94,11 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       <button data-act="fast" title="Burn all the way: thrust, flip, brake. Days, but heavy on propellant">Fast</button>
       <button data-act="go" title="Coasting transfer leaving now. Months, nearly free">Economy</button>
       <button data-act="cheap" title="Coasting transfer, waiting for the cheapest launch window">Wait for window</button>
+    </div>
+    <div class="row" data-for="landing"><label>Surface</label>
+      <button data-act="landpad" id="plan-land-pad" title="Land on the nearest free pad of a base on this body (1)">Land at pad</button>
+      <button data-act="landhere" id="plan-land-here" title="Land on the ground track ahead, or below if hovering (2)">Land here</button>
+      <button data-act="climb" id="plan-climb" title="Lift off and climb to a round orbit above the peaks (3)">Climb to orbit</button>
     </div>
     <div class="out" id="plan-status"></div>
     <div class="row" style="margin-top:10px"><span class="title">MANOEUVRE PLAN</span>
@@ -131,9 +145,10 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       altIn.value = String(d.defaultAltitudeKm);
       apIn.value = String(d.defaultAltitudeKm * 10);
     }
-    show('orbit', !d.station && !d.star);
+    show('orbit', !d.station && !d.star && !d.surface);
+    show('surface', !!d.surface);
     show('starburn', !!d.star);
-    show('ellipse', !d.station && !d.star && shape.value === 'e');
+    show('ellipse', !d.station && !d.star && !d.surface && shape.value === 'e');
     show('station', d.station);
     // Only a station with ports can be docked at.
     const dockOpt = holdSel.querySelector<HTMLOptionElement>('option[value="d"]')!;
@@ -144,6 +159,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
   shape.addEventListener('change', () => syncArrival(false));
   syncArrival(true);
   const arrivalChoice = (): ArrivalChoice => {
+    if (hooks.destinations[Number(dest.value)].surface) return { altitude: 50e3 };
     if (hooks.destinations[Number(dest.value)].station) {
       return {
         standoff: Math.max(200, (Number(standoffIn.value) || 2) * 1e3),
@@ -161,7 +177,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
   });
 
   const newNode = () => {
-    if (ship.burn || ship.crashed) return;
+    if (ship.burn || ship.crashed || ship.landed) return;
     ship.nodes = [{ t: now() + 600, prograde: 0, normal: 0, radial: 0 }];
     ship.armed = false;
   };
@@ -170,6 +186,9 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     const b = (e.target as HTMLElement).closest('button');
     if (!b || ship.burn) return;
     const d = b.dataset;
+    if (d.act === 'landpad' || d.act === 'landhere' || d.act === 'climb') {
+      return hooks.landing?.(d.act === 'landpad' ? 'pad' : d.act === 'landhere' ? 'here' : 'climb');
+    }
     if (d.act === 'fast' || d.act === 'go' || d.act === 'cheap') {
       return hooks.setCourse(Number(dest.value), d.act === 'fast' ? 'fast' : d.act === 'go' ? 'now' : 'cheapest', arrivalChoice());
     }
@@ -219,6 +238,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     /** Call every frame with the current prediction. */
     refresh(patches: Patch[]) {
       statusOut.textContent = hooks.status();
+      show('landing', !!hooks.nearSurface?.());
       const node: ManeuverNode | null = ship.node;
       body.style.display = node ? '' : 'none';
       if (!node) return;
