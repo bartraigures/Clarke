@@ -2487,6 +2487,20 @@ document.addEventListener('visibilitychange', () => document.visibilityState ===
   }
 }
 
+// A purse top-up for trying things out: open the page with ?credits=100000 to add that much, once.
+{
+  const url = new URL(location.href), gift = Number(url.searchParams.get('credits'));
+  if (url.searchParams.has('credits')) {
+    url.searchParams.delete('credits');
+    history.replaceState(null, '', url); // so a reload does not pay out again
+    if (gift > 0 && Number.isFinite(gift)) {
+      econ.account.credits += Math.round(gift);
+      saveTo('auto');
+      say(`${fmtCr(Math.round(gift))} added to the purse: now ${fmtCr(econ.account.credits)}`, 12000);
+    }
+  }
+}
+
 renderer.setAnimationLoop(() => {
   const now = performance.now();
   const dt = Math.min(0.1, (now - last) / 1000);
