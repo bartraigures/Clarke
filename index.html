@@ -58,6 +58,21 @@
       #dock .ok { color: #7dffb0; }
       #dock .bad { color: #ff7d6a; }
       .label.node { color: #58c8ff; cursor: default; }
+      /* Saved games */
+      #savebar { position: fixed; right: 104px; bottom: 8px; display: flex; gap: 4px; }
+      #savebar button, #wreck button {
+        font: inherit; color: #b9d7c8; background: #12211f; border: 1px solid #2c4a45;
+        border-radius: 2px; padding: 2px 6px; cursor: pointer;
+      }
+      #savebar button:hover, #wreck button:hover { background: #1c3632; color: #fff; }
+      #savebar button.confirm, #wreck button.confirm { background: #7a3a12; border-color: #d4502a; color: #fff; }
+      #wreck button:disabled { opacity: 0.4; cursor: default; }
+      body.mapopen #savebar, body.mapopen #wreck { display: none !important; }
+      #wreck { position: fixed; left: 50%; top: 38%; transform: translate(-50%, -50%); width: 340px; padding: 14px 16px;
+        background: rgba(18, 8, 8, 0.92); border: 1px solid #d4502a; border-radius: 3px; text-align: center; }
+      #wreck .title { color: #ff7d6a; font-weight: 600; letter-spacing: 0.12em; font-size: 15px; }
+      #wreck .text { color: #b9d7c8; margin: 8px 0 12px; }
+      #wreck .row { display: flex; gap: 8px; justify-content: center; }
       /* Star map */
       body.mapopen #labels, body.mapopen #inset, body.mapopen #reticle, body.mapopen #dock, body.mapopen #help { display: none !important; }
       #map { position: fixed; inset: 0; cursor: grab; touch-action: none; }
@@ -124,7 +139,7 @@
     <div id="inset" style="display:none"></div>
     <div id="reticle" style="display:none"></div>
     <button id="mapbtn" title="Star map (m)">Star map</button>
-    <div id="help">drag: look &nbsp; wheel: zoom &nbsp; click a label or [ ]: focus &nbsp; , . : time warp &nbsp; space: pause &nbsp; o: orbits &nbsp; n: new manoeuvre node &nbsp; l: star names &nbsp; click a star: facts &nbsp; m: star map (drag/wheel, click a star, double-click or c: centre on it, z: centre on ship, Esc: close)<br>g: dock automatically &nbsp; r: hand control &nbsp; then WASD QE: turn &nbsp; IJKL: slide up/left/down/right &nbsp; H N: forward/back &nbsp; shift: fine &nbsp; t: hold &nbsp; u: undock &nbsp; v: port view &nbsp; f: floodlights</div>
+    <div id="help">drag: look &nbsp; wheel: zoom &nbsp; click a label or [ ]: focus &nbsp; , . : time warp &nbsp; space: pause &nbsp; o: orbits &nbsp; n: new manoeuvre node &nbsp; l: star names &nbsp; click a star: facts &nbsp; m: star map (drag/wheel, click a star, double-click or c: centre on it, z: centre on ship, Esc: close)<br>g: dock automatically &nbsp; r: hand control &nbsp; then WASD QE: turn &nbsp; IJKL: slide up/left/down/right &nbsp; H N: forward/back &nbsp; shift: fine &nbsp; t: hold &nbsp; u: undock &nbsp; v: port view &nbsp; f: floodlights &nbsp; p: quick-save &nbsp; shift+P: quick-load</div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

@@ -25,6 +25,32 @@ export interface Goal {
   bow?: Vec3;
 }
 
+/** A Starship's state as plain data (see Starship.snapshot). Infinite numbers are held as null. */
+export interface StarshipSnapshot {
+  base: number[];
+  fine: number[];
+  u: number[];
+  bow: number[];
+  accel: number;
+  rcsAccel: number;
+  turnRate: number;
+  throttle: number;
+  rcs: number;
+  lag: number;
+  dvBudget: number | null;
+  dvUsed: number;
+  burnLeft: number;
+  burnDir: number[];
+  miss: number | null;
+  closing: number;
+  time: number;
+  stopping: boolean;
+  arrived: boolean;
+  rcsOnly: boolean;
+  settled: boolean;
+  gRel: number;
+}
+
 const DEG = Math.PI / 180;
 
 // Making for a goal, she follows a speed law towards the mark: on the main drive,
@@ -437,6 +463,53 @@ export class Starship {
   private aimAt(x: number, y: number, z: number): void {
     this.aim.x = x; this.aim.y = y; this.aim.z = z;
     this.aimSet = true;
+  }
+
+  // --- Saving and restoring -------------------------------------------------------
+
+  /**
+   * Everything needed to carry on exactly where she is, as plain JSON-safe data:
+   * place (coarse base and fine offset kept apart, so no precision is lost), velocity,
+   * bow, drive, propellant, clocks, and the order in hand (stop, or a burn with what is
+   * left of it) with the latches of a final approach. A goal and the gravity are
+   * functions and are not included: give them again after `fromSnapshot`, the goal by
+   * `resumeGoal` so that an approach already settling is not started afresh.
+   */
+  snapshot(): StarshipSnapshot {
+    const v = (p: Vec3): [number, number, number] => [p.x, p.y, p.z];
+    const fin = (x: number) => (Number.isFinite(x) ? x : null);
+    return {
+      base: v(this.base), fine: v(this.fine), u: v(this.u), bow: v(this.bow),
+      accel: this.accel, rcsAccel: this.rcsAccel, turnRate: this.turnRate,
+      throttle: this.throttle, rcs: this.rcs, lag: this.lag,
+      dvBudget: fin(this.dvBudget), dvUsed: this.dvUsed,
+      burnLeft: this.burnLeft, burnDir: v(this.burnDir),
+      miss: fin(this.miss), closing: this.closing, time: this.time,
+      stopping: this.stopping, arrived: this.arrived, rcsOnly: this.rcsOnly, settled: this.settled, gRel: this.gRel,
+    };
+  }
+
+  /** A ship in exactly the state a snapshot was taken in (with no goal and no gravity yet). */
+  static fromSnapshot(s: StarshipSnapshot): Starship {
+    const vv = (a: readonly number[]) => vec3(a[0], a[1], a[2]);
+    const ss = new Starship(vv(s.base), vec3(), vv(s.bow));
+    ss.base = vv(s.base);
+    ss.fine = vv(s.fine);
+    ss.pos.x = ss.base.x + ss.fine.x; ss.pos.y = ss.base.y + ss.fine.y; ss.pos.z = ss.base.z + ss.fine.z;
+    ss.u.x = s.u[0]; ss.u.y = s.u[1]; ss.u.z = s.u[2];
+    ss.accel = s.accel; ss.rcsAccel = s.rcsAccel; ss.turnRate = s.turnRate;
+    ss.throttle = s.throttle; ss.rcs = s.rcs; ss.lag = s.lag;
+    ss.dvBudget = s.dvBudget ?? Infinity; ss.dvUsed = s.dvUsed;
+    ss.burnLeft = s.burnLeft;
+    ss.burnDir.x = s.burnDir[0]; ss.burnDir.y = s.burnDir[1]; ss.burnDir.z = s.burnDir[2];
+    ss.miss = s.miss ?? Infinity; ss.closing = s.closing; ss.time = s.time;
+    ss.stopping = s.stopping; ss.arrived = s.arrived; ss.rcsOnly = s.rcsOnly; ss.settled = s.settled; ss.gRel = s.gRel;
+    return ss;
+  }
+
+  /** Give back the goal she was making for when saved, keeping how far along the approach she is (unlike setGoal). */
+  resumeGoal(goal: Goal): void {
+    this.goal = goal;
   }
 
   /** The exact vector from here to a place, m: good to millimetres however far from the Sun. */

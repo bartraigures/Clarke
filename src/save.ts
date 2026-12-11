@@ -1,0 +1,431 @@
+// Saved games. Everything here is plain logic with no page in sight, so it can
+// be tested on its own: the shape of a saved game and its version, checking and
+// migrating what comes back from storage, turning body ids back into bodies,
+// the two save slots (and a place to set a bad save aside), and a registry of
+// extra sections that other parts of the game can add to every save.
+//
+// main.ts gathers the game's state into a Snapshot (takeSnapshot) and puts it
+// back (resolveSnapshot, then applyCore, then its own view and star flight).
+import type { Elements, Vec3 } from './sim/kepler';
+import type { Ship, ShipSnapshot } from './sim/ship';
+import type { StarshipSnapshot } from './sim/starflight';
+import type { Body, System } from './sim/system';
+import type { PlanMode } from './sim/autopilot';
+import type { ArrivalChoice } from './ui/plan';
+
+/** Bump when the shape changes, and add a migration from the old number below. */
+export const SAVE_VERSION = 1;
+
+/** Where a body that can move between stars (a carrier) is: its parent and orbit. */
+export interface BodyPlace { id: string; parent: string; el: Elements }
+/** An orbit a carrier has kept in a system (star: catalogue index, null for Sol). */
+export interface BerthSnap { carrier: string; star: number | null; parent: string; el: Elements }
+
+/** The goal of a star flight: the edge of the destination system (phase 1), or her berth there (phase 2). */
+export type GoalSnap =
+  | { kind: 'edge'; name: string; mark: Vec3; cruise: number }
+  | { kind: 'berth'; name: string; parent: string; el: Elements; cruise: number };
+
+/** A flight between stars in progress. Stars are catalogue indexes; null means Sol. */
+export interface CrossSnap {
+  ship: StarshipSnapshot;
+  /** The carrier she flies as, or null for the packet under her own drive. */
+  carrier: string | null;
+  /** The star her position is counted from. */
+  frame: number | null;
+  /** The system being made for (phase 1 or 2). */
+  dest: number | null;
+  phase: number;
+  cruise: number;
+  bow0: Vec3;
+  wasArrived: boolean;
+  /** The goal; null when stopping, burning or coasting (those live in `ship`). */
+  goal: GoalSnap | null;
+}
+
+export interface ViewSnap {
+  /** Body id the camera centres on; null for the ship. */
+  focus: string | null;
+  dist: number;
+  yaw: number;
+  pitch: number;
+  orbits: boolean;
+}
+
+export interface AutoSnap { target: string; mode: PlanMode; legs: number; arrival: ArrivalChoice }
+
+export interface Snapshot {
+  version: number;
+  /** Real time it was saved, ms since 1970. */
+  savedAt: number;
+  /** Sim time, s since J2000. */
+  t: number;
+  /** How far the ship's clock is behind home, s. */
+  clockLag: number;
+  /** Star systems brought into being, by catalogue index, in the order they were made. */
+  systems: number[];
+  ship: ShipSnapshot;
+  carriers: BodyPlace[];
+  berths: BerthSnap[];
+  cross: CrossSnap | null;
+  auto: AutoSnap | null;
+  /** Station the docking autopilot was taking her in to; it starts its approach again on load. */
+  docking: string | null;
+  view: ViewSnap;
+  /** Extra sections, by name (see registerSaveSection). */
+  sections?: Record<string, unknown>;
+}
+
+export class SaveError extends Error {}
+
+// ---------------------------------------------------------------- migration
+
+/**
+ * Migrations, keyed by the version they upgrade FROM. Each takes the raw object
+ * of that version and returns one of the next version. For example, when
+ * SAVE_VERSION becomes 2:
+ *   1: (s) => ({ ...s, version: 2, newField: defaultValue }),
+ */
+export const MIGRATIONS: Record<number, (s: any) => any> = {};
+
+/** Bring a parsed save up to the present version and check its shape. Throws SaveError. */
+export function migrate(raw: unknown, migrations = MIGRATIONS, current = SAVE_VERSION): Snapshot {
+  if (!raw || typeof raw !== 'object') throw new SaveError('save is not an object');
+  let s = raw as any;
+  if (typeof s.version !== 'number') throw new SaveError('save has no version');
+  if (s.version > current) throw new SaveError(`save is from a newer version (${s.version}; this game reads ${current})`);
+  while (s.version < current) {
+    const m = migrations[s.version];
+    if (!m) throw new SaveError(`no way to upgrade a version ${s.version} save`);
+    const from = s.version;
+    s = m(s);
+    if (!s || typeof s.version !== 'number' || s.version <= from) throw new SaveError(`upgrade from version ${from} failed`);
+  }
+  check(s);
+  return s as Snapshot;
+}
+
+/** Text to snapshot: parse, migrate, check. Throws SaveError. */
+export function decode(text: string): Snapshot {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new SaveError('save is not valid JSON');
+  }
+  return migrate(raw);
+}
+
+export const encode = (s: Snapshot): string => JSON.stringify(s);
+
+// ---------------------------------------------------------------- shape checks
+
+const fail = (where: string): never => {
+  throw new SaveError(`save is damaged (${where})`);
+};
+const num = (x: unknown, where: string) => (typeof x === 'number' && Number.isFinite(x) ? x : fail(where));
+const numOrNull = (x: unknown, where: string) => (x === null ? x : num(x, where));
+const str = (x: unknown, where: string) => (typeof x === 'string' && x ? x : fail(where));
+const bool = (x: unknown, where: string) => (typeof x === 'boolean' ? x : fail(where));
+const obj = (x: unknown, where: string): any => (x && typeof x === 'object' && !Array.isArray(x) ? x : fail(where));
+const arr = (x: unknown, where: string): any[] => (Array.isArray(x) ? x : fail(where));
+const vec = (x: unknown, where: string) => {
+  const v = obj(x, where);
+  num(v.x, where); num(v.y, where); num(v.z, where);
+};
+const triple = (x: unknown, where: string) => {
+  const a = arr(x, where);
+  if (a.length !== 3) fail(where);
+  a.forEach((k) => num(k, where));
+};
+const elements = (x: unknown, where: string) => {
+  const e = obj(x, where);
+  for (const k of ['a', 'e', 'i', 'lan', 'argp', 'M0', 'epoch']) num(e[k], `${where}.${k}`);
+};
+const starRef = (x: unknown, where: string) => (x === null ? null : Number.isInteger(x) && (x as number) >= 0 ? x : fail(where));
+
+function check(s: any): void {
+  num(s.savedAt, 'savedAt');
+  num(s.t, 't');
+  num(s.clockLag, 'clockLag');
+  arr(s.systems, 'systems').forEach((i) => starRef(i, 'systems'));
+  const sh = obj(s.ship, 'ship');
+  str(sh.parent, 'ship.parent');
+  elements(sh.el, 'ship.el');
+  num(sh.t, 'ship.t');
+  vec(sh.r, 'ship.r'); vec(sh.v, 'ship.v'); vec(sh.w, 'ship.w');
+  const q = arr(sh.q, 'ship.q');
+  if (q.length !== 4) fail('ship.q');
+  q.forEach((k) => num(k, 'ship.q'));
+  num(sh.dvSpent, 'ship.dvSpent'); num(sh.hull, 'ship.hull');
+  bool(sh.crashed, 'ship.crashed'); bool(sh.free, 'ship.free'); bool(sh.armed, 'ship.armed');
+  bool(sh.hold, 'ship.hold'); bool(sh.fine, 'ship.fine');
+  if (sh.wreckedOn !== null && typeof sh.wreckedOn !== 'string') fail('ship.wreckedOn');
+  if (sh.docked !== null) {
+    str(obj(sh.docked, 'ship.docked').station, 'ship.docked.station');
+    vec(sh.docked.offset, 'ship.docked.offset');
+  }
+  for (const n of arr(sh.nodes, 'ship.nodes')) {
+    obj(n, 'ship.nodes');
+    for (const k of ['t', 'prograde', 'normal', 'radial']) num(n[k], 'ship.nodes');
+    if (n.inertial !== undefined) vec(n.inertial, 'ship.nodes');
+  }
+  if (sh.burn !== null) {
+    vec(obj(sh.burn, 'ship.burn').dir, 'ship.burn');
+    num(sh.burn.remaining, 'ship.burn');
+  }
+  for (const c of arr(s.carriers, 'carriers')) {
+    str(obj(c, 'carriers').id, 'carriers'); str(c.parent, 'carriers'); elements(c.el, 'carriers');
+  }
+  for (const b of arr(s.berths, 'berths')) {
+    str(obj(b, 'berths').carrier, 'berths'); starRef(b.star, 'berths'); str(b.parent, 'berths'); elements(b.el, 'berths');
+  }
+  if (s.cross !== null) {
+    const c = obj(s.cross, 'cross');
+    const ss = obj(c.ship, 'cross.ship');
+    for (const k of ['base', 'fine', 'u', 'bow', 'burnDir']) triple(ss[k], `cross.ship.${k}`);
+    for (const k of ['accel', 'rcsAccel', 'turnRate', 'throttle', 'rcs', 'lag', 'dvUsed', 'burnLeft', 'closing', 'time', 'gRel']) num(ss[k], `cross.ship.${k}`);
+    numOrNull(ss.dvBudget, 'cross.ship.dvBudget');
+    numOrNull(ss.miss, 'cross.ship.miss');
+    for (const k of ['stopping', 'arrived', 'rcsOnly', 'settled']) bool(ss[k], `cross.ship.${k}`);
+    if (c.carrier !== null) str(c.carrier, 'cross.carrier');
+    starRef(c.frame, 'cross.frame');
+    starRef(c.dest, 'cross.dest');
+    if (![0, 1, 2].includes(c.phase)) fail('cross.phase');
+    num(c.cruise, 'cross.cruise');
+    vec(c.bow0, 'cross.bow0');
+    bool(c.wasArrived, 'cross.wasArrived');
+    if (c.goal !== null) {
+      const g = obj(c.goal, 'cross.goal');
+      str(g.name, 'cross.goal'); num(g.cruise, 'cross.goal');
+      if (g.kind === 'edge') vec(g.mark, 'cross.goal.mark');
+      else if (g.kind === 'berth') { str(g.parent, 'cross.goal'); elements(g.el, 'cross.goal'); }
+      else fail('cross.goal.kind');
+    }
+  }
+  if (s.auto !== null) {
+    const a = obj(s.auto, 'auto');
+    str(a.target, 'auto.target');
+    if (!['fast', 'now', 'cheapest'].includes(a.mode)) fail('auto.mode');
+    num(a.legs, 'auto.legs');
+    obj(a.arrival, 'auto.arrival');
+  }
+  if (s.docking !== null) str(s.docking, 'docking');
+  const v = obj(s.view, 'view');
+  if (v.focus !== null) str(v.focus, 'view.focus');
+  num(v.dist, 'view.dist'); num(v.yaw, 'view.yaw'); num(v.pitch, 'view.pitch'); bool(v.orbits, 'view.orbits');
+  if (s.sections !== undefined) obj(s.sections, 'sections');
+}
+
+// ---------------------------------------------------------------- ids to bodies
+
+/** What restoring needs from the game. */
+export interface SaveWorld {
+  /** Bring a star's system into being by catalogue index (a no-op if it exists). Throw if there is no such star. */
+  ensureStar(index: number): void;
+  /** The body with this id, if there is one. */
+  find(id: string): Body | undefined;
+}
+
+/**
+ * Make every star system the save mentions, then check that every body it names
+ * exists. Returns a lookup that cannot fail. Throws SaveError, having changed
+ * nothing but (possibly) generating systems, which is harmless.
+ */
+export function resolveSnapshot(s: Snapshot, world: SaveWorld): (id: string) => Body {
+  const stars = new Set<number>(s.systems);
+  for (const b of s.berths) if (b.star !== null) stars.add(b.star);
+  if (s.cross) for (const k of [s.cross.frame, s.cross.dest]) if (k !== null) stars.add(k);
+  for (const i of stars) {
+    try {
+      world.ensureStar(i);
+    } catch (e) {
+      throw new SaveError(`cannot rebuild star system ${i}: ${(e as Error).message}`);
+    }
+  }
+  const ids = new Set<string>([s.ship.parent]);
+  if (s.ship.docked) ids.add(s.ship.docked.station);
+  for (const c of s.carriers) ids.add(c.id).add(c.parent);
+  for (const b of s.berths) ids.add(b.carrier).add(b.parent);
+  if (s.cross?.carrier) ids.add(s.cross.carrier);
+  if (s.cross?.goal?.kind === 'berth') ids.add(s.cross.goal.parent);
+  if (s.auto) ids.add(s.auto.target);
+  if (s.docking) ids.add(s.docking);
+  if (s.view.focus) ids.add(s.view.focus);
+  const missing = [...ids].filter((id) => !world.find(id));
+  if (missing.length) throw new SaveError(`save names bodies that do not exist: ${missing.join(', ')}`);
+  return (id: string) => world.find(id)!;
+}
+
+/** Put the carriers back where they were and the ship as she was. Run after resolveSnapshot. */
+export function applyCore(s: Snapshot, sys: System, ship: Ship, get: (id: string) => Body): void {
+  for (const c of s.carriers) sys.reparent(get(c.id), get(c.parent), { ...c.el });
+  sys.update(s.t);
+  ship.restore(s.ship, get);
+}
+
+/** The carriers' places, for the save. */
+export const placesOf = (bodies: Body[]): BodyPlace[] =>
+  bodies.filter((b) => b.parent && b.def.elements).map((b) => ({ id: b.def.id, parent: b.parent!.def.id, el: { ...b.def.elements! } }));
+
+/** Assemble a snapshot: the game's own state plus every registered section. */
+export function takeSnapshot(core: Omit<Snapshot, 'version' | 'savedAt' | 'sections'>, registry = defaultSections, now = Date.now()): Snapshot {
+  const sections = registry.save();
+  return { version: SAVE_VERSION, savedAt: now, ...core, ...(Object.keys(sections).length ? { sections } : {}) };
+}
+
+// ---------------------------------------------------------------- extra sections
+
+/** A part of the game that keeps its own state in the save (cargo, money, ...). */
+export interface SaveSection {
+  /** Plain JSON-safe data. */
+  save(): unknown;
+  /** Take back what `save` gave. May throw: the error is reported and the rest of the load goes on. */
+  load(data: unknown): void;
+  /** Called on load when the save has no data for this section (an older save, say): start afresh. */
+  reset?(): void;
+}
+
+export class SectionRegistry {
+  private readonly handlers = new Map<string, SaveSection>();
+  /** Data loaded for sections nobody has registered (yet): handed over on registration, and kept in later saves. */
+  private readonly pending = new Map<string, unknown>();
+
+  /** Add a section. If a save already loaded has data for it, that is loaded into it at once. */
+  register(name: string, h: SaveSection): void {
+    this.handlers.set(name, h);
+    if (this.pending.has(name)) {
+      const data = this.pending.get(name);
+      this.pending.delete(name);
+      h.load(data);
+    }
+  }
+
+  save(): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const [name, data] of this.pending) out[name] = data;
+    for (const [name, h] of this.handlers) out[name] = h.save();
+    return out;
+  }
+
+  /** Hand each section its data. Returns problems, one line each. */
+  load(sections: Record<string, unknown> | undefined): string[] {
+    const problems: string[] = [];
+    this.pending.clear();
+    const data = sections ?? {};
+    for (const [name, h] of this.handlers) {
+      try {
+        if (name in data) h.load(data[name]);
+        else h.reset?.();
+      } catch (e) {
+        problems.push(`${name}: ${(e as Error).message}`);
+      }
+    }
+    for (const name of Object.keys(data)) if (!this.handlers.has(name)) this.pending.set(name, data[name]);
+    return problems;
+  }
+}
+
+export const defaultSections = new SectionRegistry();
+/** Add a section to every save: `registerSaveSection('trade', { save: () => ..., load: (d) => ..., reset: () => ... })`. */
+export const registerSaveSection = (name: string, h: SaveSection) => defaultSections.register(name, h);
+
+// ---------------------------------------------------------------- storage
+
+/** The part of localStorage used here. */
+export interface KeyValue {
+  getItem(k: string): string | null;
+  setItem(k: string, v: string): void;
+  removeItem(k: string): void;
+}
+
+export type Slot = 'auto' | 'quick';
+const SLOTS: Slot[] = ['auto', 'quick'];
+
+/** Two save slots and a place to set aside a save that would not load. */
+export class SaveStore {
+  constructor(private readonly kv: KeyValue, private readonly prefix = 'space.save.') {}
+
+  key(slot: Slot | 'bad'): string {
+    return this.prefix + slot;
+  }
+
+  /** Write a save. Returns an error message, or null. */
+  write(slot: Slot, s: Snapshot): string | null {
+    const text = encode(s);
+    try {
+      this.kv.setItem(this.key(slot), text);
+      return null;
+    } catch {
+      // Out of room: the set-aside bad save is the only thing worth giving up.
+      try {
+        this.kv.removeItem(this.key('bad'));
+        this.kv.setItem(this.key(slot), text);
+        return null;
+      } catch (e) {
+        return `could not save (${(e as Error).name || 'storage refused'})`;
+      }
+    }
+  }
+
+  raw(slot: Slot): string | null {
+    try {
+      return this.kv.getItem(this.key(slot));
+    } catch {
+      return null;
+    }
+  }
+
+  has(slot: Slot): boolean {
+    return this.raw(slot) !== null;
+  }
+
+  /** When a slot was saved (ms), from a quick look; 0 if it cannot tell. */
+  private when(slot: Slot): number {
+    const m = /"savedAt":(\d+(?:\.\d+)?)/.exec(this.raw(slot) ?? '');
+    return m ? Number(m[1]) : 0;
+  }
+
+  /** Slots holding a save, newest first. */
+  newest(): Slot[] {
+    return SLOTS.filter((s) => this.has(s)).sort((a, b) => this.when(b) - this.when(a));
+  }
+
+  /** Read and check a slot. Throws SaveError for a save that is there but bad. Null if empty. */
+  read(slot: Slot): Snapshot | null {
+    const text = this.raw(slot);
+    return text === null ? null : decode(text);
+  }
+
+  /** Move a bad save out of its slot, under the 'bad' key, with why it failed, for looking at later. */
+  setAside(slot: Slot, why: string): void {
+    const text = this.raw(slot);
+    try {
+      this.kv.removeItem(this.key(slot));
+      if (text !== null) this.kv.setItem(this.key('bad'), JSON.stringify({ slot, why, at: Date.now(), text }));
+    } catch {
+      // nothing more to be done
+    }
+  }
+
+  clear(): void {
+    for (const s of SLOTS) {
+      try {
+        this.kv.removeItem(this.key(s));
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/** A KeyValue in memory, for tests or when the browser offers no storage. */
+export function memoryStore(): KeyValue & { data: Map<string, string> } {
+  const data = new Map<string, string>();
+  return {
+    data,
+    getItem: (k) => data.get(k) ?? null,
+    setItem: (k, v) => void data.set(k, v),
+    removeItem: (k) => void data.delete(k),
+  };
+}

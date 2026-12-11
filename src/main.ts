@@ -25,7 +25,9 @@ import { createStarMap } from './render/starmap';
 import { qrotate } from './sim/quat';
 import { isCarrier } from './sim/carrier';
 import { C, G0 } from './sim/voyage';
-import { Starship } from './sim/starflight';
+import { Starship, type Goal } from './sim/starflight';
+import { applyCore, defaultSections, placesOf, resolveSnapshot, SaveError, SaveStore, takeSnapshot, memoryStore, type BerthSnap, type CrossSnap, type Slot, type Snapshot } from './save';
+import { createSaveUi } from './ui/saves';
 import { buildStarSystem, estimateStar, parkingOrbit } from './sim/starsystem';
 import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
@@ -715,9 +717,15 @@ function orderCarrier(order: StarOrder, cruise: number): void {
   const d = Math.hypot(o.x - cx, o.y - cy, o.z - cz);
   say(`${who}: course for ${T.name}`);
   if (d < 1.5 * W) return comeIn(T);
-  const k = W / d, mark = { x: cx + (o.x - cx) * k, y: cy + (o.y - cy) * k, z: cz + (o.z - cz) * k }, rest = { x: 0, y: 0, z: 0 };
+  const k = W / d, mark = { x: cx + (o.x - cx) * k, y: cy + (o.y - cy) * k, z: cz + (o.z - cz) * k };
   cross.phase = 1;
-  ss.setGoal({ name: T.name, pos: () => mark, vel: () => rest, cruise });
+  ss.setGoal(edgeGoal(T.name, mark, cruise));
+}
+
+/** The first leg's goal: to come to rest at `mark` (counted from the frame's star), at the edge of a system. */
+function edgeGoal(name: string, mark: Vec3, cruise: number): Goal {
+  const rest = { x: 0, y: 0, z: 0 };
+  return { name, pos: () => mark, vel: () => rest, cruise };
 }
 
 /** The pull of a system's star and planets, at a place counted from that star. */
@@ -750,22 +758,27 @@ function rebase(T: Sys) {
 const br = vec3(), bv = vec3(), qr = vec3(), qv = vec3();
 function comeIn(T: Sys) {
   rebase(T);
-  const ss = cross.ship!, berth = berthIn(T), { parent, el } = berth;
+  const ss = cross.ship!, berth = berthIn(T);
   cross.berth = berth;
   cross.phase = 2;
+  let cruise = Math.min(cross.cruise, 0.02);
+  if (Number.isFinite(ss.dvBudget)) cruise = Math.min(cruise, (0.4 * (ss.dvBudget - ss.dvUsed)) / C);
+  ss.setGoal(berthGoal(ss, T.name, berth, cruise));
+}
+
+/** The last leg's goal: at rest in her berth's orbit, bow as it was when she left. */
+function berthGoal(ss: Starship, name: string, { parent, el }: Berth, cruise: number): Goal {
   const at = (t: number) => {
     stateOfBody(parent, t, qr, qv);
     stateAt(el, parent.def.mu, t, br, bv);
   };
-  let cruise = Math.min(cross.cruise, 0.02);
-  if (Number.isFinite(ss.dvBudget)) cruise = Math.min(cruise, (0.4 * (ss.dvBudget - ss.dvUsed)) / C);
-  ss.setGoal({
-    name: T.name,
+  return {
+    name,
     pos: (t) => (at(t), { x: qr.x + br.x, y: qr.y + br.y, z: qr.z + br.z }),
     vel: (t) => (at(t ?? ss.time), { x: qv.x + bv.x, y: qv.y + bv.y, z: qv.z + bv.z }),
     cruise,
     bow: cross.bow0,
-  });
+  };
 }
 
 let skyAge = 0;
@@ -1151,9 +1164,9 @@ const held = new Set<string>();
 const FLIGHT_KEYS = new Set(['w', 'a', 's', 'd', 'q', 'e', 'i', 'j', 'k', 'l', 'h', 'n']);
 const dockDisplay = createDockingDisplay();
 const fmtLy = (m: number) => (m < 0.01 * LIGHT_YEAR ? `${(m / AU).toFixed(m < 100 * AU ? 2 : 0)} AU` : `${(m / LIGHT_YEAR).toFixed(3)} ly`);
-const say = (text: string) => {
+const say = (text: string, ms = 4000) => {
   flight.note = text;
-  flight.noteUntil = performance.now() + 4000;
+  flight.noteUntil = performance.now() + ms;
 };
 
 /** The docking autopilot, while it has the ship. */
@@ -1227,6 +1240,7 @@ addEventListener('keydown', (e) => {
   // The star map: m or Esc closes it; while open only its own keys and the time-warp keys work.
   if (key === 'm' || (starMap.open && e.key === 'Escape')) return starMap.toggle();
   if (starMap.open && (starMap.key(key) || !(e.key === ',' || e.key === '.' || e.key === ' '))) return;
+  if (key === 'p' && !e.repeat) return e.shiftKey ? void loadSlot('quick') : quickSave(); // saved games
   if ((key === 'r' || key === 'g') && cross.ship && !cross.carrier) return say('In star flight: use the Go to menu (Sol, Stop or a star), or Clear to cut the drive');
   if (key === 'r') return setFlight(!flight.on);
   if (key === 'g') {
@@ -1317,10 +1331,244 @@ let last = performance.now();
 let wasFlying = false;
 let attitudeSet = false;
 
+// ---------- saved games ----------
+// One autosave slot and one quick-save slot (src/save.ts). Autosaves every 30 s of
+// real time and whenever she docks, undocks, sets out for or arrives at a star, and
+// when the page is hidden; never once she is wrecked, or heading into a planet, so
+// the last good one is kept to go back to.
+const AUTOSAVE_MS = 30e3;
+const NOTE_KEY = 'space.save.note'; // a message to show after a deliberate reload
+const saves = new SaveStore((() => {
+  try {
+    localStorage.getItem(NOTE_KEY);
+    return localStorage;
+  } catch {
+    return memoryStore(); // storage refused (private mode, say): saves last as long as the page
+  }
+})());
+let leaving = false; // reloading on purpose: save nothing more
+let lastAutosave = performance.now();
+let wasDocked = !!ship.docked, wasAway = false;
+const starIndex = (S: Sys) => (S.star ? S.star.index : null);
+const sysByIndex = (i: number | null) => (i === null ? SOLSYS : ensureSystem(catalogue.stars[i]));
+const findBody = (id: string): Body | undefined => {
+  try {
+    return sys.get(id);
+  } catch {
+    return undefined;
+  }
+};
+
+function snapshotGame(): Snapshot {
+  const ss = cross.ship;
+  let c: CrossSnap | null = null;
+  if (ss) {
+    const g = ss.goal;
+    c = {
+      ship: ss.snapshot(), carrier: cross.carrier?.def.id ?? null, frame: starIndex(cross.frame),
+      dest: cross.dest ? starIndex(cross.dest) : null, phase: cross.phase, cruise: cross.cruise,
+      bow0: { ...cross.bow0 }, wasArrived: cross.wasArrived,
+      goal: !g ? null
+        : cross.phase === 2 && cross.berth
+          ? { kind: 'berth', name: g.name, parent: cross.berth.parent.def.id, el: { ...cross.berth.el }, cruise: g.cruise }
+          : { kind: 'edge', name: g.name, mark: { ...g.pos(ss.time) }, cruise: g.cruise },
+    };
+  }
+  const kept: BerthSnap[] = [];
+  for (const [car, m] of berths) for (const [S, b] of m) kept.push({ carrier: car.def.id, star: starIndex(S), parent: b.parent.def.id, el: { ...b.el } });
+  return takeSnapshot({
+    t: state.t, clockLag,
+    systems: systems.filter((S) => S.star).map((S) => S.star!.index),
+    ship: ship.snapshot(),
+    carriers: placesOf(sys.bodies.filter(isCarrier)),
+    berths: kept,
+    cross: c,
+    auto: auto.target ? { target: auto.target.def.id, mode: auto.mode, legs: auto.legs, arrival: { ...auto.arrival } } : null,
+    docking: docking ? docking.station.def.id : null,
+    view: { focus: state.focus === shipTarget ? null : state.focus.body?.def.id ?? null, dist: state.dist, yaw: state.yaw, pitch: state.pitch, orbits: state.orbits },
+  });
+}
+
+/**
+ * Put the game back as a snapshot has it. Throws SaveError, having changed
+ * nothing that matters, if the save names a star or body that cannot be found;
+ * anything thrown after that has left the game half-restored (see loadSlot).
+ * Returns problems with extra sections, if any.
+ */
+function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
+  const get = resolveSnapshot(s, {
+    ensureStar: (i) => {
+      const st = catalogue.stars[i];
+      if (!st || st.pc === null) throw new Error('no such star in the catalogue');
+      ensureSystem(st);
+    },
+    find: findBody,
+  });
+  mid.changing = true;
+  stopDocking();
+  flight.on = flight.portView = false;
+  held.clear();
+  Object.assign(cross, { ship: null, carrier: null, off: { x: 0, y: 0, z: 0 }, phase: 0, dest: null, berth: null, status: '', wasArrived: false, frame: SOLSYS });
+  setStar(null);
+  state.t = s.t;
+  state.warp = 0;
+  sys.update(state.t);
+  applyCore(s, sys, ship, get);
+  for (const c of s.carriers) remakeOrbit(get(c.id));
+  clockLag = s.clockLag;
+  berths.clear();
+  for (const b of s.berths) {
+    const car = get(b.carrier);
+    if (!berths.has(car)) berths.set(car, new Map());
+    berths.get(car)!.set(sysByIndex(b.star), { parent: get(b.parent), el: { ...b.el } });
+  }
+  if (s.cross) {
+    const c = s.cross, ss = Starship.fromSnapshot(c.ship);
+    cross.ship = ss;
+    cross.carrier = c.carrier ? get(c.carrier) : null;
+    cross.frame = sysByIndex(c.frame);
+    ss.gravity = gravityIn(cross.frame);
+    cross.phase = c.phase;
+    cross.dest = c.phase > 0 ? sysByIndex(c.dest) : null;
+    cross.cruise = c.cruise;
+    cross.bow0 = { ...c.bow0 };
+    cross.wasArrived = c.wasArrived;
+    setStar(cross.dest?.star ?? null);
+    const g = c.goal;
+    if (g?.kind === 'edge') ss.resumeGoal(edgeGoal(g.name, { ...g.mark }, g.cruise));
+    else if (g?.kind === 'berth') {
+      cross.berth = { parent: get(g.parent), el: { ...g.el } };
+      ss.resumeGoal(berthGoal(ss, g.name, cross.berth, g.cruise));
+    }
+    ss.to(anchorPos(), gapV);
+    cross.off = { x: -gapV.x, y: -gapV.y, z: -gapV.z };
+  }
+  Object.assign(auto, s.auto
+    ? { target: get(s.auto.target), mode: s.auto.mode, legs: s.auto.legs, arrival: { ...s.auto.arrival }, status: 'Plotting…' }
+    : { target: null, legs: 0, status: 'No destination set' });
+  listDestinations();
+  const st = s.docking ? get(s.docking) : null;
+  if (st && !ship.docked && !ship.crashed && !cross.ship && st.parent === ship.parent) startDocking(st);
+  else if (ship.free && !ship.docked && !ship.crashed) flight.on = true; // drifting under real forces: the pilot has her
+  state.focus = s.view.focus ? targets.find((t) => t.body === get(s.view.focus!)) ?? shipTarget : shipTarget;
+  Object.assign(state, { dist: s.view.dist, yaw: s.view.yaw, pitch: s.view.pitch, orbits: s.view.orbits });
+  attitudeSet = true; // keep the attitude she was saved with
+  wasFlying = ship.nodes.length > 0 || !!ship.burn || !!auto.target;
+  trajectoryKey = '';
+  placeShip();
+  const o = cross.ship ? cross.frame.origin : here().origin, p = cross.ship ? cross.ship.pos : vec3();
+  sky.viewFrom(o.x + p.x, o.y + p.y, o.z + p.z);
+  wasDocked = !!ship.docked;
+  wasAway = !!cross.ship;
+  return defaultSections.load(s.sections);
+}
+
+/** Start the page again, with a message for after (the only safe way out of a half-made load, and how a new game begins). */
+function reloadWith(note: string) {
+  leaving = true;
+  try {
+    sessionStorage.setItem(NOTE_KEY, note);
+  } catch {
+    // no message, then
+  }
+  location.reload();
+}
+
+const SLOT_NAME = { auto: 'autosave', quick: 'quick-save' };
+/** Load a slot. On failure the bad save is set aside under space.save.bad; returns whether it loaded. */
+function loadSlot(slot: Slot): boolean {
+  const mid = { changing: false };
+  let s: Snapshot | null = null;
+  try {
+    s = saves.read(slot);
+    if (!s) return say(`No ${SLOT_NAME[slot]} to load`), false;
+    const problems = restoreGame(s, mid);
+    const when = new Date(s.savedAt).toLocaleString();
+    say(`Loaded ${SLOT_NAME[slot]} of ${when}. Time warp x1${problems.length ? `. Not restored: ${problems.join('; ')}` : ''}`, 8000);
+    lastAutosave = performance.now();
+    return true;
+  } catch (e) {
+    const why = e instanceof SaveError ? e.message : `restore failed: ${(e as Error).message}`;
+    console.error('Save would not load', e);
+    saves.setAside(slot, why);
+    if (mid.changing) reloadWith(`The ${SLOT_NAME[slot]} would not load (${why}); it was kept as space.save.bad`);
+    else say(`The ${SLOT_NAME[slot]} would not load (${why}); kept as space.save.bad`, 10000);
+    return false;
+  }
+}
+
+function saveTo(slot: Slot): boolean {
+  if (leaving) return false;
+  const err = saves.write(slot, snapshotGame());
+  if (err) say(`Not saved: ${err}`);
+  return !err;
+}
+
+/** Whether an autosave now would be one worth going back to. */
+const goodToSave = () => !ship.crashed && !(ship.nextEvent.kind === 'impact' && !cross.ship && !ship.docked);
+function autosave() {
+  lastAutosave = performance.now();
+  if (goodToSave()) saveTo('auto');
+}
+function quickSave() {
+  if (ship.crashed) return say('Wrecked: nothing worth saving. Load a save or start a new game');
+  if (saveTo('quick')) say('Quick-saved');
+}
+function newGame() {
+  saves.clear();
+  reloadWith('New game');
+}
+/** Each frame: autosave when it is time, or when something has just happened. */
+function saveTick() {
+  const docked = !!ship.docked, isAway = !!cross.ship;
+  if (docked !== wasDocked || isAway !== wasAway || performance.now() - lastAutosave > AUTOSAVE_MS) autosave();
+  wasDocked = docked;
+  wasAway = isAway;
+  saveUi.update(ship.crashed, ship.wreckedOn ? `Wrecked in collision with ${ship.wreckedOn}` : `Crashed into ${ship.parent.def.name}`);
+}
+const saveUi = createSaveUi({
+  quickSave,
+  quickLoad: () => void loadSlot('quick'),
+  loadLast: () => {
+    for (const slot of saves.newest()) if (loadSlot(slot)) return;
+  },
+  newGame,
+  canLoad: () => saves.has('auto') || saves.has('quick'),
+});
+addEventListener('pagehide', () => leaving || autosave());
+document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && !leaving && autosave());
+{
+  // On opening the page, carry on from the newest save there is.
+  let note: string | null = null;
+  try {
+    note = sessionStorage.getItem(NOTE_KEY);
+    sessionStorage.removeItem(NOTE_KEY);
+  } catch {
+    // none
+  }
+  const failed: string[] = [];
+  let resumed = '';
+  for (const slot of saves.newest()) {
+    if (loadSlot(slot)) {
+      resumed = flight.note.replace(/^Loaded /, '');
+      break;
+    }
+    if (leaving) break; // reloading
+    failed.push(flight.note);
+  }
+  if (note) failed.unshift(note);
+  if (!leaving) {
+    const parts = [...failed, resumed ? `Resumed from your last save: ${resumed}` : failed.length ? 'Starting fresh' : ''];
+    const text = parts.filter(Boolean).join('. ');
+    if (text) say(text, 12000);
+  }
+}
+
 renderer.setAnimationLoop(() => {
   const now = performance.now();
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
+  saveTick();
 
   // state.warp is what the player asked for. The rate actually used eases down
   // ahead of an ignition and is capped during a burn, then comes back by itself.
@@ -1558,8 +1806,10 @@ renderer.setAnimationLoop(() => {
     const H = here();
     lines.push(`${H === SOLSYS ? 'sun    ' : 'star   '} ${fmtDist(Math.hypot(f.pos.x, f.pos.y, f.pos.z))}${H === SOLSYS ? '' : `   ${H.name}, ${fmtLy(Math.hypot(H.origin.x, H.origin.y, H.origin.z))} from Sol`}`);
   }
+  // The message line, when the docking display (which shows it otherwise) is not up.
+  if (!showDock && performance.now() < flight.noteUntil) lines.push(`<b>${flight.note.replace(/[<&]/g, (ch) => (ch === '<' ? '&lt;' : '&amp;'))}</b>`);
   hud.innerHTML = lines.join('\n');
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame } });

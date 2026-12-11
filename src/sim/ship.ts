@@ -223,6 +223,29 @@ function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: numb
 
 const rcsDir = vec3(1, 0, 0);
 
+/** A Ship's state as plain data (see Ship.snapshot). */
+export interface ShipSnapshot {
+  /** Id of the body whose sphere of influence she is in. */
+  parent: string;
+  el: Elements;
+  t: number;
+  r: Vec3;
+  v: Vec3;
+  q: Quat;
+  w: Vec3;
+  dvSpent: number;
+  hull: number;
+  crashed: boolean;
+  wreckedOn: string | null;
+  free: boolean;
+  docked: { station: string; offset: Vec3 } | null;
+  nodes: ManeuverNode[];
+  armed: boolean;
+  burn: { dir: Vec3; remaining: number } | null;
+  hold: boolean;
+  fine: boolean;
+}
+
 /** A ship under thrust: which body it is near, and its state relative to that body. */
 export interface FlightState {
   parent: Body;
@@ -613,6 +636,53 @@ export class Ship {
       this.setOrbitFromState();
       this.event = findEvent(this.parent, this.el, this.t);
     }
+  }
+
+  /** The ship's state as plain JSON-safe data, bodies named by id. */
+  snapshot(): ShipSnapshot {
+    const c = (p: Vec3): Vec3 => ({ x: p.x, y: p.y, z: p.z });
+    return {
+      parent: this.parent.def.id, el: { ...this.el }, t: this.t, r: c(this.r), v: c(this.v),
+      q: [...this.q] as Quat, w: c(this.w),
+      dvSpent: this.dvSpent, hull: this.hull, crashed: this.crashed, wreckedOn: this.wreckedOn,
+      free: this.free,
+      docked: this.docked ? { station: this.docked.station.def.id, offset: c(this.docked.offset) } : null,
+      nodes: this.nodes.map((n) => ({ ...n, ...(n.inertial ? { inertial: c(n.inertial) } : {}) })),
+      armed: this.armed,
+      burn: this.burn ? { dir: c(this.burn.dir), remaining: this.burn.remaining } : null,
+      hold: this.controls.hold, fine: this.controls.fine,
+    };
+  }
+
+  /**
+   * Put the ship back as a snapshot has it. `body` turns an id into the body;
+   * it should throw for one it does not know. The hand controls are left at rest.
+   */
+  restore(s: ShipSnapshot, body: (id: string) => Body): void {
+    const parent = body(s.parent);
+    const station = s.docked ? body(s.docked.station) : null;
+    this.parent = parent;
+    this.el = { ...s.el };
+    this.t = s.t;
+    Object.assign(this.r, s.r);
+    Object.assign(this.v, s.v);
+    this.q = [s.q[0], s.q[1], s.q[2], s.q[3]];
+    Object.assign(this.w, s.w);
+    this.dvSpent = s.dvSpent;
+    this.hull = s.hull;
+    this.crashed = s.crashed;
+    this.wreckedOn = s.wreckedOn;
+    this.free = s.free;
+    this.docked = station ? { station, offset: { ...s.docked!.offset } } : null;
+    this.nodes = s.nodes.map((n) => ({ ...n, ...(n.inertial ? { inertial: { ...n.inertial } } : {}) }));
+    this.armed = s.armed;
+    this.burn = s.burn ? { dir: { ...s.burn.dir }, remaining: s.burn.remaining } : null;
+    const k = this.controls;
+    k.thrust.x = k.thrust.y = k.thrust.z = k.torque.x = k.torque.y = k.torque.z = 0;
+    k.hold = s.hold;
+    k.fine = s.fine;
+    this.event = findEvent(this.parent, this.el, this.t);
+    this.version++;
   }
 
   setOrbitFromState(): void {
