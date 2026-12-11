@@ -2262,7 +2262,13 @@ renderer.setAnimationLoop(() => {
     portEye.set(SHIP_PORT.pos.x + 0.6, SHIP_PORT.pos.y, SHIP_PORT.pos.z).applyQuaternion(camera.quaternion);
     cx = shipTarget.pos.x + portEye.x; cy = shipTarget.pos.y + portEye.y; cz = shipTarget.pos.z + portEye.z;
     camera.quaternion.multiply(PORT_LOOK);
-  } else camera.lookAt(-ox, -oy, -oz);
+  } else {
+    // Low over a surface, or standing on one, the horizon is kept level: "up" is away from the ground.
+    const rl = Math.hypot(ship.r.x, ship.r.y, ship.r.z);
+    if (f === shipTarget && (sread || ship.landed) && rl > 0) camera.up.set(ship.r.x / rl, ship.r.y / rl, ship.r.z / rl);
+    else camera.up.set(0, 0, 1);
+    camera.lookAt(-ox, -oy, -oz);
+  }
   camera.updateMatrixWorld();
 
   // Subtract in float64, and only then hand the (now small) numbers to the GPU.
