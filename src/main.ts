@@ -1,0 +1,1565 @@
+// The real Sol system on Kepler rails, one ship under patched conics, and a
+// manoeuvre planner. Rendering is camera-relative, so float32 GPU maths never
+// sees a large coordinate.
+import { reachOf } from './sim/carrier';
+import * as THREE from 'three/webgpu';
+import { apoapsis, periapsis, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
+import { AU, J2000_UNIX, SOL, type BodyKind } from './sim/sol';
+import { System, type Body } from './sim/system';
+import { Ship, predict, type Patch } from './sim/ship';
+import { parkingRadius, planLeg, type PlanMode } from './sim/autopilot';
+import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
+import { buildRcs } from './render/ships/rcs';
+import { createPlanPanel, type ArrivalChoice } from './ui/plan';
+import { createSky } from './render/sky';
+import { buildStation, spinStation } from './render/station';
+import { createDockingDisplay } from './ui/docking';
+import { SHIP_PORT, approach, contact, undock, type Approach } from './sim/docking';
+import { qFromAxes, qslerp } from './sim/quat';
+import { DockPilot, canDock } from './sim/dockpilot';
+import { collide } from './sim/collision';
+import { buildRock, isRock } from './render/rocks';
+import { disposeSurface, paintSurface, surfaceFor, surfaceTextures, type SurfaceImages, type SurfaceSpec, type SurfaceTextures } from './render/planettex';
+import { createStarUi } from './ui/stars';
+import { createStarMap } from './render/starmap';
+import { qrotate } from './sim/quat';
+import { isCarrier } from './sim/carrier';
+import { C, G0 } from './sim/voyage';
+import { Starship } from './sim/starflight';
+import { buildStarSystem, estimateStar, parkingOrbit } from './sim/starsystem';
+import type { Elements } from './sim/kepler';
+import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
+import { loadCatalogue } from './sim/stars';
+import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
+
+const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
+const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
+
+const sys = new System(SOL);
+const t0 = Date.now() / 1000 - J2000_UNIX; // sim time, s since J2000
+sys.update(t0);
+
+// A packet in a 400 km parking orbit around Earth, in the Moon's orbital plane
+// so that a single prograde burn can reach the Moon.
+const moonEl = sys.get('moon').def.elements!;
+const ship = new Ship(
+  sys.get('earth'),
+  { a: 6.771e6, e: 0.0005, i: moonEl.i, lan: moonEl.lan, argp: 0, M0: 0, epoch: t0 },
+  t0,
+);
+
+/** Anything the camera can centre on. */
+interface Target {
+  name: string;
+  kind: BodyKind;
+  radius: number;
+  pos: Vec3;
+  body: Body | null;
+}
+const shipTarget: Target = { name: 'Packet', kind: 'ship', radius: 22.5 * PACKET_SCALE, pos: vec3(), body: null };
+const targets: Target[] = [
+  ...sys.bodies.map((b) => ({ name: b.def.name, kind: b.def.kind, radius: b.def.radius, pos: b.pos, body: b })),
+  shipTarget,
+];
+
+const state = {
+  t: t0,
+  warp: 0,
+  paused: false,
+  focus: shipTarget as Target,
+  dist: 190, // camera distance from focus centre, m
+  yaw: 0,
+  pitch: 0,
+  orbits: true,
+};
+
+function placeShip() {
+  const p = ship.parent.pos;
+  shipTarget.pos.x = p.x + ship.r.x;
+  shipTarget.pos.y = p.y + ship.r.y;
+  shipTarget.pos.z = p.z + ship.r.z;
+}
+placeShip();
+{
+  // Open with the camera on the sunward side of the ship, so it is lit.
+  const p = shipTarget.pos;
+  state.yaw = Math.atan2(-p.y, -p.x) + 0.5;
+  state.pitch = Math.asin(-p.z / Math.hypot(p.x, p.y, p.z)) + 0.3;
+}
+
+// ---------- renderer ----------
+// Ask the graphics card for 16k textures where it can do them (the default limit is 8k).
+const adapter = await (navigator as any).gpu?.requestAdapter().catch(() => null);
+const MAX_TEXTURE: number = adapter ? Math.min(16384, adapter.limits.maxTextureDimension2D) : 8192;
+const renderer = new THREE.WebGPURenderer({
+  antialias: true,
+  logarithmicDepthBuffer: true,
+  ...(MAX_TEXTURE > 8192 ? { requiredLimits: { maxTextureDimension2D: MAX_TEXTURE } } : {}),
+} as ConstructorParameters<typeof THREE.WebGPURenderer>[0]);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.prepend(renderer.domElement);
+await renderer.init();
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+
+// The camera never moves: it sits at the origin and the universe is placed around it.
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.5, 1e14);
+camera.up.set(0, 0, 1);
+const catalogue = await loadCatalogue(`${import.meta.env.BASE_URL}data/stars.json`);
+const sky = createSky(catalogue, camera);
+scene.add(sky.mesh);
+
+const sunLight = new THREE.PointLight(0xffffff, 3.2, 0, 0); // decay 0: constant with distance
+scene.add(sunLight, new THREE.AmbientLight(0xffffff, 0.02));
+
+// ---------- views ----------
+interface View {
+  target: Target;
+  object: THREE.Object3D;
+  orbit: THREE.Line | null;
+  label: HTMLDivElement;
+  /** The globe itself, turned about its axis each frame. */
+  spin: THREE.Object3D | null;
+  screen: { x: number; y: number; visible: boolean };
+}
+
+const labelLayer = document.getElementById('labels')!;
+
+function makeLabel(text: string, kind: string): HTMLDivElement {
+  const label = document.createElement('div');
+  label.className = `label ${kind}`;
+  label.textContent = text;
+  labelLayer.append(label);
+  return label;
+}
+
+function makeLine(points: Float32Array, color: number, opacity: number): THREE.Line {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(points, 3));
+  const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
+  line.frustumCulled = false;
+  return line;
+}
+
+const textureLoader = new THREE.TextureLoader();
+const TEXTURES = `${import.meta.env.BASE_URL}textures/`;
+/** Load /textures/<file> if it exists. Missing files are reported with null. */
+function loadMap(file: string, use: (map: THREE.Texture | null) => void, colour = true) {
+  textureLoader.load(
+    TEXTURES + file,
+    (map) => {
+      map.colorSpace = colour ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      map.anisotropy = 8;
+      use(map);
+    },
+    undefined,
+    () => use(null),
+  );
+}
+
+/**
+ * A globe's surface picture. A small copy is always loaded; the full-size one
+ * (and, for the Moon, real terrain) is brought in only while the globe looks
+ * big on screen, since each takes hundreds of megabytes of graphics memory.
+ */
+interface Skin {
+  body: Body;
+  mesh: THREE.Mesh;
+  material: THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
+  slot: 'map' | 'alphaMap';
+  name: string;
+  terrain: boolean;
+  lo?: THREE.Texture;
+  hi?: THREE.Texture;
+  busy?: boolean;
+  noHi?: boolean;
+  smooth?: THREE.BufferGeometry;
+  relief?: THREE.BufferGeometry;
+  normal?: THREE.Texture;
+}
+const skins: Skin[] = [];
+/** Surface maps that exist only in black and white; these are tinted with the body's own colour. */
+const GREY_MAPS = new Set(['europa', 'ganymede', 'callisto', 'titan']);
+
+function showSkin(k: Skin, map: THREE.Texture) {
+  (k.material as THREE.MeshStandardMaterial)[k.slot] = map;
+  if (k.slot === 'map') k.material.color.set(GREY_MAPS.has(k.name) ? k.body.def.color : 0xffffff);
+  k.material.needsUpdate = true;
+  k.mesh.visible = true;
+}
+
+function addSkin(k: Skin) {
+  skins.push(k);
+  loadMap(`lo/${k.name}.jpg`, (map) => {
+    if (!map) return void (k.noHi = true);
+    k.lo = map;
+    if (!k.hi) showSkin(k, map);
+  });
+}
+
+function loadFull(k: Skin) {
+  k.busy = true;
+  const files = MAX_TEXTURE >= 16384 ? [`${k.name}_16k.jpg`, `${k.name}.jpg`] : [`${k.name}.jpg`];
+  const attempt = (i: number) =>
+    loadMap(files[i], (map) => {
+      if (!map && i + 1 < files.length) return attempt(i + 1);
+      k.busy = false;
+      if (!map) return void (k.noHi = true);
+      k.hi = map;
+      showSkin(k, map);
+    });
+  attempt(0);
+  if (k.terrain) loadTerrain(k);
+}
+
+function dropFull(k: Skin) {
+  if (k.lo) showSkin(k, k.lo);
+  k.hi?.dispose();
+  k.hi = undefined;
+  if (k.terrain && k.smooth) {
+    k.mesh.geometry = k.smooth;
+    const m = k.material as THREE.MeshStandardMaterial;
+    m.normalMap = null;
+    m.needsUpdate = true;
+    k.normal?.dispose();
+    k.normal = undefined;
+  }
+}
+
+/** Real relief: push the globe's surface in and out by measured heights, and light it with measured slopes. */
+async function loadTerrain(k: Skin) {
+  try {
+    if (!k.relief) {
+      const info = await (await fetch(`${TEXTURES}${k.name}_height.json`)).json();
+      const heights = new Uint16Array(await (await fetch(`${TEXTURES}${k.name}_height.bin`)).arrayBuffer());
+      const W: number = info.width, H: number = info.height;
+      const geo = new THREE.SphereGeometry(1, 1536, 768);
+      const pos = geo.attributes.position, uv = geo.attributes.uv;
+      for (let n = 0; n < pos.count; n++) {
+        const x = Math.min(W - 1, Math.floor(uv.getX(n) * W)) % W;
+        const y = Math.min(H - 1, Math.floor((1 - uv.getY(n)) * H));
+        const f = (info.base + info.scale * heights[y * W + x]) / k.body.def.radius;
+        pos.setXYZ(n, pos.getX(n) * f, pos.getY(n) * f, pos.getZ(n) * f);
+      }
+      geo.computeBoundingSphere();
+      k.relief = geo;
+      k.smooth = k.mesh.geometry;
+    }
+    if (!k.hi && !k.busy) return; // moved away while loading
+    k.mesh.geometry = k.relief;
+    loadMap(`${k.name}_normal.jpg`, (map) => {
+      if (!map) return;
+      if (!k.hi && !k.busy) return map.dispose();
+      k.normal = map;
+      const m = k.material as THREE.MeshStandardMaterial;
+      m.normalMap = map;
+      m.needsUpdate = true;
+    }, false);
+  } catch {
+    // no terrain data installed
+  }
+}
+
+/** Small moons and asteroids waiting to be given their lumpy shape. */
+const rocks: { body: Body; mesh: THREE.Mesh; material: THREE.MeshStandardMaterial; target: Target; built?: boolean }[] = [];
+
+/**
+ * Globes with no photograph get a surface painted from noise (render/planettex.ts):
+ * 1024 wide the first time they look big enough to matter, 2048 up close. The
+ * painting is spread over frames, a few milliseconds a frame, one globe at a time;
+ * until it is done the flat colour stays.
+ */
+interface Paint {
+  body: Body;
+  mesh: THREE.Mesh;
+  material: THREE.MeshStandardMaterial;
+  spec: SurfaceSpec;
+  lo?: SurfaceTextures;
+  hi?: SurfaceTextures;
+  clouds?: THREE.Mesh;
+}
+const paints: Paint[] = [];
+let painting: { k: Paint; size: number; job: Generator<void, SurfaceImages, void> } | null = null;
+const PAINT_MS = 6;
+
+function showPaint(k: Paint, t: SurfaceTextures | undefined) {
+  const m = k.material;
+  m.map = t?.map ?? null;
+  m.normalMap = t?.normal ?? null;
+  m.roughnessMap = t?.roughness ?? null;
+  m.emissiveMap = t?.emissive ?? null;
+  m.color.set(t ? 0xffffff : k.body.def.color);
+  m.emissive.set(t?.emissive ? 0xffffff : 0x000000);
+  m.needsUpdate = true;
+  if (t?.clouds && !k.clouds) {
+    k.clouds = new THREE.Mesh(
+      new THREE.SphereGeometry(1.006, 128, 64),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, metalness: 0, transparent: true, depthWrite: false }),
+    );
+    k.mesh.add(k.clouds);
+  }
+  if (k.clouds) {
+    const cm = k.clouds.material as THREE.MeshStandardMaterial;
+    cm.alphaMap = t?.clouds ?? null;
+    cm.needsUpdate = true;
+    k.clouds.visible = !!t?.clouds;
+  }
+}
+
+function updatePaints(pxOf: (b: Body) => number) {
+  let want: Paint | null = null, wantSize = 0, wantPx = 0;
+  for (const k of paints) {
+    const px = pxOf(k.body);
+    if (k.hi && px < 200) {
+      showPaint(k, k.lo);
+      disposeSurface(k.hi);
+      k.hi = undefined;
+    }
+    if (k.lo && px < 2) {
+      showPaint(k, undefined);
+      disposeSurface(k.lo);
+      k.lo = undefined;
+    }
+    if (painting?.k === k && px < (painting.size > 1024 ? 250 : 4)) painting = null; // no longer worth finishing
+    const size = !k.lo ? (px > 8 ? 1024 : 0) : !k.hi && px > 350 ? 2048 : 0;
+    if (size && px > wantPx) [want, wantSize, wantPx] = [k, size, px];
+  }
+  if (!painting && want) painting = { k: want, size: wantSize, job: paintSurface(want.spec, wantSize) };
+  if (!painting) return;
+  const end = performance.now() + PAINT_MS;
+  while (performance.now() < end) {
+    const step = painting.job.next();
+    if (!step.done) continue;
+    const { k, size } = painting;
+    painting = null;
+    const tex = surfaceTextures(step.value);
+    if (size > 1024) k.hi = tex;
+    else k.lo = tex;
+    showPaint(k, tex);
+    break;
+  }
+}
+
+/** Bring full-size surfaces in for globes that look big, and let them go when they look small. */
+function updateSkins(view: (b: Body) => THREE.Object3D) {
+  const pxPerRadian = innerHeight / (2 * Math.tan((camera.fov * Math.PI) / 360));
+  updatePaints((b) => {
+    const o = view(b);
+    return o.visible ? (b.def.radius / Math.max(1, o.position.length())) * pxPerRadian : 0;
+  });
+  for (const k of rocks) {
+    if (k.built) continue;
+    const px = (k.body.def.radius / Math.max(1, view(k.body).position.length())) * pxPerRadian;
+    if (px < 3) continue;
+    const rock = buildRock(k.body.def.id, k.body.def.radius);
+    k.mesh.geometry.dispose();
+    k.mesh.geometry = rock.geometry;
+    k.material.vertexColors = true;
+    k.material.needsUpdate = true;
+    k.target.radius = k.body.def.radius * rock.reach; // keeps the camera outside the long end
+    k.built = true;
+    break; // one a frame is plenty
+  }
+  for (const k of skins) {
+    const px = (k.body.def.radius / Math.max(1, view(k.body).position.length())) * pxPerRadian;
+    if (px > 90 && !k.hi && !k.busy && !k.noHi) loadFull(k);
+    else if (px < 25 && k.hi && !k.busy) dropFull(k);
+  }
+}
+
+function makeView(target: Target): View {
+  let spin: THREE.Object3D | null = null;
+  let object: THREE.Object3D;
+  let orbit: THREE.Line | null = null;
+  const body = target.body;
+  if (!body) {
+    object = buildPacket();
+  } else if (body.def.kind === 'station') {
+    object = buildStation(body);
+  } else {
+    const { def } = body;
+    const detail = def.kind === 'planet' || def.kind === 'star' ? 256 : 64;
+    const material =
+      def.kind === 'star'
+        ? new THREE.MeshBasicMaterial({ color: def.color })
+        : new THREE.MeshStandardMaterial({ color: def.color, roughness: 1, metalness: 0 });
+    const sphere = new THREE.Mesh(new THREE.SphereGeometry(1, detail, detail / 2), material);
+    sphere.rotation.x = Math.PI / 2; // poles along +z; rotation.y then turns it about its axis
+    sphere.scale.setScalar(def.radius);
+    spin = sphere;
+    object = new THREE.Group().add(sphere);
+    object.rotation.x = ((def.tilt ?? 0) * Math.PI) / 180;
+    if (isRock(def.id, def.kind, def.radius)) {
+      // A lumpy shape, made the first time the body is big enough on screen to tell.
+      rocks.push({ body, mesh: sphere, material: material as THREE.MeshStandardMaterial, target });
+    } else {
+      // Photographic surface map, if one has been installed; otherwise one painted from noise, if it has a known make-up.
+      const spec = surfaceFor(def);
+      if (spec) paints.push({ body, mesh: sphere, material: material as THREE.MeshStandardMaterial, spec });
+      else if (!/^s\d/.test(def.id)) addSkin({ body, mesh: sphere, material, slot: 'map', name: def.id, terrain: def.id === 'moon' });
+    }
+    if (def.id === 'earth') {
+      const clouds = new THREE.Mesh(
+        new THREE.SphereGeometry(1.004, 128, 64),
+        new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, metalness: 0, transparent: true, depthWrite: false }),
+      );
+      clouds.visible = false;
+      sphere.add(clouds);
+      addSkin({ body, mesh: clouds, material: clouds.material, slot: 'alphaMap', name: 'earth_clouds', terrain: false });
+    }
+    if (def.rings) {
+      const geo = new THREE.RingGeometry(def.rings.inner, def.rings.outer, 256, 1);
+      // Map the texture across the ring's width: u runs from the inner edge to the outer.
+      const pos = geo.attributes.position, uv = geo.attributes.uv;
+      for (let k = 0; k < pos.count; k++) {
+        const r = Math.hypot(pos.getX(k), pos.getY(k));
+        uv.setXY(k, (r - def.rings.inner) / (def.rings.outer - def.rings.inner), 0.5);
+      }
+      const ringMat = new THREE.MeshBasicMaterial({ color: def.rings.color, side: THREE.DoubleSide, transparent: true, opacity: 0.55, depthWrite: false });
+      object.add(new THREE.Mesh(geo, ringMat)); // lies in the equatorial plane of the tilted group
+      loadMap(`${def.id}_ring.png`, (map) => {
+        if (!map) return;
+        ringMat.map = map;
+        ringMat.color.set(0xffffff);
+        ringMat.opacity = 1;
+        ringMat.needsUpdate = true;
+      });
+    }
+  }
+  if (body?.parent) {
+    const el = body.def.elements!;
+    const pts = samplePath(el, body.orbitMu, 0, period(el.a, body.orbitMu), 2048);
+    orbit = makeLine(pts, body.def.kind === 'planet' ? 0x3f6fa8 : 0x4d6b60, 0.6);
+    scene.add(orbit);
+  }
+  scene.add(object);
+  const label = makeLabel(target.name, target.kind);
+  label.addEventListener('click', () => setFocus(target));
+  return { target, object, orbit, label, spin, screen: { x: 0, y: 0, visible: false } };
+}
+const views: View[] = targets.map(makeView);
+const viewOfBody = new Map(views.filter((v) => v.target.body).map((v) => [v.target.body!, v]));
+const shipView = views[views.length - 1];
+const plume = shipView.object.getObjectByName('plume')!;
+const rcs = buildRcs(); // manoeuvring-thruster gas puffs, in the hull's design units
+shipView.object.add(rcs.group);
+// Fittings placed in metres (the hull itself is modelled in design units).
+const fittings = new THREE.Group();
+fittings.scale.setScalar(1 / PACKET_SCALE);
+shipView.object.add(fittings);
+{
+  // The ship's own docking collar, at the tip of the nose.
+  const ring = new THREE.Mesh(
+    new THREE.TorusGeometry(3.2, 0.5, 10, 32),
+    new THREE.MeshStandardMaterial({ color: 0xff8a3c, roughness: 0.6, metalness: 0.2, emissive: 0x552200 }),
+  );
+  ring.rotation.y = Math.PI / 2;
+  ring.position.set(SHIP_PORT.pos.x - 0.4, SHIP_PORT.pos.y, SHIP_PORT.pos.z);
+  fittings.add(ring);
+}
+// Docking floodlights: a pair beside the port, shining straight out along its axis.
+const floods = new THREE.Group();
+const FLOOD_POWER = 5000;
+const lamps: THREE.SpotLight[] = [], lenses: THREE.Mesh[] = [];
+for (const y of [-2.4, 2.4]) {
+  const lamp = new THREE.SpotLight(0xfff2dc, FLOOD_POWER, 0, 0.6, 0.6, 2);
+  lamp.position.set(SHIP_PORT.pos.x, SHIP_PORT.pos.y + y, SHIP_PORT.pos.z);
+  lamp.target.position.set(SHIP_PORT.pos.x + 100, SHIP_PORT.pos.y + y * 0.5, SHIP_PORT.pos.z);
+  const lens = new THREE.Mesh(new THREE.SphereGeometry(0.35, 12, 8), new THREE.MeshBasicMaterial({ color: 0xfff2dc }));
+  lens.position.copy(lamp.position).x -= 1;
+  lamp.intensity = 0;
+  lens.visible = false;
+  lamps.push(lamp);
+  lenses.push(lens);
+  floods.add(lamp, lamp.target, lens);
+}
+fittings.add(floods);
+// Running lights: red to port, green to starboard, white at the stern.
+for (const [color, x, y, z] of [[0xff3020, 0, 12.2, 0], [0x30ff60, 0, -12.2, 0], [0xffffff, -44, 0, 9.5]] as const) {
+  const light = new THREE.Mesh(new THREE.SphereGeometry(0.35, 10, 8), new THREE.MeshBasicMaterial({ color }));
+  light.position.set(x, y, z);
+  fittings.add(light);
+}
+
+// The view out of the docking port, and the small outside view shown with it.
+const insetCam = new THREE.PerspectiveCamera(50, 1.5, 0.5, 1e14);
+insetCam.up.set(0, 0, 1);
+const INSET = { w: 330, h: 220, left: 14, bottom: 52 };
+// Camera axes in ship terms: it looks along the nose (-Z = ship +x), with ship up as up.
+const PORT_LOOK = new THREE.Quaternion().setFromRotationMatrix(
+  new THREE.Matrix4().makeBasis(new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, 0, 1), new THREE.Vector3(-1, 0, 0)),
+);
+const portEye = new THREE.Vector3();
+// Backdrop for the inset, since it is drawn over the main picture.
+const insetBack = new THREE.Mesh(
+  new THREE.SphereGeometry(6e13, 16, 8),
+  new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.BackSide, depthWrite: false }),
+);
+insetBack.visible = false;
+insetBack.renderOrder = -10;
+scene.add(insetBack);
+const insetFrame = document.getElementById('inset')!;
+const reticle = document.getElementById('reticle')!;
+Object.assign(insetFrame.style, { width: `${INSET.w}px`, height: `${INSET.h}px`, left: `${INSET.left}px`, bottom: `${INSET.bottom}px` });
+
+// ---- Flight between stars ----
+// A carrier that has got under way is flown as a Starship: a real place and
+// velocity, pushed by its drive. The solar system's own bookkeeping still has
+// it (and whatever is berthed on it) in its parking orbit, so those are drawn
+// displaced by `off`, and the view is kept fixed to the carrier's hull: when
+// she swings round, it is the rest of the universe that is drawn turned.
+const B0 = { x: -1, y: 0, z: 0 }; // which way a parked carrier's bow points
+const cross = {
+  ship: null as Starship | null,
+  carrier: null as Body | null,
+  /** Where she really is, less where the bookkeeping has her, m. */
+  off: { x: 0, y: 0, z: 0 },
+  /** The star being made for, or lying off; null otherwise. */
+  star: null as Star | null,
+  starPos: { x: 0, y: 0, z: 0 },
+  status: '',
+  wasArrived: false,
+  /** Which way the bow pointed when she left: the frame the view stays fixed to. */
+  bow0: { ...B0 },
+  /** The star system whose star her position is counted from. */
+  frame: null as unknown as Sys,
+  /** The system she is making for; 1 = on the way to its edge, 2 = coming in to her orbit there. */
+  dest: null as Sys | null,
+  phase: 0,
+  cruise: 1,
+  berth: null as Berth | null,
+};
+
+/** A star and what goes round it. Its bodies are placed from their own star; `origin` is where that star is from the Sun. */
+interface Sys {
+  star: Star | null;
+  name: string;
+  lum: number;
+  origin: Vec3;
+  root: Body;
+  /** Where a ship arriving from another star takes up orbit. */
+  park: { parent: Body; a: number };
+  /** What pulls on a ship here. */
+  pullers: Body[];
+}
+/** An orbit to arrive into. */
+interface Berth { parent: Body; el: Elements }
+const rootOf = (b: Body) => {
+  while (b.parent) b = b.parent;
+  return b;
+};
+const pullersIn = (root: Body) => sys.bodies.filter((b) => b.def.mu > 0 && (b.def.kind === 'star' || b.def.kind === 'planet') && rootOf(b) === root);
+const SOLSYS: Sys = { star: null, name: 'Sol', lum: 1, origin: vec3(), root: sys.get('sun'), park: { parent: sys.get('earth'), a: 1.2e8 }, pullers: pullersIn(sys.get('sun')) };
+const systems: Sys[] = [SOLSYS];
+const sysOf = (b: Body) => {
+  const r = rootOf(b);
+  return systems.find((S) => S.root === r) ?? SOLSYS;
+};
+/** The system the ship is in (when not between stars). */
+const here = () => sysOf(ship.parent);
+cross.frame = SOLSYS;
+
+/** Bring a star's planets and stations into being, the first time anyone goes there. */
+function ensureSystem(s: Star): Sys {
+  let S = systems.find((x) => x.star === s);
+  if (S) return S;
+  const defs = buildStarSystem(catalogue, s);
+  const made = sys.add(defs);
+  sys.update(state.t);
+  const d = s.pc! * PARSEC, pk = parkingOrbit(defs);
+  S = {
+    star: s, name: starLabel(s), lum: estimateStar(s).lum,
+    origin: { x: s.dir[0] * d, y: s.dir[1] * d, z: s.dir[2] * d },
+    root: made[0], park: { parent: sys.get(pk.parentId), a: pk.a }, pullers: pullersIn(made[0]),
+  };
+  systems.push(S);
+  for (const b of made) {
+    const target: Target = { name: b.def.name, kind: b.def.kind, radius: b.def.radius, pos: b.pos, body: b };
+    targets.push(target);
+    const v = makeView(target);
+    v.object.visible = false;
+    views.push(v);
+    viewOfBody.set(b, v);
+  }
+  return S;
+}
+
+/** Where a body is at any time, from its own star: exact, by its orbit and its parents'. */
+const pr = vec3(), pv = vec3();
+function stateOfBody(b: Body, t: number, r: Vec3, v: Vec3): void {
+  r.x = r.y = r.z = v.x = v.y = v.z = 0;
+  for (let k: Body | null = b; k && k.parent && k.def.elements; k = k.parent) {
+    stateAt(k.def.elements, k.orbitMu, t, pr, pv);
+    r.x += pr.x; r.y += pr.y; r.z += pr.z;
+    v.x += pv.x; v.y += pv.y; v.z += pv.z;
+  }
+}
+/** The orbits each carrier has kept in each system, so that she comes back to the same one. */
+const berths = new Map<Body, Map<Sys, Berth>>();
+function berthIn(T: Sys): Berth {
+  const kept = cross.carrier && berths.get(cross.carrier)?.get(T);
+  if (kept) return kept;
+  const who = cross.carrier?.def.name ?? 'Packet';
+  let h = 0;
+  for (const c of who) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return { parent: T.park.parent, el: { a: T.park.a * (cross.carrier ? 1 : 0.8), e: 0, i: 0, lan: 0, argp: 0, M0: (h * Math.PI) / 180, epoch: state.t } };
+}
+/** Where she is from the Sun, m. */
+const shipFromSol = (out: Vec3) => {
+  const o = cross.ship ? cross.frame.origin : here().origin, p = cross.ship ? cross.ship.pos : shipTarget.pos;
+  out.x = o.x + p.x; out.y = o.y + p.y; out.z = o.z + p.z;
+  return out;
+};
+/** Where the solar system's bookkeeping has whatever is in star flight: the carrier's parking orbit, or the ship's own. */
+const anchorPos = () => (cross.carrier ? cross.carrier.pos : shipTarget.pos);
+const anchorVel = () => {
+  if (cross.carrier) return cross.carrier.vel;
+  const p = ship.parent.vel;
+  return { x: p.x + ship.v.x, y: p.y + ship.v.y, z: p.z + ship.v.z };
+};
+/** How far the ship's own clock has fallen behind the clocks at home, s. */
+let clockLag = 0;
+const away = () => !!cross.ship;
+const rides = (t: Target) => !!cross.ship && (t === shipTarget || (!!cross.carrier && t.body === cross.carrier));
+const FAR = 1e14; // beyond this a planet is far less than a pixel: not drawn
+
+const destStar = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 32), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+destStar.visible = false;
+scene.add(destStar);
+
+function setStar(s: Star | null) {
+  cross.star = s;
+  if (!s) return;
+  const d = s.pc! * PARSEC;
+  cross.starPos = { x: s.dir[0] * d, y: s.dir[1] * d, z: s.dir[2] * d };
+  const T = starTemperature(s) ?? 5800, L = s.lum ?? 1;
+  destStar.scale.setScalar(6.957e8 * Math.sqrt(L) * (5772 / T) ** 2);
+  const [r, g, b] = temperatureColour(T);
+  (destStar.material as THREE.MeshBasicMaterial).color.setRGB(0.5 + 0.5 * r, 0.5 + 0.5 * g, 0.5 + 0.5 * b);
+}
+
+
+type StarOrder = { kind: 'star'; star: Star } | { kind: 'sol' } | { kind: 'stop' } | { kind: 'burn'; way: 'ahead' | 'astern' | 'bow' | 'star'; toward: Sys | null; dv: number };
+/** Give the carrier an order. `cruise` is the fastest speed to use, as a fraction of light speed. */
+function orderCarrier(order: StarOrder, cruise: number): void {
+  let ss = cross.ship;
+  if (!ss) {
+    const st = ship.docked?.station;
+    if (st && isCarrier(st)) {
+      cross.carrier = st;
+      cross.bow0 = { ...B0 };
+      // Remember the orbit she is leaving, to come back to.
+      if (!berths.has(st)) berths.set(st, new Map());
+      berths.get(st)!.set(sysOf(st), { parent: st.parent!, el: st.def.elements! });
+      ss = new Starship(st.pos, st.vel, B0);
+      ss.dvBudget = 12 * C; // enough for a few hundred light-years and back before she must refuel
+    } else {
+      // The ship herself. Nothing stops her setting out; her tanks decide how long it takes.
+      if (st) return void say('Undock first, or berth on a carrier');
+      if (ship.burn || ship.crashed) return;
+      stopDocking();
+      flight.on = false;
+      ship.setFree(false);
+      cross.carrier = null;
+      const nose = qrotate(ship.q, { x: 1, y: 0, z: 0 }, { x: 0, y: 0, z: 0 });
+      cross.bow0 = { ...nose };
+      ss = new Starship(shipTarget.pos, anchorVel(), nose);
+      ss.accel = ship.accel;
+      ss.dvBudget = ship.dvLeft;
+    }
+    cross.ship = ss;
+    ss.time = state.t;
+    cross.frame = here();
+    ss.gravity = gravityIn(cross.frame);
+    ship.nodes = [];
+    auto.target = null;
+  }
+  // With tanks to think of, cruise no faster than she can afterwards stop from.
+  if (Number.isFinite(ss.dvBudget)) cruise = Math.min(cruise, (0.48 * (ss.dvBudget - ss.dvUsed)) / C);
+  const who = cross.carrier ? cross.carrier.def.name : 'Packet';
+  cross.wasArrived = false;
+  if (order.kind === 'stop') {
+    cross.phase = 0;
+    cross.dest = null;
+    ss.stop();
+    return void say(`${who}: stopping`);
+  }
+  if (order.kind === 'burn') {
+    // Point and burn: no destination, just so much change of speed one way, then coast.
+    const dir = { ...ss.bow }, u = ss.u, sp = Math.hypot(u.x, u.y, u.z);
+    if ((order.way === 'ahead' || order.way === 'astern') && sp > 1) {
+      const k = (order.way === 'ahead' ? 1 : -1) / sp;
+      dir.x = u.x * k; dir.y = u.y * k; dir.z = u.z * k;
+    } else if (order.way === 'star' && order.toward) {
+      const F = cross.frame.origin, O = order.toward.origin;
+      ss.to({ x: O.x - F.x, y: O.y - F.y, z: O.z - F.z }, gapV);
+      const d = Math.hypot(gapV.x, gapV.y, gapV.z);
+      if (d > 1) { dir.x = gapV.x / d; dir.y = gapV.y / d; dir.z = gapV.z / d; }
+    }
+    cross.phase = 0;
+    cross.dest = null;
+    ss.burn(dir, order.dv);
+    return void say(`${who}: burning ${fmtSpeed(order.dv)}`);
+  }
+  const T = order.kind === 'sol' ? SOLSYS : ensureSystem(order.star);
+  setStar(T.star);
+  cross.dest = T;
+  cross.cruise = cruise;
+  // Make first for the edge of that system, to stop there against its star; then in to her orbit.
+  const F = cross.frame, o = ss.pos, park = T.park.parent.pos;
+  const cx = T.origin.x - F.origin.x, cy = T.origin.y - F.origin.y, cz = T.origin.z - F.origin.z;
+  const W = Math.max(0.3 * AU, 3 * Math.hypot(park.x, park.y, park.z));
+  const d = Math.hypot(o.x - cx, o.y - cy, o.z - cz);
+  say(`${who}: course for ${T.name}`);
+  if (d < 1.5 * W) return comeIn(T);
+  const k = W / d, mark = { x: cx + (o.x - cx) * k, y: cy + (o.y - cy) * k, z: cz + (o.z - cz) * k }, rest = { x: 0, y: 0, z: 0 };
+  cross.phase = 1;
+  ss.setGoal({ name: T.name, pos: () => mark, vel: () => rest, cruise });
+}
+
+/** The pull of a system's star and planets, at a place counted from that star. */
+function gravityIn(S: Sys) {
+  return (p: Vec3, out: Vec3) => {
+    for (const b of S.pullers) {
+      const dx = b.pos.x - p.x, dy = b.pos.y - p.y, dz = b.pos.z - p.z;
+      const r2 = dx * dx + dy * dy + dz * dz, k = b.def.mu / (r2 * Math.sqrt(r2));
+      out.x += dx * k; out.y += dy * k; out.z += dz * k;
+    }
+  };
+}
+
+/** Count her position from another star from now on (the numbers stay exact near that star). */
+function rebase(T: Sys) {
+  const old = cross.ship!, F = cross.frame;
+  if (F === T) return;
+  old.to({ x: T.origin.x - F.origin.x, y: T.origin.y - F.origin.y, z: T.origin.z - F.origin.z }, gapV); // from her to the star
+  const g = old.gamma;
+  const ss = new Starship({ x: -gapV.x, y: -gapV.y, z: -gapV.z }, { x: old.u.x / g, y: old.u.y / g, z: old.u.z / g }, old.bow);
+  ss.accel = old.accel; ss.turnRate = old.turnRate; ss.rcsAccel = old.rcsAccel;
+  ss.dvBudget = old.dvBudget; ss.dvUsed = old.dvUsed;
+  ss.lag = old.lag; ss.time = old.time;
+  ss.gravity = gravityIn(T);
+  cross.ship = ss;
+  cross.frame = T;
+}
+
+/** The last leg: from the edge of a system in to her orbit there. */
+const br = vec3(), bv = vec3(), qr = vec3(), qv = vec3();
+function comeIn(T: Sys) {
+  rebase(T);
+  const ss = cross.ship!, berth = berthIn(T), { parent, el } = berth;
+  cross.berth = berth;
+  cross.phase = 2;
+  const at = (t: number) => {
+    stateOfBody(parent, t, qr, qv);
+    stateAt(el, parent.def.mu, t, br, bv);
+  };
+  let cruise = Math.min(cross.cruise, 0.02);
+  if (Number.isFinite(ss.dvBudget)) cruise = Math.min(cruise, (0.4 * (ss.dvBudget - ss.dvUsed)) / C);
+  ss.setGoal({
+    name: T.name,
+    pos: (t) => (at(t), { x: qr.x + br.x, y: qr.y + br.y, z: qr.z + br.z }),
+    vel: (t) => (at(t ?? ss.time), { x: qv.x + bv.x, y: qv.y + bv.y, z: qv.z + bv.z }),
+    cruise,
+    bow: cross.bow0,
+  });
+}
+
+let skyAge = 0;
+const gapV = { x: 0, y: 0, z: 0 };
+/** Fly the carrier on to the present, and keep the ship's clock. */
+function stepCrossing(tBefore: number, dtHome: number) {
+  const ss = cross.ship;
+  if (!ss) {
+    // Ordinary flight: the ship's clock still runs slow by its speed against the Sun, if only just.
+    const p = ship.parent.vel, vx = p.x + ship.v.x, vy = p.y + ship.v.y, vz = p.z + ship.v.z;
+    clockLag += (dtHome * (vx * vx + vy * vy + vz * vz)) / (2 * C * C);
+    return;
+  }
+  const lag0 = ss.lag, used0 = ss.dvUsed;
+  ss.time = tBefore;
+  if (dtHome > 0) ss.step(dtHome);
+  clockLag += ss.lag - lag0;
+  if (!cross.carrier) ship.dvSpent += ss.dvUsed - used0; // her own tanks
+  ss.to(anchorPos(), gapV);
+  cross.off.x = -gapV.x; cross.off.y = -gapV.y; cross.off.z = -gapV.z;
+
+  const g = ss.goal, T = cross.dest;
+  const drive = ss.throttle > 0.02 ? `drive at ${(ss.throttle * ss.accel / G0).toFixed(2)} g` : ss.dry ? 'propellant spent, coasting' : cross.phase === 2 && ss.arrived ? 'settling into her orbit' : 'coasting (turning, cruising or on thrusters)';
+  cross.status = g
+    ? `${cross.phase === 2 ? 'Coming in to' : 'Making for'} ${g.name}: ${drive}`
+    : ss.dry ? 'Propellant spent: coasting' : ss.burnLeft > 0 ? `Burning: ${fmtSpeed(ss.burnLeft)} to go${ss.throttle > 0.02 ? '' : ' (turning)'}` : ss.stopping ? 'Stopping: burning against her motion' : ss.speed < 1 ? 'At rest among the stars' : 'Drive cut: coasting';
+  // At rest at the edge of the system: now in to her orbit.
+  if (g && T && cross.phase === 1 && ss.arrived) comeIn(T);
+  else if (g && cross.phase === 2 && ss.arrived && !cross.wasArrived) state.warp = Math.min(state.warp, 2);
+  cross.wasArrived = !!g && cross.phase === 2 && ss.arrived;
+  // In her orbit, at rest against it and pointing the way she was: hand her back to the ordinary bookkeeping, in that system.
+  const b0 = cross.bow0;
+  if (g && T && cross.phase === 2 && ss.arrived && ss.miss < 50 && ss.bow.x * b0.x + ss.bow.y * b0.y + ss.bow.z * b0.z > 0.999999) {
+    const { parent, el } = cross.berth!, car = cross.carrier;
+    ship.parent = parent;
+    if (car) {
+      sys.reparent(car, parent, el);
+      berths.get(car)!.set(T, { parent, el });
+      sys.update(state.t);
+      remakeOrbit(car);
+    } else {
+      stateAt(el, parent.def.mu, state.t, ship.r, ship.v);
+      ship.setOrbitFromState();
+    }
+    ship.advance(state.t);
+    placeShip();
+    cross.ship = null;
+    cross.carrier = null;
+    cross.off = { x: 0, y: 0, z: 0 };
+    cross.phase = 0;
+    cross.dest = null;
+    cross.status = `In orbit round ${parent.def.name}, ${T.name}`;
+    state.warp = 0;
+    say(`Arrived: ${T.name}`);
+    setStar(null);
+    sky.viewFrom(T.origin.x, T.origin.y, T.origin.z);
+    listDestinations();
+    return;
+  }
+  if (++skyAge > 20) {
+    const o = cross.frame.origin;
+    sky.viewFrom(o.x + ss.pos.x, o.y + ss.pos.y, o.z + ss.pos.z);
+    skyAge = 0;
+  }
+}
+
+/** Redraw a body's orbit line after its orbit has changed. */
+function remakeOrbit(b: Body) {
+  const v = viewOfBody.get(b);
+  if (!v || !b.parent) return;
+  if (v.orbit) {
+    scene.remove(v.orbit);
+    v.orbit.geometry.dispose();
+  }
+  const el = b.def.elements!;
+  v.orbit = makeLine(samplePath(el, b.orbitMu, 0, period(el.a, b.orbitMu), 2048), 0x4d6b60, 0.6);
+  scene.add(v.orbit);
+}
+
+const qTurn = new THREE.Quaternion(), qNone = new THREE.Quaternion(), vA = new THREE.Vector3(), vB = new THREE.Vector3();
+const baseQ = new WeakMap<THREE.Object3D, THREE.Quaternion>();
+let turned = false;
+/** Put every drawn thing where it belongs for a camera at (cx, cy, cz); `aboard` if that point rides with the carrier. */
+function placeWorld(cx: number, cy: number, cz: number, aboard = rides(state.focus)) {
+  const ss = cross.ship, o = cross.off;
+  if (!ss) {
+    const H = here();
+    for (const v of views) {
+      const p = v.target.pos;
+      v.object.position.set(p.x - cx, p.y - cy, p.z - cz);
+      // Only this star's family is drawn; the others are light-years off.
+      v.object.visible = !v.target.body || sysOf(v.target.body) === H;
+      if (v.orbit && !v.object.visible) v.orbit.visible = false;
+      if (turned && v.target !== shipTarget) v.object.quaternion.copy(baseQ.get(v.object) ?? qNone);
+      const parent = v.target.body?.parent;
+      if (v.orbit && parent) {
+        v.orbit.position.set(parent.pos.x - cx, parent.pos.y - cy, parent.pos.z - cz);
+        if (turned) v.orbit.quaternion.identity();
+      }
+    }
+    for (const { line, parent } of trajectory) {
+      line.position.set(parent.pos.x - cx, parent.pos.y - cy, parent.pos.z - cz);
+      line.visible = true;
+    }
+    if (turned) sky.setTurn(qNone);
+    turned = false;
+    sunLight.position.copy(viewOfBody.get(H.root)!.object.position);
+    sunLight.intensity = 3.2;
+    destStar.visible = false;
+    return;
+  }
+  // The turn that takes the universe into the carrier's own (parked) frame.
+  qTurn.setFromUnitVectors(vA.set(ss.bow.x, ss.bow.y, ss.bow.z), vB.set(cross.bow0.x, cross.bow0.y, cross.bow0.z));
+  turned = true;
+  sky.setTurn(qTurn);
+  const n = anchorPos();
+  // Riders sit at (place - carrier) + T; everything else at turn(place - carrier - off) + T.
+  let tx: number, ty: number, tz: number;
+  if (aboard) {
+    tx = n.x - cx; ty = n.y - cy; tz = n.z - cz;
+  } else {
+    vA.set(cx - n.x - o.x, cy - n.y - o.y, cz - n.z - o.z).applyQuaternion(qTurn);
+    tx = -vA.x; ty = -vA.y; tz = -vA.z;
+  }
+  // Bodies of another star are placed from that star, so shift them by the gap between the stars.
+  const F = cross.frame.origin;
+  let sx = 0, sy = 0, sz = 0;
+  const outside = (x: number, y: number, z: number, into: THREE.Vector3) =>
+    into.set(x + sx - n.x - o.x, y + sy - n.y - o.y, z + sz - n.z - o.z).applyQuaternion(qTurn).add(vB.set(tx, ty, tz));
+  for (const v of views) {
+    const p = v.target.pos, rider = rides(v.target);
+    const S = v.target.body ? sysOf(v.target.body).origin : F;
+    sx = S.x - F.x; sy = S.y - F.y; sz = S.z - F.z;
+    if (rider) {
+      v.object.position.set(p.x - n.x + tx, p.y - n.y + ty, p.z - n.z + tz);
+      v.object.visible = true;
+    } else {
+      outside(p.x, p.y, p.z, v.object.position);
+      v.object.visible = v.object.position.length() < FAR;
+      if (!baseQ.has(v.object)) baseQ.set(v.object, v.object.quaternion.clone());
+      v.object.quaternion.copy(qTurn).multiply(baseQ.get(v.object)!);
+    }
+    const parent = v.target.body?.parent;
+    if (v.orbit && parent) {
+      outside(parent.pos.x, parent.pos.y, parent.pos.z, v.orbit.position);
+      v.orbit.quaternion.copy(qTurn);
+      if (rider || !v.object.visible) v.orbit.visible = false;
+    }
+  }
+  for (const { line } of trajectory) line.visible = false;
+  // Light comes from whichever star is brighter here; between stars there is next to none.
+  sunLight.intensity = 0;
+  destStar.visible = false;
+  for (const S of systems) {
+    const at = viewOfBody.get(S.root)!.object.position, d = Math.max(at.length(), 1);
+    const light = 3.2 * Math.min(1, S.lum * (AU / d) ** 2);
+    if (light > sunLight.intensity) {
+      sunLight.intensity = light;
+      sunLight.position.copy(at);
+    }
+  }
+}
+const nodeLabel = makeLabel('burn', 'node');
+
+// ---------- ship trajectory ----------
+// Each leg is drawn relative to the body it orbits, where that body is now.
+let patches: Patch[] = [];
+let trajectory: { line: THREE.Line; parent: Body }[] = [];
+let trajectoryKey = '';
+
+function refreshTrajectory() {
+  const n = ship.node;
+  // During a burn the path ahead is redrawn twice a second, not every frame.
+  const tick = ship.burn ? Math.floor(performance.now() / 500) : 0;
+  const key = `${ship.version}|${tick}|${ship.nodes.length}|${n ? `${n.t},${n.prograde},${n.normal},${n.radial}` : ''}`;
+  if (key === trajectoryKey) return;
+  trajectoryKey = key;
+  for (const { line } of trajectory) {
+    scene.remove(line);
+    line.geometry.dispose();
+  }
+  patches = ship.crashed ? [] : predict(ship);
+  trajectory = patches.map((p) => {
+    const pts = p.path ?? samplePath(p.el, p.parent.def.mu, p.t0, p.t1, 512);
+    const line = makeLine(pts, p.planned ? 0x58c8ff : 0xffa040, p.planned ? 0.9 : 0.75);
+    scene.add(line);
+    return { line, parent: p.parent };
+  });
+}
+
+
+// ---------- input ----------
+// Autopilot: holds a destination and plans one leg at a time until it gets there.
+let destinations = sys.bodies.filter((b) => b.def.kind !== 'star');
+const auto = {
+  target: null as Body | null, mode: 'now' as PlanMode, status: 'No destination set', legs: 0,
+  arrival: {} as ArrivalChoice,
+};
+
+function autopilotTick() {
+  if (!auto.target || ship.burn || ship.nodes.length) return;
+  if (auto.legs >= 16) {
+    auto.status = `Gave up on ${auto.target.def.name} after ${auto.legs} legs`;
+    auto.target = null;
+    return;
+  }
+  const leg = planLeg(ship, auto.target, auto.mode, auto.arrival);
+  auto.status = leg.message;
+  if (auto.mode === 'cheapest') auto.mode = 'now'; // only the first departure waits for a window
+  if (leg.status === 'arrived' && !(auto.target.soi > 0)) {
+    // A station, or a body too small to orbit: share its orbit from here on,
+    // this far from its surface.
+    const off = auto.arrival.standoff ?? 2000;
+    ship.holdStation(auto.target, reachOf(auto.target) + off, !!auto.arrival.circle);
+    auto.status = `${auto.arrival.circle ? 'Circling' : 'Holding station'} ${(off / 1e3).toFixed(1)} km from ${auto.target.def.name}`;
+    if (auto.arrival.dock && canDock(auto.target)) {
+      const station = auto.target;
+      auto.target = null;
+      startDocking(station);
+      return;
+    }
+  }
+  if (leg.status === 'planned') {
+    ship.nodes = leg.nodes;
+    ship.armed = true;
+    auto.legs++;
+  } else {
+    auto.target = null;
+  }
+}
+
+// Orders a carrier can be given from the same panel: home, stop, or one of the named stars within 25 light-years.
+const starOrders: { label: string; order: StarOrder }[] = [
+  { label: '✦ Sol: the home system', order: { kind: 'sol' } },
+  { label: '✦ Stop: come to rest where she is', order: { kind: 'stop' } },
+  ...catalogue.stars
+    .filter((s) => s.name && s.pc !== null && s.pc * PARSEC < 25 * LIGHT_YEAR)
+    .sort((a, b) => a.pc! - b.pc!)
+    .map((s) => ({ label: `✦ ${s.name} (${((s.pc! * PARSEC) / LIGHT_YEAR).toFixed(1)} ly)`, order: { kind: 'star' as const, star: s } })),
+];
+/** The places the autopilot can be sent: everything round this star, then the orders that mean a flight between stars. */
+function destinationList() {
+  return destinations.map((b) => ({
+    label: b.parent && b.parent.def.kind !== 'star' ? `${b.def.name} (${b.parent.def.name})` : b.def.name,
+    station: !(b.soi > 0),
+    ports: canDock(b),
+    defaultAltitudeKm: Math.round((parkingRadius(b) - b.def.radius) / 1e4) * 10,
+    star: false,
+  })).concat(starOrders.map((o) => ({ label: o.label, station: false, ports: false, defaultAltitudeKm: 0, star: true })));
+}
+/** The ship is round a different star: the autopilot's places and the stations within reach are that star's. */
+function listDestinations() {
+  const H = here();
+  destinations = sys.bodies.filter((b) => b.def.kind !== 'star' && sysOf(b) === H);
+  stations = destinations.filter((b) => b.def.kind === 'station');
+  plan.setDestinations(destinationList());
+}
+const plan = createPlanPanel(ship, {
+  now: () => state.t,
+  warpToBurn: () => (state.warp = WARPS.length - 1),
+  destinations: destinationList(),
+  setCourse: (index, mode, arrival) => {
+    // Stars, and orders for a carrier: Fast is flat out; the others hold to half light speed.
+    if (index >= destinations.length) return orderCarrier(starOrders[index - destinations.length].order, mode === 'fast' ? 1 : 0.5);
+    if (ship.burn || away()) return void (away() && say('Berthed on a carrier under way: choose a star, Sol, or stop'));
+    // The autopilot takes the ship back from hand control, letting go of the station first.
+    if (ship.docked) undock(ship);
+    stopDocking();
+    flight.on = false;
+    ship.setFree(false);
+    ship.nodes = [];
+    Object.assign(auto, { target: destinations[index], mode, legs: 0, status: 'Plotting…', arrival });
+  },
+  burn: (index, way, dvKms) => {
+    const o = index >= destinations.length ? starOrders[index - destinations.length].order : null;
+    const toward = o?.kind === 'star' ? ensureSystem(o.star) : o?.kind === 'sol' ? SOLSYS : null;
+    orderCarrier({ kind: 'burn', way: way === 'star' && !toward ? 'bow' : way, toward, dv: dvKms * 1e3 }, 1);
+  },
+  cancelCourse: () => {
+    if (cross.ship && (cross.ship.goal || cross.ship.stopping || cross.ship.burnLeft > 0)) {
+      cross.ship.coast();
+      say('Drive cut: coasting');
+    }
+    if (auto.target) auto.status = 'Autopilot cancelled';
+    auto.target = null;
+  },
+  status: () => (cross.ship ? cross.status : auto.status),
+});
+
+function minDist(t: Target) {
+  return t.radius * (t.kind === 'ship' ? 1.5 : 1.15);
+}
+
+function setFocus(t: Target) {
+  state.focus = t;
+  state.dist = t.radius * 4;
+}
+
+const canvas = renderer.domElement;
+const starUi = createStarUi(catalogue, sky, {
+  accel: () => ship.accel,
+  from: () => (cross.ship || here() !== SOLSYS ? shipFromSol({ x: 0, y: 0, z: 0 }) : null),
+  departLabel: (s) => {
+    if (s.pc === null) return null;
+    const st = cross.carrier ?? ship.docked?.station;
+    if (st && isCarrier(st)) return `Set course for ${starLabel(s)} aboard ${st.def.name}`;
+    if (ship.docked || ship.crashed) return null;
+    // The ship herself: say how long her tanks make it.
+    const o = shipFromSol({ x: 0, y: 0, z: 0 }), d = s.pc * PARSEC;
+    const dist = Math.hypot(s.dir[0] * d - o.x, s.dir[1] * d - o.y, s.dir[2] * d - o.z);
+    const years = dist / Math.max(1, 0.48 * (cross.ship ? cross.ship.dvBudget - cross.ship.dvUsed : ship.dvLeft)) / 3.15576e7;
+    return `Set course for ${starLabel(s)} in this ship: about ${Math.round(years).toLocaleString('en')} years`;
+  },
+  depart: (s) => orderCarrier({ kind: 'star', star: s }, 1),
+  // A star is hidden if a planet, moon or the Sun is in front of it.
+  hidden: (d) =>
+    views.some((v) => {
+      const p = v.object.position, along = p.x * d[0] + p.y * d[1] + p.z * d[2];
+      return !!v.target.body && along > 0 && p.lengthSq() - along * along < v.target.radius ** 2;
+    }),
+});
+
+// The star map (m): its own scene and camera, drawn instead of the usual view while open.
+const mapShip = vec3();
+const starMap = createStarMap(renderer, catalogue, {
+  ship: (out) => {
+    shipFromSol(mapShip);
+    out[0] = mapShip.x / LIGHT_YEAR; out[1] = mapShip.y / LIGHT_YEAR; out[2] = mapShip.z / LIGHT_YEAR;
+  },
+  shipName: () => (cross.ship && cross.carrier ? cross.carrier.def.name : 'Packet'),
+  course: (out) => {
+    const T = cross.ship ? cross.dest : null;
+    if (!T) return null;
+    out[0] = T.origin.x / LIGHT_YEAR; out[1] = T.origin.y / LIGHT_YEAR; out[2] = T.origin.z / LIGHT_YEAR;
+    return T.name;
+  },
+  visited: () => systems,
+  select: (s) => starUi.select(s),
+  selected: () => starUi.selected(),
+});
+document.getElementById('mapbtn')!.addEventListener('click', (e) => {
+  (e.currentTarget as HTMLElement).blur();
+  starMap.toggle();
+});
+
+let dragging = false;
+const pressed = { x: 0, y: 0 };
+canvas.addEventListener('pointerdown', (e) => {
+  dragging = true;
+  pressed.x = e.clientX;
+  pressed.y = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointerup', (e) => {
+  dragging = false;
+  // A click that was not a drag picks the star under the pointer.
+  if (Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) < 4) starUi.click(e.clientX, e.clientY);
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  state.yaw -= e.movementX * 0.005;
+  state.pitch = Math.max(-1.55, Math.min(1.55, state.pitch + e.movementY * 0.005));
+});
+canvas.addEventListener(
+  'wheel',
+  (e) => {
+    e.preventDefault();
+    state.dist = Math.max(minDist(state.focus), Math.min(1e13, state.dist * Math.exp(e.deltaY * 0.0015)));
+  },
+  { passive: false },
+);
+// Buttons and menus give focus back once used, so the keyboard keeps driving the game.
+// (A menu only does so once a choice is made: letting go on the opening click would shut it.)
+for (const [type, what] of [['click', 'button'], ['change', 'select']]) {
+  document.getElementById('plan')!.addEventListener(type, (e) => {
+    (e.target as HTMLElement).closest<HTMLElement>(what)?.blur();
+  });
+}
+// ---------- hand flying ----------
+let stations = sys.bodies.filter((b) => b.def.kind === 'station');
+const flight = { on: false, note: '', noteUntil: 0, portView: false, lights: false };
+const held = new Set<string>();
+const FLIGHT_KEYS = new Set(['w', 'a', 's', 'd', 'q', 'e', 'i', 'j', 'k', 'l', 'h', 'n']);
+const dockDisplay = createDockingDisplay();
+const fmtLy = (m: number) => (m < 0.01 * LIGHT_YEAR ? `${(m / AU).toFixed(m < 100 * AU ? 2 : 0)} AU` : `${(m / LIGHT_YEAR).toFixed(3)} ly`);
+const say = (text: string) => {
+  flight.note = text;
+  flight.noteUntil = performance.now() + 4000;
+};
+
+/** The docking autopilot, while it has the ship. */
+let docking: DockPilot | null = null;
+
+function startDocking(station: Body) {
+  if (ship.burn || ship.crashed || ship.docked) return;
+  auto.target = null;
+  ship.nodes = [];
+  ship.armed = false;
+  flight.on = false;
+  held.clear();
+  flight.lights = true;
+  docking = new DockPilot(ship, station);
+}
+
+function stopDocking() {
+  docking?.letGo();
+  docking = null;
+}
+
+function setFlight(on: boolean) {
+  if (on && (ship.burn || ship.crashed)) return;
+  const takeOver = !!docking;
+  stopDocking();
+  if (takeOver && !on) on = true; // r during an automatic docking hands the ship to the pilot
+  flight.on = on;
+  held.clear();
+  if (on) {
+    // Hand flying takes over from any plan.
+    auto.target = null;
+    ship.nodes = [];
+    ship.armed = false;
+    state.warp = Math.min(state.warp, 1);
+    // Close to a station, start with the view out of the port and the lights on.
+    const ap = nearStation();
+    if (ap && ap.range < 5000) flight.portView = flight.lights = true;
+  } else flight.portView = false;
+  ship.setFree(on);
+}
+
+/** The station nearest the ship, if they orbit the same body. */
+function nearStation(): Approach | null {
+  let best: Approach | null = null;
+  for (const st of stations) {
+    if (st.parent !== ship.parent) continue;
+    const ap = approach(ship, st);
+    if (!best || ap.range < best.range) best = ap;
+  }
+  return best;
+}
+
+/** Read the keys into the ship's controls. */
+function fly() {
+  const c = ship.controls;
+  const on = (k: string) => (flight.on && held.has(k) ? 1 : 0);
+  c.thrust.x = on('h') - on('n'); // forward / back
+  c.thrust.y = on('j') - on('l'); // left / right
+  c.thrust.z = on('i') - on('k'); // up / down
+  c.torque.x = on('e') - on('q'); // roll right / left
+  c.torque.y = on('w') - on('s'); // nose down / up
+  c.torque.z = on('a') - on('d'); // nose left / right
+  c.fine = flight.on && held.has('shift');
+}
+
+addEventListener('keyup', (e) => held.delete(e.key.toLowerCase()));
+addEventListener('blur', () => held.clear());
+addEventListener('keydown', (e) => {
+  if ((e.target as HTMLElement).tagName === 'INPUT') return; // typing a number
+  const key = e.key.toLowerCase();
+  // The star map: m or Esc closes it; while open only its own keys and the time-warp keys work.
+  if (key === 'm' || (starMap.open && e.key === 'Escape')) return starMap.toggle();
+  if (starMap.open && (starMap.key(key) || !(e.key === ',' || e.key === '.' || e.key === ' '))) return;
+  if ((key === 'r' || key === 'g') && cross.ship && !cross.carrier) return say('In star flight: use the Go to menu (Sol, Stop or a star), or Clear to cut the drive');
+  if (key === 'r') return setFlight(!flight.on);
+  if (key === 'g') {
+    if (docking) return stopDocking(), setFlight(true), say('Docking cancelled: you have control');
+    const ap = nearStation();
+    if (!ap || ap.range > 20e3) return say('No station within 20 km');
+    return startDocking(ap.station);
+  }
+  if (key === 'v') return void (flight.portView = !flight.portView);
+  if (key === 'f') return void (flight.lights = !flight.lights);
+  if (key === 'u' && ship.docked && away()) return say('Stay berthed: the carrier is away from her parking orbit');
+  if (key === 'u' && ship.docked) {
+    undock(ship);
+    flight.on = true;
+    return say('Undocked');
+  }
+  if (flight.on) {
+    if (key === 't') return void (ship.controls.hold = !ship.controls.hold);
+    if (key === 'shift' || FLIGHT_KEYS.has(key)) {
+      held.add(key);
+      return e.preventDefault();
+    }
+  }
+  // The keys step from the rate actually in use, which a burn may be holding
+  // below the rate asked for, so each press has a visible effect at once.
+  const limit = warpLimit(), inUse = Math.min(state.warp, limit);
+  if (e.key === '.') state.warp = inUse < limit ? inUse + 1 : Math.min(WARPS.length - 1, Math.max(state.warp, inUse + 1));
+  else if (e.key === ',') state.warp = Math.max(0, inUse - 1);
+  else if (e.key === ' ') state.paused = !state.paused;
+  else if (e.key === 'o') state.orbits = !state.orbits;
+  else if (e.key === 'l') starUi.cycleLabels();
+  else if (e.key === 'Escape') starUi.select(null);
+  else if (e.key === 'n') plan.newNode();
+  else if (e.key === '[' || e.key === ']') {
+    const i = targets.indexOf(state.focus) + (e.key === ']' ? 1 : -1);
+    setFocus(targets[(i + targets.length) % targets.length]);
+  }
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- frame ----------
+const hud = document.getElementById('hud')!;
+const tmp = new THREE.Vector3();
+const fwd = new THREE.Vector3(), up = new THREE.Vector3(), side = new THREE.Vector3();
+const burnDir = vec3(), nodePos = vec3();
+
+/** Highest warp that will not rush the ship into an armed burn. */
+function warpLimit(): number {
+  if (ship.burn) return BURN_MAX_WARP;
+  if (ship.free) return 2; // stepping real forces: x100 at most
+  if (cross.ship) {
+    // Anything goes between stars, easing down as an order nears its end.
+    let top = WARPS.length - 1;
+    const left = cross.ship.timeToGo();
+    if (cross.ship.goal && cross.ship.arrived) return 2; // settling into her orbit on thrusters: x100 at most
+    if (Number.isFinite(left)) while (top > 0 && WARPS[top] * 0.5 > left) top--;
+    return top;
+  }
+  let max = WARPS.length - 3;
+  if (ship.armed && ship.node) {
+    const wait = ship.burnStart() - state.t;
+    while (max > 0 && WARPS[max] * 0.5 > wait) max--;
+  }
+  return max;
+}
+
+function project(x: number, y: number, z: number, out: { x: number; y: number; visible: boolean }) {
+  tmp.set(x, y, z).applyMatrix4(camera.matrixWorldInverse);
+  out.visible = tmp.z < 0;
+  if (!out.visible) return;
+  tmp.applyMatrix4(camera.projectionMatrix);
+  out.x = (tmp.x * 0.5 + 0.5) * innerWidth;
+  out.y = (-tmp.y * 0.5 + 0.5) * innerHeight;
+  out.visible = out.x > -50 && out.x < innerWidth + 50 && out.y > -20 && out.y < innerHeight + 20;
+}
+
+function placeLabel(label: HTMLElement, s: { x: number; y: number }, show: boolean) {
+  label.style.display = show ? '' : 'none';
+  if (show) label.style.transform = `translate(${s.x.toFixed(1)}px, ${s.y.toFixed(1)}px) translateY(-50%)`;
+}
+
+const nodeScreen = { x: 0, y: 0, visible: false };
+let last = performance.now();
+let wasFlying = false;
+let attitudeSet = false;
+
+renderer.setAnimationLoop(() => {
+  const now = performance.now();
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+
+  // state.warp is what the player asked for. The rate actually used eases down
+  // ahead of an ignition and is capped during a burn, then comes back by itself.
+  const warp = Math.min(state.warp, warpLimit());
+  const tBefore = state.t;
+  if (!state.paused) state.t += dt * WARPS[warp];
+  sys.update(state.t);
+  stepCrossing(tBefore, state.t - tBefore);
+  if (docking) {
+    if (docking.flyTo(state.t)) {
+      state.warp = 0;
+      ship.refuel();
+      say('Docked. Tanks refilled');
+    }
+    if (docking.phase === 'docked' || ship.crashed) docking = null;
+  } else {
+    fly();
+    ship.advance(state.t);
+  }
+  // Structure is solid: check the ship against any station it shares an orbit with.
+  if (!ship.docked && !ship.crashed && !docking) {
+    for (const st of stations) {
+      const hit = st.parent === ship.parent ? collide(ship, st) : null;
+      if (!hit) continue;
+      if (hit.wrecked) say(`WRECKED on ${st.def.name}`);
+      else if (hit.damage > 0) say(`COLLISION ${hit.speed.toFixed(1)} m/s: hull ${(ship.hull * 100).toFixed(0)}%`);
+      else say('Scraped the station');
+      if (hit.wrecked) {
+        stopDocking();
+        flight.on = false;
+        auto.target = null;
+      } else if (!flight.on) setFlight(true); // knocked off its orbit: the pilot has the ship
+    }
+  }
+  const near = ship.free || ship.docked ? nearStation() : null;
+  if (near && ship.free && !docking && near.range < 50) {
+    const hit = contact(ship, near.station);
+    if (hit === 'docked') {
+      ship.refuel();
+      say('Docked. Tanks refilled');
+    } else if (hit === 'bumped') say('HARD CONTACT');
+  }
+  autopilotTick();
+  // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
+  const flying = ship.nodes.length > 0 || !!ship.burn || !!auto.target;
+  if (wasFlying && !flying) state.warp = 0;
+  wasFlying = flying;
+  placeShip();
+
+  // A lone node left unarmed until its time has passed moves on to the next
+  // orbit. A longer plan that has gone stale is dropped.
+  if (ship.node && !ship.armed && !ship.burn && ship.burnStart() < state.t) {
+    if (ship.nodes.length === 1 && ship.el.e < 1) ship.node.t += period(ship.el.a, ship.parent.def.mu);
+    else ship.nodes = [];
+    auto.target = null;
+  }
+  refreshTrajectory();
+
+  // Camera position in the system frame, float64.
+  const f = state.focus;
+  const cp = Math.cos(state.pitch);
+  const ox = state.dist * cp * Math.cos(state.yaw);
+  const oy = state.dist * cp * Math.sin(state.yaw);
+  const oz = state.dist * Math.sin(state.pitch);
+  const ox0 = f.pos.x + ox, oy0 = f.pos.y + oy, oz0 = f.pos.z + oz;
+  let cx = ox0, cy = oy0, cz = oz0;
+  if (flight.portView) {
+    // Eye just ahead of the docking collar, looking straight out along the port's axis.
+    camera.quaternion.set(ship.q[0], ship.q[1], ship.q[2], ship.q[3]);
+    portEye.set(SHIP_PORT.pos.x + 0.6, SHIP_PORT.pos.y, SHIP_PORT.pos.z).applyQuaternion(camera.quaternion);
+    cx = shipTarget.pos.x + portEye.x; cy = shipTarget.pos.y + portEye.y; cz = shipTarget.pos.z + portEye.z;
+    camera.quaternion.multiply(PORT_LOOK);
+  } else camera.lookAt(-ox, -oy, -oz);
+  camera.updateMatrixWorld();
+
+  // Subtract in float64, and only then hand the (now small) numbers to the GPU.
+  for (const v of views) {
+    const p = v.target.pos;
+    v.object.position.set(p.x - cx, p.y - cy, p.z - cz);
+    const b = v.target.body;
+    if (v.spin && b) {
+      const d = b.def;
+      // Planets turn at their own rate; moons keep longitude 0 towards their parent.
+      v.spin.rotation.y = d.dayHours
+        ? (((d.spin0 ?? 0) * Math.PI) / 180 + (state.t / (d.dayHours * 3600)) * 2 * Math.PI) % (2 * Math.PI)
+        : b.parent ? Math.atan2(-b.relPos.y, -b.relPos.x) : 0;
+    }
+    if (v.orbit) v.orbit.visible = state.orbits;
+    if (b?.def.kind === 'station') {
+      spinStation(v.object, b, state.t);
+      const flame = isCarrier(b) && v.object.getObjectByName('drive');
+      if (flame) flame.visible = b === cross.carrier && !!cross.ship && cross.ship.throttle > 0.02;
+    }
+  }
+  placeWorld(cx, cy, cz);
+  updateSkins((b) => viewOfBody.get(b)!.object);
+  // The lamps stay in the scene and are dimmed to nothing when off.
+  for (const lamp of lamps) lamp.intensity = flight.lights ? FLOOD_POWER : 0;
+  for (const lens of lenses) lens.visible = flight.lights;
+
+  // Ship attitude. It holds whatever attitude it has (as a real ship would),
+  // except that the flight computer swings the nose onto a burn that is firing or imminent.
+  const planned = ship.burn?.dir ?? (ship.armed && ship.burnStart() - state.t < 90 ? ship.burnDirection(burnDir) : null);
+  if ((planned && !flight.on && !ship.docked) || !attitudeSet) {
+    if (planned) fwd.set(planned.x, planned.y, planned.z);
+    else fwd.set(ship.v.x, ship.v.y, ship.v.z).normalize();
+    up.set(ship.r.x, ship.r.y, ship.r.z).normalize();
+    side.crossVectors(up, fwd);
+    if (side.lengthSq() < 1e-8) side.set(-fwd.y, fwd.x, 0); // burning straight up or down
+    side.normalize();
+    up.crossVectors(fwd, side);
+    const want = qFromAxes(fwd, side, up);
+    ship.q = attitudeSet ? qslerp(ship.q, want, 1 - Math.exp(-dt * 3)) : want;
+    attitudeSet = true;
+  }
+  shipView.object.quaternion.set(ship.q[0], ship.q[1], ship.q[2], ship.q[3]);
+  plume.visible = !!ship.burn;
+  rcs.update(ship, performance.now() / 1000);
+
+  const showDock = !!near && (near.range < 20e3 || !!ship.docked);
+  dockDisplay.show(showDock);
+  if (showDock) {
+    dockDisplay.draw(near!, {
+      fine: ship.controls.fine, hold: ship.controls.hold, docked: !!ship.docked,
+      note: performance.now() < flight.noteUntil ? flight.note : '',
+    });
+  }
+
+  if (starMap.open) starMap.render(dt);
+  else {
+    starUi.update();
+    renderer.render(scene, camera);
+  }
+  insetFrame.style.display = reticle.style.display = flight.portView ? '' : 'none';
+  if (flight.portView && !starMap.open) {
+    // The usual outside view, small, in the corner; dragging and the wheel still steer it.
+    placeWorld(ox0, oy0, oz0, rides(shipTarget));
+    insetCam.position.set(0, 0, 0);
+    insetCam.lookAt(-ox, -oy, -oz);
+    insetCam.aspect = INSET.w / INSET.h;
+    insetCam.updateProjectionMatrix();
+    const top = innerHeight - INSET.bottom - INSET.h;
+    renderer.autoClear = false;
+    renderer.setViewport(INSET.left, top, INSET.w, INSET.h);
+    renderer.setScissor(INSET.left, top, INSET.w, INSET.h);
+    renderer.setScissorTest(true);
+    renderer.clearDepth();
+    insetBack.visible = true;
+    renderer.render(scene, insetCam);
+    insetBack.visible = false;
+    renderer.setScissorTest(false);
+    renderer.setViewport(0, 0, innerWidth, innerHeight);
+    renderer.autoClear = true;
+    placeWorld(cx, cy, cz); // labels below are placed for the main view
+  }
+
+  // Labels
+  for (const v of views) {
+    const o = v.object.position;
+    project(o.x, o.y, o.z, v.screen);
+  }
+  for (const v of views) {
+    const s = v.screen;
+    let show = s.visible && v.object.visible;
+    const isFocus = v.target === f;
+    const parentBody = v.target.body ? v.target.body.parent : ship.parent;
+    const parent = parentBody && viewOfBody.get(parentBody)!.screen;
+    // Drop labels that would sit on top of their parent's.
+    if (show && !isFocus && parent && parent.visible) show = Math.hypot(s.x - parent.x, s.y - parent.y) > 26;
+    placeLabel(v.label, s, show);
+    v.label.classList.toggle('focus', isFocus);
+  }
+  const nodePatch = patches.find((p) => p.end === 'node');
+  if (nodePatch && ship.node) {
+    stateAt(nodePatch.el, nodePatch.parent.def.mu, ship.node.t, nodePos);
+    const pp = nodePatch.parent.pos;
+    project(pp.x + nodePos.x - cx, pp.y + nodePos.y - cy, pp.z + nodePos.z - cz, nodeScreen);
+    placeLabel(nodeLabel, nodeScreen, nodeScreen.visible);
+  } else {
+    placeLabel(nodeLabel, nodeScreen, false);
+  }
+
+  plan.refresh(patches);
+
+  // HUD
+  const date = new Date((state.t + J2000_UNIX) * 1000).toISOString().replace('T', ' ').slice(0, 19);
+  const lines = [
+    `${date} UTC${clockLag > 60 ? `   ship ${new Date((state.t - clockLag + J2000_UNIX) * 1000).toISOString().replace('T', ' ').slice(0, 16)}` : ''}   <b>${state.paused ? 'PAUSED' : `x${WARPS[warp].toLocaleString('en')}`}</b>${warp < state.warp && !state.paused ? `  (${cross.ship ? 'easing down' : 'holding for burn'}; set x${WARPS[state.warp].toLocaleString('en')})` : ''}`,
+    `focus   <b>${f.name}</b>   camera ${fmtDist(state.dist - f.radius)} away`,
+  ];
+  if (f.body?.parent && !(away() && rides(f))) {
+    const b = f.body;
+    const r = Math.hypot(b.relPos.x, b.relPos.y, b.relPos.z);
+    const spd = Math.hypot(b.relVel.x, b.relVel.y, b.relVel.z);
+    lines.push(
+      `orbit   ${b.parent!.def.name}   alt ${fmtDist(r - b.parent!.def.radius)}   ${fmtSpeed(spd)}   period ${fmtDuration(period(b.def.elements!.a, b.orbitMu))}`,
+    );
+  } else if (f === shipTarget) {
+    const R = ship.parent.def.radius, el = ship.el;
+    const r = Math.hypot(ship.r.x, ship.r.y, ship.r.z);
+    if (!away()) lines.push(`orbit   ${ship.parent.def.name}   alt ${fmtDist(r - R)}   ${fmtSpeed(Math.hypot(ship.v.x, ship.v.y, ship.v.z))}`);
+    if (!away()) lines.push(
+      el.e < 1
+        ? `        Pe ${fmtDist(periapsis(el) - R)}   Ap ${fmtDist(apoapsis(el) - R)}   period ${fmtDuration(period(el.a, ship.parent.def.mu))}`
+        : `        Pe ${fmtDist(periapsis(el) - R)}   escape trajectory`,
+    );
+    const ev = ship.nextEvent;
+    lines.push(`fuel    ${(ship.propellant * 100).toFixed(1)}%   Δv left ${fmtSpeed(ship.dvLeft)}`);
+    if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
+    const ss = cross.ship;
+    if (ss) {
+      const beta = ss.speed / C, gam = ss.gamma;
+      lines.push(`<b>UNDER WAY</b>   ${cross.status}`);
+      lines.push(`speed   <b>${beta < 0.01 ? fmtSpeed(ss.speed) : `${(beta * 100).toFixed(beta > 0.999 ? 4 : 2)}% of light`}</b>   time runs <b>${gam.toFixed(gam < 10 ? 3 : 1)}×</b> slow aboard`);
+      if (cross.carrier) lines.push(`carrier propellant ${(100 * (1 - ss.dvUsed / ss.dvBudget)).toFixed(1)}%`);
+      if (ss.goal && !ss.arrived) {
+        const left = ss.to(ss.goal.pos(state.t), gapV);
+        lines.push(`to go   ${fmtLy(Math.hypot(left.x, left.y, left.z))}   about ${fmtDuration(ss.timeToGo())} by home clocks`);
+      }
+    }
+    if (clockLag > 1) lines.push(`clock   ship's clock is <b>${fmtDuration(clockLag)}</b> behind home`);
+    else if (docking) lines.push(`<b>AUTO DOCKING</b>   ${docking.status.replace(/^Docking at [^:]*: /, '')}   (g: cancel)`);
+    else if (flight.on) lines.push(`<b>HAND CONTROL</b>   thrusters ${ship.controls.fine ? 'fine' : 'coarse'}   hold ${ship.controls.hold ? 'on' : 'off'}`);
+    if (ship.hull < 1 && !ship.crashed) lines.push(`hull    <b>${(ship.hull * 100).toFixed(0)}%</b>   (repaired on docking)`);
+    if (ship.crashed) lines.push(ship.wreckedOn ? `<b>WRECKED</b> in collision with ${ship.wreckedOn}` : `<b>IMPACT</b> on ${ship.parent.def.name}`);
+    else if (ship.burn) lines.push(`<b>BURNING</b>   ${fmtSpeed(ship.burn.remaining)} to go`);
+    else if (ev.kind === 'enter') lines.push(`next    ${ev.body!.def.name} encounter in ${fmtDuration(ev.t - state.t)}`);
+    else if (ev.kind === 'exit') lines.push(`next    leaves ${ship.parent.def.name} in ${fmtDuration(ev.t - state.t)}`);
+    else if (ev.kind === 'impact') lines.push(`next    <b>hits ${ship.parent.def.name}</b> in ${fmtDuration(ev.t - state.t)}`);
+  }
+  if (cross.ship && rides(f)) {
+    shipFromSol(gapV);
+    lines.push(`sol     ${fmtLy(Math.hypot(gapV.x, gapV.y, gapV.z))}`);
+  } else {
+    const H = here();
+    lines.push(`${H === SOLSYS ? 'sun    ' : 'star   '} ${fmtDist(Math.hypot(f.pos.x, f.pos.y, f.pos.z))}${H === SOLSYS ? '' : `   ${H.name}, ${fmtLy(Math.hypot(H.origin.x, H.origin.y, H.origin.z))} from Sol`}`);
+  }
+  hud.innerHTML = lines.join('\n');
+});
+
+// For poking at from the console.
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps } });

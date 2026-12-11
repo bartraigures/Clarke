@@ -1,0 +1,100 @@
+import { stateAt, vec3, type Vec3 } from './kepler';
+import type { BodyDef } from './sol';
+
+export interface Body {
+  def: BodyDef;
+  parent: Body | null;
+  children: Body[];
+  /** GM used for this body's orbit about its parent (parent + own). */
+  orbitMu: number;
+  /** Radius of the sphere of influence, m. Infinite for the star. */
+  soi: number;
+  /** Absolute position in the system frame, m (float64). */
+  pos: Vec3;
+  /** Absolute velocity, m/s. */
+  vel: Vec3;
+  /** Position and velocity relative to the parent. */
+  relPos: Vec3;
+  relVel: Vec3;
+}
+
+/**
+ * Laplace sphere of influence, a (m / M)^(2/5): the region where a body's own
+ * gravity, at its real strength, governs a ship's motion. Every body with mass
+ * has one. For a few (Phobos, Deimos, Amalthea, Mimas, the smallest asteroids)
+ * it lies inside the body or barely clears the surface, so no orbit round them
+ * is possible, which is true of the real things; those get none, and a ship
+ * can only keep station or loop alongside.
+ */
+function sphereOfInfluence(def: BodyDef, parentMu: number): number {
+  const soi = def.elements!.a * Math.pow(def.mu / parentMu, 0.4);
+  return soi > 1.5 * def.radius ? soi : 0;
+}
+
+/** A star system whose bodies all ride Kepler rails. */
+export class System {
+  readonly bodies: Body[] = [];
+  private readonly byId = new Map<string, Body>();
+
+  constructor(defs: BodyDef[]) {
+    this.add(defs);
+  }
+
+  /** Add more bodies (another star and what goes round it, say). Defs must list parents before children. */
+  add(defs: BodyDef[]): Body[] {
+    const made: Body[] = [];
+    for (const def of defs) {
+      const parent = def.parent ? this.byId.get(def.parent) : null;
+      if (def.parent && !parent) throw new Error(`${def.id}: parent ${def.parent} not defined yet`);
+      const body: Body = {
+        def,
+        parent: parent ?? null,
+        children: [],
+        orbitMu: parent ? parent.def.mu + def.mu : 0,
+        soi: parent && def.elements ? sphereOfInfluence(def, parent.def.mu) : Infinity,
+        pos: vec3(), vel: vec3(), relPos: vec3(), relVel: vec3(),
+      };
+      parent?.children.push(body);
+      this.bodies.push(body);
+      this.byId.set(def.id, body);
+      made.push(body);
+    }
+    return made;
+  }
+
+  /** Put a body (a carrier, say) on a new orbit round a new parent. */
+  reparent(body: Body, parent: Body, elements: NonNullable<BodyDef['elements']>): void {
+    const old = body.parent;
+    if (old) old.children.splice(old.children.indexOf(body), 1);
+    body.def = { ...body.def, parent: parent.def.id, elements };
+    this.byId.set(body.def.id, body);
+    body.parent = parent;
+    parent.children.push(body);
+    body.orbitMu = parent.def.mu + body.def.mu;
+    body.soi = sphereOfInfluence(body.def, parent.def.mu);
+    // Parents are placed before children each step, so she goes to the back of the line.
+    this.bodies.splice(this.bodies.indexOf(body), 1);
+    this.bodies.push(body);
+  }
+
+  get(id: string): Body {
+    const b = this.byId.get(id);
+    if (!b) throw new Error(`no body ${id}`);
+    return b;
+  }
+
+  /** Place every body at time t (seconds since J2000). */
+  update(t: number): void {
+    for (const b of this.bodies) {
+      const p = b.parent;
+      if (!p || !b.def.elements) continue;
+      stateAt(b.def.elements, b.orbitMu, t, b.relPos, b.relVel);
+      b.pos.x = p.pos.x + b.relPos.x;
+      b.pos.y = p.pos.y + b.relPos.y;
+      b.pos.z = p.pos.z + b.relPos.z;
+      b.vel.x = p.vel.x + b.relVel.x;
+      b.vel.y = p.vel.y + b.relVel.y;
+      b.vel.z = p.vel.z + b.relVel.z;
+    }
+  }
+}

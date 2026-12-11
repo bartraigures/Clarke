@@ -1,0 +1,3 @@
+gpt-image-2.6-sunburst 1024x1024
+
+Seamless tileable square texture, viewed exactly flat-on with no perspective and even shadowless lighting: spacecraft hull plating of cream-white painted moulded panels about two metres across with recessed seams, rows of small fasteners, a few access hatches, small charcoal vent grilles, faint streaks of grime and chipped worn paint showing grey primer. Retro industrial design. Edges must tile seamlessly. No text, no logos.

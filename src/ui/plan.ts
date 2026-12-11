@@ -1,0 +1,251 @@
+// The manoeuvre plan panel: place a node on the orbit, dial in a delta-v, read
+// off where it takes you, then arm it and let the ship fly the burn.
+import { apoapsis, periapsis, period, timeAtMeanAnomaly } from '../sim/kepler';
+import { nodeMagnitude, type ManeuverNode, type Patch, type Ship } from '../sim/ship';
+import { fmtDist, fmtDuration, fmtSpeed } from './format';
+
+type Axis = 'prograde' | 'normal' | 'radial';
+const AXES: [Axis, string][] = [['prograde', 'Prograde'], ['normal', 'Normal'], ['radial', 'Radial']];
+
+/** One line per leg: where it goes and what ends it. */
+export function describePatches(patches: Patch[], now: number): string {
+  const lines: string[] = [];
+  for (const p of patches) {
+    if (p.end === 'burn') {
+      lines.push(`<b>${p.parent.def.name}</b>  under thrust for ${fmtDuration(p.t1 - p.t0)}`);
+      continue;
+    }
+    const R = p.parent.def.radius;
+    const shape = p.el.e < 1
+      ? `Pe ${fmtDist(periapsis(p.el) - R)}  Ap ${fmtDist(apoapsis(p.el) - R)}  ${fmtDuration(period(p.el.a, p.parent.def.mu))}`
+      : `Pe ${fmtDist(periapsis(p.el) - R)}  escape`;
+    lines.push(`<b>${p.parent.def.name}</b>  ${shape}`);
+    const eta = fmtDuration(p.t1 - now);
+    if (p.end === 'enter') lines.push(`  → ${p.next!.def.name} encounter in ${eta}`);
+    else if (p.end === 'exit') lines.push(`  → leaves ${p.parent.def.name} in ${eta}`);
+    else if (p.end === 'impact') lines.push(`  <span class="warn">→ hits ${p.parent.def.name} in ${eta}</span>`);
+  }
+  return lines.join('\n');
+}
+
+/** How to finish: an orbit (heights in m; apoapsis omitted for circular) or a distance from a station, m. */
+export interface ArrivalChoice {
+  altitude?: number;
+  apoapsis?: number;
+  standoff?: number;
+  /** At a station or small body: loop round it at that distance instead of sitting beside it. */
+  circle?: boolean;
+  /** Go on to dock, where the destination has ports. */
+  dock?: boolean;
+}
+
+export interface PlanPanelHooks {
+  now: () => number;
+  /** Run time warp up to the next burn. */
+  warpToBurn: () => void;
+  /** The places the autopilot can be sent, in menu order. */
+  destinations: { label: string; station: boolean; ports: boolean; defaultAltitudeKm: number; star?: boolean }[];
+  /** Engage the autopilot for destinations[index]. */
+  setCourse: (index: number, mode: 'fast' | 'now' | 'cheapest', arrival: ArrivalChoice) => void;
+  cancelCourse: () => void;
+  /** Between stars: point one way and burn so many km/s. `index` is the menu entry chosen, for 'toward it'. */
+  burn: (index: number, way: 'ahead' | 'astern' | 'bow' | 'star', dvKms: number) => void;
+  /** Autopilot status line. */
+  status: () => string;
+}
+
+export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
+  const { now, warpToBurn } = hooks;
+  const el = document.getElementById('plan')!;
+  const steps = [-100, -10, 10, 100];
+  el.innerHTML = `
+    <div class="row"><span class="title">AUTOPILOT</span></div>
+    <div class="row"><label>Go to</label>
+      <select id="plan-dest">${hooks.destinations.map((d, i) => `<option value="${i}">${d.label}</option>`).join('')}</select>
+    </div>
+    <div class="row" data-for="orbit"><label>Orbit</label>
+      <select id="plan-shape"><option value="c">Circular</option><option value="e">Elliptical</option></select>
+      <input id="plan-alt" type="number" min="0" step="10" title="Height above the surface (the low point, if elliptical)"> km
+    </div>
+    <div class="row" data-for="ellipse"><label>High point</label>
+      <input id="plan-ap" type="number" min="0" step="100" title="Height of the orbit's high point above the surface"> km
+    </div>
+    <div class="row" data-for="station"><label>On arrival</label>
+      <select id="plan-hold" title="Dock: arrive this far off, then dock automatically. Hold: sit beside it, sharing its orbit. Circle: loop round it once per orbit, coming this close at the nearest and twice as far at the farthest">
+        <option value="d">Dock, from</option><option value="h">Hold at</option><option value="c">Circle at</option></select>
+      <input id="plan-standoff" type="number" min="0.2" step="0.5" value="2" title="Distance from its surface"> km
+    </div>
+    <div class="row" data-for="starburn"><label>Or burn</label>
+      <select id="plan-way" title="Point and burn, for flight between stars: the drive fires this much and she then coasts">
+        <option value="star">toward it</option><option value="ahead">along her motion</option><option value="astern">against her motion</option><option value="bow">as she lies</option></select>
+      <input id="plan-burndv" type="number" min="0" step="100" value="1000" title="Change of speed, km/s"> km/s
+      <button id="plan-burn">Burn</button>
+    </div>
+    <div class="row"><label></label>
+      <button data-act="fast" title="Burn all the way: thrust, flip, brake. Days, but heavy on propellant">Fast</button>
+      <button data-act="go" title="Coasting transfer leaving now. Months, nearly free">Economy</button>
+      <button data-act="cheap" title="Coasting transfer, waiting for the cheapest launch window">Wait for window</button>
+    </div>
+    <div class="out" id="plan-status"></div>
+    <div class="row" style="margin-top:10px"><span class="title">MANOEUVRE PLAN</span>
+      <button data-act="new">New node</button><button data-act="del">Clear</button></div>
+    <div id="plan-body">
+      <div class="row"><label>Burn</label><span id="plan-time"></span></div>
+      <div class="row">
+        <button data-t="-600">−10m</button><button data-t="-60">−1m</button><button data-t="-5">−5s</button>
+        <button data-t="5">+5s</button><button data-t="60">+1m</button><button data-t="600">+10m</button>
+        <button data-act="pe">At Pe</button><button data-act="ap">At Ap</button>
+      </div>
+      ${AXES.map(([ax, name]) => `
+        <div class="row"><label>${name}</label>
+          ${steps.slice(0, 2).map((d) => `<button data-ax="${ax}" data-d="${d}">${d}</button>`).join('')}
+          <input type="number" step="1" data-ax="${ax}" value="0">
+          ${steps.slice(2).map((d) => `<button data-ax="${ax}" data-d="${d}">+${d}</button>`).join('')}
+        </div>`).join('')}
+      <div class="out" id="plan-dv"></div>
+      <div class="out" id="plan-result"></div>
+      <div class="row" style="margin-top:8px">
+        <button data-act="arm" id="plan-arm">Arm auto-burn</button>
+        <button data-act="warp">Arm and warp to burn</button>
+      </div>
+    </div>`;
+
+  const body = el.querySelector<HTMLElement>('#plan-body')!;
+  const timeOut = el.querySelector<HTMLElement>('#plan-time')!;
+  const dvOut = el.querySelector<HTMLElement>('#plan-dv')!;
+  const resultOut = el.querySelector<HTMLElement>('#plan-result')!;
+  const armBtn = el.querySelector<HTMLButtonElement>('#plan-arm')!;
+  const inputs = [...el.querySelectorAll<HTMLInputElement>('input[data-ax]')];
+  const dest = el.querySelector<HTMLSelectElement>('#plan-dest')!;
+  const shape = el.querySelector<HTMLSelectElement>('#plan-shape')!;
+  const altIn = el.querySelector<HTMLInputElement>('#plan-alt')!;
+  const apIn = el.querySelector<HTMLInputElement>('#plan-ap')!;
+  const standoffIn = el.querySelector<HTMLInputElement>('#plan-standoff')!;
+  const holdSel = el.querySelector<HTMLSelectElement>('#plan-hold')!;
+  const show = (name: string, on: boolean) =>
+    (el.querySelector<HTMLElement>(`[data-for="${name}"]`)!.style.display = on ? '' : 'none');
+  /** Show the arrival options that suit the chosen destination. */
+  const syncArrival = (reset: boolean) => {
+    const d = hooks.destinations[Number(dest.value)];
+    if (reset && !d.station) {
+      altIn.value = String(d.defaultAltitudeKm);
+      apIn.value = String(d.defaultAltitudeKm * 10);
+    }
+    show('orbit', !d.station && !d.star);
+    show('starburn', !!d.star);
+    show('ellipse', !d.station && !d.star && shape.value === 'e');
+    show('station', d.station);
+    // Only a station with ports can be docked at.
+    const dockOpt = holdSel.querySelector<HTMLOptionElement>('option[value="d"]')!;
+    dockOpt.hidden = dockOpt.disabled = !d.ports;
+    if (reset) holdSel.value = d.ports ? 'd' : 'h';
+  };
+  dest.addEventListener('change', () => syncArrival(true));
+  shape.addEventListener('change', () => syncArrival(false));
+  syncArrival(true);
+  const arrivalChoice = (): ArrivalChoice => {
+    if (hooks.destinations[Number(dest.value)].station) {
+      return {
+        standoff: Math.max(200, (Number(standoffIn.value) || 2) * 1e3),
+        circle: holdSel.value === 'c',
+        dock: holdSel.value === 'd',
+      };
+    }
+    const altitude = Math.max(0, Number(altIn.value) || 0) * 1e3;
+    return shape.value === 'e' ? { altitude, apoapsis: Math.max(altitude, (Number(apIn.value) || 0) * 1e3) } : { altitude };
+  };
+  const statusOut = el.querySelector<HTMLElement>('#plan-status')!;
+  el.querySelector<HTMLButtonElement>('#plan-burn')!.addEventListener('click', () => {
+    const way = el.querySelector<HTMLSelectElement>('#plan-way')!.value as 'ahead' | 'astern' | 'bow' | 'star';
+    hooks.burn(Number(dest.value), way, Math.max(0, Number(el.querySelector<HTMLInputElement>('#plan-burndv')!.value) || 0));
+  });
+
+  const newNode = () => {
+    if (ship.burn || ship.crashed) return;
+    ship.nodes = [{ t: now() + 600, prograde: 0, normal: 0, radial: 0 }];
+    ship.armed = false;
+  };
+
+  el.addEventListener('click', (e) => {
+    const b = (e.target as HTMLElement).closest('button');
+    if (!b || ship.burn) return;
+    const d = b.dataset;
+    if (d.act === 'fast' || d.act === 'go' || d.act === 'cheap') {
+      return hooks.setCourse(Number(dest.value), d.act === 'fast' ? 'fast' : d.act === 'go' ? 'now' : 'cheapest', arrivalChoice());
+    }
+    if (d.act === 'new') {
+      hooks.cancelCourse();
+      return newNode();
+    }
+    if (d.act === 'del') {
+      hooks.cancelCourse();
+      ship.nodes = [];
+      ship.armed = false;
+      return;
+    }
+    const node = ship.node;
+    if (!node) return;
+    // Fixed-direction torch burns are the autopilot's; they are not hand-editable.
+    if (node.inertial && (d.t || d.ax || d.act === 'pe' || d.act === 'ap')) return;
+    if (d.t) {
+      node.t = Math.max(now() + 5, node.t + Number(d.t));
+    } else if (d.act === 'pe' || d.act === 'ap') {
+      if (ship.el.e < 1) node.t = timeAtMeanAnomaly(ship.el, ship.parent.def.mu, d.act === 'pe' ? 0 : Math.PI, now() + 5);
+    } else if (d.ax) {
+      node[d.ax as Axis] += Number(d.d);
+    } else if (d.act === 'arm') {
+      ship.armed = !ship.armed && nodeMagnitude(node) > 0;
+    } else if (d.act === 'warp' && nodeMagnitude(node) > 0) {
+      ship.armed = true;
+      warpToBurn();
+    }
+  });
+  el.addEventListener('input', (e) => {
+    const input = e.target as HTMLInputElement;
+    if (ship.node && !ship.node.inertial && !ship.burn && input.dataset.ax) ship.node[input.dataset.ax as Axis] = Number(input.value) || 0;
+  });
+  // Typing in the panel must not trigger the game's keyboard shortcuts.
+  el.addEventListener('keydown', (e) => e.stopPropagation());
+
+  let lastResult = 0;
+  return {
+    newNode,
+    /** The list of places has changed (a new star system, say): rebuild the menu. */
+    setDestinations(list: typeof hooks.destinations) {
+      hooks.destinations = list;
+      dest.innerHTML = list.map((d, i) => `<option value="${i}">${d.label}</option>`).join('');
+      dest.dispatchEvent(new Event('change'));
+    },
+    /** Call every frame with the current prediction. */
+    refresh(patches: Patch[]) {
+      statusOut.textContent = hooks.status();
+      const node: ManeuverNode | null = ship.node;
+      body.style.display = node ? '' : 'none';
+      if (!node) return;
+      const t = now();
+      // Count down to ignition, which for a burn centred on its node comes half a burn early.
+      const lead = node.t - ship.burnStart();
+      timeOut.textContent = ship.burn
+        ? 'burning'
+        : `starts in ${fmtDuration(Math.max(0, ship.burnStart() - t))}` + (lead > 1 ? `  (node ${fmtDuration(lead)} later)` : '');
+      for (const input of inputs) {
+        if (document.activeElement !== input) input.value = String(Math.round(node[input.dataset.ax as Axis] * 10) / 10);
+      }
+      const dv = ship.burn ? ship.burn.remaining : nodeMagnitude(node);
+      dvOut.textContent = ship.burn
+        ? `Δv remaining ${fmtSpeed(dv)}`
+        : `Δv ${fmtSpeed(dv)}   burn ${fmtDuration(ship.burnDuration())}   ignition in ${fmtDuration(ship.burnStart() - t)}` +
+          (ship.nodes.length > 1 ? `\nthen ${ship.nodes.length - 1} more burn${ship.nodes.length > 2 ? 's' : ''}, ${fmtSpeed(ship.nodes.slice(1).reduce((a, n) => a + nodeMagnitude(n), 0))}` : '');
+      // The readout is rewritten a few times a second, not every frame, and
+      // sits in a fixed-height box, so nothing jumps about during a burn.
+      const wall = performance.now();
+      if (wall - lastResult > 250) {
+        lastResult = wall;
+        const planned = patches.filter((p) => p.planned);
+        resultOut.innerHTML = planned.length ? describePatches(planned, t) : '';
+      }
+      armBtn.textContent = ship.armed ? 'Disarm' : 'Arm auto-burn';
+      armBtn.classList.toggle('on', ship.armed);
+    },
+  };
+}

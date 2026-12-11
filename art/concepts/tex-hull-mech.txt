@@ -1,0 +1,3 @@
+gpt-image-2.6-sunburst 1024x1024
+
+Seamless tileable square texture, viewed exactly flat-on with no perspective and even shadowless lighting: spacecraft mechanical bay surface in dark charcoal metal, with pipes, cable trays, ribbed heat-exchanger grilles, bolted access plates and small valve blocks, lightly oil-stained and worn at the edges. Retro industrial design. Edges must tile seamlessly. No text, no logos.

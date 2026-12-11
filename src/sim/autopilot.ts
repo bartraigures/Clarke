@@ -1,0 +1,755 @@
+// Automatic course plotting. Given a destination, plan the burns for the next
+// leg of the journey. The caller arms the plan and asks again when the leg
+// has been flown, until the answer is 'arrived'.
+//
+// Method: a grid search over departure time and flight time using Lambert's
+// problem finds a cheap transfer; a shooting method (Newton's method on the
+// real finite-burn simulation) then corrects the departure burn until the
+// ship actually passes through the aim point; a second burn at the far end
+// captures into a parking orbit, or matches velocity with a station.
+import { reachOf } from './carrier';
+import {
+  apoapsis, elementsFromState, meanMotion, periapsis, period, stateAt, timeAtMeanAnomaly, timeAtRadius, vec3,
+  type Elements, type Vec3,
+} from './kepler';
+import { lambert } from './lambert';
+import {
+  exitFrame, flyBurn, nodeFromDeltaV, nodeMagnitude, predictFrom, simulateBurn,
+  type FlightState, type ManeuverNode, type Ship,
+} from './ship';
+import type { Body } from './system';
+
+/**
+ * fast: burn continuously, flip half way, brake into orbit (days, heavy on propellant).
+ * now: an economical coasting transfer leaving at once (months, nearly free).
+ * cheapest: the same, but waiting for the best launch window.
+ */
+export type PlanMode = 'fast' | 'now' | 'cheapest';
+
+export interface LegPlan {
+  status: 'planned' | 'arrived' | 'failed';
+  message: string;
+  nodes: ManeuverNode[];
+}
+
+const YEAR = 365.25 * 86400;
+/** Time allowed between plotting a course and the earliest ignition, s. */
+const LEAD = 600;
+/** Orbits rounder than this count as "in orbit" rather than "passing through". */
+const SETTLED_E = 0.25;
+/** Orbits rounder than this are what the autopilot leaves you in at a planet or moon. */
+const ROUND_E = 0.02;
+/** Close and slow enough to a station to hold position beside it: m, m/s. */
+const HOLD_GAP = 10e3, HOLD_SPEED = 2;
+
+/** Radius of the low parking orbit the autopilot aims for around a body. */
+export const parkingRadius = (b: Body) => Math.min(b.def.radius * 1.1 + 100e3, Math.max(0.3 * b.soi, 1.06 * b.def.radius));
+
+/** How the player wants to end up at the destination. */
+export interface Arrival {
+  /** At a planet or moon: height of the orbit's low point above the surface, m. */
+  altitude?: number;
+  /** Height of the orbit's high point, m. Omitted or lower than altitude: a circular orbit. */
+  apoapsis?: number;
+  /** At a station: how far behind it on its orbit to stop, m. */
+  standoff?: number;
+}
+
+/** How far from a station's (or small moon's) surface the autopilot stops, m. It never aims at the thing itself. */
+let standoff = 2000;
+/** Where to stop beside G: the point this far behind it on its own orbit. */
+function berth(G: Body, t: number): { r: Vec3; v: Vec3 } {
+  const e = G.def.elements!;
+  const r = vec3(), v = vec3();
+  stateAt({ ...e, M0: e.M0 - (reachOf(G) + standoff) / e.a }, G.orbitMu, t, r, v);
+  return { r, v };
+}
+
+/** The orbit asked for at the final destination, while a leg is being planned. */
+let wanted: { body: Body; rp: number; ra: number } | null = null;
+/** Radius the autopilot aims for around a body: the player's choice at the destination, a low parking orbit elsewhere. */
+const park = (b: Body) => (wanted && wanted.body === b ? wanted.rp : parkingRadius(b));
+
+
+// ---------- small vector helpers (allocating; this code is not per-frame) ----------
+const sub = (a: Vec3, b: Vec3) => vec3(a.x - b.x, a.y - b.y, a.z - b.z);
+const add = (a: Vec3, b: Vec3) => vec3(a.x + b.x, a.y + b.y, a.z + b.z);
+const mul = (a: Vec3, k: number) => vec3(a.x * k, a.y * k, a.z * k);
+const dot = (a: Vec3, b: Vec3) => a.x * b.x + a.y * b.y + a.z * b.z;
+const cross = (a: Vec3, b: Vec3) => vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+const len = (a: Vec3) => Math.hypot(a.x, a.y, a.z);
+const unit = (a: Vec3) => mul(a, 1 / len(a));
+/** Rotate v (perpendicular to unit axis h) by angle about h. */
+const rotate = (v: Vec3, h: Vec3, angle: number) => add(mul(v, Math.cos(angle)), mul(cross(h, v), Math.sin(angle)));
+
+function stateOf(parent: Body, el: Elements, t: number): { r: Vec3; v: Vec3 } {
+  const r = vec3(), v = vec3();
+  stateAt(el, parent.def.mu, t, r, v);
+  return { r, v };
+}
+
+/** State of a body relative to its own parent. */
+function bodyState(b: Body, t: number): { r: Vec3; v: Vec3 } {
+  const r = vec3(), v = vec3();
+  stateAt(b.def.elements!, b.orbitMu, t, r, v);
+  return { r, v };
+}
+
+/** Delta-v to go from a hyperbolic approach at v-infinity to a circular orbit of radius rp. */
+const captureCost = (vinf: number, mu: number, rp: number) => Math.sqrt(vinf * vinf + (2 * mu) / rp) - Math.sqrt(mu / rp);
+/** How far off-centre to aim so that gravity pulls the flyby in to periapsis rp. */
+const impactParameter = (rp: number, vinf: number, mu: number) => rp * Math.sqrt(1 + (2 * mu) / (rp * vinf * vinf));
+
+const failed = (message: string): LegPlan => ({ status: 'failed', message, nodes: [] });
+const planned = (message: string, nodes: ManeuverNode[]): LegPlan => ({ status: 'planned', message, nodes });
+
+function fmtT(s: number): string {
+  if (s < 5400) return `${Math.round(s / 60)} min`;
+  if (s < 86400 * 2) return `${(s / 3600).toFixed(1)} h`;
+  return `${(s / 86400).toFixed(1)} d`;
+}
+const fmtV = (v: number) => `${(v / 1000).toFixed(2)} km/s`;
+
+// ---------- shooting ----------
+type Start = { parent: Body; el: Elements; t: number };
+/** Where the ship is at the target time, in the target frame, after flying a burn. */
+type Propagate = (el: Elements, tEnd: number) => { r: Vec3; v: Vec3 } | null;
+
+function solve3(c0: Vec3, c1: Vec3, c2: Vec3, b: Vec3): Vec3 | null {
+  const det = dot(c0, cross(c1, c2));
+  if (!Number.isFinite(det) || det === 0) return null;
+  return vec3(dot(b, cross(c1, c2)) / det, dot(c0, cross(b, c2)) / det, dot(c0, cross(c1, b)) / det);
+}
+
+/**
+ * Adjust a burn at tNode, starting from the guess dv0, until the ship passes
+ * through `aim` at the target time. Returns the burn and the remaining miss.
+ */
+function shoot(
+  start: Start, accel: number, tNode: number, dv0: Vec3, aim: Vec3, propagate: Propagate, tol: number,
+): { node: ManeuverNode; dv: Vec3; miss: number; state: { r: Vec3; v: Vec3 } } | null {
+  const at = stateOf(start.parent, start.el, tNode);
+  const evalAt = (dv: Vec3) => {
+    const node = nodeFromDeltaV(at.r, at.v, dv, tNode);
+    const b = simulateBurn(start.parent, start.el, node, accel, start.t);
+    const state = propagate(b.el, b.tEnd);
+    return state ? { node, state, err: sub(state.r, aim) } : null;
+  };
+  let x = dv0;
+  let cur = evalAt(x);
+  if (!cur) return null;
+  const h = 0.02; // m/s
+  for (let it = 0; it < 25 && len(cur.err) > tol; it++) {
+    const cols: Vec3[] = [];
+    for (const axis of [vec3(h, 0, 0), vec3(0, h, 0), vec3(0, 0, h)]) {
+      const e = evalAt(add(x, axis));
+      if (!e) return null;
+      cols.push(mul(sub(e.err, cur.err), 1 / h));
+    }
+    let step = solve3(cols[0], cols[1], cols[2], mul(cur.err, -1));
+    if (!step) return null;
+    const cap = 0.5 * len(x) + 20;
+    if (len(step) > cap) step = mul(step, cap / len(step));
+    let better = null;
+    for (let k = 0, s = 1; k < 10 && !better; k++, s /= 2) {
+      const xt = add(x, mul(step, s));
+      const e = evalAt(xt);
+      if (e && len(e.err) < len(cur.err)) better = { x: xt, e };
+    }
+    if (!better) break;
+    x = better.x;
+    cur = better.e;
+  }
+  return { node: cur.node, dv: x, miss: len(cur.err), state: cur.state };
+}
+
+/** Stay in the same frame and coast to time t2. */
+const coastTo = (parent: Body, t2: number): Propagate => (el, tEnd) => {
+  if (tEnd >= t2) return null;
+  return stateOf(parent, el, t2);
+};
+
+/** Climb out of P's sphere of influence, then coast in its parent's frame to time t2. */
+const escapeTo = (P: Body, t2: number): Propagate => (el, tEnd) => {
+  if (apoapsis(el) <= P.soi) return null;
+  const tx = timeAtRadius(el, P.def.mu, P.soi, tEnd, false);
+  if (tx === null || tx >= t2) return null;
+  const s = stateOf(P, el, tx);
+  exitFrame(P, s.r, s.v, tx);
+  return stateOf(P.parent!, elementsFromState(s.r, s.v, P.parent!.def.mu, tx), t2);
+};
+
+/**
+ * Finish a transfer whose first burn is roughly known: aim it properly at G
+ * and add the arrival burn. G is reached in the frame `propagate` works in,
+ * at time t2, with approach velocity (relative to G) of about vinf.
+ */
+function aimedTransfer(
+  start: Start, accel: number, tNode: number, dv0: Vec3, t2: number, G: Body, vinf: Vec3,
+  propagate: Propagate, tol: number,
+): ManeuverNode[] | null {
+  const nodes = aimTransfer(start, accel, tNode, dv0, t2, G, vinf, propagate, tol);
+  // Never hand back a plan that runs into something on the way.
+  if (nodes && predictFrom(start, nodes, accel).some((p) => p.end === 'impact')) return null;
+  return nodes;
+}
+
+function aimTransfer(
+  start: Start, accel: number, tNode: number, dv0: Vec3, t2: number, G: Body, vinf: Vec3,
+  propagate: Propagate, tol: number,
+): ManeuverNode[] | null {
+  const g = G.soi > 0 ? bodyState(G, t2) : berth(G, t2);
+
+  if (!(G.soi > 0)) {
+    // A station: arrive at the berth beside it, then match its velocity.
+    const s = shoot(start, accel, tNode, dv0, g.r, propagate, tol);
+    if (!s || s.miss > 50 * tol) return null;
+    return [s.node, nodeFromDeltaV(s.state.r, s.state.v, sub(g.v, s.state.v), t2)];
+  }
+
+  // A body with gravity: aim to one side so the flyby's closest approach is at
+  // the parking radius, then brake into a circle there.
+  const rpWant = park(G);
+  const speed = len(vinf);
+  const side = unit(cross(vinf, unit(cross(g.r, g.v)))); // gives a prograde pass
+
+  if ((speed * speed) / (2 * accel) > 0.5 * rpWant && G.def.mu / (rpWant * rpWant) < 0.05 * accel) {
+    // A small world approached fast: braking takes far longer than the flyby,
+    // so swinging round it will not do. Instead come to a stop beside it, as
+    // with a station, but finishing at orbital speed at the parking height.
+    // Stop with some room to spare; the orbit is trimmed to the height asked for afterwards.
+    const rStop = Math.max(rpWant, Math.min(1.5 * G.def.radius, 0.6 * G.soi));
+    const fine = Math.min(tol, 0.03 * rStop);
+    const s = shoot(start, accel, tNode, dv0, add(g.r, mul(side, rStop)), propagate, fine);
+    if (!s || s.miss > 3 * fine) return null;
+    const rel = sub(s.state.v, g.v);
+    const along = unit(sub(rel, mul(side, dot(rel, side))));
+    const dv2 = sub(add(g.v, mul(along, Math.sqrt(G.def.mu / rStop))), s.state.v);
+    // Fixed direction, timed so the burn straddles the arrival point.
+    return [s.node, { t: t2 - len(dv2) / accel / 2, prograde: 0, normal: 0, radial: 0, inertial: dv2 }];
+  }
+
+  let b = impactParameter(rpWant, speed, G.def.mu);
+  let dv = dv0;
+  let best: { node: ManeuverNode; el: Elements } | null = null;
+  for (let outer = 0; outer < 7; outer++) {
+    const s = shoot(start, accel, tNode, dv, add(g.r, mul(side, b)), propagate, tol);
+    if (!s) break;
+    dv = s.dv;
+    const leg = predictFrom(start, [s.node], accel).find((p) => p.planned && p.end !== 'burn' && p.parent === G);
+    if (!leg) break;
+    best = { node: s.node, el: leg.el };
+    const rp = periapsis(leg.el);
+    if (Math.abs(rp / rpWant - 1) < 0.02) break;
+    b *= impactParameter(rpWant, speed, G.def.mu) / impactParameter(rp, speed, G.def.mu);
+  }
+  if (!best || periapsis(best.el) < G.def.radius * 1.02 || Math.abs(periapsis(best.el) / rpWant - 1) > 0.25) return null;
+  return [best.node, circulariseAtPeriapsis(G, best.el, -Infinity)!];
+}
+
+/** A retrograde burn at the next periapsis that leaves a circular orbit. Null if periapsis has passed. */
+function circulariseAtPeriapsis(parent: Body, el: Elements, tNow: number): ManeuverNode | null {
+  const mu = parent.def.mu;
+  const rp = periapsis(el);
+  const t = el.e < 1
+    ? timeAtMeanAnomaly(el, mu, 0, Math.max(tNow, el.epoch - 0.75 * period(el.a, mu)))
+    : el.epoch - el.M0 / meanMotion(el.a, mu);
+  if (t < tNow) return null;
+  const dv = Math.sqrt((mu * (1 + el.e)) / rp) - Math.sqrt(mu / rp);
+  return { t, prograde: -dv, normal: 0, radial: 0 };
+}
+
+// ---------- the legs ----------
+
+/** Ship and G both orbit the same body: a direct transfer. */
+function planDirect(ship: Ship, G: Body): LegPlan {
+  const P = ship.parent, mu = P.def.mu;
+  const start: Start = { parent: P, el: ship.el, t: ship.t };
+  const Ge = G.def.elements!;
+  const Ps = period(ship.el.a, mu), Pg = period(Ge.a, G.orbitMu);
+  const hohmann = Math.PI * Math.sqrt(((ship.el.a + Ge.a) / 2) ** 3 / mu);
+  const synodic = Math.abs(Ps - Pg) < 1e-6 * Ps ? Ps : 1 / Math.abs(1 / Ps - 1 / Pg);
+  const window = Math.min(synodic, 30 * Ps);
+  const tMin = ship.t + LEAD;
+  const now = stateOf(P, ship.el, ship.t);
+  const h = unit(cross(now.r, now.v));
+  const rpWant = park(G);
+
+  let best: { t1: number; tof: number; dv: Vec3; vinf: Vec3; cost: number } | null = null;
+  const NT = 160, NF = 30;
+  for (let i = 0; i < NT; i++) {
+    const t1 = tMin + (window * i) / NT;
+    const s = stateOf(P, ship.el, t1);
+    for (let j = 0; j < NF; j++) {
+      const tof = hohmann * (0.3 + (1.4 * j) / (NF - 1));
+      const g = bodyState(G, t1 + tof);
+      const L = lambert(s.r, g.r, tof, mu, h);
+      if (!L) continue;
+      // Reject transfers that dive into the body we are leaving.
+      if (dot(s.r, L.v1) < 0 && periapsis(elementsFromState(s.r, L.v1, mu, t1)) < P.def.radius + 50e3) continue;
+      const dv = sub(L.v1, s.v), vinf = sub(L.v2, g.v);
+      // Delta-v, plus a small charge for waiting (1 m/s an hour) so that a
+      // slightly cheaper burn days away does not beat a good one now.
+      const cost = len(dv) + (G.soi > 0 ? captureCost(len(vinf), G.def.mu, rpWant) : len(vinf)) + (t1 - tMin + tof) / 3600;
+      if (!best || cost < best.cost) best = { t1, tof, dv, vinf, cost };
+    }
+  }
+  if (!best) return failed(`No transfer to ${G.def.name} found`);
+
+  const t2 = best.t1 + best.tof;
+  const nodes = aimedTransfer(start, ship.accel, best.t1, best.dv, t2, G, best.vinf, coastTo(P, t2), 1e3);
+  if (!nodes) return failed(`Could not converge on a transfer to ${G.def.name}`);
+  return planned(
+    `To ${G.def.name}: burn in ${fmtT(best.t1 - ship.t)}, ${fmtT(best.tof)} flight, ${fmtV(nodes.reduce((s, n) => s + nodeMagnitude(n), 0))}`,
+    nodes,
+  );
+}
+
+/**
+ * When, near time t, the ship should burn prograde so that it leaves its
+ * (near-circular) parking orbit along the direction of vinf. Returns the node
+ * time and a first guess at the burn.
+ */
+function escapeBurnGuess(ship: Ship, t: number, vinf: Vec3): { tNode: number; dv: Vec3 } {
+  const P = ship.parent, mu = P.def.mu;
+  const s = stateOf(P, ship.el, t);
+  const h = unit(cross(s.r, s.v));
+  const speed = len(vinf);
+  const r0 = len(s.r);
+  // Asymptote direction projected into the parking orbit's plane.
+  const sp = unit(sub(vinf, mul(h, dot(vinf, h))));
+  // The burn point is the hyperbola's periapsis, which sits this far before the asymptote.
+  const e = 1 + (r0 * speed * speed) / mu;
+  const periDir = rotate(sp, h, -Math.acos(-1 / e));
+  const rHat = unit(s.r);
+  let phi = Math.atan2(dot(cross(rHat, periDir), h), dot(rHat, periDir));
+  if (phi < 0) phi += 2 * Math.PI;
+  const tNode = t + phi / meanMotion(ship.el.a, mu);
+  // From that point, the one velocity whose hyperbola has exactly the wanted
+  // asymptote, out-of-plane part included (Battin's departure formula).
+  const at = stateOf(P, ship.el, tNode);
+  const rN = unit(at.r), sN = unit(vinf);
+  const D = Math.sqrt(1 + (4 * mu) / (len(at.r) * speed * speed * (1 + dot(rN, sN))));
+  const need = mul(add(mul(sN, D + 1), mul(rN, D - 1)), speed / 2);
+  return { tNode, dv: sub(need, at.v) };
+}
+
+/**
+ * True cost of leaving a circular parking orbit (normal h, radius r0) along
+ * vinf with one burn. Unlike the textbook figure this includes the plane
+ * change needed when vinf does not lie in the parking orbit's plane, which at
+ * orbital speed is expensive and often decides which launch window is best.
+ */
+function departureCost(h: Vec3, r0: number, mu: number, vinf: Vec3): number {
+  const speed = len(vinf);
+  const sp = unit(sub(vinf, mul(h, dot(vinf, h))));
+  const e = 1 + (r0 * speed * speed) / mu;
+  const rN = rotate(sp, h, -Math.acos(-1 / e));
+  const sN = unit(vinf);
+  const D = Math.sqrt(1 + (4 * mu) / (r0 * speed * speed * (1 + dot(rN, sN))));
+  const need = mul(add(mul(sN, D + 1), mul(rN, D - 1)), speed / 2);
+  return len(sub(need, mul(cross(h, rN), Math.sqrt(mu / r0))));
+}
+
+/** Ship orbits P; G orbits P's parent. Escape P, cross to G. */
+function planViaParent(ship: Ship, G: Body, mode: PlanMode): LegPlan {
+  const P = ship.parent, A = P.parent!, muA = A.def.mu;
+  const start: Start = { parent: P, el: ship.el, t: ship.t };
+  const Pe = P.def.elements!, Ge = G.def.elements!;
+  const hohmann = Math.PI * Math.sqrt(((Pe.a + Ge.a) / 2) ** 3 / muA);
+  const Pp = period(Pe.a, P.orbitMu), Pg = period(Ge.a, G.orbitMu);
+  const synodic = 1 / Math.abs(1 / Pp - 1 / Pg);
+  const window = mode === 'cheapest' ? Math.min(synodic, 3 * YEAR) : 0;
+  const tMin = ship.t + LEAD;
+  const p0 = bodyState(P, ship.t);
+  const hP = unit(cross(p0.r, p0.v));
+  const r0 = len(ship.r);
+  const hShip = unit(cross(ship.r, ship.v));
+  const rpWant = park(G);
+
+  const found: { i: number; j: number; t1: number; tof: number; vinfD: Vec3; vinfA: Vec3; cost: number }[] = [];
+  const NT = window > 0 ? 240 : 1, NF = 44;
+  for (let i = 0; i < NT; i++) {
+    const t1 = tMin + (window * i) / NT;
+    const p = bodyState(P, t1);
+    for (let j = 0; j < NF; j++) {
+      const tof = hohmann * (0.25 + (1.05 * j) / (NF - 1));
+      const g = bodyState(G, t1 + tof);
+      const L = lambert(p.r, g.r, tof, muA, hP);
+      if (!L) continue;
+      const vinfD = sub(L.v1, p.v), vinfA = sub(L.v2, g.v);
+      const cost =
+        departureCost(hShip, r0, P.def.mu, vinfD) +
+        (G.soi > 0 ? captureCost(len(vinfA), G.def.mu, rpWant) : len(vinfA));
+      found.push({ i, j, t1, tof, vinfD, vinfA, cost });
+    }
+  }
+  if (!found.length) return failed(`No transfer to ${G.def.name} found`);
+
+  // Try the cheapest candidate; if the solver cannot close on it, move on to
+  // the next cheapest that is not a near neighbour of one already tried.
+  found.sort((a, b) => a.cost - b.cost);
+  const tried: typeof found = [];
+  for (const c of found) {
+    if (tried.length >= 6) break;
+    if (tried.some((q) => Math.abs(q.i - c.i) + Math.abs(q.j - c.j) < 4)) continue;
+    tried.push(c);
+    const t2 = c.t1 + c.tof;
+    const guess = escapeBurnGuess(ship, c.t1, c.vinfD);
+    const nodes = aimedTransfer(start, ship.accel, guess.tNode, guess.dv, t2, G, c.vinfA, escapeTo(P, t2), 2e4);
+    if (nodes) {
+      return planned(
+        `To ${G.def.name}: burn in ${fmtT(guess.tNode - ship.t)}, ${fmtT(c.tof)} flight, ${fmtV(nodes.reduce((s, n) => s + nodeMagnitude(n), 0))}`,
+        nodes,
+      );
+    }
+  }
+  if (mode === 'now') {
+    // Nothing workable leaving at once (often a burn too long to make from low orbit): wait for a better window.
+    const later = planViaParent(ship, G, 'cheapest');
+    if (later.status === 'planned') return { ...later, message: `No good departure now. ${later.message}` };
+  }
+  return failed(`Could not converge on a transfer to ${G.def.name}`);
+}
+
+/** Ship orbits P (a moon, say); drop to a low orbit around P's parent. */
+function planDescent(ship: Ship): LegPlan {
+  const P = ship.parent, A = P.parent!, muA = A.def.mu;
+  const start: Start = { parent: P, el: ship.el, t: ship.t };
+  const t1 = ship.t + LEAD;
+  const p = bodyState(P, t1);
+  const hP = unit(cross(p.r, p.v));
+  const rpWant = park(A);
+
+  // Direction and rough size of the burn: leave P backwards along its orbit so
+  // as to fall half way round A to the parking radius.
+  const sweep = (175 * Math.PI) / 180; // just short of half way, to keep the plane defined
+  const tof = Math.PI * Math.sqrt(((len(p.r) + rpWant) / 2) ** 3 / muA) * (sweep / Math.PI);
+  const L = lambert(p.r, mul(rotate(unit(p.r), hP, sweep), rpWant), tof, muA, hP);
+  if (!L) return failed(`No descent to ${A.def.name} found`);
+  const guess = escapeBurnGuess(ship, t1, sub(L.v1, p.v));
+  const at = stateOf(P, ship.el, guess.tNode);
+
+  // Then one unknown, the size of the burn, against one condition, the
+  // periapsis it produces around A. (Aiming at a point in space at a fixed
+  // time is hopeless here: near periapsis the ship covers 10 km every second.)
+  const trial = (k: number) => {
+    const node = nodeFromDeltaV(at.r, at.v, mul(guess.dv, k), guess.tNode);
+    const leg = predictFrom(start, [node], ship.accel).find((q) => q.planned && q.end !== 'burn' && q.parent === A);
+    return leg ? { node, leg, rp: periapsis(leg.el) } : null;
+  };
+  let lo = trial(1), kLo = 1;
+  if (!lo) return failed(`Could not converge on a descent to ${A.def.name}`);
+  // A bigger burn cancels more of P's orbital speed and so drops the periapsis.
+  const dk = lo.rp > rpWant ? 0.02 : -0.02;
+  let hi = null, kHi = 1;
+  for (let n = 1; n <= 40 && !hi; n++) {
+    const k = 1 + n * dk;
+    const tr = trial(k);
+    if (!tr) continue;
+    if ((tr.rp > rpWant) !== (lo.rp > rpWant)) {
+      hi = tr;
+      kHi = k;
+    } else {
+      lo = tr;
+      kLo = k;
+    }
+  }
+  if (!hi) return failed(`Could not converge on a descent to ${A.def.name}`);
+  let best = Math.abs(lo.rp - rpWant) < Math.abs(hi.rp - rpWant) ? lo : hi;
+  for (let n = 0; n < 40 && Math.abs(best.rp / rpWant - 1) > 0.005; n++) {
+    const k = (kLo + kHi) / 2;
+    const tr = trial(k);
+    if (!tr) break;
+    if ((tr.rp > rpWant) === (lo.rp > rpWant)) {
+      lo = tr;
+      kLo = k;
+    } else {
+      hi = tr;
+      kHi = k;
+    }
+    best = tr;
+  }
+  const brake = circulariseAtPeriapsis(A, best.leg.el, best.leg.t0);
+  if (!brake || Math.abs(best.rp / rpWant - 1) > 0.1) return failed(`Could not converge on a descent to ${A.def.name}`);
+  const nodes = [best.node, brake];
+  return planned(
+    `To ${A.def.name}: burn in ${fmtT(best.node.t - ship.t)}, ${fmtV(nodes.reduce((s, n) => s + nodeMagnitude(n), 0))}`,
+    nodes,
+  );
+}
+
+/** Ship is passing through, or in a lopsided orbit: brake into a circle at periapsis. */
+function planCapture(ship: Ship): LegPlan {
+  const P = ship.parent;
+  if (periapsis(ship.el) < P.def.radius * 1.02) return failed(`Trajectory hits ${P.def.name}`);
+  const node = circulariseAtPeriapsis(P, ship.el, ship.t + 30);
+  if (!node) return failed(`Already past closest approach to ${P.def.name}`);
+  return planned(`Capturing at ${P.def.name}: burn in ${fmtT(node.t - ship.t)}, ${fmtV(nodeMagnitude(node))}`, [node]);
+}
+
+/** Re-express a state relative to `parent` in the system (star-centred) frame. */
+function toSystem(parent: Body, r: Vec3, v: Vec3, t: number): void {
+  for (let b = parent; b.parent; b = b.parent) exitFrame(b, r, v, t);
+}
+
+/** Solve the n x n system A x = b by Gaussian elimination with partial pivoting. */
+function solveLinear(A: number[][], b: number[]): number[] | null {
+  const n = b.length;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let i = c + 1; i < n; i++) if (Math.abs(M[i][c]) > Math.abs(M[p][c])) p = i;
+    if (!(Math.abs(M[p][c]) > 0)) return null;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let i = c + 1; i < n; i++) {
+      const f = M[i][c] / M[c][c];
+      for (let k = c; k <= n; k++) M[i][k] -= f * M[c][k];
+    }
+  }
+  const x = new Array<number>(n).fill(0);
+  for (let i = n - 1; i >= 0; i--) {
+    let sum = M[i][n];
+    for (let k = i + 1; k < n; k++) sum -= M[i][k] * x[k];
+    x[i] = sum / M[i][i];
+  }
+  return x.every(Number.isFinite) ? x : null;
+}
+
+/**
+ * Torch transfer to body B: one long burn toward it, then one long burn to
+ * brake, timed and aimed so the ship finishes in a circular orbit around B.
+ *
+ * Six unknowns (the two delta-v vectors) against six conditions (position and
+ * velocity at the end), solved by Newton's method on the real simulation,
+ * which carries the ship through every sphere of influence on the way.
+ */
+function planFast(ship: Ship, B: Body): LegPlan {
+  // Leaving from the wrong side of a low orbit would take the ship through the
+  // planet, so try points around the orbit until one gives a clear path.
+  const P = ship.el.e < 1 ? period(ship.el.a, ship.parent.def.mu) : 0;
+  let last = failed(`No fast transfer to ${B.def.name} found`);
+  for (let k = 0; k < 8; k++) {
+    last = planFastAt(ship, B, ship.t + 120 + (k * P) / 8);
+    if (last.status === 'planned' || !P || /tanks/.test(last.message)) break;
+  }
+  return last;
+}
+
+function planFastAt(ship: Ship, B: Body, ts: number): LegPlan {
+  const a = ship.accel;
+  const s0 = stateOf(ship.parent, ship.el, ts);
+  const abs0 = { r: { ...s0.r }, v: { ...s0.v } };
+  toSystem(ship.parent, abs0.r, abs0.v, ts);
+
+  // Finish no lower than where the drive still comfortably out-pulls gravity,
+  // which keeps the last minutes of the approach well behaved.
+  const rp = Math.max(park(B), Math.sqrt(B.def.mu / (0.3 * a)));
+  const vc = Math.sqrt(B.def.mu / rp);
+  const bRel = bodyState(B, ts);
+  const hB = unit(cross(bRel.r, bRel.v));
+  /** The state to end in: on the near side of B, moving along a prograde circle. */
+  const target = (tf: number) => {
+    const b = { r: vec3(), v: vec3() };
+    toSystem(B, b.r, b.v, tf);
+    const u = unit(sub(abs0.r, b.r));
+    return { r: add(b.r, mul(u, rp)), v: add(b.v, mul(unit(cross(hB, u)), vc)) };
+  };
+
+  // First guess: straight-line flip-and-burn, ignoring gravity.
+  let T = 2 * Math.sqrt(len(sub(target(ts).r, abs0.r)) / a);
+  let D = vec3(), dV = vec3();
+  for (let k = 0; k < 12; k++) {
+    const tg = target(ts + T);
+    D = sub(sub(tg.r, abs0.r), mul(abs0.v, T));
+    dV = sub(tg.v, abs0.v);
+    T = 2 * Math.sqrt(len(D) / a);
+  }
+  const push = mul(unit(D), (a * T) / 2);
+  let x = [push.x + dV.x / 2, push.y + dV.y / 2, push.z + dV.z / 2, -push.x + dV.x / 2, -push.y + dV.y / 2, -push.z + dV.z / 2];
+
+  const TAU_V = 1000; // seconds: weighs velocity error against position error
+  const evaluate = (q: number[]) => {
+    const dv1 = vec3(q[0], q[1], q[2]), dv2 = vec3(q[3], q[4], q[5]);
+    const m1 = len(dv1), m2 = len(dv2);
+    if (!(m1 > 1) || !(m2 > 1)) return null;
+    const s: FlightState = { parent: ship.parent, r: { ...s0.r }, v: { ...s0.v }, t: ts };
+    const low = Math.min(flyBurn(s, mul(dv1, 1 / m1), m1, a), flyBurn(s, mul(dv2, 1 / m2), m2, a));
+    const tEnd = s.t;
+    toSystem(s.parent, s.r, s.v, tEnd);
+    const tg = target(tEnd);
+    const dr = sub(s.r, tg.r), dv = sub(s.v, tg.v);
+    return { e: [dr.x, dr.y, dr.z, dv.x, dv.y, dv.z], dr: len(dr), dv: len(dv), merit: len(dr) + TAU_V * len(dv), tEnd, low };
+  };
+
+  let cur = evaluate(x);
+  // A tiny probe: 1 m/s on the outbound burn moves the arrival by hundreds of
+  // kilometres, far outside the range where the response is a straight line.
+  const h = 1e-3; // m/s
+  for (let it = 0; cur && it < 60 && !(cur.dr < 2000 && cur.dv < 1); it++) {
+    const J: number[][] = Array.from({ length: 6 }, () => new Array<number>(6).fill(0));
+    let ok = true;
+    for (let j = 0; j < 6 && ok; j++) {
+      const q = [...x];
+      q[j] += h;
+      const e = evaluate(q);
+      if (!e) ok = false;
+      else for (let i = 0; i < 6; i++) J[i][j] = (e.e[i] - cur.e[i]) / h;
+    }
+    const step = ok ? solveLinear(J, cur.e.map((v) => -v)) : null;
+    if (!step) break;
+    let better = null;
+    for (let k = 0, sc = 1; k < 14 && !better; k++, sc /= 2) {
+      const q = x.map((v, i) => v + sc * step[i]);
+      const e = evaluate(q);
+      if (e && e.merit < cur.merit) better = { q, e };
+    }
+    if (!better) break;
+    x = better.q;
+    cur = better.e;
+  }
+  if (!cur || !(cur.dr < 50e3 && cur.dv < 25)) return failed(`Could not converge on a fast transfer to ${B.def.name}`);
+
+  if (cur.low < 50e3) return failed(`Fast transfer to ${B.def.name} would pass too close to a surface`);
+
+  const dv1 = vec3(x[0], x[1], x[2]), dv2 = vec3(x[3], x[4], x[5]);
+  const total = len(dv1) + len(dv2);
+  if (total > ship.dvLeft) {
+    return failed(`Fast transfer to ${B.def.name} needs ${fmtV(total)}; the tanks hold ${fmtV(ship.dvLeft)}`);
+  }
+  return planned(`Fast to ${B.def.name}: burn in ${fmtT(ts - ship.t)}, ${fmtT(cur.tEnd - ts)} under thrust, ${fmtV(total)}`, [
+    { t: ts, prograde: 0, normal: 0, radial: 0, inertial: dv1 },
+    { t: ts + len(dv1) / a, prograde: 0, normal: 0, radial: 0, inertial: dv2 },
+  ]);
+}
+
+/**
+ * Final approach to a station the ship is already near: a short hop to where
+ * the station will be, then a burn to match its velocity exactly, so the ship
+ * ends up sharing its orbit.
+ */
+function planClose(ship: Ship, G: Body): LegPlan {
+  const P = ship.parent, mu = P.def.mu;
+  const start: Start = { parent: P, el: ship.el, t: ship.t };
+  const t1 = ship.t + 90;
+  const s = stateOf(P, ship.el, t1);
+  const h = unit(cross(s.r, s.v));
+  for (const frac of [0.12, 0.2, 0.3]) {
+    const tof = frac * period(G.def.elements!.a, G.orbitMu);
+    const t2 = t1 + tof;
+    const g = berth(G, t2);
+    const L = lambert(s.r, g.r, tof, mu, h);
+    if (!L) continue;
+    const nodes = aimedTransfer(start, ship.accel, t1, sub(L.v1, s.v), t2, G, sub(L.v2, g.v), coastTo(P, t2), 20);
+    if (nodes) {
+      return planned(
+        `Closing on ${G.def.name}: ${fmtT(tof)}, ${fmtV(nodes.reduce((a, n) => a + nodeMagnitude(n), 0))}`,
+        nodes,
+      );
+    }
+  }
+  return failed(`Could not close on ${G.def.name}`);
+}
+
+/** Speed at an apsis of radius r on an orbit whose other apsis is at radius x. */
+const apsisSpeed = (mu: number, r: number, x: number) => Math.sqrt((2 * mu * x) / (r * (r + x)));
+
+/**
+ * Ship is in orbit around the destination but not the orbit asked for: plan
+ * one burn at an apsis that fixes the opposite apsis. Two or three of these in
+ * a row reach any orbit. Null when the orbit is already right.
+ */
+function planReshape(ship: Ship, rpW: number, raW: number): LegPlan | null {
+  const P = ship.parent, mu = P.def.mu, el = ship.el;
+  const rp = periapsis(el), ra = apoapsis(el);
+  const near = (x: number, w: number) => Math.abs(x - w) < Math.max(2e3, 0.002 * w);
+  if (near(rp, rpW) && near(ra, raW)) return null;
+  // Burn at periapsis (to set the high point) or apoapsis (to set the low point)?
+  const atPe = near(ra, raW) ? false : near(rp, rpW) ? true : raW >= rp;
+  const rb = atPe ? rp : ra, other = atPe ? ra : rp;
+  const goal = atPe ? Math.max(raW, rp) : Math.min(rpW, ra);
+  const t = timeAtMeanAnomaly(el, mu, atPe ? 0 : Math.PI, ship.t + 60);
+  const dv = apsisSpeed(mu, rb, goal) - apsisSpeed(mu, rb, other);
+  const alt = (r: number) => `${Math.round((r - P.def.radius) / 1e3).toLocaleString('en')} km`;
+  return planned(
+    `Adjusting orbit at ${P.def.name} to ${alt(rpW)}${near(raW, rpW) ? '' : ` × ${alt(raW)}`}: burn in ${fmtT(t - ship.t)}, ${fmtV(Math.abs(dv))}`,
+    [{ t, prograde: dv, normal: 0, radial: 0 }],
+  );
+}
+
+/**
+ * Plan the next leg of the journey to `target`. `arrival` says what orbit to
+ * finish in when the target is a planet or moon.
+ */
+export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arrival?: Arrival): LegPlan {
+  wanted = null;
+  standoff = Math.max(200, arrival?.standoff ?? 2000);
+  if (arrival?.altitude !== undefined && target.soi > 0) {
+    const R = target.def.radius;
+    // Keep the whole orbit above the surface and well inside the body's sphere of influence.
+    const rp = Math.min(Math.max(R + arrival.altitude, R * 1.02), Math.max(0.4 * target.soi, R * 1.06));
+    const ra = Math.min(Math.max(R + (arrival.apoapsis ?? 0), rp), Math.max(0.7 * target.soi, rp));
+    wanted = { body: target, rp, ra };
+  }
+  try {
+    return planLegInner(ship, target, mode);
+  } finally {
+    wanted = null;
+  }
+}
+
+function planLegInner(ship: Ship, target: Body, mode: PlanMode): LegPlan {
+  if (ship.crashed) return failed('Ship lost');
+  if (mode === 'fast') {
+    // Torch to the body the destination is at; a station there is reached by an ordinary leg afterwards.
+    const B = target.soi > 0 ? target : target.parent!;
+    if (B !== ship.parent && B.parent) {
+      const fast = planFast(ship, B);
+      if (fast.status === 'planned') return fast;
+      const slow = planLegInner(ship, target, 'now');
+      return { ...slow, message: `${fast.message}. Economy instead. ${slow.message}` };
+    }
+    mode = 'now';
+  }
+  const P = ship.parent;
+  const settled = ship.el.e < SETTLED_E;
+  const chain: Body[] = [];
+  for (let b: Body | null = target; b; b = b.parent) chain.push(b);
+
+  if (target === P && wanted && ship.el.e < 0.95 && apoapsis(ship.el) < 0.9 * P.soi) {
+    return planReshape(ship, wanted.rp, wanted.ra) ?? { status: 'arrived', message: `In orbit around ${P.def.name}`, nodes: [] };
+  }
+  if (target === P) {
+    // Arriving at a planet means a proper round orbit, not merely a captured one.
+    if (ship.el.e < ROUND_E) return { status: 'arrived', message: `In orbit around ${P.def.name}`, nodes: [] };
+    const round = planCapture(ship);
+    return round.status === 'failed' && settled
+      ? { status: 'arrived', message: `In orbit around ${P.def.name}`, nodes: [] }
+      : round;
+  }
+  if (!settled) return planCapture(ship);
+
+  const k = chain.indexOf(P);
+  if (k > 0) {
+    const G = chain[k - 1];
+    if (G === target && !(G.soi > 0)) {
+      const g = berth(G, ship.t);
+      const gap = len(sub(ship.r, g.r)), closing = len(sub(ship.v, g.v));
+      if (gap < HOLD_GAP && closing < HOLD_SPEED) {
+        return { status: 'arrived', message: `Holding station ${((len(sub(ship.r, bodyState(G, ship.t).r)) - G.def.radius) / 1e3).toFixed(1)} km from ${G.def.name}`, nodes: [] };
+      }
+      if (gap < 500e3 && closing < 100) {
+        const close = planClose(ship, G);
+        if (close.status === 'planned') return close;
+      }
+    }
+    return planDirect(ship, G);
+  }
+  if (P.parent) {
+    const k2 = chain.indexOf(P.parent);
+    if (k2 > 0) return planViaParent(ship, chain[k2 - 1], mode);
+    // The destination is the body our parent orbits, or lies beyond it: go down to it first.
+    return planDescent(ship);
+  }
+  return failed(`No route to ${target.def.name}`);
+}

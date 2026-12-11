@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Space</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+      body { font: 12px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: #b9d7c8; }
+      canvas { display: block; touch-action: none; }
+      #hud { position: fixed; top: 12px; left: 14px; white-space: pre; text-shadow: 0 0 4px #000; pointer-events: none; }
+      #hud b { color: #ffcf8a; font-weight: 600; }
+      #help { position: fixed; bottom: 10px; left: 14px; color: #6f8a7e; pointer-events: none; }
+      #labels { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
+      .label {
+        position: absolute; left: 0; top: 0; padding: 2px 6px 2px 12px; cursor: pointer;
+        pointer-events: auto; white-space: nowrap; color: #8fb3a3; text-shadow: 0 0 3px #000;
+        will-change: transform; user-select: none;
+      }
+      .label::before {
+        content: ""; position: absolute; left: -3px; top: 50%; width: 5px; height: 5px;
+        margin-top: -3px; border-radius: 50%; border: 1px solid currentColor;
+      }
+      .label:hover { color: #fff; }
+      .label.moon { color: #71897f; }
+      .label.asteroid { color: #7a7468; }
+      .label.dwarf { color: #a79f8c; }
+      .label.ship { color: #ffa040; }
+      .label.station { color: #d9c9a0; }
+      .label.star { color: #ffe9a8; }
+      .label.focus { color: #fff; }
+      .label.starname { color: #8fa3b8; font-size: 11px; }
+      .label.starname::before { display: none; }
+      .label.starname { padding-left: 9px; }
+      .starmark { position: absolute; left: -9px; top: -9px; width: 16px; height: 16px; border: 1px solid #ffe9a8; border-radius: 50%; pointer-events: none; }
+      #starinfo { position: fixed; left: 14px; bottom: 34px; width: 400px; max-height: 62vh; overflow-y: auto; padding: 10px 12px;
+        background: rgba(8, 16, 18, 0.88); border: 1px solid #2c4a45; }
+      #starinfo .title { color: #ffe9a8; font-size: 15px; margin-bottom: 6px; }
+      #starinfo .depart { display: block; margin: 10px 0 2px; padding: 5px 10px; background: #1d3a2f; color: #dff5e9; border: 1px solid #3f7a62; font: inherit; cursor: pointer; }
+      #starinfo .sub { color: #ffcf8a; margin: 10px 0 4px; }
+      #starinfo i { color: #6f8a7e; font-style: normal; }
+      #starinfo table { border-collapse: collapse; }
+      #starinfo td { padding: 1px 10px 1px 0; vertical-align: top; }
+      #starinfo td:first-child { color: #6f8a7e; white-space: nowrap; }
+      #starinfo .planet { margin: 5px 0; }
+      #starinfo .planet b { color: #58c8ff; font-weight: 600; }
+      #starinfo .planet span { color: #9fb5ab; }
+      #starinfo .close { float: right; background: none; border: none; color: #9fb5ab; font-size: 16px; cursor: pointer; }
+      #inset { position: fixed; border: 1px solid #2c4a45; pointer-events: none; }
+      #reticle { position: fixed; left: 50%; top: 50%; width: 56px; height: 56px; margin: -28px 0 0 -28px; border: 1px solid rgba(125, 255, 176, 0.55); border-radius: 50%; pointer-events: none; }
+      #reticle::before, #reticle::after { content: ''; position: absolute; background: rgba(125, 255, 176, 0.55); }
+      #reticle::before { left: 50%; top: -14px; bottom: -14px; width: 1px; }
+      #reticle::after { top: 50%; left: -14px; right: -14px; height: 1px; }
+      #dock { position: fixed; right: 14px; bottom: 34px; width: 232px; padding: 6px; background: rgba(8, 16, 18, 0.88); border: 1px solid #2c4a45; pointer-events: none; }
+      #dock canvas { width: 220px; height: 220px; display: block; }
+      #dock .read { white-space: pre; font-size: 11px; line-height: 1.45; margin-top: 4px; }
+      #dock b { color: #ffcf8a; font-weight: 600; }
+      #dock .ok { color: #7dffb0; }
+      #dock .bad { color: #ff7d6a; }
+      .label.node { color: #58c8ff; cursor: default; }
+      /* Star map */
+      body.mapopen #labels, body.mapopen #inset, body.mapopen #reticle, body.mapopen #dock, body.mapopen #help { display: none !important; }
+      #map { position: fixed; inset: 0; cursor: grab; touch-action: none; }
+      #map:active { cursor: grabbing; }
+      #map .maplayer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+      .label.maplabel { color: #6f8396; font-size: 11px; padding-left: 9px; }
+      .label.maplabel::before { display: none; }
+      .label.maplabel.named { color: #8fa3b8; }
+      .label.maplabel.sol { color: #ffe9a8; }
+      .label.maplabel.dest { color: #ffa040; }
+      .label.maplabel.selected { color: #fff; }
+      .label.maplabel i { color: #4f6b62; font-style: normal; white-space: pre; }
+      .label.maplabel.selected i { color: #58c8ff; }
+      #map .ringlabel { position: absolute; left: 0; top: 0; margin: 2px 0 0 4px; font-size: 10px; color: #3f6f68; text-shadow: 0 0 3px #000; white-space: nowrap; pointer-events: none; }
+      #map .mapbar { position: absolute; right: 14px; bottom: 34px; width: 384px; padding: 8px 12px; cursor: default;
+        background: rgba(8, 14, 18, 0.82); border: 1px solid #24383a; border-radius: 3px; }
+      #map .mapbar .title { color: #ffcf8a; font-weight: 600; letter-spacing: 0.08em; }
+      #map .mapbar .title i { color: #6f8a7e; font-weight: 400; font-style: normal; letter-spacing: 0; margin-left: 6px; }
+      #map .mapbar .info { white-space: pre; color: #8fb3a3; margin-top: 3px; }
+      #map .mapbar .sel { color: #58c8ff; min-height: 1.5em; }
+      #map .mapbar .row { display: flex; gap: 4px; margin-top: 4px; }
+      #map .mapbar button, #mapbtn {
+        font: inherit; color: #b9d7c8; background: #12211f; border: 1px solid #2c4a45;
+        border-radius: 2px; padding: 2px 6px; cursor: pointer;
+      }
+      #map .mapbar button:hover, #mapbtn:hover { background: #1c3632; color: #fff; }
+      #mapbtn { position: fixed; right: 14px; bottom: 8px; }
+      body.mapopen #mapbtn { background: #7a3a12; border-color: #d4502a; color: #fff; }
+      #plan {
+        position: fixed; top: 12px; right: 14px; width: 384px; padding: 10px 12px;
+        background: rgba(8, 14, 18, 0.82); border: 1px solid #24383a; border-radius: 3px;
+      }
+      #plan .row { display: flex; align-items: center; gap: 4px; margin: 4px 0; flex-wrap: wrap; }
+      #plan .title { color: #ffcf8a; font-weight: 600; flex: 1; letter-spacing: 0.08em; }
+      #plan label { width: 62px; color: #8fb3a3; }
+      #plan button {
+        font: inherit; color: #b9d7c8; background: #12211f; border: 1px solid #2c4a45;
+        border-radius: 2px; padding: 2px 6px; cursor: pointer;
+      }
+      #plan button:hover { background: #1c3632; color: #fff; }
+      #plan button.on { background: #7a3a12; border-color: #d4502a; color: #fff; }
+      #plan select {
+        font: inherit; color: #fff; background: #060b0d; border: 1px solid #2c4a45;
+        border-radius: 2px; padding: 2px 4px; flex: 1; min-width: 0;
+      }
+      #plan #plan-status { color: #ffcf8a; margin-top: 2px; }
+      #plan input {
+        font: inherit; width: 70px; color: #fff; background: #060b0d; border: 1px solid #2c4a45;
+        border-radius: 2px; padding: 2px 4px; text-align: right;
+      }
+      #plan .out { white-space: pre-wrap; color: #b9d7c8; margin-top: 6px; }
+      #plan .out b { color: #58c8ff; font-weight: 600; }
+      #plan #plan-result { height: 13.5em; overflow: hidden; }
+      #plan #plan-status { min-height: 3em; }
+      #plan .warn { color: #ff7a5a; }
+    </style>
+  </head>
+  <body>
+    <div id="labels"></div>
+    <div id="hud"></div>
+    <div id="plan"></div>
+    <div id="starinfo" style="display:none"></div>
+    <div id="dock" style="display:none"></div>
+    <div id="inset" style="display:none"></div>
+    <div id="reticle" style="display:none"></div>
+    <button id="mapbtn" title="Star map (m)">Star map</button>
+    <div id="help">drag: look &nbsp; wheel: zoom &nbsp; click a label or [ ]: focus &nbsp; , . : time warp &nbsp; space: pause &nbsp; o: orbits &nbsp; n: new manoeuvre node &nbsp; l: star names &nbsp; click a star: facts &nbsp; m: star map (drag/wheel, click a star, double-click or c: centre on it, z: centre on ship, Esc: close)<br>g: dock automatically &nbsp; r: hand control &nbsp; then WASD QE: turn &nbsp; IJKL: slide up/left/down/right &nbsp; H N: forward/back &nbsp; shift: fine &nbsp; t: hold &nbsp; u: undock &nbsp; v: port view &nbsp; f: floodlights</div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

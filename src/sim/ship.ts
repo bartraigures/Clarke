@@ -1,0 +1,714 @@
+// A ship under patched conics. While coasting it rides a Kepler orbit about
+// one body (exact at any time warp); at a sphere-of-influence boundary it is
+// handed to the next body. Under thrust it is integrated numerically, and the
+// planner predicts burns with the same integrator, so plan and flight agree.
+import {
+  apoapsis, elementsFromState, meanMotion, periapsis, period, stateAt, timeAtRadius, vec3, wrapPi,
+  type Elements, type Vec3,
+} from './kepler';
+import type { Body } from './system';
+import { qrotate, qturn, type Quat } from './quat';
+
+/** A planned burn: a time, and a delta-v in the orbit's own frame, m/s. */
+export interface ManeuverNode {
+  /** Centre of the burn. */
+  t: number;
+  /** Along the velocity vector. */
+  prograde: number;
+  /** Along the orbit normal (changes inclination). */
+  normal: number;
+  /** In the orbital plane, perpendicular to prograde, pointing outward. */
+  radial: number;
+  /**
+   * If set, this is a fixed-direction burn instead: the delta-v vector in
+   * system axes. It ignites at t (rather than being centred on it) and the
+   * three components above are ignored. Long torch burns are planned this way.
+   */
+  inertial?: Vec3;
+}
+
+type EventKind = 'orbit' | 'exit' | 'enter' | 'impact';
+interface Event {
+  t: number;
+  kind: EventKind;
+  body: Body | null;
+}
+
+/** One leg of a predicted trajectory. */
+export interface Patch {
+  parent: Body;
+  el: Elements;
+  t0: number;
+  t1: number;
+  /**
+   * What ends this leg: a complete orbit, an SOI change, the surface, or a
+   * planned burn. 'burn' marks a leg flown under thrust, which has a path
+   * instead of an orbit.
+   */
+  end: EventKind | 'node' | 'burn';
+  /** For 'burn' legs: points along the way, xyz triples relative to parent. */
+  path?: Float32Array;
+  /** The body whose SOI comes next, for 'exit' and 'enter'. */
+  next: Body | null;
+  /** True for legs after the first planned burn. */
+  planned: boolean;
+}
+
+const YEAR = 365.25 * 86400;
+/**
+ * Integration step under thrust, s: a small fraction of the local orbital
+ * timescale, so it is fine near a planet and coarse in deep space.
+ */
+const thrustDt = (mu: number, r: number) => Math.min(60, Math.max(0.5, 0.002 * Math.sqrt((r * r * r) / mu)));
+const sA = vec3(), sB = vec3(), sC = vec3(), sD = vec3();
+
+function dist(parent: Body, el: Elements, c: Body, t: number): number {
+  stateAt(el, parent.def.mu, t, sA);
+  stateAt(c.def.elements!, c.orbitMu, t, sB);
+  return Math.hypot(sA.x - sB.x, sA.y - sB.y, sA.z - sB.z);
+}
+
+/** First time in (t0, tMax) at which the orbit enters child c's sphere of influence. */
+function firstEncounter(parent: Body, el: Elements, c: Body, t0: number, tMax: number): number | null {
+  const ce = c.def.elements!;
+  // Cheap rejection: the two orbits never come within an SOI radius of each other.
+  if (periapsis(el) > apoapsis(ce) + c.soi || apoapsis(el) < periapsis(ce) - c.soi) return null;
+
+  const vShip = Math.sqrt((parent.def.mu * (1 + el.e)) / periapsis(el));
+  const vChild = Math.sqrt((c.orbitMu * (1 + ce.e)) / periapsis(ce));
+  const vSum = vShip + vChild; // the two can never close faster than this
+  const floor = (0.2 * c.soi) / vSum;
+
+  // Step forward by as much as is certain not to jump over the sphere: the
+  // gap to it divided by the fastest possible closing speed. Far away that is
+  // days at a time; close in it shortens to seconds, so nothing is missed
+  // however small the body.
+  let t = t0;
+  let d = dist(parent, el, c, t0);
+  // If we start inside (we have just left this SOI), wait until we are clear of it.
+  let wasInside = d < c.soi * 1.001;
+  for (let guard = 0; t < tMax && guard < 400000; guard++) {
+    const tn = Math.min(tMax, t + Math.max(floor, wasInside ? floor : (d - c.soi) / vSum));
+    const dn = dist(parent, el, c, tn);
+    const inside = dn < c.soi;
+    if (inside && !wasInside) {
+      let lo = t, hi = tn;
+      for (let k = 0; k < 40; k++) {
+        const mid = (lo + hi) / 2;
+        if (dist(parent, el, c, mid) < c.soi) hi = mid;
+        else lo = mid;
+      }
+      return hi;
+    }
+    if (!inside) wasInside = false;
+    t = tn;
+    d = dn;
+  }
+  return null;
+}
+
+/** What happens next to something coasting on this orbit. */
+export function findEvent(parent: Body, el: Elements, t0: number): Event {
+  const mu = parent.def.mu;
+  let best: Event = { t: t0 + (el.e < 1 ? period(el.a, mu) : 20 * YEAR), kind: 'orbit', body: null };
+  if (periapsis(el) < parent.def.radius) {
+    const t = timeAtRadius(el, mu, parent.def.radius, t0, true);
+    if (t !== null && t < best.t) best = { t, kind: 'impact', body: null };
+  }
+  if (apoapsis(el) > parent.soi) {
+    const t = timeAtRadius(el, mu, parent.soi, t0, false);
+    if (t !== null && t < best.t) best = { t, kind: 'exit', body: parent.parent };
+  }
+  for (const c of parent.children) {
+    if (!(c.soi > 0)) continue; // stations have no gravity to be captured by
+    const t = firstEncounter(parent, el, c, t0, best.t);
+    if (t !== null && t < best.t) best = { t, kind: 'enter', body: c };
+  }
+  return best;
+}
+
+/** Re-express a state relative to `from` as relative to from's parent. */
+export function exitFrame(from: Body, r: Vec3, v: Vec3, t: number): void {
+  stateAt(from.def.elements!, from.orbitMu, t, sC, sD);
+  r.x += sC.x; r.y += sC.y; r.z += sC.z;
+  v.x += sD.x; v.y += sD.y; v.z += sD.z;
+}
+
+/** Re-express a state relative to child's parent as relative to child. */
+export function enterFrame(child: Body, r: Vec3, v: Vec3, t: number): void {
+  stateAt(child.def.elements!, child.orbitMu, t, sC, sD);
+  r.x -= sC.x; r.y -= sC.y; r.z -= sC.z;
+  v.x -= sD.x; v.y -= sD.y; v.z -= sD.z;
+}
+
+/** Unit prograde, normal and radial-out vectors for a state. */
+function orbitFrame(r: Vec3, v: Vec3, p: Vec3, n: Vec3, o: Vec3): void {
+  const vm = Math.hypot(v.x, v.y, v.z);
+  p.x = v.x / vm; p.y = v.y / vm; p.z = v.z / vm;
+  n.x = r.y * v.z - r.z * v.y; n.y = r.z * v.x - r.x * v.z; n.z = r.x * v.y - r.y * v.x;
+  const nm = Math.hypot(n.x, n.y, n.z);
+  n.x /= nm; n.y /= nm; n.z /= nm;
+  // radial-out = prograde x normal
+  o.x = p.y * n.z - p.z * n.y; o.y = p.z * n.x - p.x * n.z; o.z = p.x * n.y - p.y * n.x;
+}
+
+const fP = vec3(), fN = vec3(), fO = vec3();
+
+/** The node's delta-v as a vector in the parent's frame, given the state at the node. */
+export function nodeDeltaV(r: Vec3, v: Vec3, node: ManeuverNode, out: Vec3): Vec3 {
+  orbitFrame(r, v, fP, fN, fO);
+  out.x = fP.x * node.prograde + fN.x * node.normal + fO.x * node.radial;
+  out.y = fP.y * node.prograde + fN.y * node.normal + fO.y * node.radial;
+  out.z = fP.z * node.prograde + fN.z * node.normal + fO.z * node.radial;
+  return out;
+}
+
+/** The inverse: a delta-v vector as a node at time t, given the state there. */
+export function nodeFromDeltaV(r: Vec3, v: Vec3, dv: Vec3, t: number): ManeuverNode {
+  orbitFrame(r, v, fP, fN, fO);
+  return {
+    t,
+    prograde: dv.x * fP.x + dv.y * fP.y + dv.z * fP.z,
+    normal: dv.x * fN.x + dv.y * fN.y + dv.z * fN.z,
+    radial: dv.x * fO.x + dv.y * fO.y + dv.z * fO.z,
+  };
+}
+
+export const nodeMagnitude = (n: ManeuverNode) =>
+  n.inertial ? Math.hypot(n.inertial.x, n.inertial.y, n.inertial.z) : Math.hypot(n.prograde, n.normal, n.radial);
+
+/** When the drive lights for this node: at t for a fixed-direction burn, otherwise centred on t. */
+export const ignitionTime = (n: ManeuverNode, accel: number) => (n.inertial ? n.t : n.t - nodeMagnitude(n) / accel / 2);
+
+/** Unit thrust direction for a node, given the orbit it is flown from and the earliest it can start. */
+function nodeDirection(parent: Body, el: Elements, node: ManeuverNode, tMin: number, out: Vec3): Vec3 {
+  if (node.inertial) {
+    out.x = node.inertial.x; out.y = node.inertial.y; out.z = node.inertial.z;
+  } else {
+    const r = vec3(), v = vec3();
+    stateAt(el, parent.def.mu, Math.max(node.t, tMin), r, v);
+    nodeDeltaV(r, v, node, out);
+  }
+  const m = Math.hypot(out.x, out.y, out.z);
+  out.x /= m; out.y /= m; out.z /= m;
+  return out;
+}
+
+const k1 = vec3(), k2 = vec3(), k3 = vec3(), k4 = vec3();
+
+/** One RK4 step of two-body gravity plus constant thrust along dir. Mutates r and v. */
+function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: number): void {
+  const acc = (x: number, y: number, z: number, out: Vec3) => {
+    const rm = Math.hypot(x, y, z);
+    const k = -mu / (rm * rm * rm);
+    out.x = k * x + a * dir.x;
+    out.y = k * y + a * dir.y;
+    out.z = k * z + a * dir.z;
+  };
+  const h = dt / 2;
+  acc(r.x, r.y, r.z, k1);
+  const v2x = v.x + k1.x * h, v2y = v.y + k1.y * h, v2z = v.z + k1.z * h;
+  acc(r.x + v.x * h, r.y + v.y * h, r.z + v.z * h, k2);
+  const v3x = v.x + k2.x * h, v3y = v.y + k2.y * h, v3z = v.z + k2.z * h;
+  acc(r.x + v2x * h, r.y + v2y * h, r.z + v2z * h, k3);
+  const v4x = v.x + k3.x * dt, v4y = v.y + k3.y * dt, v4z = v.z + k3.z * dt;
+  acc(r.x + v3x * dt, r.y + v3y * dt, r.z + v3z * dt, k4);
+  r.x += (dt / 6) * (v.x + 2 * v2x + 2 * v3x + v4x);
+  r.y += (dt / 6) * (v.y + 2 * v2y + 2 * v3y + v4y);
+  r.z += (dt / 6) * (v.z + 2 * v2z + 2 * v3z + v4z);
+  v.x += (dt / 6) * (k1.x + 2 * k2.x + 2 * k3.x + k4.x);
+  v.y += (dt / 6) * (k1.y + 2 * k2.y + 2 * k3.y + k4.y);
+  v.z += (dt / 6) * (k1.z + 2 * k2.z + 2 * k3.z + k4.z);
+}
+
+const rcsDir = vec3(1, 0, 0);
+
+/** A ship under thrust: which body it is near, and its state relative to that body. */
+export interface FlightState {
+  parent: Body;
+  r: Vec3;
+  v: Vec3;
+  t: number;
+}
+
+/** Move a state across an SOI boundary if it has crossed one. Returns true if the parent changed. */
+function rehome(s: FlightState): boolean {
+  const { r, v } = s;
+  const d = Math.hypot(r.x, r.y, r.z);
+  if (d > s.parent.soi) {
+    exitFrame(s.parent, r, v, s.t);
+    s.parent = s.parent.parent!;
+    return true;
+  }
+  for (const c of s.parent.children) {
+    if (!(c.soi > 0)) continue;
+    const ce = c.def.elements!;
+    // Cheap rejection: not within the band of radii this child ever occupies.
+    if (Math.abs(d - ce.a) > ce.a * ce.e + c.soi) continue;
+    stateAt(ce, c.orbitMu, s.t, sA);
+    if (Math.hypot(r.x - sA.x, r.y - sA.y, r.z - sA.z) < c.soi) {
+      enterFrame(c, r, v, s.t);
+      s.parent = c;
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * One integration step under thrust, no longer than dtMax and delivering no
+ * more than dvMax. Follows the ship across SOI boundaries. Returns the
+ * delta-v delivered.
+ */
+function thrustAdvance(s: FlightState, dir: Vec3, accel: number, dvMax: number, dtMax: number): number {
+  const mu = s.parent.def.mu;
+  const dt = Math.min(thrustDt(mu, Math.hypot(s.r.x, s.r.y, s.r.z)), dtMax, dvMax / accel);
+  thrustStep(mu, s.r, s.v, dir, accel, dt);
+  s.t += dt;
+  rehome(s);
+  return accel * dt;
+}
+
+/** A leg of a burn's path, in one body's frame. */
+interface Trace {
+  parent: Body;
+  t0: number;
+  t1: number;
+  pts: number[];
+}
+
+/**
+ * Fly a whole burn from the given state, which is updated in place. Optionally
+ * record the path. Returns the lowest height above any surface on the way, m.
+ */
+export function flyBurn(s: FlightState, dir: Vec3, dv: number, accel: number, trace?: Trace[]): number {
+  const every = dv / accel / 240;
+  let seg: Trace | null = null, tMark = -Infinity;
+  let lowest = Infinity;
+  for (let remaining = dv; remaining > 1e-9; ) {
+    lowest = Math.min(lowest, Math.hypot(s.r.x, s.r.y, s.r.z) - s.parent.def.radius);
+    if (trace && (!seg || seg.parent !== s.parent)) {
+      seg = { parent: s.parent, t0: s.t, t1: s.t, pts: [s.r.x, s.r.y, s.r.z] };
+      trace.push(seg);
+      tMark = s.t;
+    }
+    remaining -= thrustAdvance(s, dir, accel, remaining, Infinity);
+    if (seg && seg.parent === s.parent && (s.t - tMark >= every || remaining <= 1e-9)) {
+      seg.pts.push(s.r.x, s.r.y, s.r.z);
+      seg.t1 = s.t;
+      tMark = s.t;
+    }
+  }
+  return lowest;
+}
+
+/**
+ * Fly a node as a real, finite burn (never starting before tMin). Returns the
+ * body and orbit the ship is left in, and when the burn starts and ends.
+ */
+export function simulateBurn(
+  parent: Body, el: Elements, node: ManeuverNode, accel: number, tMin = -Infinity, trace?: Trace[],
+): { parent: Body; el: Elements; tStart: number; tEnd: number; lowest: number } {
+  const tStart = Math.max(ignitionTime(node, accel), tMin);
+  const dir = nodeDirection(parent, el, node, tStart, vec3());
+  const s: FlightState = { parent, r: vec3(), v: vec3(), t: tStart };
+  stateAt(el, parent.def.mu, tStart, s.r, s.v);
+  const lowest = flyBurn(s, dir, nodeMagnitude(node), accel, trace);
+  return { parent: s.parent, el: elementsFromState(s.r, s.v, s.parent.def.mu, s.t), tStart, tEnd: s.t, lowest };
+}
+
+export class Ship {
+  /** Body whose sphere of influence the ship is in. */
+  parent: Body;
+  /** Current orbit about the parent. Refreshed every step while burning. */
+  el: Elements;
+  /** Ship's clock, s since J2000. */
+  t: number;
+  /** State relative to the parent at time t. */
+  readonly r = vec3();
+  readonly v = vec3();
+
+  /** Main drive acceleration, m/s^2. Held constant (the drive throttles down as the ship lightens). */
+  accel = 9.81;
+  /** Exhaust velocity, m/s. Very high, so gentle transfers cost almost nothing and only torch burns drain the tanks. */
+  exhaustVelocity = 1e7;
+  /** Delta-v available on full tanks, m/s. */
+  dvCapacity = 8e6;
+  /** Delta-v used since the tanks were last filled, m/s. */
+  dvSpent = 0;
+  /** Planned burns, earliest first. */
+  nodes: ManeuverNode[] = [];
+  /** When armed, planned burns are flown automatically, one after another. */
+  armed = false;
+  /** Set while the drive is firing: fixed inertial direction and delta-v still to deliver. */
+  burn: { dir: Vec3; remaining: number } | null = null;
+  crashed = false;
+  /** What the ship was wrecked against, if it was a structure and not a planet. */
+  wreckedOn: string | null = null;
+  /** Hull integrity, 1 sound to 0 destroyed. Knocks against structures wear it down; a dock repairs it. */
+  hull = 1;
+  /** Bumps whenever the orbit changes, so views know to redraw. */
+  version = 0;
+
+  // ----- attitude and manoeuvring thrusters -----
+  /** Attitude: turns ship axes (x towards the nose, y to port, z up) into system axes. */
+  q: Quat = [0, 0, 0, 1];
+  /** Rate of turn about the ship's own x (roll), y (pitch) and z (yaw) axes, rad/s. */
+  readonly w = vec3();
+  /** Thruster push available along any ship axis, m/s^2. */
+  rcsAccel = 0.25;
+  /** Thruster turning authority about any ship axis, rad/s^2. */
+  rcsAngular = 0.06;
+  /**
+   * Hand controls. thrust and torque are -1..1 along the ship's axes; fine
+   * cuts both to a tenth; hold fires the thrusters to stop any turn the pilot
+   * is not commanding.
+   */
+  readonly controls = { thrust: vec3(), torque: vec3(), fine: false, hold: true };
+  /**
+   * Free flight: the ship is stepped under real gravity and thruster push
+   * instead of riding an exact orbit. Needed for hand flying, where pushes
+   * of millimetres a second matter. Limited to modest time warp.
+   */
+  free = false;
+  /** Set while docked: the ship is carried by the station, at this position (system axes, from the station's centre). */
+  docked: { station: Body; offset: Vec3 } | null = null;
+
+  private event: Event;
+
+  constructor(parent: Body, el: Elements, t: number) {
+    this.parent = parent;
+    this.el = el;
+    this.t = t;
+    stateAt(el, parent.def.mu, t, this.r, this.v);
+    this.event = findEvent(parent, el, t);
+  }
+
+  get dvLeft(): number {
+    return Math.max(0, this.dvCapacity - this.dvSpent);
+  }
+
+  /** Propellant remaining as a fraction of full tanks, by mass (rocket equation). */
+  get propellant(): number {
+    const full = 1 - Math.exp(-this.dvCapacity / this.exhaustVelocity);
+    return (Math.exp(-this.dvSpent / this.exhaustVelocity) - Math.exp(-this.dvCapacity / this.exhaustVelocity)) / full;
+  }
+
+  refuel(): void {
+    this.dvSpent = 0;
+  }
+
+  /**
+   * Take up position beside a station: adopt its orbit exactly, a fixed
+   * distance behind it, so the two stay together indefinitely. Stands in for
+   * the last few metres a second of thruster work (and, later, docking).
+   * Only valid once the ship is already close and nearly matched.
+   */
+  holdStation(station: Body, behind = 2000, circle = false): void {
+    if (station.parent !== this.parent || this.burn) return;
+    const mu = this.parent.def.mu;
+    // The station's orbit as of now, with its size trimmed so that the ship,
+    // which feels the parent's pull alone, keeps exactly the same period.
+    const base = station.def.elements!;
+    const se: Elements = {
+      ...base,
+      a: base.a * Math.cbrt(mu / station.orbitMu),
+      M0: wrapPi(base.M0 + meanMotion(base.a, station.orbitMu) * (this.t - base.epoch)),
+      epoch: this.t,
+    };
+    if (circle) {
+      // Same period, but slightly more lopsided. Seen from the station the
+      // ship then loops round it once per orbit, on an oval `behind` away at
+      // its nearest and twice that at its farthest. No gravity from the
+      // station is needed: both are simply orbiting the parent.
+      const ex = se.e * Math.cos(se.argp) + behind / se.a, ey = se.e * Math.sin(se.argp);
+      const argp = Math.atan2(ey, ex);
+      this.el = { ...se, e: Math.hypot(ex, ey), argp, M0: se.M0 + se.argp - argp };
+    } else {
+      this.el = { ...se, M0: se.M0 - behind / se.a };
+    }
+    stateAt(this.el, this.parent.def.mu, this.t, this.r, this.v);
+    this.event = findEvent(this.parent, this.el, this.t);
+    this.version++;
+  }
+
+  /** The next planned burn. */
+  get node(): ManeuverNode | null {
+    return this.nodes[0] ?? null;
+  }
+
+  get nextEvent(): Readonly<Event> {
+    return this.event;
+  }
+
+  burnDuration(): number {
+    return this.node ? nodeMagnitude(this.node) / this.accel : 0;
+  }
+
+  /** When the next planned burn ignites. */
+  burnStart(): number {
+    return this.node ? ignitionTime(this.node, this.accel) : Infinity;
+  }
+
+  /** Unit direction of the next planned burn, in the parent's frame. */
+  burnDirection(out: Vec3): Vec3 | null {
+    const node = this.node;
+    if (!node || nodeMagnitude(node) === 0) return null;
+    return nodeDirection(this.parent, this.el, node, this.t, out);
+  }
+
+  /** Turn the ship for dt seconds under the hand controls. */
+  private turn(dt: number): void {
+    const { torque, fine, hold } = this.controls;
+    const w = this.w;
+    if (dt > 30) {
+      // Time is being skipped: any tumble would be a blur, so settle it.
+      if (hold) w.x = w.y = w.z = 0;
+      return;
+    }
+    const authority = this.rcsAngular * (fine ? 0.1 : 1);
+    for (let left = dt; left > 1e-9; ) {
+      const h = Math.min(left, 0.02);
+      for (const k of ['x', 'y', 'z'] as const) {
+        if (torque[k] !== 0) w[k] += torque[k] * authority * h;
+        else if (hold && w[k] !== 0) {
+          // Counter-fire until the turn stops.
+          const cut = this.rcsAngular * h;
+          w[k] = Math.abs(w[k]) <= cut ? 0 : w[k] - Math.sign(w[k]) * cut;
+        }
+      }
+      if (w.x !== 0 || w.y !== 0 || w.z !== 0) this.q = qturn(this.q, w.x * h, w.y * h, w.z * h);
+      left -= h;
+    }
+  }
+
+  /** One step of free flight: gravity plus whatever the translation thrusters are doing. */
+  private drift(dtMax: number): void {
+    const { thrust, fine } = this.controls;
+    const level = Math.hypot(thrust.x, thrust.y, thrust.z);
+    let a = 0;
+    if (level > 0 && this.dvLeft > 0) {
+      qrotate(this.q, thrust, rcsDir);
+      rcsDir.x /= level; rcsDir.y /= level; rcsDir.z /= level;
+      a = this.rcsAccel * Math.min(1, level) * (fine ? 0.1 : 1);
+    }
+    this.dvSpent += thrustAdvance(this, rcsDir, a, Infinity, Math.min(dtMax, a > 0 ? 0.05 : 1));
+    if (Math.hypot(this.r.x, this.r.y, this.r.z) < this.parent.def.radius) {
+      this.crashed = true;
+      this.free = false;
+    }
+  }
+
+  /** The ship is destroyed against a structure. */
+  wreck(what: string): void {
+    this.crashed = true;
+    this.wreckedOn = what;
+    this.hull = 0;
+    this.burn = null;
+    this.nodes = [];
+    this.armed = false;
+    this.free = false;
+    this.w.x = this.w.y = this.w.z = 0;
+    this.version++;
+  }
+
+  /** Switch between riding an exact orbit and stepping under real forces. */
+  setFree(on: boolean): void {
+    if (on === this.free || this.docked || this.crashed) return;
+    this.free = on;
+    if (!on) {
+      this.setOrbitFromState();
+      this.event = findEvent(this.parent, this.el, this.t);
+    }
+  }
+
+  /** Fix the ship to a station at its present attitude, with the ship's origin at `offset` from the station's centre. */
+  dock(station: Body, offset: Vec3): void {
+    this.docked = { station, offset: { ...offset } };
+    this.free = false;
+    this.w.x = this.w.y = this.w.z = 0;
+    this.nodes = [];
+    this.armed = false;
+    this.carry();
+  }
+
+  /** Let go of the station, drifting off along `push` (system axes, m/s). */
+  undock(push: Vec3): void {
+    if (!this.docked) return;
+    this.carry();
+    this.docked = null;
+    this.v.x += push.x; this.v.y += push.y; this.v.z += push.z;
+    this.free = true;
+    this.setOrbitFromState();
+  }
+
+  /** While docked the station carries the ship. */
+  private carry(): void {
+    const { station, offset } = this.docked!;
+    stateAt(station.def.elements!, station.orbitMu, this.t, this.r, this.v);
+    this.r.x += offset.x; this.r.y += offset.y; this.r.z += offset.z;
+  }
+
+  /** Move the ship forward to time tTarget, handling SOI changes and burns on the way. */
+  advance(tTarget: number): void {
+    if (this.docked) {
+      this.t = Math.max(this.t, tTarget);
+      this.carry();
+      this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
+      return;
+    }
+    if (tTarget > this.t) this.turn(tTarget - this.t);
+    for (let guard = 0; this.t < tTarget && !this.crashed && guard < 20000; guard++) {
+      if (this.burn) {
+        this.thrust(tTarget - this.t);
+        continue;
+      }
+      if (this.free) {
+        this.drift(tTarget - this.t);
+        continue;
+      }
+      const tBurn = this.armed && this.node ? Math.max(this.burnStart(), this.t) : Infinity;
+      const tNext = Math.min(tTarget, this.event.t, tBurn);
+      this.t = tNext;
+      stateAt(this.el, this.parent.def.mu, tNext, this.r, this.v);
+      if (tNext === tBurn) this.startBurn();
+      else if (tNext === this.event.t) this.transition();
+    }
+    // Under thrust the orbit changes continuously; keep the instantaneous one for readouts.
+    if (this.burn || this.free) this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
+    if (this.burn) this.setOrbitFromState();
+  }
+
+  private startBurn(): void {
+    const dir = this.burnDirection(vec3());
+    if (!dir) {
+      this.nodes.shift();
+      this.armed = this.armed && this.nodes.length > 0;
+      return;
+    }
+    this.burn = { dir, remaining: nodeMagnitude(this.node!) };
+  }
+
+  private thrust(dtMax: number): void {
+    const burn = this.burn!;
+    // `this` has the shape of a FlightState, so the shared integrator moves the ship directly.
+    const dv = thrustAdvance(this, burn.dir, this.accel, Math.min(burn.remaining, this.dvLeft), dtMax);
+    burn.remaining -= dv;
+    this.dvSpent += dv;
+    if (Math.hypot(this.r.x, this.r.y, this.r.z) < this.parent.def.radius) {
+      this.burn = null;
+      this.nodes = [];
+      this.armed = false;
+      this.crashed = true;
+      this.version++;
+      return;
+    }
+
+    const dry = this.dvLeft <= 1e-9;
+    if (burn.remaining <= 1e-9 || dry) {
+      this.burn = null;
+      if (dry) this.nodes = []; // tanks empty: the rest of the plan cannot be flown
+      else this.nodes.shift();
+      this.armed = this.armed && this.nodes.length > 0;
+      this.setOrbitFromState();
+      this.event = findEvent(this.parent, this.el, this.t);
+    }
+  }
+
+  setOrbitFromState(): void {
+    this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
+    this.version++;
+  }
+
+  private transition(): void {
+    const ev = this.event;
+    if (ev.kind === 'impact') {
+      this.crashed = true;
+      this.armed = false;
+      this.version++;
+      return;
+    }
+    if (ev.kind === 'exit') {
+      exitFrame(this.parent, this.r, this.v, this.t);
+      this.parent = this.parent.parent!;
+      this.setOrbitFromState();
+    } else if (ev.kind === 'enter') {
+      enterFrame(ev.body!, this.r, this.v, this.t);
+      this.parent = ev.body!;
+      this.setOrbitFromState();
+    }
+    // 'orbit': nothing changed, but a full revolution has passed, so look again for encounters.
+    this.event = findEvent(this.parent, this.el, this.t);
+  }
+}
+
+/**
+ * A trajectory as a chain of legs: coast, burn (flown as a real finite burn),
+ * coast, SOI change, and so on.
+ */
+export function predictFrom(
+  start: { parent: Body; el: Elements; t: number },
+  nodeList: readonly ManeuverNode[],
+  accel: number,
+  maxPatches = 12,
+): Patch[] {
+  const patches: Patch[] = [];
+  let { parent, el, t } = start;
+  const nodes = nodeList.filter((n) => nodeMagnitude(n) > 0);
+  let planned = false;
+  const r = vec3(), v = vec3();
+
+  while (patches.length < maxPatches) {
+    const ev = findEvent(parent, el, t);
+    const node = nodes[0];
+    if (node) {
+      const tIgnite = Math.max(ignitionTime(node, accel), t);
+      if (tIgnite < ev.t || ev.kind === 'orbit') {
+        const trace: Trace[] = [];
+        const b = simulateBurn(parent, el, node, accel, t, trace);
+        if (b.tStart > t) patches.push({ parent, el, t0: t, t1: b.tStart, end: 'node', next: null, planned });
+        for (const seg of trace) {
+          patches.push({ parent: seg.parent, el: b.el, t0: seg.t0, t1: seg.t1, end: 'burn', next: null, planned: true, path: new Float32Array(seg.pts) });
+        }
+        parent = b.parent;
+        el = b.el;
+        t = b.tEnd;
+        nodes.shift();
+        planned = true;
+        if (b.lowest < 0) {
+          // The burn itself takes the ship below the surface.
+          patches.push({ parent, el, t0: t, t1: t, end: 'impact', next: null, planned });
+          break;
+        }
+        continue;
+      }
+    }
+    // A closed orbit with nothing ahead of it is drawn as one whole revolution.
+    const t1 = ev.kind === 'orbit' && el.e < 1 ? t + period(el.a, parent.def.mu) : ev.t;
+    patches.push({ parent, el, t0: t, t1, end: ev.kind, next: ev.body, planned });
+    if (ev.kind === 'orbit' || ev.kind === 'impact') break;
+    stateAt(el, parent.def.mu, ev.t, r, v);
+    if (ev.kind === 'exit') {
+      exitFrame(parent, r, v, ev.t);
+      parent = parent.parent!;
+    } else {
+      enterFrame(ev.body!, r, v, ev.t);
+      parent = ev.body!;
+    }
+    t = ev.t;
+    el = elementsFromState(r, v, parent.def.mu, t);
+  }
+  return patches;
+}
+
+/** The ship's own trajectory, including its planned burns. */
+export function predict(ship: Ship): Patch[] {
+  if (!ship.burn) return predictFrom(ship, ship.nodes, ship.accel);
+  // Mid-burn: fly out the rest of the burn in progress, then the remaining plan.
+  const b = ship.burn;
+  const rest: ManeuverNode = {
+    t: ship.t, prograde: 0, normal: 0, radial: 0,
+    inertial: vec3(b.dir.x * b.remaining, b.dir.y * b.remaining, b.dir.z * b.remaining),
+  };
+  return predictFrom(ship, [rest, ...ship.nodes.slice(1)], ship.accel);
+}
