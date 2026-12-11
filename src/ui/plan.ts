@@ -52,6 +52,8 @@ export interface PlanPanelHooks {
   cancelCourse: () => void;
   /** Between stars: point one way and burn so many km/s. `index` is the menu entry chosen, for 'toward it'. */
   burn: (index: number, way: 'ahead' | 'astern' | 'bow' | 'star', dvKms: number) => void;
+  /** For a star, Sol or Stop entry: what choosing it means right now, in plain words (HTML), and whether to offer the manual burn. */
+  starAdvice?: (index: number) => { html: string; burn: boolean; canGo: boolean };
   /** Autopilot status line. */
   status: () => string;
   /** Low over a body with known ground, or standing on it: show the landing buttons. */
@@ -84,12 +86,13 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     <div class="row" data-for="surface"><label>On arrival</label>
       <span title="The autopilot flies to a 50 km orbit over the equator, then down on a free pad">50 km orbit, then down on a free pad</span>
     </div>
-    <div class="row"><label>Fly there</label>
-      <button data-act="fast" title="Burn all the way: thrust, flip, brake. Days, but heavy on propellant">Fast</button>
-      <button data-act="go" title="Coasting transfer leaving now. Months, nearly free">Economy</button>
-      <button data-act="cheap" title="Coasting transfer, waiting for the cheapest launch window">Wait for window</button>
+    <div class="out" data-for="staradvice" id="plan-staradvice" style="white-space:normal;line-height:1.45;margin:4px 0"></div>
+    <div class="row" id="plan-go-row"><label id="plan-go-label">Fly there</label>
+      <button data-act="fast" id="plan-fast" title="Burn all the way: thrust, flip, brake. Days, but heavy on propellant">Fast</button>
+      <button data-act="go" id="plan-econ" title="Coasting transfer leaving now. Months, nearly free">Economy</button>
+      <button data-act="cheap" id="plan-cheap" title="Coasting transfer, waiting for the cheapest launch window">Wait for window</button>
     </div>
-    <div class="row" data-for="starburn"><label>Or just burn</label>
+    <div class="row" data-for="starburn"><label>Manual burn</label>
       <select id="plan-way" title="A manual burn instead of a full course: she turns this way, changes speed by this much, then coasts. No braking at the far end">
         <option value="star">toward the destination</option><option value="ahead">forwards (speed up)</option><option value="astern">backwards (slow down)</option><option value="bow">the way she points now</option></select>
       <input id="plan-burndv" type="number" min="0" step="100" value="1000" title="Change of speed, km/s"> km/s
@@ -138,6 +141,16 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
   const holdSel = el.querySelector<HTMLSelectElement>('#plan-hold')!;
   const show = (name: string, on: boolean) =>
     (el.querySelector<HTMLElement>(`[data-for="${name}"]`)!.style.display = on ? '' : 'none');
+  /** A star, Sol or Stop is chosen: say in plain words what will happen, and offer only what can be done now. */
+  const syncStar = () => {
+    const i = Number(dest.value), d = hooks.destinations[i];
+    if (!d?.star) return;
+    const a = hooks.starAdvice?.(i) ?? { html: '', burn: true, canGo: true };
+    const out = el.querySelector<HTMLElement>('#plan-staradvice')!;
+    if (out.innerHTML !== a.html) out.innerHTML = a.html;
+    el.querySelector<HTMLElement>('#plan-go-row')!.style.display = a.canGo ? '' : 'none';
+    show('starburn', a.burn);
+  };
   /** Show the arrival options that suit the chosen destination. */
   const syncArrival = (reset: boolean) => {
     const d = hooks.destinations[Number(dest.value)];
@@ -147,7 +160,12 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     }
     show('orbit', !d.station && !d.star && !d.surface);
     show('surface', !!d.surface);
-    show('starburn', !!d.star);
+    show('starburn', false);
+    show('staradvice', !!d.star);
+    el.querySelector<HTMLElement>('#plan-cheap')!.style.display = d.star ? 'none' : '';
+    el.querySelector<HTMLElement>('#plan-go-label')!.textContent = d.star ? 'Depart' : 'Fly there';
+    if (d.star) syncStar();
+    else el.querySelector<HTMLElement>('#plan-go-row')!.style.display = '';
     show('ellipse', !d.station && !d.star && !d.surface && shape.value === 'e');
     show('station', d.station);
     // Only a station with ports can be docked at.
@@ -238,6 +256,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     /** Call every frame with the current prediction. */
     refresh(patches: Patch[]) {
       statusOut.textContent = hooks.status();
+      syncStar();
       show('landing', !!hooks.nearSurface?.());
       const node: ManeuverNode | null = ship.node;
       body.style.display = node ? '' : 'none';

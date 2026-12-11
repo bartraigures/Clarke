@@ -1242,6 +1242,50 @@ const starOrders: { label: string; order: StarOrder }[] = [
     .sort((a, b) => a.pc! - b.pc!)
     .map((s) => ({ label: `✦ ${s.name} (${((s.pc! * PARSEC) / LIGHT_YEAR).toFixed(1)} ly)`, order: { kind: 'star' as const, star: s } })),
 ];
+const yrs = (s: number) => { const y = s / 3.15576e7; return y < 10 ? `${y.toFixed(1)} years` : `${Math.round(y)} years`; };
+/** A crossing of d metres at 1 g, never faster than `cruise` (fraction of light speed): seconds at home and aboard. Turning time left out. */
+function crossingTimes(d: number, cruise: number): { home: number; ship: number } {
+  const a = G0, full = Math.sqrt((d * d) / (C * C) + (4 * d) / a); // flat out, flip at the midpoint
+  const bPeak = (a * full) / 2 / Math.sqrt(1 + ((a * full) / (2 * C)) ** 2) / C;
+  if (bPeak <= cruise) return { home: full, ship: ((2 * C) / a) * Math.asinh((a * full) / (2 * C)) };
+  const g = 1 / Math.sqrt(1 - cruise * cruise), x1 = ((C * C) / a) * (g - 1), t1 = (g * cruise * C) / a, coast = (d - 2 * x1) / (cruise * C);
+  return { home: 2 * t1 + coast, ship: ((2 * C) / a) * Math.atanh(cruise) + coast / g };
+}
+/** What choosing a star, Sol or Stop means right now, for the autopilot panel. */
+function starAdvice(index: number): { html: string; burn: boolean; canGo: boolean } {
+  const o = starOrders[index - destinations.length - landingSites().length]?.order;
+  if (!o) return { html: '', burn: false, canGo: true };
+  const st = ship.docked?.station, aboard = cross.ship ? cross.carrier : st && isCarrier(st) ? st : null;
+  const under = !!cross.ship;
+  if (o.kind === 'burn') return { html: '', burn: under, canGo: true };
+  if (o.kind === 'stop') {
+    return under
+      ? { html: 'Brings her to rest where she is, even between stars. Press either button. No charge.', burn: true, canGo: true }
+      : { html: 'Only for a ship or carrier already under way between stars.', burn: false, canGo: false };
+  }
+  const name = o.kind === 'sol' ? 'Sol' : starLabel(o.star);
+  if (o.kind === 'sol' && !under && here() === SOLSYS) return { html: 'You are in the home system already.', burn: false, canGo: false };
+  if (!aboard && !under) {
+    return {
+      html: `<b>To cross to ${name} you ride a carrier.</b> Dock with an Indiaman first: choose one in "Go to" and press Fast, or press <b>g</b> when beside her. Then come back to this entry.<br><span style="opacity:.75">The buttons below send the Packet alone instead: possible, but on her own tanks it takes centuries.</span>`,
+      burn: false, canGo: true,
+    };
+  }
+  const from = shipFromSol(vec3());
+  const d = o.kind === 'star' && o.star.pc !== null
+    ? Math.hypot(o.star.dir[0] * o.star.pc * PARSEC - from.x, o.star.dir[1] * o.star.pc * PARSEC - from.y, o.star.dir[2] * o.star.pc * PARSEC - from.z)
+    : Math.hypot(from.x, from.y, from.z);
+  const line = (label: string, cruise: number) => {
+    const t = crossingTimes(d, cruise), fare = aboard ? passageFare(o, cruise) : null;
+    const cost = fare ? `, fare <b>${fmtCr(fare.cost)}</b>${fare.cost > econ.account.credits ? ` <span class="warn">(you have ${fmtCr(econ.account.credits)})</span>` : ''}` : aboard ? ', already paid' : '';
+    return `<b>${label}</b>: ${yrs(t.home)} at home, ${yrs(t.ship)} aboard${cost}`;
+  };
+  const who = aboard ? `Aboard ${aboard.def.name}` : 'The Packet alone';
+  return {
+    html: `${who}, for ${name}:<br>${line('Fast', 1)} (1 g all the way)<br>${line('Economy', 0.5)} (half light speed)${aboard ? '' : '<br><span style="opacity:.75">Her own tanks will cut these speeds a great deal.</span>'}`,
+    burn: under, canGo: true,
+  };
+}
 /** The places the autopilot can be sent: everything round this star, then the orders that mean a flight between stars. */
 function destinationList() {
   return destinations.map((b) => ({
@@ -1305,6 +1349,7 @@ const plan = createPlanPanel(ship, {
     auto.target = null;
     stopSurface(); // and the landing autopilot
   },
+  starAdvice,
   status: () => (cross.ship ? cross.status : surface ? surface.status : auto.status),
   nearSurface: () => !!sread || !!ship.landed,
   landing: (what) => void (what === 'pad' ? landAtPad() : what === 'here' ? landHere() : climbToOrbit()),
