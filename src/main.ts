@@ -1487,7 +1487,8 @@ for (const [type, what] of [['click', 'button'], ['change', 'select']]) {
 }
 // ---------- hand flying ----------
 let stations = sys.bodies.filter((b) => b.def.kind === 'station');
-const flight = { on: false, note: '', noteUntil: 0, portView: false, lights: false };
+/** portAuto: the port view came on by itself (near a station), so it goes off by itself too. */
+const flight = { on: false, note: '', noteUntil: 0, portView: false, portAuto: false, lights: false };
 const held = new Set<string>();
 const FLIGHT_KEYS = new Set(['w', 'a', 's', 'd', 'q', 'e', 'i', 'j', 'k', 'l', 'h', 'n']);
 const dockDisplay = createDockingDisplay();
@@ -1532,7 +1533,7 @@ function setFlight(on: boolean) {
     state.warp = Math.min(state.warp, 1);
     // Close to a station, start with the view out of the port and the lights on.
     const ap = nearStation();
-    if (ap && ap.range < 5000) flight.portView = flight.lights = true;
+    if (ap && ap.range < 5000) flight.portView = flight.portAuto = flight.lights = true;
   } else flight.portView = false;
   ship.setFree(on);
   if (!on && ship.free) say('On a path into the ground: she stays in free flight'); // (landing) rails would see only the mean radius
@@ -1580,7 +1581,7 @@ addEventListener('keydown', (e) => {
     if (!ap || ap.range > 20e3) return say('No station within 20 km');
     return startDocking(ap.station);
   }
-  if (key === 'v') return void (flight.portView = !flight.portView);
+  if (key === 'v') return void ((flight.portView = !flight.portView), (flight.portAuto = false));
   if (key === 'f') return void (flight.lights = !flight.lights);
   if (key === 'u' && ship.docked && away()) return say('Stay berthed: the carrier is away from her parking orbit');
   if (key === 'u' && ship.docked) {
@@ -1664,6 +1665,7 @@ function placeLabel(label: HTMLElement, s: { x: number; y: number }, show: boole
 const nodeScreen = { x: 0, y: 0, visible: false };
 let last = performance.now();
 let wasFlying = false;
+let portWasDocked = false;
 let attitudeSet = false;
 
 // ---------- surface: landing, standing on the ground, lifting off ----------
@@ -2530,6 +2532,14 @@ renderer.setAnimationLoop(() => {
     const hit = contact(ship, near.station);
     if (hit === 'docked') say(`Docked at ${near.station.def.name}. Station services: b`); else if (hit === 'bumped') say('HARD CONTACT');
   }
+  // The port view is for the approach: it goes off on latching, and, if it came on by itself, on drawing away from the station
+  // or when the pilot is no longer flying her.
+  if (flight.portView) {
+    if (ship.docked && !portWasDocked) flight.portView = false;
+    else if (flight.portAuto && !ship.docked && (!near || near.range > 6000 || ship.landed || (!flight.on && !docking))) flight.portView = false;
+    if (!flight.portView) flight.lights = flight.portAuto = false;
+  }
+  portWasDocked = !!ship.docked;
   autopilotTick();
   tradeUi.update(); // opens on docking, closes on undocking
   // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
