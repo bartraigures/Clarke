@@ -816,6 +816,35 @@ function comeIn(T: Sys) {
   ss.setGoal(berthGoal(ss, T.name, berth, cruise));
 }
 
+/** What the ordinary autopilot is to do once a ship in star flight is back in an orbit. */
+let afterArrival: { target: Body; mode: typeof auto.mode; arrival: typeof auto.arrival } | null = null;
+/** The ship alone, in star flight (stopped, coasting or under way): come in to an orbit beside a place in a system. */
+function comeInTo(b: Body, mode: typeof auto.mode, arrival: typeof auto.arrival) {
+  const ss = cross.ship!, T = sysOf(b);
+  if (T !== cross.frame) rebase(T);
+  // Something that can hold an orbit: park low round it. Otherwise keep it company on its own orbit, a little astern.
+  let berth: Berth;
+  // High enough that the orbit curves gently (0.02 m/s2), so she can settle into it on thrusters; the autopilot takes her down.
+  if (b.soi > 0) berth = { parent: b, el: { a: Math.max(parkingRadius(b), Math.min(Math.sqrt(b.def.mu / 0.02), 0.4 * b.soi)), e: 0, i: 0, lan: 0, argp: 0, M0: 0, epoch: state.t } };
+  else {
+    const el = b.def.elements!;
+    berth = { parent: b.parent!, el: { ...el, M0: el.M0 - (b.def.radius * 4 + 2e4) / el.a } };
+  }
+  const s2 = cross.ship!;
+  cross.berth = berth;
+  cross.dest = T;
+  cross.phase = 2;
+  cross.wasArrived = false;
+  // Within a system: Fast tops out at 1,500 km/s, the thrifty modes at 100 km/s, and never more than the tanks can stop.
+  let cruise = (mode === 'fast' ? 1.5e6 : 1e5) / C;
+  if (Number.isFinite(s2.dvBudget)) cruise = Math.min(cruise, (0.4 * (s2.dvBudget - s2.dvUsed)) / C);
+  cross.cruise = cruise;
+  s2.setGoal(berthGoal(s2, b.def.name, berth, cruise));
+  afterArrival = { target: b, mode, arrival };
+  say(`Packet: making for ${b.def.name}`);
+  void ss;
+}
+
 /** The last leg's goal: at rest in her berth's orbit, bow as it was when she left. */
 function berthGoal(ss: Starship, name: string, { parent, el }: Berth, cruise: number): Goal {
   const at = (t: number) => {
@@ -886,6 +915,8 @@ function stepCrossing(tBefore: number, dtHome: number) {
     setStar(null);
     sky.viewFrom(T.origin.x, T.origin.y, T.origin.z);
     listDestinations();
+    if (afterArrival && !car && sysOf(afterArrival.target) === T) Object.assign(auto, { ...afterArrival, legs: 0, status: 'Plotting…' });
+    afterArrival = null;
     return;
   }
   if (++skyAge > 20) {
@@ -1093,7 +1124,13 @@ const plan = createPlanPanel(ship, {
   setCourse: (index, mode, arrival) => {
     // Stars, and orders for a carrier: Fast is flat out; the others hold to half light speed.
     if (index >= destinations.length) return orderCarrier(starOrders[index - destinations.length].order, mode === 'fast' ? 1 : 0.5);
-    if (ship.burn || away()) return void (away() && say('Berthed on a carrier under way: choose a star, Sol, or stop'));
+    if (away()) {
+      // Aboard a carrier she goes where the carrier goes. Alone, the ship flies in to a parking orbit by the
+      // place asked for, under the same guidance as any arrival, and the ordinary autopilot takes over there.
+      if (cross.carrier) return void say('Berthed on a carrier under way: choose a star, Sol, or stop');
+      return comeInTo(destinations[index], mode, arrival);
+    }
+    if (ship.burn) return;
     // The autopilot takes the ship back from hand control, letting go of the station first.
     if (ship.docked) undock(ship);
     stopDocking();
