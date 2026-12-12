@@ -13,6 +13,7 @@
 //
 // The cradle moves: the host may be coasting on her rails, holding station or
 // docked at a station; it is measured afresh at every decision.
+import { dockRefusal } from './damage';
 import { vec3, stateAt, type Vec3 } from './kepler';
 import { qrotate, type Quat } from './quat';
 import { CAPTURE, portOf, type Approach } from './docking';
@@ -117,6 +118,8 @@ export function sweptClearance(station: Body, p: Vec3): number {
 export function cradleRefusal(pin: Ship, host: Ship, hostName: string): string | null {
   if (pin.docked || pin.landed || pin.habitat) return 'She must be flying free';
   if (pin.crashed) return 'Wrecked';
+  const port = dockRefusal(pin.parts);
+  if (port) return port;
   if (host.crashed) return `${hostName} is a wreck`;
   if (host.landed || host.habLanded) return `${hostName} is on the ground: her cradles are for spaceflight`;
   if (pin.parent !== host.parent) return `${hostName} is not in the same orbit`;
