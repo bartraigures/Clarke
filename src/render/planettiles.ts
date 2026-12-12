@@ -1,8 +1,9 @@
 // Tiled planet photographs at run time (render/tilemath.ts has the sums,
 // tools/tiles/build.mjs cuts the tiles).
 //
-// A tiled globe's material samples a whole-globe base (4096 wide, mipmapped:
-// the "full" map main.ts loads, or the small one) everywhere, and over it the
+// A tiled globe's material samples its own picture as before (map or alphaMap:
+// the 4096 base main.ts loads, or the small map; three.js samples it exactly as
+// on an untiled globe), and over it (`over`) the
 // full-resolution tiles in an atlas, where they are on screen at a texel
 // density that needs them. Per fragment: the texel footprint from the
 // derivatives of the texture coordinates; for each stored level, the tile
@@ -26,7 +27,7 @@
 // north-south when built, so on the GPU they lie as an uploaded JPEG does and
 // the sums are the same.
 import * as THREE from 'three/webgpu';
-import { clamp, dFdx, dFdy, float, floor, int, ivec2, length, log2, max, mix, round, texture, textureLoad, uv, vec2, vec4 } from 'three/tsl';
+import { clamp, dFdx, dFdy, float, floor, int, ivec2, length, log2, max, mix, round, texture, textureLoad, uv, vec2 } from 'three/tsl';
 import { releaseTextureAfterUpload } from './release';
 import { textureBytes } from './membudget';
 import { atlasUV, indirectionLayout, selectTiles, tileFile, tileId, type TileInfo, type TileKey, type Wanted } from './tilemath';
@@ -54,25 +55,31 @@ export const atlasSize = (info: TileInfo, slots: number) => (info.tile + 2 * inf
 /** Slots a side for a memory budget: 4 (16 tiles, 68 MB) on a desktop, 3 (9 tiles, 38 MB) under 600 MB. */
 export const slotsFor = (budgetBytes: number) => (budgetBytes < 600 * 1048576 ? 3 : 4);
 
-function blank(colour: boolean, v = 255): THREE.DataTexture {
-  const t = new THREE.DataTexture(new Uint8Array([v, v, v, 255]), 1, 1);
-  t.colorSpace = colour ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+/**
+ * The atlas's stand-in until the first tile: filtered like the atlas (linear,
+ * no mips), so the shader is built once the way the atlas is sampled. (A
+ * DataTexture is nearest-filtered by default, and three then builds a point
+ * fetch with no sampler: tiles were point-sampled, not bilinear.)
+ */
+function blank(): THREE.DataTexture {
+  const t = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+  t.minFilter = t.magFilter = THREE.LinearFilter;
+  t.generateMipmaps = false;
   t.needsUpdate = true;
   return t;
 }
+
+/** One stored level's part of the shader: the tile's texel and its weight (resident x fade x density). */
+interface Layer { node: V4; w: THREE.Node<'float'> }
 
 interface Slot { key: TileKey | null; ready: boolean; fade: number }
 
 export class TiledMap {
   readonly S: number;
   readonly A: number;
-  /** The sampled colour (linear), for a material's colour or opacity. */
-  readonly sample: V4;
-  /** The base node: main.ts points it at the whole-globe picture shown (base, small map, or white). */
-  readonly base: THREE.TextureNode;
+  private layers: Layer[] = [];
   private atlasNodes: THREE.TextureNode[] = [];
   private placeholder: THREE.DataTexture;
-  readonly white: THREE.DataTexture;
   atlas: THREE.Texture | null = null;
   private ind: THREE.DataTexture;
   private indData: Uint8Array;
@@ -97,7 +104,8 @@ export class TiledMap {
     readonly info: TileInfo,
     /** Folder URL of the tiles, ending in '/'. */
     readonly url: string,
-    readonly colour: boolean,
+    /** The colour space of the picture under the tiles (the material's map or alphaMap): tiles are decoded the same way. */
+    private pictureSpace: () => string,
     readonly perSide: number,
     private renderer: TileRenderer,
     private hooks: { mayCreate: (bytes: number) => boolean; dropped: () => void; sized?: (bytes: number) => void } = { mayCreate: () => true, dropped: () => {} },
@@ -115,17 +123,30 @@ export class TiledMap {
     this.ind.magFilter = this.ind.minFilter = THREE.NearestFilter;
     this.ind.generateMipmaps = false;
     this.ind.needsUpdate = true;
-    this.placeholder = blank(colour, 0);
-    this.white = blank(colour);
-    this.base = texture(this.white, uv()) as unknown as THREE.TextureNode;
-    this.sample = this.build();
+    this.placeholder = blank();
+    this.build();
   }
 
-  /** The shader graph: base, then each level's tile mixed over it. */
-  private build(): V4 {
+  /** Tiles' colour space: the picture's under them, so a tile gives what the picture gives at the same point. */
+  tileColorSpace(): string {
+    return this.pictureSpace() === THREE.SRGBColorSpace ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  }
+
+  /**
+   * The shader: `base` (the material's own colour or opacity, from its map) with each
+   * level's tile mixed over it, coarse to fine; `tile` turns a tile's texel into the same
+   * quantity (e.g. times the material's colour, or opacity times green).
+   */
+  over<T extends THREE.Node>(base: T, tile: (texel: V4) => T): T {
+    let v = base as unknown as THREE.Node;
+    for (const L of this.layers) v = mix(v as never, tile(L.node) as never, L.w) as unknown as THREE.Node;
+    return v as unknown as T;
+  }
+
+  /** Each level's tile texel and weight. */
+  private build(): void {
     const info = this.info, T = info.tile, S = this.S, A = this.A, N = info.levels.length;
     const st = uv();
-    let col = this.base as unknown as V4;
     const full = info.levels[N - 1];
     const g = st.mul(vec2(full.w, full.h));
     const lodFull = log2(max(max(length(dFdx(g)), length(dFdy(g))), float(1e-6)));
@@ -140,9 +161,8 @@ export class TiledMap {
       this.atlasNodes.push(node);
       const lod = lodFull.sub(N - 1 - i);
       const w = e.b.mul(e.a).mul(clamp(float(1.25).sub(lod), 0, 1));
-      col = mix(col, node as unknown as V4, w) as unknown as V4;
+      this.layers.push({ node: node as unknown as V4, w: w as unknown as THREE.Node<'float'> });
     });
-    return vec4(col) as unknown as V4;
   }
 
   /** Has the budget said yes to an atlas (it is made with the first tile, in that tile's format). */
@@ -288,13 +308,13 @@ export class TiledMap {
     this.loader.load(this.url + tileFile(key, this.ktx ? 'ktx2' : 'jpg'), (t) => {
       this.loading--;
       if (this.slots[slot].key !== key || !this.granted) return void t.dispose(); // taken back meanwhile
-      t.colorSpace = this.colour ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      t.colorSpace = this.tileColorSpace();
       t.generateMipmaps = false;
       t.minFilter = THREE.LinearFilter;
       const atlas = this.makeAtlas(t);
       // (Both sides as booleans: a DataTexture has no isCompressedTexture at all, and undefined !== false
       // threw every JPEG tile away here once.)
-      if (!!(atlas as THREE.CompressedTexture).isCompressedTexture !== !!(t as THREE.CompressedTexture).isCompressedTexture || atlas.format !== t.format) {
+      if (!!(atlas as THREE.CompressedTexture).isCompressedTexture !== !!(t as THREE.CompressedTexture).isCompressedTexture || atlas.format !== t.format || atlas.colorSpace !== t.colorSpace) {
         warnOnce('format', `planettiles: a ${this.info.name} tile is not in the atlas's format; tiles of one globe must all be JPEG or all KTX2`);
         this.slots[slot].key = null;
         this.where.delete(id);

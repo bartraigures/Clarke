@@ -21,7 +21,7 @@ import { createFx } from './render/fx';
 import { createAirSky } from './render/airsky';
 import { globeHaze, hazeFigures, setHaze } from './render/groundcover';
 import { groundCover } from './sim/groundcover';
-import { materialColor, materialOpacity, vec4 } from 'three/tsl';
+import { materialColor, materialOpacity, materialReference, uniform, vec4 } from 'three/tsl';
 import { TiledMap, slotsFor, type TexLoader, type TileRenderer } from './render/planettiles';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import type { TileInfo } from './render/tilemath';
@@ -452,13 +452,7 @@ const BYTES_16K = textureBytes(16384, 8192), BYTES_8K = textureBytes(8192, 4096)
 const SKIN_LOAD = 90, SKIN_DROP = 25;
 
 function showSkin(k: Skin, map: THREE.Texture) {
-  if (k.tiles) {
-    // Tiled: the picture is the shader's base (render/planettiles.ts); no recompile.
-    k.tiles.base.value = map;
-    if (k.slot === 'map') k.material.color.set(GREY_MAPS.has(k.name) ? k.body.def.color : 0xffffff);
-    k.mesh.visible = true;
-    return;
-  }
+  // Tiled or not, the picture is the material's own map or alphaMap; tiles are mixed over it (makeTiles).
   (k.material as THREE.MeshStandardMaterial)[k.slot] = map;
   if (k.slot === 'map') k.material.color.set(GREY_MAPS.has(k.name) ? k.body.def.color : 0xffffff);
   k.material.needsUpdate = true;
@@ -470,12 +464,6 @@ function skinShow(k: Skin) {
   const t = k.hi ?? (k.loGone ? undefined : k.lo);
   if (t) return showSkin(k, t);
   const m = k.material as THREE.MeshStandardMaterial;
-  if (k.tiles) {
-    k.tiles.base.value = k.tiles.white;
-    if (k.slot === 'map') m.color.set(k.body.def.color);
-    else k.mesh.visible = false;
-    return;
-  }
   m[k.slot] = null;
   if (k.slot === 'map') m.color.set(k.body.def.color);
   else k.mesh.visible = false;
@@ -569,7 +557,9 @@ function loadFull(k: Skin, files: string[], bytes: number) {
 /** A skin's tiles (render/planettiles.ts): the tiled shader on its material, its atlas under the budget. */
 function makeTiles(k: Skin, info: TileInfo): TiledMap {
   const name = `tiles:${k.name}`;
-  const t = new TiledMap(info, `${TEXTURES}tiles/${k.name}/`, k.slot === 'map', TILE_SLOTS, renderer as unknown as TileRenderer, {
+  // Tiles decode as the picture under them does (loadMap loads every skin, the clouds too, as sRGB).
+  const space = () => ((k.material as THREE.MeshStandardMaterial)[k.slot] as THREE.Texture | null)?.colorSpace ?? THREE.SRGBColorSpace;
+  const t = new TiledMap(info, `${TEXTURES}tiles/${k.name}/`, space, TILE_SLOTS, renderer as unknown as TileRenderer, {
     mayCreate: (bytes) => {
       if (!mem.admit(name, bytes)) return false;
       mem.loaded(name, bytes);
@@ -580,18 +570,16 @@ function makeTiles(k: Skin, info: TileInfo): TiledMap {
   }, KTX_USABLE && ktxList.tiles.has(k.name) ? (ktx2 as unknown as TexLoader) : null);
   mem.register({ name, owner: k.body.def.id, kind: 'map', bytes: t.expectedBytes, resident: false, loadAt: SKIN_LOAD, priority: () => k.pri ?? 0, evict: () => t.dropAll() });
   const m = k.material as THREE.MeshStandardMaterial;
+  // The picture stays the material's own (map or alphaMap, sampled by three.js as on any globe); the tiles go over it.
   if (k.slot === 'map') {
-    const col = vec4(t.sample.rgb.mul(materialColor.rgb), 1);
+    const tint = uniform(m.color); // the material's colour alone (materialColor is map times colour)
+    const col = t.over(vec4(materialColor.rgb, 1), (s) => vec4(s.rgb.mul(tint), 1));
     // A globe under thick air has its haze on the colour (render/groundcover.ts globeHaze): kept, over the tiled colour.
     if (m.colorNode) globeHaze(m, col);
     else m.colorNode = col;
-  } else m.opacityNode = materialOpacity.mul(t.sample.g);
-  const shown = (m[k.slot] as THREE.Texture | null) ?? undefined;
-  m[k.slot] = null;
+  } else m.opacityNode = t.over(materialOpacity, (s) => (materialReference('opacity', 'float') as unknown as typeof materialOpacity).mul(s.r)); // as materialOpacity: opacity times the picture (three takes its first channel; the clouds are grey)
   m.needsUpdate = true;
   k.tiles = t;
-  if (shown) showSkin(k, shown);
-  else skinShow(k);
   return t;
 }
 
