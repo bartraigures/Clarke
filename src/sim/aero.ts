@@ -370,6 +370,12 @@ export interface AeroShape {
   rn: Record<Face, number>;
   /** Faces built with a better skin than bare hull (an air lander's shield). */
   built?: Partial<Record<Face, Material>>;
+  /**
+   * A body narrowing away from a wide tail (a cone entering base first):
+   * leading with the tail, her flanks lie in its lee until alpha passes this
+   * (rad, the cone's half-angle), and then meet the flow at alpha minus it.
+   */
+  shadow?: number;
 }
 
 /** Defaults from length and diameter: a blunt-ended cylinder. */
@@ -577,7 +583,9 @@ export function aeroForce(s: AeroShape, h: AirHere, vrel: Vec3, nose: Vec3, z: V
   const area = (sub: number, hyp: number, free: number) => (1 - fm) * machBlend(f.mach, sub, hyp) + fm * free;
   const Aax = ca >= 0 ? area(s.tailSub, s.tail, s.tailFM) : area(s.noseSub, s.nose, s.noseFM);
   const Anorm = area(s.crossSub, s.cross, s.crossFM);
-  const axial = Aax * ca * ca * Math.sign(ca), normal = Anorm * sa * sa;
+  // A cone leading with its base: the flanks meet the flow only past their own slope.
+  const sn = s.shadow && ca > 0 ? Math.sin(Math.max(0, f.alpha - s.shadow)) : sa;
+  const axial = Aax * ca * ca * Math.sign(ca), normal = Anorm * sn * sn;
   // F = -q [axial e + normal p] - q friction u, with e = -nose.
   const q = f.q;
   out.x = -q * (-axial * nose.x + normal * px + s.friction * ux);
@@ -595,8 +603,8 @@ export function aeroForce(s: AeroShape, h: AirHere, vrel: Vec3, nose: Vec3, z: V
   // y axis = z x nose
   const yx = z.y * nose.z - z.z * nose.y, yy = z.z * nose.x - z.x * nose.z, yz = z.x * nose.y - z.y * nose.x;
   const py2 = px * yx + py * yy + pz * yz;
-  w.belly = sa * Math.max(0, -pz2);
-  w.side = sa * Math.max(Math.abs(py2), Math.max(0, pz2));
+  w.belly = sn * Math.max(0, -pz2);
+  w.side = sn * Math.max(Math.abs(py2), Math.max(0, pz2));
   return f;
 }
 

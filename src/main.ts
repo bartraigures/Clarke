@@ -3186,7 +3186,7 @@ function airHud(lines: string[]): void {
   const warn = (on: boolean, x: string) => (on ? `<b>${x}</b>` : x);
   const g = Math.hypot(a.gAxial, a.gLateral);
   lines.push(`<b>IN AIR</b>   ${ship.parent.def.name} ${fmtDist(a.h)} up   q <b>${a.q < 1e4 ? `${a.q.toFixed(a.q < 10 ? 2 : 0)} Pa` : `${(a.q / 1e3).toFixed(1)} kPa`}</b>   Mach ${a.mach.toFixed(1)}   air ${a.rho.toExponential(2)} kg/m³   ${(a.alpha * 180 / Math.PI).toFixed(0)}° off tail-first: ${trim}`);
-  lines.push(`        heat ${warn(heat > lim, `${(heat / 1e3).toFixed(1)} kW/m²`)} on her ${FACE_NAMES[a.hottest]} (${mat.name}, ${(lim / 1e3).toFixed(0)} steady)   skin ${warn(a.near > 0.8, `${T.toFixed(0)} K`)}${Number.isFinite(mat.Tmax) ? ` of ${mat.Tmax}` : ''}   taken ${(ship.skin.Q[a.hottest] / 1e6).toFixed(1)} MJ/m²${ship.shield?.material === 'ablator' ? `   ablator ${ship.skin.abl.toFixed(1)} kg/m²` : ''}`);
+  lines.push(`        heat ${warn(heat > lim, `${(heat / 1e3).toFixed(1)} kW/m²`)} on her ${FACE_NAMES[a.hottest]} (${mat.name}, ${(lim / 1e3).toFixed(0)} steady)   skin ${warn(a.near > 0.8, `${T.toFixed(0)} K`)}${Number.isFinite(mat.Tmax) ? ` of ${mat.Tmax}` : ''}   taken ${(ship.skin.Q[a.hottest] / 1e6).toFixed(1)} MJ/m²${ship.shield?.material === 'ablator' || ship.builtAbl > 0 ? `   ablator ${ship.skin.abl.toFixed(1)} kg/m²` : ''}`);
   lines.push(`        load ${warn(g > AIR_RULES.gWarn || a.gAxial > 0.8 * AIR_RULES.gAxial || a.gLateral > 0.8 * AIR_RULES.gLateral, `${g.toFixed(2)} g`)} (${a.gAxial.toFixed(2)} along, ${a.gLateral.toFixed(2)} across; limits ${AIR_RULES.gAxial}, ${AIR_RULES.gLateral})   peaks ${(ship.airPeak.heat / 1e3).toFixed(1)} kW/m², ${ship.airPeak.g.toFixed(2)} g${ship.legsLost ? '   <b>legs torn off</b>' : ''}`);
 }
 

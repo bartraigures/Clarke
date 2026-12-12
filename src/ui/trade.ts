@@ -236,6 +236,7 @@ export function createTradeUi(hooks: TradeHooks) {
         ship.hull = q.hull;
         if (q.hull >= 1) ship.legsLost = false; // a full repair fits new legs where the air tore them off
       }
+      if (q.ok && q.hull >= 1) ship.renewBuiltShield(); // and re-lines a built-in ablative shield (an air lander's), in the labour
       last = m;
     }
     refresh();

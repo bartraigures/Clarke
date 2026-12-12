@@ -327,7 +327,8 @@ export interface ShipSnapshot {
   habitat?: string | null;
   habLanded?: { pos: Vec3; q: Quat } | null;
   /** Her skin and her flying in air (aero.ts; absent in older saves: cold, untrimmed). */
-  air?: { skin: Skin; trim: AirTrim | null; shield: string | null; legsLost: boolean };
+  /** ablKept: skin.abl is the built-in shield's own (saves from before it was tracked lack it: theirs is renewed). */
+  air?: { skin: Skin; trim: AirTrim | null; shield: string | null; legsLost: boolean; ablKept?: boolean };
 }
 
 /** With the legs stowed she comes down on her drive bell's rim, 56.25 m aft of her origin. */
@@ -590,6 +591,10 @@ export class Ship {
   skin: Skin = coldSkin(0);
   /** Her landing legs were torn off in the air (a yard's repair puts them back). */
   legsLost = false;
+  /** A built-in ablative shield (an air lander's), kg/m^2 when new; 0 for none. Set by fitClass. */
+  builtAbl = 0;
+  /** Her built-in shield is to be given its full ablator at the next fitClass (a new ship, or an old save). */
+  ablPending = true;
   /** The mining gear is fitted under her keel (main.ts sets it): the air can tear it off. */
   keelGear = false;
   /** Fittings lost to the air since main.ts last looked (it takes them off her account). */
@@ -1341,7 +1346,13 @@ export class Ship {
   /** Fit (or take off, null) a heat shield; an ablator comes new. */
   fitShield(s: HeatShield | null): void {
     this.shield = s;
-    this.skin.abl = s?.material === 'ablator' ? s.areal ?? 0 : 0;
+    this.skin.abl = s?.material === 'ablator' ? s.areal ?? 0 : this.builtAbl;
+  }
+
+  /** A yard re-lines her built-in ablative shield (a full repair): back to new. A fitted ablator is its own. */
+  renewBuiltShield(): void {
+    if (this.shield?.material === 'ablator') return;
+    this.skin.abl = Math.max(this.skin.abl, this.builtAbl);
   }
 
   /** Set (or clear) the trim she holds in air. */
@@ -1801,7 +1812,7 @@ export class Ship {
       habLanded: this.habLanded ? { pos: c(this.habLanded.pos), q: [...this.habLanded.q] as Quat } : null,
       air: {
         skin: { T: { ...this.skin.T }, Q: { ...this.skin.Q }, abl: this.skin.abl, t: this.skin.t },
-        trim: this.airTrim ? { ...this.airTrim } : null, shield: this.shield?.id ?? null, legsLost: this.legsLost,
+        trim: this.airTrim ? { ...this.airTrim } : null, shield: this.shield?.id ?? null, legsLost: this.legsLost, ablKept: true,
       },
     };
   }
@@ -1850,6 +1861,7 @@ export class Ship {
     this.airTrim = a?.trim ? { ...a.trim } : null;
     this.shield = a?.shield ? shieldById(a.shield) : null;
     this.legsLost = a?.legsLost ?? false;
+    this.ablPending = !a?.ablKept;
     this.airNow = null;
     this.airLosses = [];
     this.event = findEvent(this.parent, this.el, this.t, true);
