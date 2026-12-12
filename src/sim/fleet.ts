@@ -585,7 +585,7 @@ export class Fleet {
   where(fs: FleetShip): string {
     const s = fs.ship;
     if (fs.carriedBy) return `on ${this.byId(fs.carriedBy)?.name ?? 'a host'}'s cradle`;
-    if (s.crashed) return s.wreckedOn ? `wrecked on ${s.wreckedOn}` : `wrecked on ${s.parent.def.name}`;
+    if (s.crashed) return s.wreckedOn ? (/^(burnt up|broke up)/.test(s.wreckedOn) ? s.wreckedOn : `wrecked on ${s.wreckedOn}`) : `wrecked on ${s.parent.def.name}`;
     if (s.docked) return `docked at ${s.docked.station.def.name}`;
     if (s.landed?.clamped) return `clamped to ${s.parent.def.name}`;
     if (s.landed) return `landed on ${s.parent.def.name}`;

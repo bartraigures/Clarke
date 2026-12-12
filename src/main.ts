@@ -4580,7 +4580,7 @@ function saveTick() {
   wasDocked = docked;
   wasLanded = landed;
   wasAway = isAway;
-  saveUi.update(ship.crashed, ship.wreckedOn ? `Wrecked in collision with ${ship.wreckedOn}` : `Crashed into ${ship.parent.def.name}${ship.touchdown?.kind === 'crash' ? `: ${ship.touchdown.reason}` : ''}`);
+  saveUi.update(ship.crashed, ship.wreckedOn ? (isAirWreck(ship.wreckedOn) ? ship.wreckedOn[0].toUpperCase() + ship.wreckedOn.slice(1) : `Wrecked in collision with ${ship.wreckedOn}`) : `Crashed into ${ship.parent.def.name}${ship.touchdown?.kind === 'crash' ? `: ${ship.touchdown.reason}` : ''}`);
 }
 const saveUi = createSaveUi({
   quickSave,
