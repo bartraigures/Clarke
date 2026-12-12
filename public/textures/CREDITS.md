@@ -30,6 +30,25 @@ image centre (east to the right).
 - `titan.jpg` — Titan Cassini ISS Global Mosaic (938 nm), 4 km, greyscale
   (`Titan_ISS_P19658_Mosaic_Global_4km.tif`)
 
+## Pluto and Charon (NASA New Horizons, 2015 flyby)
+
+- `pluto_16k.jpg`, `pluto.jpg`, `lo/pluto.jpg`: the colour of NASA's "Pluto
+  Global Color Map" (Ralph/MVIC, NASA/JHUAPL/SwRI,
+  <https://science.nasa.gov/resource/pluto-global-color-map>), with the fine
+  detail of the USGS Astrogeology "Pluto New Horizons LORRI MVIC Global
+  Mosaic 300m" (`Pluto_NewHorizons_Global_Mosaic_300m_Jul2017_8bit.tif`,
+  <https://planetarymaps.usgs.gov/mosaic/>) laid over its brightness.
+- `charon.jpg`, `lo/charon.jpg`: USGS Astrogeology "Charon New Horizons LORRI
+  MVIC Global Mosaic 300m" (`Charon_NewHorizons_Global_Mosaic_300m_Jul2017_8bit.tif`),
+  greyscale (tinted in the game).
+
+Both were rolled so longitude 0 is at the image centre and resized. **The
+south of both (below about 30 deg S) was in darkness at the flyby and is not
+real:** it is filled with the body's own map turned about, blurred, and
+blended half-way to the colour of its northern plains, feathered into the
+real data. US Government works / NASA imagery, public domain; credit
+NASA/JHUAPL/SwRI and the USGS.
+
 ## Earth, Moon and lunar terrain (NASA)
 
 - `earth_16k.jpg` — NASA Blue Marble Next Generation with topography and

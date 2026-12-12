@@ -213,7 +213,7 @@ interface Skin {
 }
 const skins: Skin[] = [];
 /** Surface maps that exist only in black and white; these are tinted with the body's own colour. */
-const GREY_MAPS = new Set(['europa', 'ganymede', 'callisto', 'titan']);
+const GREY_MAPS = new Set(['europa', 'ganymede', 'callisto', 'titan', 'charon']);
 
 function showSkin(k: Skin, map: THREE.Texture) {
   (k.material as THREE.MeshStandardMaterial)[k.slot] = map;

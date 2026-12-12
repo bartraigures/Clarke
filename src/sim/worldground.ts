@@ -210,6 +210,9 @@ const SOL_PHOTO: Record<string, { type: GroundType; temp: number; air: 'none' | 
   callisto: { type: 'airless', temp: 134, air: 'none' },
   titan: { type: 'ice', temp: 94, air: 'thick' },
   moon: { type: 'airless', temp: 250, air: 'none' },
+  // New Horizons maps (2015 flyby): nitrogen, methane and water ice; Pluto's air is a thin haze.
+  pluto: { type: 'ice', temp: 44, air: 'thin' },
+  charon: { type: 'ice', temp: 53, air: 'none' },
 };
 /** Sol bodies with real (if thin) air that the guidance may ignore, and those with thick air. */
 const SOL_AIR: Record<string, 'thin' | 'thick'> = { pluto: 'thin', triton: 'thin', mars: 'thin', venus: 'thick', earth: 'thick', titan: 'thick' };

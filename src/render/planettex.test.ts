@@ -151,10 +151,10 @@ describe('which surface a body gets', () => {
 
   test('Sol bodies with photographs are left alone; the rest get a painted surface', () => {
     const byId = (id: string) => SOL.find((d) => d.id === id)!;
-    for (const id of ['sun', 'mercury', 'venus', 'earth', 'moon', 'mars', 'jupiter', 'saturn', 'uranus', 'neptune', 'io', 'europa', 'ganymede', 'callisto', 'titan']) {
+    for (const id of ['sun', 'mercury', 'venus', 'earth', 'moon', 'mars', 'jupiter', 'saturn', 'uranus', 'neptune', 'io', 'europa', 'ganymede', 'callisto', 'titan', 'pluto', 'charon']) {
       expect(surfaceFor(byId(id))).toBeNull();
     }
-    expect(surfaceFor(byId('pluto'))!.type).toBe('ice');
+    expect(surfaceFor(byId('eris'))!.type).toBe('ice');
     expect(surfaceFor(byId('ceres'))!.type).toBe('airless');
     expect(surfaceFor(byId('titania'))!.color).toBe(byId('titania').color);
   });

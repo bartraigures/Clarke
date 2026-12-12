@@ -34,9 +34,9 @@ export function rng(seed: number): () => number {
 
 /** Sol bodies that have no photograph installed, and what they are made of. */
 export const SOL_SURFACE: Record<string, SurfaceType> = {
-  pluto: 'ice', eris: 'ice', haumea: 'ice', makemake: 'ice', quaoar: 'ice', gonggong: 'ice', sedna: 'ice',
+  eris: 'ice', haumea: 'ice', makemake: 'ice', quaoar: 'ice', gonggong: 'ice', sedna: 'ice',
   enceladus: 'ice', miranda: 'ice', ariel: 'ice', triton: 'ice',
-  ceres: 'airless', charon: 'airless', mimas: 'airless', tethys: 'airless', dione: 'airless', rhea: 'airless',
+  ceres: 'airless', mimas: 'airless', tethys: 'airless', dione: 'airless', rhea: 'airless',
   iapetus: 'airless', umbriel: 'airless', titania: 'airless', oberon: 'airless', nereid: 'airless',
 };
 
