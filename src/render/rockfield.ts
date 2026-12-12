@@ -100,6 +100,10 @@ export interface RockLayerStats {
   /** Rocks drawn, near and far shapes. */
   near: number;
   far: number;
+  /** Instance-buffer uploads so far (one a non-empty mesh a rebuild), and rebuilds in the last second. */
+  uploads: number;
+  rebuildsPerSecond: number;
+  uploadsPerSecond: number;
   /** Rocks looked at in the last rebuild (in cells near enough for their size class). */
   scanned: number;
   /** Cells known and still to work out. */
@@ -124,7 +128,16 @@ export class RockLayer {
   private keys: number[] = [];
   private keysAt: [number, number] | null = null;
   private dirty = true;
-  private reseat: number[] = [];
+  private readonly uploadTimes: [number, number][] = [];
+  /** Every cell and size class in reach of the eye where the instance lists were last built is made. */
+  private complete = false;
+  /** Uploads and rebuilds in the last second. */
+  private rates(): void {
+    const now = performance.now();
+    while (this.uploadTimes.length && now - this.uploadTimes[0][0] > 1000) this.uploadTimes.shift();
+    this.stats.rebuildsPerSecond = this.uploadTimes.length;
+    this.stats.uploadsPerSecond = this.uploadTimes.reduce((a, u) => a + u[1], 0);
+  }
   /** Per cell and size class, its rocks' rough places in the present patch's axes (for culling before seating). */
   private where = new Map<number, Float32Array>();
   enabled = true;
@@ -132,7 +145,7 @@ export class RockLayer {
   sun: [number, number, number] = [0, 0, 1];
   private readonly blobs: THREE.InstancedMesh;
   private nBlobs = 0;
-  readonly stats: RockLayerStats = { near: 0, far: 0, scanned: 0, cells: 0, pending: 0, rebuildMs: 0, worstMs: 0 };
+  readonly stats: RockLayerStats = { near: 0, far: 0, uploads: 0, rebuildsPerSecond: 0, uploadsPerSecond: 0, scanned: 0, cells: 0, pending: 0, rebuildMs: 0, worstMs: 0 };
 
   constructor() {
     this.blank = blankMap();
@@ -185,6 +198,7 @@ export class RockLayer {
     this.where.clear();
     this.keys = [];
     this.keysAt = null;
+    this.complete = false;
     this.eye = null;
     for (const m of this.meshes) m.mesh.count = 0;
     this.blobs.count = 0;
@@ -197,6 +211,7 @@ export class RockLayer {
    */
   update(def: BodyDef, sites: readonly SurfaceSite[], shape: PatchShape, eye: [number, number, number], budget = 3): void {
     this.group.visible = this.enabled;
+    this.rates();
     if (!this.enabled) return;
     const f = rockField(def, sites);
     if (this.field !== f) {
@@ -204,9 +219,10 @@ export class RockLayer {
       this.field = f;
     }
     if (this.shape !== shape) {
+      // A new patch: the rocks are seated on it afresh as they are drawn (Seat.shape).
       this.shape = shape;
       this.dirty = true;
-      this.reseat = [...this.seats.keys()];
+      this.complete = false;
       this.where.clear();
     }
     if (this.seats.size > 150000) this.seats.clear();
@@ -226,8 +242,12 @@ export class RockLayer {
       this.keys = f.cellsNear(ll.lat, ll.lon, reach);
       this.keysAt = [ll.lat, ll.lon];
       this.dirty = true;
+      this.complete = false;
     }
     const t0 = performance.now();
+    const moved = !this.eye || Math.hypot(eye[0] - this.eye[0], eye[1] - this.eye[1], eye[2] - this.eye[2]) >= Math.max(8, 0.05 * height);
+    // Still, and everything in reach made: nothing to do (a few microseconds a frame).
+    if (this.complete && !this.dirty && !moved) return;
     // New cells, nearest first, within the budget.
     let pending = 0;
     for (const key of this.keys) {
@@ -236,19 +256,29 @@ export class RockLayer {
       f.cell(key);
       this.dirty = true;
     }
-    // Refresh some seats from the present patch.
-    for (let n = 0; n < 400 && this.reseat.length; n++) {
-      const id = this.reseat.pop()!;
-      if (this.seats.has(id)) this.seats.delete(id);
+    // Their rocks, size class by size class where the class can be seen from here, within the rest of the budget.
+    // (Made here, never inside the rebuild: a rebuild that ran out of time with classes still unmade left itself dirty, and
+    // so ran every frame, for ever.)
+    const D = Math.PI / 180;
+    for (const key of this.keys) {
+      if (!f.has(key)) continue;
+      const g = f.geom(key);
+      const cellDist = Math.max(0, Math.hypot((g.lat - ll.lat) * D * shape.r0, (g.lon - ll.lon) * D * shape.r0 * Math.cos(ll.lat * D)) - g.reach);
+      for (let c = 0; c < ROCK_CLASSES; c++) {
+        if (f.made(key, c) || Math.hypot(cellDist, height) > rockReach(ROCK_MIN * 2 ** (c + 1))) continue;
+        if (performance.now() - t0 > budget) { pending++; continue; }
+        f.rocks(key, c);
+        this.dirty = true;
+      }
     }
     this.stats.cells = this.keys.length;
     this.stats.pending = pending;
-    // Rebuilt when the eye has moved 8 m, or 5% of its height (from high up the rocks are far, their fades broad).
-    if (!this.dirty && this.eye && Math.hypot(eye[0] - this.eye[0], eye[1] - this.eye[1], eye[2] - this.eye[2]) < Math.max(8, 0.05 * height)) return;
-    pending += this.rebuild(f, shape, eye, ll, height, t0 + 2 * budget);
-    this.stats.pending = pending;
+    this.complete = pending === 0;
+    // Rebuilt when something new is in, or the eye has moved 8 m, or 5% of its height (from high up the rocks are far, their fades broad).
+    if (!this.dirty && !moved) return;
+    this.rebuild(f, shape, eye, ll, height);
     this.eye = eye;
-    this.dirty = this.reseat.length > 0 || pending > 0;
+    this.dirty = false;
     const ms = performance.now() - t0;
     this.stats.rebuildMs = ms;
     this.stats.worstMs = Math.max(this.stats.worstMs, ms);
@@ -256,21 +286,22 @@ export class RockLayer {
 
   private seat(shape: PatchShape, r: Rock): Seat | null {
     let s = this.seats.get(r.id);
-    if (s) return s;
+    if (s && s.shape === shape) return s;
     const rad = shape.radiusAt(r.lat, r.lon);
     if (!Number.isFinite(rad)) return null;
     // Slope over the rock's own width (at least 2 m).
     const d = Math.max(1, r.size / 2), m = d / shape.r0 * (180 / Math.PI);
     const cl = Math.max(1e-3, Math.cos((r.lat * Math.PI) / 180));
     const re = shape.radiusAt(r.lat, r.lon + m / cl), rn = shape.radiusAt(r.lat + m, r.lon);
-    s = { radius: rad, ge: Number.isFinite(re) ? (re - rad) / d : 0, gn: Number.isFinite(rn) ? (rn - rad) / d : 0 };
+    s = { radius: rad, ge: Number.isFinite(re) ? (re - rad) / d : 0, gn: Number.isFinite(rn) ? (rn - rad) / d : 0, shape };
+    s.p = shape.local(r.lat, r.lon, rad);
     this.seats.set(r.id, s);
+    s.mat = this.compose(s, r, 1);
     return s;
   }
 
-  /** The instance lists afresh. Rocks not yet made are made until `until` (performance.now()), the rest left for later: returns how many cell classes were left. */
-  private rebuild(f: RockField, shape: PatchShape, eye: [number, number, number], ll: { lat: number; lon: number }, height: number, until: number): number {
-    let left = 0;
+  /** The instance lists afresh, from the rocks made so far. */
+  private rebuild(f: RockField, shape: PatchShape, eye: [number, number, number], ll: { lat: number; lon: number }, height: number): void {
     for (const m of this.meshes) m.n = 0;
     this.nBlobs = 0;
     const R = shape.r0, D = Math.PI / 180;
@@ -282,10 +313,7 @@ export class RockLayer {
       for (let c = 0; c < ROCK_CLASSES; c++) {
         const top = ROCK_MIN * 2 ** (c + 1);
         if (Math.hypot(cellDist, height) > rockReach(top)) continue;
-        if (!f.made(key, c) && performance.now() > until) {
-          left++;
-          continue;
-        }
+        if (!f.made(key, c)) continue;
         const list = f.rocks(key, c);
         if (!list.length) continue;
         let xyz = this.where.get(key * 8 + c);
@@ -303,11 +331,6 @@ export class RockLayer {
           if (Math.hypot(xyz[3 * k] - eye[0], xyz[3 * k + 1] - eye[1], xyz[3 * k + 2] - eye[2]) > L + 60) continue;
           const s = this.seat(shape, r);
           if (!s) continue;
-          if (s.shape !== shape) {
-            s.shape = shape;
-            s.p = shape.local(r.lat, r.lon, s.radius);
-            s.mat = this.compose(s, r, 1);
-          }
           const p = s.p!;
           const dist = Math.hypot(p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]);
           if (dist > L) continue;
@@ -343,7 +366,10 @@ export class RockLayer {
     this.blobs.instanceMatrix.clearUpdateRanges();
     this.blobs.instanceMatrix.addUpdateRange(0, 16 * this.nBlobs);
     this.blobs.instanceMatrix.needsUpdate = true;
-    return left;
+    // Uploads: one a mesh with anything in it, each rebuild (none while the eye is still and nothing new comes in).
+    const n = this.meshes.filter((m) => m.n > 0).length + (this.nBlobs > 0 ? 1 : 0);
+    this.uploadTimes.push([performance.now(), n]);
+    this.stats.uploads += n;
   }
 
   private readonly cm = { mat: new THREE.Matrix4(), q: new THREE.Quaternion(), qy: new THREE.Quaternion(), up: new THREE.Vector3(), z: new THREE.Vector3(0, 0, 1), pos: new THREE.Vector3(), scl: new THREE.Vector3() };

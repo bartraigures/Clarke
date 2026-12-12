@@ -7,8 +7,8 @@ import { SOL } from '../sim/sol';
 import { latticePatch, systemSites } from '../sim/worldground';
 import { rangeBearing } from '../sim/surface';
 import {
-  ANCHOR_GRID, DETAIL_LAYERS, DETAIL_PERIOD, GROUND_FAMILIES, SLOPE_SOFT, cpuDetail, detailAnchor, detailAtlasBytes, detailAtlasJob, detailFieldsJob,
-  groundMaterial, groundStyle, mipChain,
+  ANCHOR_GRID, DETAIL_LAYERS, DETAIL_PERIOD, FETCHES, GROUND_FAMILIES, SLOPE_SOFT, cpuDetail, detailAnchor, detailAtlasBytes, detailFieldsJob,
+  groundMaterial, groundStyle, halfMips, mipChain, premix, type DetailQuality,
 } from './grounddetail';
 import { RockLayer, rockGeometry, toLatLon } from './rockfield';
 
@@ -39,10 +39,13 @@ describe('the detail atlas', () => {
     expect(Array.from(c.tex[0].slice(0, 400))).not.toEqual(Array.from(a.tex[0].slice(0, 400)));
     for (const L of DETAIL_LAYERS) expect(DETAIL_PERIOD % L.T).toBe(0);
     const full = run(detailFieldsJob());
-    const gpu = run(detailAtlasJob());
-    say(`atlas textures (fields, mips, half floats): ${gpu.ms.toFixed(0)} ms in all, worst slice ${gpu.worstSlice.toFixed(1)} ms`);
-    expect(gpu.value.length).toBe(3);
-    expect(gpu.value[0].mipmaps.length).toBe(10);
+    // A body's mix: premixed, mipped, half floats (what the material's step() does on a change of body).
+    const t = performance.now();
+    const P = premix(full.value, 'regolith');
+    const premixMs = performance.now() - t;
+    const gpu = run(halfMips(P, full.value.size));
+    say(`a body's mix: premix ${premixMs.toFixed(0)} ms, mips and half floats ${gpu.ms.toFixed(0)} ms in all, worst slice ${gpu.worstSlice.toFixed(1)} ms`);
+    expect(gpu.value.length).toBe(10);
     say(`atlas 512: ${full.ms.toFixed(0)} ms in all, ${full.steps} slices, worst slice ${full.worstSlice.toFixed(1)} ms; GPU ${(detailAtlasBytes() / 2 ** 20).toFixed(1)} MB with mips`);
     expect(full.worstSlice).toBeLessThan(40);
   });
@@ -82,29 +85,41 @@ describe('the detail atlas', () => {
 
 describe('the look of the detail (CPU model of the shader)', () => {
   const F = run(detailFieldsJob()).value;
-  const mips = F.tex.map((t) => mipChain(t, F.size));
+  const mixes = new Map<string, Float32Array>();
+  const mixOf = (fam: keyof typeof GROUND_FAMILIES) => {
+    let m = mixes.get(fam);
+    if (!m) mixes.set(fam, (m = premix(F, fam)));
+    return m;
+  };
   const D = Math.PI / 180;
   const sunAt = (elev: number, az = 90): [number, number, number] => [Math.cos(elev * D) * Math.sin(az * D), Math.cos(elev * D) * Math.cos(az * D), Math.sin(elev * D)];
   const pct = (a: number[], p: number) => [...a].sort((x, y) => x - y)[Math.min(a.length - 1, Math.floor(p * a.length))];
-  const stats = (fam: keyof typeof GROUND_FAMILIES, fp: number, elev: number, apron = 0) => {
-    const w = GROUND_FAMILIES[fam];
+  const stats = (fam: keyof typeof GROUND_FAMILIES, fp: number, elev: number, apron = 0, quality: DetailQuality = 'medium') => {
+    const P = mixOf(fam);
     const vals: number[] = [], slopes: number[] = [];
+    let fetches = 0, worstFetches = 0;
     for (let k = 0; k < 3000; k++) {
       const x = 1000 * ((k * 0.7548776) % 1) + 0.37 * k, y = 1000 * ((k * 0.5698403) % 1) - 0.21 * k;
-      const d = cpuDetail(mips, w, x, y, fp, sunAt(elev), apron);
+      const d = cpuDetail(P, F.size, x, y, fp, sunAt(elev), apron, quality);
       vals.push(d.light * d.albedo);
       slopes.push(Math.hypot(d.gx, d.gy));
+      fetches += d.fetches;
+      worstFetches = Math.max(worstFetches, d.fetches);
     }
     const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
     const sd = Math.sqrt(vals.reduce((a, b) => a + (b - mean) ** 2, 0) / vals.length);
-    return { mean, sd, p01: pct(vals, 0.01), p99: pct(vals, 0.99), min: Math.min(...vals), slope50: pct(slopes, 0.5), slope99: pct(slopes, 0.99) };
+    return {
+      mean, sd, p01: pct(vals, 0.01), p99: pct(vals, 0.99), min: Math.min(...vals), slope50: pct(slopes, 0.5), slope99: pct(slopes, 0.99),
+      fetches: fetches / vals.length, worstFetches,
+    };
   };
 
   it('keeps flat ground at a low sun an even mid-tone: as bright as the globe on average, never black, never glaring', () => {
-    for (const fam of ['regolith', 'rock', 'ice', 'basalt', 'dust'] as const) {
+    for (const [fam, quality] of [['regolith', 'medium'], ['regolith', 'high'], ['regolith', 'low'], ['rock', 'medium'], ['ice', 'medium'], ['basalt', 'medium'], ['dust', 'medium']] as const) {
       for (const [fp, what] of [[0.01, 'at the feet'], [0.3, 'tens of metres off'], [3, 'a few hundred metres off'], [30, 'from km up']] as const) {
-        const st = stats(fam, fp, 19);
-        say(`${fam} ${what} (sun 19 deg): light x albedo over the flat globe's: mean ${st.mean.toFixed(2)}, sd ${st.sd.toFixed(2)}, 1% ${st.p01.toFixed(2)}, 99% ${st.p99.toFixed(2)}, min ${st.min.toFixed(2)}; slope median ${st.slope50.toFixed(3)}, 99% ${st.slope99.toFixed(3)}`);
+        const st = stats(fam, fp, 19, 0, quality);
+        say(`${fam} ${quality} ${what} (sun 19 deg): light x albedo over the flat globe's: mean ${st.mean.toFixed(2)}, sd ${st.sd.toFixed(2)}, 1% ${st.p01.toFixed(2)}, 99% ${st.p99.toFixed(2)}, min ${st.min.toFixed(2)}; slope median ${st.slope50.toFixed(3)}, 99% ${st.slope99.toFixed(3)}; fetches ${st.fetches.toFixed(1)} (worst ${st.worstFetches})`);
+        expect(st.worstFetches).toBeLessThanOrEqual(FETCHES[quality].worst);
         expect(st.mean).toBeGreaterThan(0.9);
         expect(st.mean).toBeLessThan(1.12);
         expect(st.p01).toBeGreaterThan(0.35);
@@ -139,11 +154,20 @@ describe('the look of the detail (CPU model of the shader)', () => {
     }
   });
 
+  it('medium looks like high: the same brightness and nearly the same contrast', () => {
+    for (const fp of [0.01, 0.3, 3]) {
+      const m = stats('regolith', fp, 19, 0, 'medium'), h = stats('regolith', fp, 19, 0, 'high');
+      say(`fp ${fp}: medium mean ${m.mean.toFixed(3)} sd ${m.sd.toFixed(3)} (${m.fetches.toFixed(1)} fetches), high mean ${h.mean.toFixed(3)} sd ${h.sd.toFixed(3)} (${h.fetches.toFixed(1)} fetches)`);
+      expect(Math.abs(m.mean - h.mean)).toBeLessThan(0.03);
+      expect(Math.abs(m.sd - h.sd)).toBeLessThan(0.04);
+    }
+  });
+
   it('does not repeat: the 256 m layer is not correlated with itself a tile on (stochastic tiling)', () => {
-    const w = GROUND_FAMILIES.regolith;
+    const P = mixOf('regolith');
     // Footprint 3 m: the 4 m and 32 m layers are off, the 256 m and 2048 m on.
     let sig: number[] = [];
-    const line = (variants: boolean) => Array.from({ length: 9000 }, (_, k) => cpuDetail(mips, w, 2 * k, 731, 3, sunAt(19), 0, variants).gx);
+    const line = (variants: boolean) => Array.from({ length: 9000 }, (_, k) => cpuDetail(P, F.size, 2 * k, 731, 3, sunAt(19), 0, 'medium', variants).gx);
     const corr = (lag: number) => {
       const n = sig.length - lag;
       let ma = 0, mb = 0;
@@ -196,9 +220,17 @@ describe('the detail frame and the ground families', () => {
   it('builds the material\'s node graph without a GPU', () => {
     const m = groundMaterial();
     m.style(groundStyle(def('europa')));
+    for (const q of ['low', 'medium', 'high'] as const) {
+      m.quality(q);
+      expect(m.material.colorNode).toBeTruthy();
+    }
+    m.detail(false);
+    expect(m.material.normalNode).toBeFalsy(); // the plain material: no detail at all
+    expect(m.material.maskNode).toBeTruthy();
+    m.detail(true);
+    m.quality('medium');
     m.patch({ r0: 1e6, maskRadius: 18e3, R: 1e6, detailAxes: [1, 0, 0, 1] });
     m.sun(0.3, 0.2, 0.93);
-    m.detail(false);
     m.grey(true);
     expect(m.material.colorNode).toBeTruthy();
     expect(m.material.normalNode).toBeTruthy();
@@ -275,11 +307,56 @@ describe('rocks drawn on the patch', () => {
       moves.push(performance.now() - t);
     }
     const low = { ...layer.stats, tris: layer.triangles() };
+    // Still: no rebuild, no upload, next to no time (the bug was a rebuild every frame for ever, 20-30 ms).
+    const uploads = layer.stats.uploads;
+    t = performance.now();
+    for (let k = 0; k < 100; k++) layer.update(mercury, [], p.shape, [100, 0, z + 3]);
+    const still = (performance.now() - t) / 100;
+    say(`mercury rocks, eye still: ${still.toFixed(3)} ms a frame, ${layer.stats.uploads - uploads} uploads in 100 frames`);
+    expect(layer.stats.uploads).toBe(uploads);
+    expect(still).toBeLessThan(0.2);
     t = performance.now();
     layer.update(mercury, [], p.shape, [100, 0, z + 1500]);
     const high = performance.now() - t;
     say(`mercury rocks, eye 3 m up: ${low.near} near + ${low.far} far (of ${low.scanned} looked at), ${low.tris} triangles; first fill ${first.toFixed(0)} ms, a 10 m move ${Math.min(...moves).toFixed(1)}-${Math.max(...moves).toFixed(1)} ms, from 1.5 km up ${high.toFixed(1)} ms (${layer.stats.far} rocks)`);
     expect(low.near + low.far).toBeGreaterThan(500);
     expect(Math.min(...moves)).toBeLessThan(20);
+  });
+});
+
+describe('the globe under the patch', () => {
+  it('leaves out the triangles wholly inside the hole (no shading under the patch) and puts them back', async () => {
+    const { GlobeHole, sphereSegments } = await import('./worldrelief');
+    const geo = new THREE.SphereGeometry(1, 1536, 768);
+    expect(sphereSegments(geo)).toEqual({ w: 1536, h: 768 });
+    const before = Array.from(geo.index!.array);
+    const hole = new GlobeHole();
+    const R = 1737400, angle = 18e3 / R;
+    let t = performance.now();
+    hole.cut(geo, 0.3, 1.4, angle);
+    const cutMs = performance.now() - t;
+    const idx = geo.index!.array, pos = geo.getAttribute('position'), uvs = geo.getAttribute('uv');
+    // Every cut triangle is degenerate and was wholly inside; few wholly inside are kept (a cell goes only if both its triangles are in).
+    const D = Math.PI / 180, c = [Math.cos(0.3 * D) * Math.cos(1.4 * D), Math.cos(0.3 * D) * Math.sin(1.4 * D), Math.sin(0.3 * D)];
+    const inside = (v: number) => {
+      const la = (uvs.getY(v) * 180 - 90) * D, lo = (uvs.getX(v) * 360 - 180) * D;
+      return Math.cos(la) * Math.cos(lo) * c[0] + Math.cos(la) * Math.sin(lo) * c[1] + Math.sin(la) * c[2] > Math.cos(angle);
+    };
+    let cut = 0, missed = 0;
+    for (let k = 0; k < idx.length; k += 3) {
+      if (idx[k] === idx[k + 1] && idx[k] === idx[k + 2]) {
+        cut++;
+        for (let j = 0; j < 3; j++) expect(inside(before[k + j])).toBe(true);
+      } else if ([0, 1, 2].every((j) => inside(idx[k + j])) && [0, 1, 2].every((j) => inside(before[k + j]))) missed++;
+    }
+    void pos;
+    say(`globe hole on the Moon's 1536 x 768 relief: ${cut} triangles left out (${missed} wholly inside kept: half-cells at the rim), ${cutMs.toFixed(1)} ms`);
+    expect(cut).toBe(hole.count);
+    expect(cut).toBeGreaterThan(10);
+    expect(missed).toBeLessThan(cut * 0.6);
+    t = performance.now();
+    hole.restore();
+    say(`restored in ${(performance.now() - t).toFixed(2)} ms`);
+    expect(Array.from(geo.index!.array)).toEqual(before);
   });
 });
