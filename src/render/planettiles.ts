@@ -16,7 +16,15 @@
 // their slot on the GPU (renderer.copyTextureToTexture) and faded in over
 // FADE_S. With the eye far away none are wanted, none load, and after IDLE_S
 // the atlas goes. Its memory is under the budget (render/membudget.ts):
-// `mayCreate` asks before the atlas is made.
+// `mayCreate` asks before the first fetch, `sized` gives the atlas's true size.
+//
+// Tiles come as JPEG, or as KTX2 (Basis UASTC, transcoded by three's
+// KTX2Loader to BC7, ASTC or ETC on the player's machine: a quarter of the
+// memory) when the globe's info.json says it has them and a loader is given.
+// The atlas then takes the first tile's compressed format; tiles are copied
+// block for block (1032 is a multiple of 4). KTX2 tiles were flipped
+// north-south when built, so on the GPU they lie as an uploaded JPEG does and
+// the sums are the same.
 import * as THREE from 'three/webgpu';
 import { clamp, dFdx, dFdy, float, floor, int, ivec2, length, log2, max, mix, round, texture, textureLoad, uv, vec2, vec4 } from 'three/tsl';
 import { releaseTextureAfterUpload } from './release';
@@ -30,6 +38,15 @@ export const SELECT_S = 0.25;
 export const IN_FLIGHT = 3;
 
 type V4 = THREE.Node<'vec4'>;
+
+/** What TiledMap needs of the renderer. */
+export interface TileRenderer {
+  copyTextureToTexture(a: THREE.Texture, b: THREE.Texture, r: null, p: THREE.Vector2): void;
+  initTexture?(t: THREE.Texture): void;
+  backend?: { isWebGLBackend?: boolean; copyTextureToTexture?(a: THREE.Texture, b: THREE.Texture, r: null, p: THREE.Vector2): void };
+}
+/** Something that loads a texture from a URL (THREE.TextureLoader, KTX2Loader). */
+export interface TexLoader { load(url: string, ok: (t: THREE.Texture) => void, progress?: undefined, fail?: (e: unknown) => void): unknown }
 
 /** Atlas side in pixels for `slots` slots a side. */
 export const atlasSize = (info: TileInfo, slots: number) => (info.tile + 2 * info.pad) * slots;
@@ -56,7 +73,7 @@ export class TiledMap {
   private atlasNodes: THREE.TextureNode[] = [];
   private placeholder: THREE.DataTexture;
   readonly white: THREE.DataTexture;
-  atlas: THREE.DataTexture | null = null;
+  atlas: THREE.Texture | null = null;
   private ind: THREE.DataTexture;
   private indData: Uint8Array;
   private layout: ReturnType<typeof indirectionLayout>;
@@ -67,7 +84,9 @@ export class TiledMap {
   private lastWanted = -Infinity;
   private prevCam: [number, number, number] | null = null;
   private prevT = 0;
-  private loader = new THREE.TextureLoader();
+  private loader: TexLoader;
+  /** Tiles as KTX2 (compressed), else JPEG. */
+  readonly ktx: boolean;
   /** The last selection, for space.tiles. */
   wanted: Wanted[] = [];
   loads = 0;
@@ -78,9 +97,13 @@ export class TiledMap {
     readonly url: string,
     readonly colour: boolean,
     readonly perSide: number,
-    private renderer: { copyTextureToTexture(a: THREE.Texture, b: THREE.Texture, r: null, p: THREE.Vector2): void },
-    private hooks: { mayCreate: (bytes: number) => boolean; dropped: () => void } = { mayCreate: () => true, dropped: () => {} },
+    private renderer: TileRenderer,
+    private hooks: { mayCreate: (bytes: number) => boolean; dropped: () => void; sized?: (bytes: number) => void } = { mayCreate: () => true, dropped: () => {} },
+    /** A KTX2Loader (support detected) to take the KTX2 tiles with, if the globe has them. */
+    ktx2: TexLoader | null = null,
   ) {
+    this.ktx = !!(ktx2 && (info as TileInfo & { ktx?: boolean }).ktx);
+    this.loader = this.ktx ? ktx2! : new THREE.TextureLoader();
     this.S = info.tile + 2 * info.pad;
     this.A = atlasSize(info, perSide);
     this.slots = Array.from({ length: perSide * perSide }, () => ({ key: null, ready: false, fade: 0 }));
@@ -120,8 +143,12 @@ export class TiledMap {
     return vec4(col) as unknown as V4;
   }
 
+  /** Has the budget said yes to an atlas (it is made with the first tile, in that tile's format). */
+  private granted = false;
   /** GPU bytes held (the atlas; the indirection table is a few hundred bytes). */
-  get bytes(): number { return this.atlas ? textureBytes(this.A, this.A, false) : 0; }
+  get bytes(): number { return this.atlas ? atlasBytes(this.atlas) : 0; }
+  /** What an atlas will hold, asked of the budget before the first tile: a byte a texel compressed (BC7, ASTC), else four. */
+  get expectedBytes(): number { return textureBytes(this.A, this.A, false, this.ktx ? 1 : 4); }
   get resident(): number { return this.slots.filter((s) => s.ready).length; }
 
   private setEntry(k: TileKey, slot: number, on: boolean, fade = 0) {
@@ -134,18 +161,47 @@ export class TiledMap {
     this.ind.needsUpdate = true;
   }
 
-  private makeAtlas(): boolean {
-    if (this.atlas) return true;
-    if (!this.hooks.mayCreate(textureBytes(this.A, this.A, false))) return false;
-    const a = new THREE.DataTexture(new Uint8Array(this.A * this.A * 4), this.A, this.A);
-    a.colorSpace = this.colour ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  /** Ask the budget for room for an atlas (once, until it is dropped). */
+  private grant(): boolean {
+    if (this.granted) return true;
+    if (!this.hooks.mayCreate(this.expectedBytes)) return false;
+    return (this.granted = true);
+  }
+
+  /** The atlas, made for the first tile: its format (compressed or not) and colour space. */
+  private makeAtlas(tile: THREE.Texture): THREE.Texture {
+    if (this.atlas) return this.atlas;
+    let a: THREE.Texture;
+    const c = tile as THREE.CompressedTexture;
+    if (c.isCompressedTexture) {
+      // Bytes a 4 x 4 block from the tile itself (8 or 16).
+      const m = c.mipmaps[0] as { data: Uint8Array; width: number; height: number };
+      const block = m.data.byteLength / (Math.ceil(m.width / 4) * Math.ceil(m.height / 4));
+      const data = new Uint8Array((this.A / 4) * (this.A / 4) * block);
+      a = new THREE.CompressedTexture([{ data, width: this.A, height: this.A }] as unknown as ImageData[], this.A, this.A, c.format, c.type);
+      (a.userData as { bytes?: number }).bytes = data.byteLength; // the blocks go once uploaded (render/release.ts)
+    } else {
+      a = new THREE.DataTexture(new Uint8Array(this.A * this.A * 4), this.A, this.A);
+      a.flipY = false;
+    }
+    a.colorSpace = tile.colorSpace;
     a.generateMipmaps = false;
     a.minFilter = a.magFilter = THREE.LinearFilter;
-    a.flipY = false;
     a.needsUpdate = true;
     this.atlas = releaseTextureAfterUpload(a); // nothing on the CPU: tiles are copied in on the GPU
     for (const n of this.atlasNodes) n.value = a;
-    return true;
+    this.hooks.sized?.(atlasBytes(a));
+    return a;
+  }
+
+  /** Copy a tile into its slot: on the GPU; compressed ones on the WebGL2 fallback from their blocks in memory (it cannot copy compressed textures on the GPU). */
+  private copyIn(t: THREE.Texture, atlas: THREE.Texture, slot: number): void {
+    const pos = new THREE.Vector2((slot % this.perSide) * this.S, Math.floor(slot / this.perSide) * this.S);
+    const r = this.renderer;
+    if ((t as THREE.CompressedTexture).isCompressedTexture && r.backend?.isWebGLBackend && r.initTexture && r.backend.copyTextureToTexture) {
+      r.initTexture(atlas);
+      r.backend.copyTextureToTexture(t, atlas, null, pos);
+    } else r.copyTextureToTexture(t, atlas, null, pos);
   }
 
   /** Every tile goes, and the atlas (far away, or the budget wants it back). */
@@ -159,6 +215,9 @@ export class TiledMap {
       for (const n of this.atlasNodes) n.value = this.placeholder;
       this.atlas.dispose();
       this.atlas = null;
+    }
+    if (this.granted) {
+      this.granted = false;
       this.hooks.dropped();
     }
   }
@@ -196,7 +255,7 @@ export class TiledMap {
     this.wanted = [...merged.values()].sort((a, b) => b.score - a.score).slice(0, n);
     if (this.wanted.length) this.lastWanted = now;
     else if (now - this.lastWanted > IDLE_S) {
-      if (this.atlas) this.dropAll();
+      if (this.granted) this.dropAll();
       return;
     }
     const want = new Set(this.wanted.map((w) => tileId(w.key)));
@@ -208,7 +267,7 @@ export class TiledMap {
       let slot = this.slots.findIndex((s) => !s.key);
       if (slot < 0) slot = this.slots.findIndex((s) => s.key && s.ready && !want.has(tileId(s.key)));
       if (slot < 0) break;
-      if (!this.makeAtlas()) return;
+      if (!this.grant()) return;
       this.fetch(w.key, slot);
     }
   }
@@ -224,14 +283,19 @@ export class TiledMap {
     this.where.set(id, slot);
     this.loading++;
     this.loads++;
-    this.loader.load(this.url + tileFile(key), (t) => {
+    this.loader.load(this.url + tileFile(key, this.ktx ? 'ktx2' : 'jpg'), (t) => {
       this.loading--;
-      if (this.slots[slot].key !== key || !this.atlas) return void t.dispose(); // taken back meanwhile
-      t.colorSpace = this.atlas.colorSpace;
+      if (this.slots[slot].key !== key || !this.granted) return void t.dispose(); // taken back meanwhile
+      t.colorSpace = this.colour ? THREE.SRGBColorSpace : THREE.NoColorSpace;
       t.generateMipmaps = false;
       t.minFilter = THREE.LinearFilter;
-      const sx = slot % this.perSide, sy = Math.floor(slot / this.perSide);
-      this.renderer.copyTextureToTexture(t, this.atlas, null, new THREE.Vector2(sx * this.S, sy * this.S));
+      const atlas = this.makeAtlas(t);
+      if ((atlas as THREE.CompressedTexture).isCompressedTexture !== !!(t as THREE.CompressedTexture).isCompressedTexture || atlas.format !== t.format) {
+        this.slots[slot].key = null; // a tile in another format than the atlas: never (one loader a globe)
+        this.where.delete(id);
+        return void t.dispose();
+      }
+      this.copyIn(t, atlas, slot);
       t.dispose();
       this.slots[slot].ready = true;
       this.setEntry(key, slot, true, 0);
@@ -244,12 +308,22 @@ export class TiledMap {
   /** For space.tiles: what is wanted and held. */
   report() {
     return {
-      name: this.info.name, atlas: this.atlas ? `${this.A}x${this.A}` : null, MB: Math.round(this.bytes / 1048576),
+      name: this.info.name, atlas: this.atlas ? `${this.A}x${this.A}${(this.atlas as THREE.CompressedTexture).isCompressedTexture ? ' compressed' : ''}` : null, MB: Math.round(this.bytes / 1048576), ktx: this.ktx,
       wanted: this.wanted.map((w) => `${tileId(w.key)} ${w.score.toFixed(2)}`),
       held: this.slots.filter((s) => s.key).map((s) => `${tileId(s.key!)}${s.ready ? '' : ' (loading)'} ${s.fade.toFixed(2)}`),
       loads: this.loads,
     };
   }
+}
+
+/** GPU bytes of an atlas (no mips): its blocks if compressed, else four bytes a texel. */
+function atlasBytes(t: THREE.Texture): number {
+  if ((t as unknown as THREE.CompressedTexture).isCompressedTexture) {
+    // The blocks' array is emptied once uploaded (render/release.ts): its size was kept when it was made.
+    return (t.userData as { bytes?: number }).bytes ?? 0;
+  }
+  const img = t.image as { width: number; height: number };
+  return textureBytes(img.width, img.height, false);
 }
 
 export { atlasUV };

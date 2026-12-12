@@ -24,12 +24,14 @@ export interface TileInfo {
   pad: number;
   base: { w: number; h: number; file: string };
   levels: TileLevel[];
+  /** KTX2 copies of all the tiles are there too (tools/tiles/build.mjs --ktx; the base's is listed in textures/ktx.json). */
+  ktx?: boolean;
 }
 /** A tile: level index (0 = coarsest stored level, i.e. the info's levels[0]), column, row. */
 export interface TileKey { l: number; x: number; y: number }
 export const tileId = (k: TileKey) => `${k.l}/${k.x}_${k.y}`;
 /** Its file under the body's tile folder (levels numbered from 1 there). */
-export const tileFile = (k: TileKey) => `L${k.l + 1}/${k.x}_${k.y}.jpg`;
+export const tileFile = (k: TileKey, ext: 'jpg' | 'ktx2' = 'jpg') => `L${k.l + 1}/${k.x}_${k.y}.${ext}`;
 
 /** Rows of the indirection table before each level, and its size. */
 export function indirectionLayout(info: TileInfo): { offsets: number[]; width: number; height: number } {

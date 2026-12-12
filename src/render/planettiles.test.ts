@@ -74,3 +74,43 @@ describe('tiled photographs: sizes', () => {
     expect(m.bytes).toBe(0);
   });
 });
+
+describe('tiled photographs: compressed tiles', () => {
+  /** A loader handing back a BC7 tile (16 bytes a 4 x 4 block) at once, as KTX2Loader would after transcoding. */
+  const bc7 = {
+    urls: [] as string[],
+    load(url: string, ok: (t: THREE.Texture) => void) {
+      this.urls.push(url);
+      const data = new Uint8Array((1032 / 4) * (1032 / 4) * 16);
+      ok(new THREE.CompressedTexture([{ data, width: 1032, height: 1032 }] as unknown as ImageData[], 1032, 1032, THREE.RGBA_BPTC_Format));
+    },
+  };
+  for (const webgl of [false, true]) {
+    it(`${webgl ? 'WebGL2 fallback: block copies from memory' : 'WebGPU: copies on the GPU'}; the atlas takes the tile's format, 17 MB`, () => {
+      const gpu: string[] = [], cpu: string[] = [];
+      const renderer = {
+        copyTextureToTexture: (_a: THREE.Texture, _b: THREE.Texture, _r: null, p: THREE.Vector2) => gpu.push(`${p.x},${p.y}`),
+        initTexture: () => {},
+        backend: { isWebGLBackend: webgl, copyTextureToTexture: (_a: THREE.Texture, _b: THREE.Texture, _r: null, p: THREE.Vector2) => cpu.push(`${p.x},${p.y}`) },
+      };
+      let sized = 0;
+      bc7.urls.length = 0;
+      const m = new TiledMap({ ...EARTH, ktx: true }, '/t/', true, 4, renderer, { mayCreate: () => true, dropped: () => {}, sized: (b) => (sized = b) }, bc7);
+      expect(m.ktx).toBe(true);
+      expect(m.expectedBytes).toBe(4128 * 4128);
+      m.update([0, 0, 1.0002], 2144, 1, 0.016); // 1.3 km over the ground
+      expect(bc7.urls.length).toBeGreaterThan(0);
+      expect(bc7.urls.every((u) => u.endsWith('.ktx2'))).toBe(true);
+      expect(sized).toBe(4128 * 4128);
+      expect(m.bytes).toBe(4128 * 4128);
+      const copies = webgl ? cpu : gpu;
+      expect(copies.length).toBe(bc7.urls.length);
+      expect(webgl ? gpu.length : cpu.length).toBe(0);
+      for (const c of copies) for (const v of c.split(',').map(Number)) expect(v % 1032).toBe(0);
+      expect((m.atlas as THREE.CompressedTexture).isCompressedTexture).toBe(true);
+      expect(m.atlas!.format).toBe(THREE.RGBA_BPTC_Format);
+      m.dropAll();
+      expect(m.bytes).toBe(0);
+    });
+  }
+});

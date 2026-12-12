@@ -1,0 +1,42 @@
+{
+ "lo": [
+  "callisto",
+  "charon",
+  "earth",
+  "earth_clouds",
+  "europa",
+  "ganymede",
+  "io",
+  "jupiter",
+  "mars",
+  "mercury",
+  "moon",
+  "neptune",
+  "pluto",
+  "saturn",
+  "sun",
+  "titan",
+  "uranus",
+  "venus"
+ ],
+ "full": [
+  "venus",
+  "jupiter",
+  "saturn",
+  "titan",
+  "sun"
+ ],
+ "tiles": [
+  "earth",
+  "moon",
+  "pluto",
+  "earth_clouds",
+  "mercury",
+  "mars",
+  "io",
+  "europa",
+  "ganymede",
+  "callisto",
+  "charon"
+ ]
+}

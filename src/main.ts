@@ -22,7 +22,8 @@ import { createAirSky } from './render/airsky';
 import { globeHaze, hazeFigures, setHaze } from './render/groundcover';
 import { groundCover } from './sim/groundcover';
 import { materialColor, materialOpacity, vec4 } from 'three/tsl';
-import { TiledMap, slotsFor } from './render/planettiles';
+import { TiledMap, slotsFor, type TexLoader, type TileRenderer } from './render/planettiles';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import type { TileInfo } from './render/tilemath';
 import { attachExhaust, carrierDrive } from './render/plume';
 import { createReentry, type ReentryInput } from './render/reentry';
@@ -335,8 +336,51 @@ function makeLine(points: Float32Array, color: number, opacity: number): THREE.L
 
 const textureLoader = new THREE.TextureLoader();
 const TEXTURES = `${import.meta.env.BASE_URL}textures/`;
-/** Load /textures/<file> if it exists. Missing files are reported with null. */
-function loadMap(file: string, use: (map: THREE.Texture | null) => void, colour = true) {
+
+// ---------- GPU-compressed photographs (KTX2, Basis Universal; tools/tiles/build.mjs --ktx) ----------
+// Where the card can take a compressed format (BC7, ASTC, ETC; three's KTX2Loader picks and transcodes), the
+// photographs listed in textures/ktx.json come as KTX2: a quarter of the memory (an eighth for the small maps).
+// The small JPEGs still ship: pixelsOf reads one. `?ktx=0` (undocumented) keeps everything JPEG, for comparing.
+const KTX_ON = !/[?&]ktx=0/.test(location.search);
+const ktx2 = KTX_ON ? new KTX2Loader().setTranscoderPath(`${import.meta.env.BASE_URL}basis/`).detectSupport(renderer as never) : null;
+const KTX_USABLE = !!ktx2 && Object.entries((ktx2 as unknown as { workerConfig: Record<string, boolean> }).workerConfig ?? {}).some(([k, v]) => v && k !== 'astcHDRSupported');
+const ktxList = { lo: new Set<string>(), full: new Set<string>(), tiles: new Set<string>() };
+if (KTX_USABLE) {
+  try {
+    const j = (await (await fetch(`${TEXTURES}ktx.json`)).json()) as { lo?: string[]; full?: string[]; tiles?: string[] };
+    for (const k of ['lo', 'full', 'tiles'] as const) for (const n of j[k] ?? []) ktxList[k].add(n);
+  } catch {
+    // none built: JPEG throughout
+  }
+}
+/** The KTX2 file to load in place of a JPEG one, if there is one. */
+function ktxFor(file: string): string | null {
+  let m = /^lo\/([\w]+)\.jpg$/.exec(file);
+  if (m) return ktxList.lo.has(m[1]) ? `lo/${m[1]}.ktx2` : null;
+  m = /^tiles\/([\w]+)\/base\.jpg$/.exec(file);
+  if (m) return ktxList.tiles.has(m[1]) ? `tiles/${m[1]}/base.ktx2` : null;
+  m = /^([\w]+)\.jpg$/.exec(file);
+  if (m) return ktxList.full.has(m[1]) ? `${m[1]}.ktx2` : null;
+  return null;
+}
+/** GPU bytes of a loaded map: its blocks if compressed (all levels), else four bytes a texel with mips. */
+function texBytes(t: THREE.Texture): number {
+  if ((t as THREE.CompressedTexture).isCompressedTexture) return (t.mipmaps as { data: ArrayBufferView }[]).reduce((n, m) => n + (m.data?.byteLength ?? 0), 0);
+  const img = t.image as { width: number; height: number };
+  return textureBytes(img.width, img.height);
+}
+
+/** Load /textures/<file> if it exists (its KTX2 copy where there is one and the card can take it). Missing files are reported with null. */
+function loadMap(file: string, use: (map: THREE.Texture | null) => void, colour = true, jpegOnly = false) {
+  const k = jpegOnly || !ktx2 ? null : ktxFor(file);
+  if (k) {
+    ktx2!.load(TEXTURES + k, (map) => {
+      map.colorSpace = colour ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      map.anisotropy = 8;
+      use(map);
+    }, undefined, () => loadMap(file, use, colour, true)); // the JPEG instead
+    return;
+  }
   textureLoader.load(
     TEXTURES + file,
     (map) => {
@@ -384,6 +428,8 @@ interface Skin {
   /** Its photograph in tiles (render/planettiles.ts): undefined until asked, null when it has none. */
   tiles?: TiledMap | null;
   tileAsk?: boolean;
+  /** The small JPEG as a picture, for pixelsOf, when the GPU has a compressed copy. */
+  pic?: HTMLImageElement;
   /** Last frame's time, s (tiles fade by it). */
   frameT?: number;
 }
@@ -463,8 +509,7 @@ function addSkin(k: Skin) {
   loadMap(`lo/${k.name}.jpg`, (map) => {
     if (!map) return void (k.noHi = true);
     k.lo = map;
-    const img = map.image as { width: number; height: number };
-    mem.loaded(`lo:${k.name}`, textureBytes(img.width, img.height));
+    mem.loaded(`lo:${k.name}`, texBytes(map));
     if (!k.hi) showSkin(k, map);
   });
 }
@@ -477,6 +522,7 @@ function addSkin(k: Skin) {
 function wantFull(k: Skin): void {
   const now = performance.now() / 1000;
   if (now < (k.retry ?? 0)) return;
+  if (k.slot === 'map') smallPicture(k); // the sea test's picture in hand before any landing (pixelsOf)
   const name = `map:${k.name}`;
   if (TILES_ON && TILED.has(k.name) && k.tiles === undefined) {
     // First time close: what tiles it has (tiles/<name>/info.json), then the tiled shader on its material.
@@ -489,7 +535,8 @@ function wantFull(k: Skin): void {
   }
   if (k.tiles) {
     // The 4096 base; the tiles come as they are wanted (updateSkins).
-    if (mem.admit(name, BYTES_4K)) return loadFull(k, [`tiles/${k.name}/${k.tiles.info.base.file}`], BYTES_4K);
+    const bytes = KTX_USABLE && ktxList.tiles.has(k.name) ? textureBytes(4096, 2048, true, 1) : BYTES_4K;
+    if (mem.admit(name, bytes)) return loadFull(k, [`tiles/${k.name}/${k.tiles.info.base.file}`], bytes);
     k.retry = now + 1;
     return;
   }
@@ -508,8 +555,7 @@ function loadFull(k: Skin, files: string[], bytes: number) {
       k.busy = false;
       if (!map) return void (k.noHi = true, mem.dropped(name));
       if (!mem.entry(name)?.resident) return void map.dispose(); // the budget took it back while it came
-      const img = map.image as { width: number; height: number };
-      mem.loaded(name, textureBytes(img.width, img.height));
+      mem.loaded(name, texBytes(map));
       k.hi = releaseTextureAfterUpload(map); // the full-size picture goes once on the GPU (the small one stays: pixelsOf reads it)
       showSkin(k, map);
     });
@@ -523,15 +569,16 @@ function loadFull(k: Skin, files: string[], bytes: number) {
 /** A skin's tiles (render/planettiles.ts): the tiled shader on its material, its atlas under the budget. */
 function makeTiles(k: Skin, info: TileInfo): TiledMap {
   const name = `tiles:${k.name}`;
-  const t = new TiledMap(info, `${TEXTURES}tiles/${k.name}/`, k.slot === 'map', TILE_SLOTS, renderer, {
+  const t = new TiledMap(info, `${TEXTURES}tiles/${k.name}/`, k.slot === 'map', TILE_SLOTS, renderer as unknown as TileRenderer, {
     mayCreate: (bytes) => {
       if (!mem.admit(name, bytes)) return false;
       mem.loaded(name, bytes);
       return true;
     },
     dropped: () => mem.dropped(name),
-  });
-  mem.register({ name, owner: k.body.def.id, kind: 'map', bytes: textureBytes(t.A, t.A, false), resident: false, loadAt: SKIN_LOAD, priority: () => k.pri ?? 0, evict: () => t.dropAll() });
+    sized: (bytes) => mem.loaded(name, bytes),
+  }, KTX_USABLE && ktxList.tiles.has(k.name) ? (ktx2 as unknown as TexLoader) : null);
+  mem.register({ name, owner: k.body.def.id, kind: 'map', bytes: t.expectedBytes, resident: false, loadAt: SKIN_LOAD, priority: () => k.pri ?? 0, evict: () => t.dropAll() });
   const m = k.material as THREE.MeshStandardMaterial;
   if (k.slot === 'map') {
     const col = vec4(t.sample.rgb.mul(materialColor.rgb), 1);
@@ -3107,12 +3154,26 @@ function noGround(): string | null {
   const m = autopilotRefusal(ship.parent, ship.accel, ship.airRating) ?? `No known ground on ${ship.parent.def.name}`;
   return say(m, 7000), m;
 }
+/**
+ * The small map as a picture: the JPEG it was loaded from, or, where the GPU has a compressed copy (KTX2,
+ * not readable here), the small JPEG fetched for this (asked for when the globe first comes close, wantFull);
+ * null until it is in.
+ */
+function smallPicture(k: Skin): (CanvasImageSource & { width: number; height: number }) | null {
+  const img = k.lo?.image as (CanvasImageSource & { width: number; height: number; complete?: boolean }) | undefined;
+  if (img && (img instanceof HTMLImageElement || (typeof ImageBitmap !== 'undefined' && img instanceof ImageBitmap))) return img;
+  if (!k.pic) {
+    k.pic = new Image();
+    k.pic.src = `${TEXTURES}lo/${k.name}.jpg`;
+  }
+  return k.pic.complete && k.pic.naturalWidth ? k.pic : null;
+}
 /** A globe's small map as pixels (for reading the photograph: open sea on Earth), once loaded; null until then. */
 const mapPixels = new Map<string, ImageData | null>();
 function pixelsOf(b: Body): ImageData | null {
   if (mapPixels.has(b.def.id)) return mapPixels.get(b.def.id)!;
   const k = skins.find((x) => x.body === b && x.slot === 'map');
-  const img = k?.lo?.image as (CanvasImageSource & { width: number; height: number }) | undefined;
+  const img = k ? smallPicture(k) : null;
   if (!img || !img.width) return null;
   const c = document.createElement('canvas');
   c.width = img.width; c.height = img.height;
