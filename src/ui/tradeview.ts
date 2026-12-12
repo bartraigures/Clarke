@@ -1,7 +1,7 @@
 // What the station services panel shows, as plain text and data: formatting,
 // the market table's rows, quote lines and the hint lines. No DOM here, so it
 // can be tested on its own; src/ui/trade.ts puts it on the page.
-import type { FuelQuote, MarketView, RepairQuote, SellHint, TradeIdea, TradeResult, Trend } from '../sim/trade';
+import type { FuelQuote, MarketView, RepairQuote, SellHint, TradeIdea, TradeResult, Trend, WaterQuote } from '../sim/trade';
 import { fmtDuration } from './format';
 
 /** Whole credits, grouped: "12,345 cr". */
@@ -75,6 +75,13 @@ export function fuelLine(q: FuelQuote, what: string): { ok: boolean; text: strin
   if (q.to - q.from < 1e-6) return { ok: false, text: 'Tanks are full' };
   const stuff = q.reactionTonnes > 0 ? `${fmtTonnes(q.reactionTonnes)} t reaction mass` : `${fmtTonnes(q.caloricTonnes)} t caloric`;
   const body = `${what}: ${(q.from * 100).toFixed(1)}% → ${(q.to * 100).toFixed(1)}%, ${stuff}, ${fmtCr(q.cost)}`;
+  return q.ok ? { ok: true, text: body } : { ok: false, text: q.reason ?? body };
+}
+
+/** The lander water line: tanks now, and what filling (or +10%) costs. */
+export function waterLine(q: WaterQuote, what: string): { ok: boolean; text: string } {
+  if (q.to - q.from < 1e-6 && q.capacity > 0 && q.from >= q.capacity - 1e-6) return { ok: false, text: 'Lander water tanks are full' };
+  const body = `${what}: ${fmtTonnes(q.from)} → ${fmtTonnes(q.to)} of ${fmtTonnes(q.capacity)} t, ${fmtTonnes(q.tonnes)} t of water, ${fmtCr(q.cost)}`;
   return q.ok ? { ok: true, text: body } : { ok: false, text: q.reason ?? body };
 }
 

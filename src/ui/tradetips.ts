@@ -65,6 +65,10 @@ Cargo makes the ship heavier: see the line under the fuel and hull.`,
 Caloric is the drive fuel: a dense energetic compound that heats reaction mass (mostly water) to an exhaust speed of 10,000 km/s. It is 2% of the propellant by mass and nearly all of its cost; the water is thrown in.
 Fuel % is how full the tanks are by mass. Full tanks hold about 2,200 t of propellant (44 t of caloric) and give 8,000 km/s of Δv with an empty hold.
 Fuel is bought off this market's Caloric stock, so it raises Caloric's price here. Caloric bought in the market table goes in the hold as cargo, not in the tanks.`,
+  water: `Lander water: tanks kept for the landers on her cradles
+Apart from the hold: a barque carries 500 t, a Packet 40 t. Refuelling a lander on a cradle (fleet panel, 6) takes from these first, then from Water & Volatiles in the hold. Bought at this market's Water & Volatiles price; real mass while aboard.`,
+  water10: 'Lander water +10%\nAdds a tenth of the tanks\' capacity. Point at it for the price.',
+  waterfill: 'Fill the lander water tanks\nPoint at it for the tonnes and the price, off this market\'s Water & Volatiles.',
   fuel10: 'Fuel +10%\nAdds a tenth of full tanks by mass: about 220 t of propellant, 4.4 t of caloric. Point at it for the price.',
   fuelfill: 'Fill the tanks\nPoint at it for the tonnes of caloric and the price. A fill from empty is about 44 t of caloric: roughly 10,000 cr on the Moon, where it is made, to 18,000 cr at Earth or Mars.',
   hull: `Hull
@@ -110,6 +114,7 @@ Prices come by radio at light speed: a second from the Moon, minutes from Mars, 
 export const TRADE_TIP_IDS: Record<string, string> = {
   'trade-account': 'account', 'trade-qty': 'qty', 'trade-qbuy': 'qbuy', 'trade-qsell': 'qsell', 'trade-quote': 'quote',
   'trade-fuel': 'fuel', 'trade-fuel10': 'fuel10', 'trade-fuelfill': 'fuelfill',
+  'trade-water': 'water', 'trade-water10': 'water10', 'trade-waterfill': 'waterfill',
   'trade-hull': 'hull', 'trade-rep10': 'rep10', 'trade-repfull': 'repfull',
   'trade-gear': 'gear', 'trade-gearfit': 'gearfit', 'trade-gearoff': 'gearoff',
   'trade-grapple': 'grapple', 'trade-grapplefit': 'grapplefit', 'trade-grappleoff': 'grappleoff', 'trade-perf': 'perf', 'trade-carrier': 'carrier', 'trade-hints': 'hints', 'trade-close': 'close',

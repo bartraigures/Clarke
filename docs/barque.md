@@ -31,8 +31,10 @@ Model budgets (near / far): 22 / 8 draw calls, about 104,000 / 1,000 triangles.
 | Propellant (full) | 2,640 t | 2,210 t |
 | Delta-v, empty | 7,000 km/s | 8,000 km/s |
 | Delta-v, all three landers fuelled and a full hold | about 6,100 km/s | |
+| Delta-v, empty but full lander water (500 t) | about 6,150 km/s | |
 | Acceleration, full tanks, empty | 0.5 g (26 MN) | 1 g |
 | Hold | 150 t | 300 t |
+| Lander water tanks | 500 t | 40 t |
 | Price | 2,400,000 cr | 1,500,000 cr |
 | Thrusters | 0.12 m/s², 0.015 rad/s² | 0.25, 0.06 |
 
@@ -53,7 +55,7 @@ The Packet's single `CRADLE` is now one slot of a list per class (`SLOTS`), each
 
 `FleetShip.slot` says which slot she rides. Saves keep it as `slot`; saves from before (the Packet's one cradle) have none and load with slot 0 (`Fleet.settleSlots`, which also mends a slot that no longer fits). The save version stays 5.
 
-Per slot: buying or hiring a lander while docked puts her on the first free slot that takes her; `launch(i)` pushes her out along her slot's axis; `cradleApproach` and `cradleContact` find the nearest free slot that takes the flown lander (the Lighter now rides a cradle too: the barque's); `CradlePilot` takes a slot and the host's keep-out shape (`hostShape`: the Packet's capsule, or the barque's core, ring disc, radiator wings and the other frames); `refuelFromHost` works for any carried lander (water from the host's hold; the Lighter's 10 km/s drive runs on it as the pinnace's does). The fleet panel's "where" line lists a host's cradles.
+Per slot: buying or hiring a lander while docked puts her on the first free slot that takes her; `launch(i)` pushes her out along her slot's axis; `cradleApproach` and `cradleContact` find the nearest free slot that takes the flown lander (the Lighter now rides a cradle too: the barque's); `CradlePilot` takes a slot and the host's keep-out shape (`hostShape`: the Packet's capsule, or the barque's core, ring disc, radiator wings and the other frames); `refuelFromHost` works for any carried lander (water from the host's lander water tanks first, then her hold; the Lighter's 10 km/s drive runs on it as the pinnace's does). The fleet panel's "where" line lists a host's cradles.
 
 She never lands: `landRefusal` (Ship `noLanding`) makes the landing autopilot refuse with the reason, and a touchdown by hand wrecks her. Lift-off rules are moot.
 
@@ -78,3 +80,15 @@ Radiators (all ships) are dark grey coated panels; only their coolant tubes glow
 - A survey action at a body: radar mapping from orbit (reveals landing sites and rock grades, `mining.ts` site grades, without landing), telescope work (comets, distant moons, exoplanet transits from a new system), and probes launched from the rack (one-way, cheap, to a body or a comet nucleus; report back after a light-time delay).
 - Survey data as a trade good sold to the companies and authorities of `docs/privateer.md`.
 - A crew complement on the ring (about forty) as a running cost.
+
+## Lander water (2026-12-12)
+
+The barque's hold is 150 t, but one Lighter takes about 160 t of water from empty and she carries up to three landers. So she has dedicated lander water tanks, 500 t, apart from the hold (owner agreed); the Packet has 40 t for her one pinnace (a fill is 37 t). Class figure `landerWater` in `src/sim/shipclass.ts` (0 for every other class).
+
+- Kept per fleet ship (`FleetShip.water`, tonnes); saved from version 8 (older saves load with empty tanks).
+- Real mass: counted in `Fleet.loadOf`, so in her acceleration and delta-v like cargo. Full, the barque has about 6,150 km/s instead of 7,000, and 0.46 g instead of 0.5.
+- Bought docked at a station (or on a base's pad): station services, "Lander water" line, +10% (of capacity) or Fill, at the station's Water & Volatiles price as stock goes; stock falls and the purse pays as for a market purchase (`trade.ts landerWaterQuote`, `Fleet.fillWater`).
+- `refuelFromHost` takes from these tanks first, then from Water & Volatiles in the hold; `HoldRefuel.fromTanks` and `fromHold` say how much from each. The caloric still comes from the host's own tanks.
+- The fleet panel's cradles text shows "water 320/500 t".
+- Hooks: `space.fleet.water(i?)` (level and capacity), `space.fleet.fillWater(tonnes?)` (default: fill).
+- Tests: `src/sim/landerwater.test.ts`.

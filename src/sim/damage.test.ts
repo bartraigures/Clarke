@@ -307,7 +307,7 @@ describe('parts and heat in a save', () => {
       visitors: [], moved: [], fleet: fleet.snapshot(), view: { focus: null, dist: 190, yaw: 0, pitch: 0, orbits: true },
     }, new SectionRegistry(), 1);
     expect(snap.version).toBe(SAVE_VERSION);
-    expect(SAVE_VERSION).toBe(7);
+    expect(SAVE_VERSION).toBeGreaterThanOrEqual(7);
     const back = decode(encode(snap));
     const get = resolveSnapshot(back, { ensureStar: () => undefined, find: (id) => { try { return sys.get(id); } catch { return undefined; } } });
     const s2 = new Ship(sys.get('sun'), { a: 1e11, e: 0, i: 0, lan: 0, argp: 0, M0: 0, epoch: 0 }, 0);
@@ -322,7 +322,7 @@ describe('parts and heat in a save', () => {
     delete v6.ship.damage; delete v6.ship.heat;
     v6.ship.hull = 1;
     const m = migrate(v6);
-    expect(m.version).toBe(7);
+    expect(m.version).toBe(SAVE_VERSION);
     const s3 = new Ship(sys.get('sun'), { a: 1e11, e: 0, i: 0, lan: 0, argp: 0, M0: 0, epoch: 0 }, 0);
     s3.restore(m.ship, get);
     expect(s3.parts).toEqual(soundParts());

@@ -24,7 +24,7 @@
 import type { Ship } from '../sim/ship';
 import {
   GOODS, PACKET_TANK, accountSummary, bestSells, bestTrades, buy, buyRepair, marketView, maxBuy, quoteBuy, quoteSell,
-  buyPartRepair, partRepairQuote, repairQuote, sell, type Economy, type GoodId,
+  buyPartRepair, partRepairQuote, repairQuote, sell, type Economy, type GoodId, type WaterQuote,
 } from '../sim/trade';
 import { SUBSYSTEMS, isSubId, partLines } from '../sim/damage';
 import { shipFuel, type HullTanks } from '../sim/loading';
@@ -37,7 +37,7 @@ import { BOARD_HEADINGS, boardCells, priceBoard, type BoardPlace, type BoardSort
 import { addTipSource, installTips } from './tips';
 import { TRADE_TIP_HEADINGS, TRADE_TIP_IDS, tradeTipSource } from './tradetips';
 import {
-  fmtCr, fmtTonnes, fuelLine, marketRows, repairLine, sellHintLines, tradeIdeaLines, tradeLine, type RouteIdea,
+  fmtCr, fmtTonnes, fuelLine, marketRows, repairLine, sellHintLines, tradeIdeaLines, tradeLine, waterLine, type RouteIdea,
 } from './tradeview';
 
 export interface TradeHooks {
@@ -65,6 +65,10 @@ export interface TradeHooks {
   armsClass?(): ClassId;
   /** Her crew, and berths for prize crews, for the arms line. */
   crew?(): { crew: number; prizeCrew?: number };
+  /** The flown ship's lander water tanks (tonnes); none, or capacity 0, hides the line. */
+  landerWater?(): { level: number; capacity: number } | null;
+  /** Buy up to `tonnes` more lander water here (commit false: quote); the hook keeps the level and her mass. */
+  fillLanderWater?(tonnes: number, commit: boolean): WaterQuote;
 }
 
 type Side = 'buy' | 'sell';
@@ -103,6 +107,7 @@ export function createTradeUi(hooks: TradeHooks) {
     <div id="trade-quote" class="out"></div>
     <div class="sub">SHIP SERVICES</div>
     <div class="row"><span id="trade-fuel" class="grow"></span><button id="trade-fuel10">+10%</button><button id="trade-fuelfill">Fill</button></div>
+    <div class="row" id="trade-water-row" style="display: none"><span id="trade-water" class="grow"></span><button id="trade-water10">+10%</button><button id="trade-waterfill">Fill</button></div>
     <div class="row"><span id="trade-hull" class="grow"></span><button id="trade-rep10">+10%</button><button id="trade-repfull">Full</button></div>
     <div id="trade-parts" style="display: none">${SUBSYSTEMS.map((p) => `<div class="row"><span id="trade-part-${p}" class="grow"></span><button id="trade-reppart-${p}">Repair</button></div>`).join('')}
       <div class="row"><span class="grow"></span><button id="trade-repall">Repair all</button></div></div>
@@ -134,6 +139,7 @@ export function createTradeUi(hooks: TradeHooks) {
   const grapOut = $('trade-grapple'), grapFit = $<HTMLButtonElement>('trade-grapplefit'), grapOff = $<HTMLButtonElement>('trade-grappleoff');
   const fuelOut = $('trade-fuel'), hullOut = $('trade-hull'), perfOut = $('trade-perf'), carrierOut = $('trade-carrier'), hintsOut = $('trade-hints');
   const trafficOut = $('trade-traffic');
+  const waterRow = $('trade-water-row'), waterOut = $('trade-water');
   const armsOut = $('trade-arms');
   /** The class whose mount rows armsOut holds (rebuilt only when she changes, so a hovered button survives refreshes). */
   let armsFor: ClassId | null | undefined;
@@ -189,6 +195,17 @@ export function createTradeUi(hooks: TradeHooks) {
   }
 
   const fuelTarget = (plus: boolean) => (plus ? Math.min(1, ship.propellant + 0.1) : 1);
+  /** Lander water to buy, tonnes: a tenth of the tanks, or the rest of them. */
+  const waterMore = (plus: boolean) => {
+    const w = hooks.landerWater?.();
+    return !w ? 0 : plus ? 0.1 * w.capacity : Math.max(0, w.capacity - w.level);
+  };
+  const waterQuote = (id: string, commit: boolean): Msg => {
+    const plus = id === 'trade-water10';
+    const q = hooks.fillLanderWater?.(waterMore(plus), commit);
+    if (!q) return { ok: false, text: 'She has no lander water tanks' };
+    return waterLine(q, commit ? (plus ? 'Bought lander water' : 'Filled lander water') : plus ? 'Lander water +10%' : 'Fill lander water');
+  };
   const hullTarget = (plus: boolean) => (plus ? Math.min(1, ship.hull + 0.1) : 1);
 
   /** A fitting her class cannot take. */
@@ -203,6 +220,7 @@ export function createTradeUi(hooks: TradeHooks) {
     const at = station();
     if (!at) return null;
     const econ = hooks.econ(), t = hooks.now();
+    if (id === 'trade-water10' || id === 'trade-waterfill') return waterQuote(id, false);
     if (id === 'trade-fuel10' || id === 'trade-fuelfill') {
       const plus = id === 'trade-fuel10';
       return fuelLine(shipFuel(econ, at.id, t, ship, fuelTarget(plus), false, hooks.hull?.()), plus ? 'Fuel +10%' : 'Fill');
@@ -237,7 +255,9 @@ export function createTradeUi(hooks: TradeHooks) {
     const econ = hooks.econ(), t = hooks.now();
     const no = refusal(id);
     if (no) last = { ok: false, text: no };
-    else if (id.startsWith('trade-arm')) {
+    else if (id === 'trade-water10' || id === 'trade-waterfill') {
+      last = waterQuote(id, true);
+    } else if (id.startsWith('trade-arm')) {
       last = armQuote(id, true);
     } else if (id === 'trade-gearfit' || id === 'trade-gearoff') {
       const fit = id === 'trade-gearfit';
@@ -435,6 +455,13 @@ export function createTradeUi(hooks: TradeHooks) {
     const fill = shipFuel(econ, at.id, t, ship, 1, false, hooks.hull?.());
     fuelOut.innerHTML = `Fuel <b>${(ship.propellant * 100).toFixed(1)}%</b>   Δv left ${fmtSpeed(ship.dvLeft)}   ` +
       (fill.to - fill.from < 1e-6 ? 'tanks full' : fill.ok ? `fill ${fmtCr(fill.cost)}` : esc(fill.reason ?? ''));
+    const lw = hooks.landerWater?.();
+    waterRow.style.display = lw && lw.capacity > 0 ? '' : 'none';
+    if (lw && lw.capacity > 0) {
+      const wq = hooks.fillLanderWater?.(lw.capacity - lw.level, false);
+      waterOut.innerHTML = `Lander water <b>${fmtTonnes(lw.level)} / ${fmtTonnes(lw.capacity)} t</b>   ` +
+        (lw.capacity - lw.level < 1e-6 ? 'tanks full' : wq?.ok ? `fill ${fmtCr(wq.cost)}` : esc(wq?.reason ?? ''));
+    }
     const rep = repairQuote(econ, at.id, t, ship.hull, 1);
     hullOut.innerHTML = `Hull <b>${(ship.hull * 100).toFixed(1)}%</b>   ${fmtCr(rep.perPercent)} per %   ` + (rep.percent > 0 ? `full ${fmtCr(rep.cost)}` : 'sound');
     drawParts(at);
@@ -485,7 +512,7 @@ export function createTradeUi(hooks: TradeHooks) {
   el.addEventListener('mouseover', (e) => {
     const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
     if (b === hover) return;
-    hover = b && (b.dataset.side || b.id.startsWith('trade-fuel') || b.id.startsWith('trade-rep') || b.id.startsWith('trade-arm') || (b.id.startsWith('trade-gear') || b.id.startsWith('trade-grapple'))) ? b : null;
+    hover = b && (b.dataset.side || b.id.startsWith('trade-fuel') || b.id.startsWith('trade-water') || b.id.startsWith('trade-rep') || b.id.startsWith('trade-arm') || (b.id.startsWith('trade-gear') || b.id.startsWith('trade-grapple'))) ? b : null;
     showQuote();
   });
   el.addEventListener('mouseleave', () => {
@@ -531,7 +558,7 @@ export function createTradeUi(hooks: TradeHooks) {
       if (!(n >= 1)) return show(quoteOut, (last = { ok: false, text: 'Type a whole number of units' }));
       return trade(b.id === 'trade-qbuy' ? 'buy' : 'sell', selected, n);
     }
-    if (b.id.startsWith('trade-fuel') || b.id.startsWith('trade-rep') || b.id.startsWith('trade-arm') || (b.id.startsWith('trade-gear') || b.id.startsWith('trade-grapple'))) service(b.id);
+    if (b.id.startsWith('trade-fuel') || b.id.startsWith('trade-water') || b.id.startsWith('trade-rep') || b.id.startsWith('trade-arm') || (b.id.startsWith('trade-gear') || b.id.startsWith('trade-grapple'))) service(b.id);
   });
   qty.addEventListener('input', typedQuote);
   qty.addEventListener('keydown', (e) => {

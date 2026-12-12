@@ -883,6 +883,47 @@ export function buyFuel(econ: Economy, stationId: string, t: number, tank: Tank,
   return q;
 }
 
+/** Buying water into a ship's lander tanks (sim/shipclass.ts landerWater). */
+export interface WaterQuote {
+  ok: boolean;
+  reason?: string;
+  /** Tanks before and after, tonnes, and their capacity. */
+  from: number;
+  to: number;
+  capacity: number;
+  /** Water bought, tonnes, and its cost. */
+  tonnes: number;
+  cost: number;
+}
+
+/**
+ * Fill a ship's lander water tanks from `level` up to `target` tonnes (at
+ * most `capacity`) off the station's Water & Volatiles market, at its buy
+ * price as stock goes (the same curve as the market and fuel): the stock
+ * falls and the purse pays, like any purchase, but the water goes into the
+ * tanks, not the hold. commit false: just quote. The caller keeps the level.
+ */
+export function landerWaterQuote(econ: Economy, stationId: string, t: number, level: number, capacity: number, target = capacity, commit = false): WaterQuote {
+  const from = Math.max(0, level), to = Math.max(from, Math.min(capacity, target));
+  const base = { from, to, capacity, tonnes: to - from, cost: 0 };
+  if (!(capacity > 0)) return { ...base, ok: false, reason: 'She has no lander water tanks' };
+  if (to - from < 1e-6) return { ...base, ok: false, reason: 'Lander water tanks are full' };
+  const p = stationProfile(econ, stationId);
+  if (!p) return { ...base, ok: false, reason: 'No market here' };
+  const wi = GOOD_INDEX.get('water')!;
+  if (!p.goods[wi].traded) return { ...base, ok: false, reason: `${p.name} sells no water` };
+  const W = stockAt(econ, p, wi, t);
+  if (base.tonnes > W) return { ...base, ok: false, reason: `Only ${tonnes(W)} t of water here; that needs ${tonnes(base.tonnes)} t` };
+  const cost = Math.ceil(buyCost(pricing(p, wi, t), W, base.tonnes));
+  if (cost > econ.account.credits) return { ...base, cost, ok: false, reason: `That water costs ${cr(cost)}; you have ${cr(econ.account.credits)}` };
+  if (commit) {
+    const st = touch(econ, p, t);
+    st.stock[wi] = Math.max(0, st.stock[wi] - base.tonnes);
+    econ.account.credits -= cost;
+  }
+  return { ...base, cost, ok: true };
+}
+
 export interface RepairQuote {
   ok: boolean;
   reason?: string;
