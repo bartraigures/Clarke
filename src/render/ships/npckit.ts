@@ -43,23 +43,30 @@ export interface NpcKit {
 let kit: NpcKit | null = null;
 
 /** The materials, made on first use (importing this needs no GPU or DOM). */
+// Space has no environment light to reflect, so a bare-metal (metalness ~0.9)
+// part shows black but for its highlights; seen from a few hundred metres a
+// ship built of them reads as a dark silhouette. Structure and fittings are
+// therefore painted or anodised (low metalness, light albedo); only the foil,
+// the bells and the glass are true mirrors.
 export function npcKit(): NpcKit {
-  return (kit ??= {
+  if (kit) return kit;
+  const structure = surface({ name: 'npc-structure', color: 0xb4b7bb, detail: 'machinery', roughness: 0.55, metalness: 0.3, wear: 0.15, grime: 0.35 });
+  return (kit = {
     white: surface({ name: 'npc-white', color: 0xdcdcd6, detail: 'plating', roughness: 0.6, metalness: 0.05, wear: 0.3, grime: 0.45 }),
     cream: surface({ name: 'npc-cream', color: 0xcbc4b3, detail: 'plating', roughness: 0.65, metalness: 0.05, wear: 0.35, grime: 0.55 }),
-    grey: surface({ name: 'npc-grey', color: 0x8b8f94, detail: 'plating', roughness: 0.6, metalness: 0.2, wear: 0.3, grime: 0.45 }),
-    truss: surface({ name: 'npc-truss', color: 0xa9adb2, detail: 'machinery', roughness: 0.42, metalness: 0.85, wear: 0.1, grime: 0.4 }),
-    metal: surface({ name: 'npc-metal', color: 0x9a9ea3, detail: 'machinery', roughness: 0.4, metalness: 0.8, wear: 0.15, grime: 0.35 }),
-    dark: surface({ name: 'npc-dark', color: 0x34363a, detail: 'machinery', roughness: 0.6, metalness: 0.5, wear: 0.35, grime: 0.3 }),
+    grey: surface({ name: 'npc-grey', color: 0xa3a7ab, detail: 'plating', roughness: 0.6, metalness: 0.05, wear: 0.3, grime: 0.45 }),
+    truss: structure,
+    metal: structure,
+    dark: surface({ name: 'npc-dark', color: 0x45474b, detail: 'machinery', roughness: 0.65, metalness: 0.2, wear: 0.35, grime: 0.3 }),
     gold: surface({ name: 'npc-foil-gold', color: 0xd2a640, detail: 'foil', roughness: 0.28, metalness: 1, grime: 0.15 }),
     silver: surface({ name: 'npc-foil-silver', color: 0xd4d7db, detail: 'foil', roughness: 0.24, metalness: 1, grime: 0.15 }),
     radiator: surface({ name: 'npc-radiator', color: 0x2c2d30, detail: 'radiator', roughness: 0.7, metalness: 0.35, grime: 0.15, emissive: [0x6a1806, 0.2], side: THREE.DoubleSide }),
-    shield: surface({ name: 'npc-shield', color: 0x6d6f72, detail: 'machinery', roughness: 0.85, metalness: 0.35, wear: 0.2, grime: 0.6 }),
+    shield: surface({ name: 'npc-shield', color: 0x85878a, detail: 'machinery', roughness: 0.85, metalness: 0.2, wear: 0.2, grime: 0.6 }),
     bellOut: bellMaterial(false),
     bellIn: bellMaterial(true),
     rail: surface({ name: 'npc-rail', color: 0xd9a520, detail: 'machinery', roughness: 0.55, metalness: 0.2, wear: 0.4, grime: 0.3 }),
     hazard: hazardMaterial(),
-    oxide: surface({ name: 'npc-oxide', color: 0x7a4a3c, detail: 'plating', roughness: 0.7, metalness: 0.1, wear: 0.35, grime: 0.5 }),
+    oxide: surface({ name: 'npc-oxide', color: 0x8c5a48, detail: 'plating', roughness: 0.7, metalness: 0.1, wear: 0.35, grime: 0.5 }),
     glass: glass('npc-glass'),
     lit: glow(0xd9b47a, 'npc-window-lit'),
     lamp: glow(0xfff4dd, 'npc-lamp'),
@@ -102,6 +109,20 @@ export function box(g: THREE.Object3D, mat: THREE.Material, sx: number, sy: numb
 /** Plain box (12 triangles), for the many small or far things. */
 export function block(g: THREE.Object3D, mat: THREE.Material, sx: number, sy: number, sz: number, x: number, y: number, z: number): THREE.Mesh {
   return add(g, new THREE.BoxGeometry(sx, sy, sz), mat, x, y, z);
+}
+
+/**
+ * A plain box with only some faces: `keep` in BoxGeometry's order (+X, -X,
+ * +Y, -Y, +Z, -Z). For stacks, where a face against a neighbour is never seen.
+ */
+export function crate(g: THREE.Object3D, mat: THREE.Material, sx: number, sy: number, sz: number, x: number, y: number, z: number, keep: boolean[]): THREE.Mesh | null {
+  const geo = new THREE.BoxGeometry(sx, sy, sz);
+  const idx = geo.index!, out: number[] = [];
+  geo.groups.forEach((gr, i) => { if (keep[i]) for (let j = gr.start; j < gr.start + gr.count; j++) out.push(idx.getX(j)); });
+  if (!out.length) return null;
+  geo.setIndex(out);
+  geo.clearGroups();
+  return add(g, geo, mat, x, y, z);
 }
 
 /** Revolved part along X, centred on (y, z). Profiles run aft to fore, outside on the left. */

@@ -13,7 +13,7 @@
 import * as THREE from 'three/webgpu';
 import { rng } from '../hullkit';
 import {
-  Portholes, V, block, box, dish, dockingPort, drive, far, finish, handrail, lattice, npcKit, pick, quad, radiatorWing, rod,
+  Portholes, V, block, box, crate, dish, dockingPort, drive, far, finish, handrail, lattice, npcKit, pick, quad, radiatorWing, rod,
   runningLights, tank, whip,
 } from './npckit';
 
@@ -48,15 +48,15 @@ const BAYS = 14;
 const SPINE = 6;
 
 /** Rack cells (y, z centres) round the spine for each layout. */
-function cells(racks: 'wide' | 'tall' | 'cross'): [number, number][] {
-  const out: [number, number][] = [];
+function cells(racks: 'wide' | 'tall' | 'cross'): [number, number, number, number][] {
+  const out: [number, number, number, number][] = [];
   const [ny, nz] = racks === 'wide' ? [6, 4] : racks === 'tall' ? [4, 6] : [6, 6];
-  const py = CW + 0.16, pz = CH + 0.14;
+  const py = CW, pz = CH; // stacked tight, so the faces between them are never seen
   for (let iy = 0; iy < ny; iy++) for (let iz = 0; iz < nz; iz++) {
     const y = (iy - (ny - 1) / 2) * py, z = (iz - (nz - 1) / 2) * pz;
     if (Math.abs(y) < SPINE / 2 + 0.6 && Math.abs(z) < SPINE / 2 + 0.6) continue; // the spine
     if (racks === 'cross' && Math.abs(y) > 2 * py && Math.abs(z) > 2 * pz) continue; // the corners
-    out.push([y, z]);
+    out.push([y, z, iy, iz]);
   }
   return out;
 }
@@ -107,7 +107,15 @@ export function buildTransport(opts: TransportOptions = {}): THREE.Group {
   const cs = cells(o.racks);
   let ey = 0, ez = 0;
   for (const [y, z] of cs) { ey = Math.max(ey, Math.abs(y) + CW / 2 + 0.25); ez = Math.max(ez, Math.abs(z) + CH / 2 + 0.25); }
-  const cmats = [k.cream, k.grey, k.oxide, k.white, k.cream, k.grey, k.silver];
+  const cmats = [k.cream, k.grey, k.oxide, k.white, k.cream, k.grey, k.white];
+  // Which slots are filled, and in what colour; faces hidden against a neighbour are left out
+  // (the stack is solid, and every face drawn is shaded however much of it is hidden).
+  const filled = new Map<string, THREE.Material>();
+  for (let b = 0; b < BAYS; b++) for (const [, , iy, iz] of cs) {
+    if (rnd() > o.load) continue;
+    filled.set(`${b}:${iy}:${iz}`, cmats[Math.floor(rnd() * cmats.length)]);
+  }
+  const has = (b: number, iy: number, iz: number) => filled.has(`${b}:${iy}:${iz}`);
   for (let b = 0; b <= BAYS; b++) {
     const x = SX0 - b * BAY;
     // A rack frame at every bay boundary: a rectangle of box beams, tied to the spine.
@@ -120,10 +128,11 @@ export function buildTransport(opts: TransportOptions = {}): THREE.Group {
     for (const [y, z] of [[0, 1], [0, -1], [1, 0], [-1, 0]]) rod(g, k.truss, V(x, y * SPINE / 2, z * SPINE / 2), V(x, y * ey, z * ez), 0.18, 4);
     if (b === BAYS) break;
     const xc = x - BAY / 2;
-    for (const [y, z] of cs) {
-      if (rnd() > o.load) continue;
-      const mat = cmats[Math.floor(rnd() * cmats.length)];
-      block(g, mat, CL, CW, CH, xc, y, z);
+    for (const [y, z, iy, iz] of cs) {
+      const mat = filled.get(`${b}:${iy}:${iz}`);
+      if (!mat) continue;
+      // Faces +X, -X (kept: the gap at the frame between bays shows them), +Y, -Y, +Z, -Z.
+      crate(g, mat, CL, CW, CH, xc, y, z, [true, true, !has(b, iy + 1, iz), !has(b, iy - 1, iz), !has(b, iy, iz + 1), !has(b, iy, iz - 1)]);
     }
   }
   // Longitudinal rails along the rack's corners.
