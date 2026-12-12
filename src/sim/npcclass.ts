@@ -54,6 +54,12 @@ export interface NpcClass {
   lands: number;
   /** What she is used for. */
   roles: NpcRole[];
+  /** Attitude thrusters' push, m/s^2 (stage N2: port tracks stay within it). */
+  rcsAccel: number;
+  /** From her origin to the tip of her docking port, along her nose (+x), m. */
+  nose: number;
+  /** Height of her origin above the ground when she stands on it (tail down, nose up), m. */
+  foot: number;
   /** The model drawn for her (stage N2): her own class's (render/ships/npcmodels.ts), or the nearest until hers is built. */
   model: NpcClassId;
 }
@@ -67,6 +73,7 @@ function fromShipClass(id: Exclude<ClassId, 'barque'>, roles: NpcRole[], lands: 
   return {
     id, name: c.name, blurb: c.blurb, length: c.length, dryTonnes: c.dryTonnes, holdTonnes: c.holdTonnes,
     tank: { ...c.tank }, accel: c.accel, lands, roles, model: id,
+    rcsAccel: c.rcsAccel, nose: c.port?.pos.x ?? c.noseTip, foot: c.legs?.foot ?? c.belly.foot,
   };
 }
 
@@ -88,25 +95,25 @@ const NPC_ONLY: Record<'brig' | 'transport' | 'sloop' | 'cutter', NpcClass> = {
     id: 'brig', name: 'Brig',
     blurb: 'General trader of the inner system: 170 m, 2,600 t dry, two holds of 2,000 t in all. 0.5 g; coasts between ports, and sets down on small airless worlds.',
     length: 170, dryTonnes: 2600, holdTonnes: 2000, tank: torch(6e6), accel: 0.5 * 9.81, lands: 1.5,
-    roles: ['liner', 'tramp'], model: 'brig',
+    roles: ['liner', 'tramp'], model: 'brig', rcsAccel: 0.25, nose: 85, foot: 85,
   },
   transport: {
     id: 'transport', name: 'Transport',
     blurb: 'Bulk freighter: 280 m of truss and cargo frames, 6,000 t dry, 8,000 t of hold. 0.25 g; station to station on slow, cheap transfers.',
     length: 280, dryTonnes: 6000, holdTonnes: 8000, tank: torch(4e6), accel: 0.25 * 9.81, lands: 0,
-    roles: ['liner'], model: 'transport',
+    roles: ['liner'], model: 'transport', rcsAccel: 0.2, nose: 140, foot: 140,
   },
   sloop: {
     id: 'sloop', name: 'Sloop',
     blurb: 'Small fast trader and tender: 64 m, 420 t dry, a 150 t hold, 1.2 g. Lands on airless worlds up to the Moon.',
     length: 64, dryTonnes: 420, holdTonnes: 150, tank: torch(8e6), accel: 1.2 * 9.81, lands: 1.7,
-    roles: ['tramp', 'tender'], model: 'sloop',
+    roles: ['tramp', 'tender'], model: 'sloop', rcsAccel: 0.5, nose: 32, foot: 32,
   },
   cutter: {
     id: 'cutter', name: 'Cutter',
     blurb: 'Revenue cutter: 58 m, 380 t dry, 2 g on deep tanks. Patrols the approaches and answers distress calls.',
     length: 58, dryTonnes: 380, holdTonnes: 20, tank: torch(1.2e7), accel: 2 * 9.81, lands: 1.7,
-    roles: ['cutter'], model: 'cutter',
+    roles: ['cutter'], model: 'cutter', rcsAccel: 0.6, nose: 29, foot: 29,
   },
 };
 

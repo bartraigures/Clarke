@@ -94,7 +94,10 @@ export function solPorts(sys: System, bases: readonly SurfaceSite[]): Port[] {
     if (!sys.has(s.body)) continue;
     // Bases under fast thick air (Earth's) are served by lighters, not by the system's traffic.
     if (airSeverity(sys.get(s.body).def) === 'thick') continue;
-    out.push({ id: s.id, name: s.name, kind: 'surface', body: sys.get(s.body), lat: s.lat, lon: s.lon, ground: s.groundRadius, market: s.id });
+    out.push({
+      id: s.id, name: s.name, kind: 'surface', body: sys.get(s.body), lat: s.lat, lon: s.lon, ground: s.groundRadius, market: s.id,
+      pads: s.pads.map((p) => ({ east: p.east, north: p.north, radius: p.radius })),
+    });
   }
   for (const w of WORKINGS) {
     if (!sys.has(w.body)) continue;
@@ -726,8 +729,22 @@ export class Traffic {
 
   // -------------------------------------------------------------- where they are
 
-  /** Where she is at t, and what she is doing. Worked out from her timetable alone. */
+  /**
+   * Port tracks (stage N2, harbour.ts): when set, a ship at or joining an
+   * active port is placed on her canned track there instead of at the port's
+   * point. Never changes the timetable or the events.
+   */
+  tracks: { adjust(s: NpcShip, t: number, w: NpcWhere): void } | null = null;
+
+  /** Where she is at t, and what she is doing: her timetable, then her port track near an active port. */
   where(s: NpcShip, t: number, out: NpcWhere | null = null): NpcWhere {
+    const w = this.whereRecord(s, t, out);
+    if (this.tracks) this.tracks.adjust(s, t, w);
+    return w;
+  }
+
+  /** Where her voyage record and timetable alone put her (stage N1): at the port's point while in port. */
+  whereRecord(s: NpcShip, t: number, out: NpcWhere | null = null): NpcWhere {
     const n = this.slotAt(s, t);
     // The voyage of this slot, or (before she sails) she is still at this slot's port.
     const v = this.voyage(s, n);

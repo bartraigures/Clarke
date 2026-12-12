@@ -38,9 +38,11 @@ export class DockPilot {
   /** Hard contacts so far; each one sends the ship back out to try again. */
   bumps = 0;
 
-  constructor(readonly ship: Ship, readonly station: Body) {
+  /** `port`: the station's port to use (as stationPorts numbers them from 0); by default the nearest. */
+  constructor(readonly ship: Ship, readonly station: Body, port?: number | null) {
     if (ship.parent !== station.parent) throw new Error('Docking needs the ship and station to orbit the same body');
-    this.port = approach(ship, station).port;
+    const ports = stationPorts(station);
+    this.port = port != null && ports[port] ? ports[port] : approach(ship, station).port;
     ship.setFree(true);
     ship.controls.hold = true;
     ship.controls.fine = false;
