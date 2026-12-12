@@ -42,6 +42,12 @@ export interface ShipClass {
   tank: Tank;
   /** Main drive acceleration with full tanks and an empty hold, m/s^2. */
   accel: number;
+  /**
+   * A drive of fixed thrust (the landers' reaction-mass engines): her
+   * acceleration grows as the propellant burns (ship.ts accelNow). False: the
+   * torch ships, whose drive throttles to hold its acceleration.
+   */
+  fixedThrust: boolean;
   /** Thruster push along any axis, m/s^2, and turning authority, rad/s^2. */
   rcsAccel: number;
   rcsAngular: number;
@@ -115,7 +121,7 @@ export interface AeroShape {
 //  - Hydrogen is light (71 kg/m^3): 155 t is 2,190 m^3, 36 m of a 8.8 m
 //    tank. With the engine bay (4 m), the crew and cargo deck (6 m) and the
 //    nose, that is the 50 m hull: her size is her tanks.
-//  - Dry 70 t: tanks and structure 34, tiles 12 (700 m^2 at 17 kg/m^2, fins
+//  - Dry 70 t: tanks 15.5 (TANK_RATIO of 155 t) and structure 18.5, tiles 12 (700 m^2 at 17 kg/m^2, fins
 //    included), engines 9, legs 5, fins and their actuators 4, crew deck and
 //    systems 6.
 //  - Thrust 3.6 MN from six engines: 1.5 times her weight at Earth fully
@@ -127,13 +133,9 @@ export interface AeroShape {
 //    4.1 coming down light: a gentler entry, spread over 620 m^2 of tiles.
 //    The fins trim her angle and steer her.
 //
-// The game's caloric drive today is the torch's 10,000 km/s exhaust (as the
-// Packet and the pinnace have it), so for now she flies on that: the same
-// tanks, full, and the same engines (1.5 g laden, as the pinnace), only the
-// exhaust a thousand times faster, so her tanks hold far more delta-v than any
-// landing needs (like the pinnace's; the honest limit is thrust, not tanks).
-// Change LIGHTER_DRIVE to 'reaction' when the owner chooses the slow mode
-// (docs 4.1): nothing else changes.
+// She flies in the reaction-mass mode (the owner chose it: "whatever is more
+// realistic"). The torch mode is kept in the table for comparison: the same
+// tanks and engines, only the exhaust a thousand times faster.
 export const LIGHTER_DRIVES = {
   /** The game's caloric torch, as the Packet and the pinnace have it. */
   torch: { exhaustVelocity: 1e7, propellantTonnes: 155 },
@@ -142,7 +144,13 @@ export const LIGHTER_DRIVES = {
 } as const;
 export type LighterDrive = keyof typeof LIGHTER_DRIVES;
 /** Which mode the lighter flies on (the owner's decision is open). */
-export const LIGHTER_DRIVE: LighterDrive = 'torch';
+export const LIGHTER_DRIVE: LighterDrive = 'reaction'; // the owner, 2026-12-12: "whatever is more realistic"
+
+/**
+ * Tank mass per tonne of hydrogen they hold: insulated cryogenic tanks, their
+ * mounts and plumbing, 10%. The landers' dry masses grow with their tanks by this.
+ */
+export const TANK_RATIO = 0.1;
 
 /** The lighter's fixed figures: masses, thrust, shape. */
 export const LIGHTER = {
@@ -192,6 +200,33 @@ export function lighterDrive(mode: LighterDrive = LIGHTER_DRIVE): { tank: Tank; 
 }
 const LIGHTER_NOW = lighterDrive();
 
+// ------------------------------------------------------------ the pinnace
+//
+// The airless lander (render/ships/lander.ts), on the same 10 km/s reaction-
+// mass drive as the lighter, sized for real round trips with 20 t aboard:
+//  - Moon: about 1.9 km/s down and 1.9 up from low orbit, with hover and
+//    margins 4.5 km/s laden. That sets her tanks: 4.5 km/s laden is a mass
+//    ratio of e^0.45 = 1.57, so 37 t of hydrogen on 65 t dry and laden.
+//  - Dry 45 t: structure 26, engines and legs 9, systems 4, docking and the
+//    cradle mounts 2.3, tanks 3.7 (TANK_RATIO of 37 t).
+//  - Ceres (about 0.4 km/s each way): easy, many trips on a fill.
+//  - Mars (no air yet, so powered both ways, about 4.1 km/s each): she can
+//    go down on full tanks, but not come back up on what is left. Honestly,
+//    then: she lands on Mars only where she can refuel (a base), and the
+//    autopilots refuse a landing or a climb her tanks cannot finish
+//    (surfacepilot.ts). Once Mars's air brakes her on the way down (stage A),
+//    the descent costs under 1 km/s and the round trip from orbit fits.
+//  - Thrust 1.5 MN: full and laden (102 t) that is 14.7 m/s^2, 9 times her
+//    weight on the Moon and 4 times on Mars; nearly dry and empty, 33 m/s^2.
+export const PINNACE = {
+  dryTonnes: 45,
+  payloadTonnes: 20,
+  propellantTonnes: 37,
+  exhaustVelocity: 1e4,
+  thrust: 1.5e6,
+} as const;
+const PINNACE_FULL = PINNACE.dryTonnes + PINNACE.propellantTonnes;
+
 /** Hoy figures from her tug spec: full tanks, nothing clamped. */
 const HOY = towShipParams(0);
 
@@ -206,7 +241,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     id: 'packet', name: 'Packet',
     blurb: 'Mail, passengers and light cargo: 112 m, five decks, a 300 t hold and a lander cradle under the keel. Lands tail-first.',
     length: 112, radius: 22.5 * 2.5,
-    dryTonnes: PACKET_DRY_MASS, holdTonnes: PACKET_HOLD_TONNES, tank: { ...PACKET_TANK }, accel: 9.81,
+    dryTonnes: PACKET_DRY_MASS, holdTonnes: PACKET_HOLD_TONNES, tank: { ...PACKET_TANK }, accel: 9.81, fixedThrust: false,
     rcsAccel: 0.25, rcsAngular: 0.06,
     legs: PACKET_GEAR, belly: BELLY_GEAR, noseTip: NOSE_TIP, port: SHIP_PORT,
     fits: { gear: true, grapple: true }, cradles: 1,
@@ -218,7 +253,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     blurb: 'Asteroid tug: 41 m, crew of three, 150 t dry on 300 t of water at 120 km/s. Strong and slow; no hold to speak of, no legs.',
     length: TUG_LAYOUT.length, radius: 25,
     dryTonnes: TUG.dryMass / 1000, holdTonnes: 10,
-    tank: { dvCapacity: HOY.dvCapacity, dvSpent: 0, exhaustVelocity: TUG.exhaustVelocity }, accel: HOY.accel,
+    tank: { dvCapacity: HOY.dvCapacity, dvSpent: 0, exhaustVelocity: TUG.exhaustVelocity }, accel: HOY.accel, fixedThrust: false,
     rcsAccel: HOY.rcsAccel, rcsAngular: HOY.rcsAngular,
     // No legs: set down she stands on her engine cluster (exits 20 m aft of her origin).
     legs: null, belly: { foot: -TUG_LAYOUT.engine.x, span: 3 }, noseTip: TUG_LAYOUT.port.pos.x,
@@ -230,11 +265,13 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
   lander: {
     // docs/atmospheres.md 4: 45 t dry, 20 t payload. Airless worlds only (the model is foil and bare legs).
     id: 'lander', name: 'Pinnace',
-    blurb: 'Lander for airless worlds: 28 m tall on four legs, 45 t dry, 20 t of crew and cargo, 10 t of propellant. 1.5 g on full tanks: down to the Moon, Mars or Ceres and back up.',
+    blurb: 'Lander for airless worlds: 28 m tall on four legs, 45 t dry, 20 t of crew and cargo, 37 t of hydrogen at 10 km/s: 4.5 km/s laden, ' +
+      'a round trip to the Moon on a fill. Mars only where she can refuel to climb back. Rides the Packet\'s cradle.',
     length: 28.4, radius: 16,
-    dryTonnes: 45, holdTonnes: 20,
-    // 10 t of propellant at 10,000 km/s: 2,000 km/s, far more than any landing needs (so the honest limit is thrust, not tanks).
-    tank: { dvCapacity: 1e7 * Math.log(55 / 45), dvSpent: 0, exhaustVelocity: 1e7 }, accel: 1.5 * 9.81,
+    dryTonnes: PINNACE.dryTonnes, holdTonnes: PINNACE.payloadTonnes,
+    // See PINNACE above.
+    tank: { dvCapacity: PINNACE.exhaustVelocity * Math.log(PINNACE_FULL / PINNACE.dryTonnes), dvSpent: 0, exhaustVelocity: PINNACE.exhaustVelocity },
+    accel: PINNACE.thrust / (PINNACE_FULL * 1000), fixedThrust: true,
     rcsAccel: 0.5, rcsAngular: 0.2,
     // render/ships/lander.ts LANDER: feet 11 m below the origin on a 10.5 m circle; port at the crown 17.4 m up.
     legs: { foot: 11, span: 10.5 }, belly: { foot: 9.5, span: 3 }, noseTip: 17.4,
@@ -250,7 +287,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
       '70 t dry, 20 t of crew and cargo, 155 t of hydrogen; six engines lift her at 1.5 g even off Earth fully fuelled and laden. Station-based: too big for a cradle.',
     length: LIGHTER.foot + LIGHTER.port, radius: 30,
     dryTonnes: LIGHTER.dryTonnes, holdTonnes: LIGHTER.payloadTonnes,
-    tank: LIGHTER_NOW.tank, accel: LIGHTER_NOW.accel,
+    tank: LIGHTER_NOW.tank, accel: LIGHTER_NOW.accel, fixedThrust: true,
     // Thruster quads at the nose and the tail, 27 m apart, on a 225 t hull.
     rcsAccel: 0.3, rcsAngular: 0.05,
     legs: { foot: LIGHTER.foot, span: LIGHTER.span }, belly: { foot: LIGHTER.bells, span: 3 }, noseTip: LIGHTER.port,
@@ -322,6 +359,7 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): voi
   s.rcsAccel = c.rcsAccel;
   s.rcsAngular = c.rcsAngular;
   s.dryKg = c.dryTonnes * 1000;
+  s.fixedThrust = c.fixedThrust;
   s.propKg = propellantOf(c) * 1000;
   // Shape for drag, lift and heating: the class's own figures if it has them (aero.ts aeroShapeOf).
   s.aero = aeroShapeOf(c as unknown as { id: string; length: number } & Record<string, unknown>);

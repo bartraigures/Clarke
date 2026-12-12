@@ -64,6 +64,17 @@ export function autopilotRefusal(body: Body, accel: number): string | null {
 }
 
 /**
+ * Delta-v the autopilot wants in hand before it starts down from an orbit of
+ * radius r (the orbit's speed, gravity and steering losses, the last hover:
+ * about 8% and 150 m/s), and before it lifts off for an orbit `height` up
+ * (12% and 100 m/s), m/s. The landers' 10 km/s tanks hold a few km/s, so
+ * these are real limits (the torch ships never meet them).
+ */
+export const descentNeed = (body: Body, r: number): number => 1.08 * Math.sqrt(body.def.mu / r) + 150;
+export const ascentNeed = (body: Body, height: number): number => 1.12 * Math.sqrt(body.def.mu / (body.def.radius + height)) + 100;
+const kms = (v: number) => `${(v / 1e3).toFixed(1)} km/s`;
+
+/**
  * Pads with a surface shuttle parked on them (drawn by main.ts): the
  * autopilot never picks them, and coming down on one is a crash.
  */
@@ -246,6 +257,8 @@ export class SurfacePilot {
       if (!(el.e < 0.1 && periapsis(el) > safe && apoapsis(el) < R + 600e3)) {
         throw new Error(`Needs a low, round orbit round ${body.def.name} (above ${((safe - R) / 1e3).toFixed(0)} km, below 600 km)`);
       }
+      const need = descentNeed(body, len(ship.r));
+      if (ship.dvLeft < need) throw new Error(`Not enough propellant to land on ${body.def.name}: the descent takes about ${kms(need)}, she has ${kms(ship.dvLeft)}`);
       const n = unit(cross(ship.r, ship.v)), z = bodyFrame(body, ship.t).z;
       const equatorial = Math.abs(aim.lat) < 0.05;
       if (equatorial && Math.acos(Math.min(1, Math.abs(dot(n, z)))) > EQUATORIAL) phase = 'align';
@@ -327,6 +340,8 @@ export class SurfacePilot {
     let lat: number, lon: number, groundRadius: number, azimuth = 90, phase: SurfacePhase = 'rise';
     if (ship.landed) {
       ({ lat, lon, groundRadius } = ship.landed);
+      const need = ascentNeed(body, h);
+      if (ship.dvLeft < need) throw new Error(`Not enough propellant to reach orbit: the climb takes about ${kms(need)}, she has ${kms(ship.dvLeft)}. Refuel here first (b), if there is a base`);
     } else {
       const ground = ship.groundOf(body);
       const R = body.def.radius;
@@ -448,6 +463,9 @@ export class SurfacePilot {
         continue;
       }
       const s = { t: ship.t, r: { ...ship.r }, v: { ...ship.v }, nose: noseOf(ship.q) };
+      // A fixed-thrust drive pushes harder as her tanks empty: guide with what she has now.
+      if (this.descent) this.descent.accel = ship.accelNow;
+      if (this.ascent) this.ascent.accel = ship.accelNow;
       let cmd;
       if (this.mode === 'land') {
         cmd = guideDescent(this.descent!, this.phase as DescentPhase, s, this.tf);

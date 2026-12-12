@@ -448,6 +448,18 @@ export class Ship {
 
   /** Main drive acceleration, m/s^2. Held constant (the drive throttles down as the ship lightens). */
   accel = 9.81;
+  /**
+   * True for a drive of fixed thrust (the landers' reaction-mass engines at
+   * 10 km/s, whose propellant is a large share of their mass): her
+   * acceleration then grows as the tanks empty, and `accel` is the figure
+   * with full tanks. False (the torch ships): held constant as above.
+   * Set by her class (shipclass.ts fitClass), not saved.
+   */
+  fixedThrust = false;
+  /** Main drive acceleration now, m/s^2: `accel`, grown by the propellant burned for a fixed-thrust drive (full mass over mass now). */
+  get accelNow(): number {
+    return this.fixedThrust ? this.accel * Math.exp(Math.min(this.dvSpent, this.dvCapacity) / this.exhaustVelocity) : this.accel;
+  }
   /** Exhaust velocity, m/s. Very high, so gentle transfers cost almost nothing and only torch burns drain the tanks. */
   exhaustVelocity = 1e7;
   /** Delta-v available on full tanks, m/s. */
@@ -709,12 +721,12 @@ export class Ship {
       const b = this.pushCost(node);
       return b ? b.span : Infinity;
     }
-    return nodeMagnitude(node) / this.accel;
+    return nodeMagnitude(node) / this.accelNow;
   }
 
   /** When the next planned burn ignites. */
   burnStart(): number {
-    return this.node ? ignitionTime(this.node, this.accel) : Infinity;
+    return this.node ? ignitionTime(this.node, this.accelNow) : Infinity;
   }
 
   /** Unit direction of the next planned burn, in the parent's frame (the rock's parent's while clamped). */
@@ -780,7 +792,7 @@ export class Ship {
       rcsDir.x /= level; rcsDir.y /= level; rcsDir.z /= level;
       rcs = this.rcsAccel * Math.min(1, level) * (fine ? 0.1 : 1);
     }
-    const main = this.dvLeft > 0 ? Math.min(1, Math.max(0, this.controls.main)) * this.accel : 0;
+    const main = this.dvLeft > 0 ? Math.min(1, Math.max(0, this.controls.main)) * this.accelNow : 0;
     qrotate(this.q, noseAxis, noseDir);
     const x = noseDir.x * main + rcsDir.x * rcs, y = noseDir.y * main + rcsDir.y * rcs, z = noseDir.z * main + rcsDir.z * rcs;
     const a = Math.hypot(x, y, z);
@@ -920,7 +932,7 @@ export class Ship {
       rcs = this.rcsAccel * Math.min(1, level) * (fine ? 0.1 : 1);
     }
     // The main drive pushes along the nose; the two add as vectors, and each spends its own delta-v.
-    const main = this.dvLeft > 0 ? Math.min(1, Math.max(0, this.controls.main)) * this.accel : 0;
+    const main = this.dvLeft > 0 ? Math.min(1, Math.max(0, this.controls.main)) * this.accelNow : 0;
     let a = rcs;
     if (main > 0) {
       qrotate(this.q, noseAxis, noseDir);
@@ -1142,7 +1154,7 @@ export class Ship {
     const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
     const up = noseOf(this.q);
     const along = (up.x * this.r.x + up.y * this.r.y + up.z * this.r.z) / rm;
-    return Math.min(1, this.controls.main) * this.accel * along > this.parent.def.mu / (rm * rm);
+    return Math.min(1, this.controls.main) * this.accelNow * along > this.parent.def.mu / (rm * rm);
   }
 
   /** While landed the ground carries the ship. */
@@ -1358,8 +1370,8 @@ export class Ship {
       if (zm > 1e-9) { zx /= zm; zy /= zm; zz /= zm; } else { const a = qrotate(this.q, vec3(0, 0, 1), vec3()); zx = a.x; zy = a.y; zz = a.z; }
       this.q = quatOf(d, vec3(zx, zy, zz));
       this.w.x = this.w.y = this.w.z = 0;
-      const a = Math.min(this.accel, this.dvLeft > 0 ? this.accel : 0);
-      return { att: { trim: null, q: this.q }, push: { a: vec3(d.x * a, d.y * a, d.z * a), drive: a / this.accel }, main: a, rcs: 0, swung: false };
+      const a = Math.min(this.accelNow, this.dvLeft > 0 ? this.accelNow : 0);
+      return { att: { trim: null, q: this.q }, push: { a: vec3(d.x * a, d.y * a, d.z * a), drive: a / this.accelNow }, main: a, rcs: 0, swung: false };
     }
     let trim = this.airTrim, swung = false;
     // The drive lit (by hand or the landing autopilot): its gimbal holds her where she is pointed.
@@ -1381,7 +1393,7 @@ export class Ship {
     if (this.free) {
       const p = this.pushNow();
       main = p.main; rcs = p.rcs;
-      if (p.a > 0) push = { a: vec3(pushDir.x * p.a, pushDir.y * p.a, pushDir.z * p.a), drive: p.main / this.accel };
+      if (p.a > 0) push = { a: vec3(pushDir.x * p.a, pushDir.y * p.a, pushDir.z * p.a), drive: p.main / this.accelNow };
     }
     return { att: { trim, q: this.q }, push, main, rcs, swung };
   }
@@ -1406,7 +1418,7 @@ export class Ship {
     const c = this.airControls(ctx);
     const s0 = sampleAt(ctx, c.att, c.push, this.r, this.v, airS0);
     let tMax = this.t + dtMax;
-    if (this.burn) tMax = Math.min(tMax, this.t + Math.max(1e-6, Math.min(this.burn.remaining, this.dvLeft) / this.accel));
+    if (this.burn) tMax = Math.min(tMax, this.t + Math.max(1e-6, Math.min(this.burn.remaining, this.dvLeft) / this.accelNow));
     else if (this.armed && this.node) tMax = Math.min(tMax, Math.max(this.t + 1e-6, this.burnStart()));
     const ground = this.ground;
     const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
@@ -1742,7 +1754,7 @@ export class Ship {
   private thrust(dtMax: number): void {
     const burn = this.burn!;
     // `this` has the shape of a FlightState, so the shared integrator moves the ship directly.
-    const dv = thrustAdvance(this, burn.dir, this.accel, Math.min(burn.remaining, this.dvLeft), dtMax);
+    const dv = thrustAdvance(this, burn.dir, this.accelNow, Math.min(burn.remaining, this.dvLeft), dtMax);
     burn.remaining -= dv;
     this.dvSpent += dv;
     const ground = this.ground;
@@ -2128,14 +2140,14 @@ export function predict(ship: Ship): Patch[] {
     // In the air now: fly the rest of this pass first, then the plan from where she comes out.
     const leg = airLeg(ship.parent, ship.r, ship.v, ship.t, air, false);
     if (leg.end !== 'out') return [leg.patch, { ...leg.patch, t0: leg.patch.t1, path: undefined, end: 'impact' }];
-    return [leg.patch, ...predictFrom({ parent: ship.parent, el: leg.patch.el, t: leg.patch.t1 }, ship.nodes, ship.accel, 11, air)];
+    return [leg.patch, ...predictFrom({ parent: ship.parent, el: leg.patch.el, t: leg.patch.t1 }, ship.nodes, ship.accelNow, 11, air)];
   }
-  if (!ship.burn) return predictFrom(ship, ship.nodes, ship.accel, 12, air);
+  if (!ship.burn) return predictFrom(ship, ship.nodes, ship.accelNow, 12, air);
   // Mid-burn: fly out the rest of the burn in progress, then the remaining plan.
   const b = ship.burn;
   const rest: ManeuverNode = {
     t: ship.t, prograde: 0, normal: 0, radial: 0,
     inertial: vec3(b.dir.x * b.remaining, b.dir.y * b.remaining, b.dir.z * b.remaining),
   };
-  return predictFrom(ship, [rest, ...ship.nodes.slice(1)], ship.accel, 12, air);
+  return predictFrom(ship, [rest, ...ship.nodes.slice(1)], ship.accelNow, 12, air);
 }

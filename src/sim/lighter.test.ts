@@ -12,7 +12,10 @@ import { SOL } from './sol';
 import { System, type Body } from './system';
 import { createEconomy, type Economy } from './trade';
 import { Fleet } from './fleet';
-import { LIGHTER, LIGHTER_AERO, LIGHTER_DRIVE, SHIP_CLASSES, classFigures, lighterDrive, propellantOf, type ShipClass } from './shipclass';
+import { LIGHTER, LIGHTER_AERO, LIGHTER_DRIVE, SHIP_CLASSES, applyClassLoad, classFigures, lighterDrive, propellantOf, type ShipClass } from './shipclass';
+import { PACKET_TANK, fuelQuote } from './trade';
+import { shipFuel } from './loading';
+import { fmtSpeed } from '../ui/format';
 import { SurfacePilot, autopilotRefusal, choosePad } from './surfacepilot';
 import { generatedGround, registerSites, sitesOn, descentFor, terrainOf } from './landings';
 import { systemSites, type GeneratedSite } from './worldground';
@@ -49,9 +52,10 @@ describe('the lighter\'s figures', () => {
     expect(classFigures(c, 20).dvCapacity).toBeLessThan(10500);
   });
 
-  it('flies on the torch for now, and her table carries what the aerodynamics will need', () => {
-    expect(LIGHTER_DRIVE).toBe('torch');
-    expect(L.tank.exhaustVelocity).toBe(1e7);
+  it('flies on the reaction-mass drive, and her table carries what the aerodynamics will need', () => {
+    expect(LIGHTER_DRIVE).toBe('reaction');
+    expect(L.tank.exhaustVelocity).toBe(1e4);
+    expect(L.fixedThrust).toBe(true);
     expect(propellantOf(L)).toBeCloseTo(155, 6); // the same tanks in either mode
     expect(L.dryTonnes).toBe(70);
     expect(L.holdTonnes).toBe(20);
@@ -134,7 +138,7 @@ describe('the lighter at the yards', () => {
 });
 
 /** A lighter in a circular orbit `height` over a point (lat, lon) of a body, `ahead` rad round from it (negative: short of it), nose prograde. */
-function lighterOver(sys: System, body: Body, lat: number, lon: number, height: number, ahead: number, t: number): { ship: Ship; fleet: Fleet } {
+function lighterOver(sys: System, body: Body, lat: number, lon: number, height: number, ahead: number, t: number, cls: 'lighter' | 'lander' = 'lighter'): { ship: Ship; fleet: Fleet } {
   const f = bodyFrame(body, t), up = pointFrame(body, lat, lon, 0, t).up;
   const e = cross(f.z, up);
   const em = len(e); e.x /= em; e.y /= em; e.z /= em;
@@ -144,7 +148,7 @@ function lighterOver(sys: System, body: Body, lat: number, lon: number, height: 
   const v = vec3((-up.x * s + e.x * c) * vc, (-up.y * s + e.y * c) * vc, (-up.z * s + e.z * c) * vc);
   const ship = new Ship(body, elementsFromState(r, v, body.def.mu, t), t);
   const econ = createEconomy();
-  const fleet = new Fleet(ship, () => econ.account, (id) => sys.get(id), 'lighter');
+  const fleet = new Fleet(ship, () => econ.account, (id) => sys.get(id), cls);
   const n = vec3(v.x / vc, v.y / vc, v.z / vc), ru = vec3(r.x / ro, r.y / ro, r.z / ro);
   const side = cross(ru, n);
   ship.q = qFromAxes(n, side, cross(n, side));
@@ -157,7 +161,7 @@ function fly(ship: Ship, p: SurfacePilot, ground: Parameters<Ship['groundClearan
 }
 
 describe('the lighter, flown by the landing autopilot', () => {
-  it('down from orbit onto a pad at Midbay on the Moon, and back up', () => {
+  const moonGround = () => {
     const t = 3.1e8;
     const sys = new System(SOL);
     sys.update(t);
@@ -165,7 +169,37 @@ describe('the lighter, flown by the landing autopilot', () => {
     const info = JSON.parse(readFileSync(new URL('../../public/textures/moon_height.json', import.meta.url), 'utf8'));
     const bin = readFileSync(new URL('../../public/textures/moon_height.bin', import.meta.url));
     const map: HeightMap = { ...info, data: new Uint16Array(bin.buffer, bin.byteOffset, bin.length / 2) };
-    const ground = terrainGround(map, moon.def.radius, levelledFor('moon'));
+    return { t, sys, moon, ground: terrainGround(map, moon.def.radius, levelledFor('moon')) };
+  };
+
+  it('a pinnace with 20 t aboard: down to Midbay on the Moon and back up to orbit on one fill', () => {
+    const { t, sys, moon, ground } = moonGround();
+    const { ship } = lighterOver(sys, moon, MIDBAY.lat, MIDBAY.lon, 50e3, -2.2, t, 'lander');
+    ship.groundOf = (b) => (b === moon ? ground : null);
+    const P = SHIP_CLASSES.lander;
+    applyClassLoad(ship, P, 20);
+    const a0 = ship.accelNow, dv0 = ship.dvLeft;
+    expect(dv0).toBeGreaterThan(4500);
+    const pad = choosePad(MIDBAY, ship, moon)!;
+    const p = SurfacePilot.land(ship, moon, { kind: 'pad', site: 'midbay', pad: pad.id });
+    fly(ship, p, ground, 6 * 3600);
+    expect(p.failed).toBe('');
+    expect(ship.touchdown?.kind).toBe('pad');
+    expect(ship.hull).toBe(1);
+    // Lighter by the propellant burned: she pushes harder now.
+    expect(ship.accelNow).toBeGreaterThan(1.2 * a0);
+    const a = SurfacePilot.ascend(ship, moon);
+    fly(ship, a, ground, 3 * 3600);
+    expect(a.failed).toBe('');
+    expect(a.done).toBe(true);
+    expect(periapsis(ship.el) - moon.def.radius).toBeGreaterThan(terrainOf(moon.def).max + 5000);
+    const used = dv0 - ship.dvLeft;
+    expect(used).toBeGreaterThan(3400);
+    expect(used).toBeLessThan(4400);
+  }, 240000);
+
+  it('down from orbit onto a pad at Midbay on the Moon, and back up', () => {
+    const { t, sys, moon, ground } = moonGround();
     const { ship, fleet } = lighterOver(sys, moon, MIDBAY.lat, MIDBAY.lon, 50e3, -2.2, t);
     ship.groundOf = (b) => (b === moon ? ground : null);
     expect(fleet.current.cls).toBe('lighter');
@@ -189,7 +223,8 @@ describe('the lighter, flown by the landing autopilot', () => {
     expect(a.done).toBe(true);
     expect(periapsis(ship.el) - moon.def.radius).toBeGreaterThan(terrainOf(moon.def).max + 5000);
     expect(ship.gear).toBe(false);
-    expect(ship.propellant).toBeGreaterThan(0.95);
+    // Down and up on a third of her tanks (about 4 km/s of her 11.7).
+    expect(ship.propellant).toBeGreaterThan(0.5);
   }, 240000);
 
   it('down onto Fairlead Strand\'s pad on Mars and back up', () => {
@@ -225,5 +260,44 @@ describe('the lighter, flown by the landing autopilot', () => {
       const { ship } = lighterOver(sys, b, 0, 0, 300e3, -1, T0);
       expect(() => SurfacePilot.land(ship, b, { kind: 'point', lat: 0, lon: 0 })).toThrow(/stage D/);
     }
+  });
+});
+
+describe('the landers\' reaction-mass drive', () => {
+  it('pushes harder as her tanks empty (fixed thrust); the torch ships hold theirs', () => {
+    const sys = new System(SOL);
+    const { ship } = lighterOver(sys, sys.get('moon'), 0, 0, 50e3, 0, T0, 'lander');
+    const P = SHIP_CLASSES.lander;
+    expect(ship.accelNow).toBeCloseTo(P.accel, 12);
+    ship.dvSpent = ship.dvCapacity; // dry: 82 t down to 45 t
+    expect(ship.accelNow).toBeCloseTo(1.5e6 / 45e3, 6);
+    const packet = new Ship(sys.get('earth'), { a: 7e6, e: 0, i: 0, lan: 0, argp: 0, M0: 0, epoch: 0 }, 0);
+    packet.dvSpent = 4e6;
+    expect(packet.fixedThrust).toBe(false);
+    expect(packet.accelNow).toBe(packet.accel);
+  });
+
+  it('buys its reaction mass cheaply at stations and bases; the Packet\'s fuel is priced as before', () => {
+    const econ = createEconomy({ credits: 1e6 });
+    for (const cls of ['lander', 'lighter'] as const) {
+      const c = SHIP_CLASSES[cls];
+      const empty = { ...c.tank, dvSpent: c.tank.dvCapacity };
+      for (const at of ['highdock', 'midbay']) {
+        const q = shipFuel(econ, at, T0, empty, 1, false, { tank: c.tank, dryMass: c.dryTonnes });
+        expect(q.ok).toBe(true);
+        expect(q.reactionTonnes).toBeCloseTo(propellantOf(c), 6);
+        expect(q.caloricTonnes).toBeLessThan(0.001); // grams: the energy of a 10 km/s exhaust is a millionth of the torch's
+        // Water prices: tens of credits a tonne.
+        expect(q.cost / q.reactionTonnes).toBeGreaterThan(5);
+        expect(q.cost / q.reactionTonnes).toBeLessThan(40);
+      }
+    }
+    const pq = fuelQuote(econ, 'highdock', T0, { ...PACKET_TANK, dvSpent: 4e6 });
+    expect(pq.reactionTonnes).toBe(0);
+    expect(pq.caloricTonnes).toBeCloseTo(pq.propellantTonnes * 0.02, 9);
+  });
+
+  it('the HUD reads her delta-v in km/s', () => {
+    expect(fmtSpeed(SHIP_CLASSES.lander.tank.dvCapacity)).toBe('6.001 km/s');
   });
 });

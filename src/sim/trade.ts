@@ -117,6 +117,19 @@ export interface Good {
  */
 export const CALORIC_FRACTION = 0.02;
 
+/**
+ * Drives slower than this (the landers' reaction-mass mode, 10 km/s) burn a
+ * great deal of plain reaction mass, so it is bought: hydrogen cracked from the
+ * station's ice (the oxygen goes to its air), sold off its water market tonne
+ * for tonne. Their caloric scales with the energy of the exhaust, (ve / 10,000
+ * km/s)^2 of the torch's 2%: a few grams a fill. Faster drives (the Packet's
+ * torch, the hoy's 120 km/s) keep their reaction mass thrown in, as before.
+ */
+export const REACTION_MAX = 5e4;
+/** Caloric per tonne of propellant for a drive of this exhaust speed. */
+export const caloricFraction = (exhaustVelocity: number): number =>
+  exhaustVelocity <= REACTION_MAX ? CALORIC_FRACTION * (exhaustVelocity / 1e7) ** 2 : CALORIC_FRACTION;
+
 export const GOODS: readonly Good[] = [
   { id: 'water', name: 'Water & Volatiles', category: 'volatiles', unitMass: 1, base: 14, depth: 6000, tauDays: 21, hazard: false,
     blurb: 'Ice, ammonia and carbon ices: drinking, air and reaction mass.' },
@@ -812,26 +825,40 @@ export interface FuelQuote {
   dvRestored: number;
   propellantTonnes: number;
   caloricTonnes: number;
+  /** Reaction mass bought (off the water market), tonnes: 0 for drives whose reaction mass is thrown in. */
+  reactionTonnes: number;
   cost: number;
   /** Cost per km/s restored (0 when nothing is restored). */
   perKms: number;
 }
 
-/** Fill the tanks to `fill` (fraction by mass, default full). Reaction mass is thrown in; the caloric is bought off the station's market. */
+/**
+ * Fill the tanks to `fill` (fraction by mass, default full). The caloric is
+ * bought off the station's market; the reaction mass is thrown in, or for a
+ * slow drive (REACTION_MAX) bought off its water market.
+ */
 export function fuelQuote(econ: Economy, stationId: string, t: number, tank: Tank, fill = 1, dryMass = PACKET_DRY_MASS): FuelQuote {
   const from = tankFraction(tank), to = Math.max(from, Math.min(1, fill));
   const dvSpent = Math.min(tank.dvSpent, dvSpentAt(tank, to));
   const propellantTonnes = fullPropellant(tank, dryMass) * (to - from);
-  const caloricTonnes = propellantTonnes * CALORIC_FRACTION;
-  const base = { from, to, dvSpent, dvRestored: tank.dvSpent - dvSpent, propellantTonnes, caloricTonnes, cost: 0, perKms: 0 };
+  const slow = tank.exhaustVelocity <= REACTION_MAX;
+  const caloricTonnes = propellantTonnes * caloricFraction(tank.exhaustVelocity);
+  const reactionTonnes = slow ? propellantTonnes : 0;
+  const base = { from, to, dvSpent, dvRestored: tank.dvSpent - dvSpent, propellantTonnes, caloricTonnes, reactionTonnes, cost: 0, perKms: 0 };
   const p = stationProfile(econ, stationId);
   if (!p) return { ...base, ok: false, reason: 'No fuel here' };
-  const gi = GOOD_INDEX.get('caloric')!;
+  const gi = GOOD_INDEX.get('caloric')!, wi = GOOD_INDEX.get('water')!;
   if (!p.goods[gi].traded) return { ...base, ok: false, reason: `${p.name} sells no caloric` };
-  if (caloricTonnes <= 0) return { ...base, ok: true };
+  if (slow && !p.goods[wi].traded) return { ...base, ok: false, reason: `${p.name} sells no reaction mass (no water market)` };
+  if (caloricTonnes <= 0 && reactionTonnes <= 0) return { ...base, ok: true };
   const S = stockAt(econ, p, gi, t);
   if (caloricTonnes > S) return { ...base, ok: false, reason: `Only ${tonnes(S)} t of caloric here; that needs ${tonnes(caloricTonnes)} t` };
-  const cost = Math.ceil(buyCost(pricing(p, gi, t), S, caloricTonnes));
+  let cost = caloricTonnes > 0 ? Math.ceil(buyCost(pricing(p, gi, t), S, caloricTonnes)) : 0;
+  if (reactionTonnes > 0) {
+    const W = stockAt(econ, p, wi, t);
+    if (reactionTonnes > W) return { ...base, ok: false, reason: `Only ${tonnes(W)} t of reaction mass here; that needs ${tonnes(reactionTonnes)} t` };
+    cost += Math.ceil(buyCost(pricing(p, wi, t), W, reactionTonnes));
+  }
   const q = { ...base, cost, perKms: base.dvRestored > 0 ? cost / (base.dvRestored / 1000) : 0 };
   if (cost > econ.account.credits) return { ...q, ok: false, reason: `Fuel costs ${cr(cost)}; you have ${cr(econ.account.credits)}` };
   return { ...q, ok: true };
@@ -839,10 +866,11 @@ export function fuelQuote(econ: Economy, stationId: string, t: number, tank: Tan
 
 export function buyFuel(econ: Economy, stationId: string, t: number, tank: Tank, fill = 1, dryMass = PACKET_DRY_MASS): FuelQuote {
   const q = fuelQuote(econ, stationId, t, tank, fill, dryMass);
-  if (!q.ok || q.caloricTonnes <= 0) return q;
+  if (!q.ok || (q.caloricTonnes <= 0 && q.reactionTonnes <= 0)) return q;
   const p = stationProfile(econ, stationId)!;
   const st = touch(econ, p, t);
   st.stock[GOOD_INDEX.get('caloric')!] -= q.caloricTonnes;
+  st.stock[GOOD_INDEX.get('water')!] -= q.reactionTonnes;
   econ.account.credits -= q.cost;
   return q;
 }

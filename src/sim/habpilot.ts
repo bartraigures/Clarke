@@ -156,8 +156,8 @@ export class HabPilot {
     c.main = 0;
     if (drive && x > 0) {
       // Drive first, the forward thrusters for what it cannot give.
-      c.main = clamp(x / ship.accel, 0, 1);
-      x -= c.main * ship.accel;
+      c.main = clamp(x / ship.accelNow, 0, 1);
+      x -= c.main * ship.accelNow;
     }
     const tx = clamp(x / rcs, -1, 1), ty = clamp(s.y / rcs, -1, 1), tz = clamp(s.z / rcs, -1, 1);
     // The thrusters' total is capped at full: keep the sideways parts, trim the fore-and-aft.

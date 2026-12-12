@@ -14,7 +14,7 @@ import { SHIP_CLASSES, classFigures, propellantOf, resaleOf } from './shipclass'
 import { applyPairLoad } from './grapple';
 import { SHIP_PORT } from './docking';
 import { decode, encode, migrate, placesOf, resolveSnapshot, takeSnapshot, SectionRegistry, SAVE_VERSION } from '../save';
-import { SurfacePilot, choosePad } from './surfacepilot';
+import { SurfacePilot, ascentNeed, choosePad, descentNeed } from './surfacepilot';
 import { generatedGround, registerSites, sitesOn, descentFor, terrainOf } from './landings';
 import { systemSites, type GeneratedSite } from './worldground';
 import { bodyFrame, pointFrame, TOUCHDOWN } from './surface';
@@ -61,7 +61,7 @@ describe('ship classes', () => {
     expect(classFigures(P, 0).accel).toBe(9.81);
   });
 
-  it('the hoy is sim/tug.ts\'s tug; the pinnace can land on and leave the Moon, Mars and Ceres', () => {
+  it('the hoy is sim/tug.ts\'s tug; the pinnace makes laden round trips to the Moon and Ceres, and lands on Mars only to refuel', () => {
     const H = SHIP_CLASSES.hoy, L = SHIP_CLASSES.lander;
     expect(H.dryTonnes).toBe(150);
     expect(propellantOf(H)).toBeCloseTo(300, 6);
@@ -70,14 +70,29 @@ describe('ship classes', () => {
     expect(H.fits.grapple).toBe(true);
     expect(L.dryTonnes).toBe(45);
     expect(L.holdTonnes).toBe(20);
+    // The reaction-mass drive: 37 t of hydrogen at 10 km/s, 4.5 km/s laden, fixed thrust.
+    expect(L.tank.exhaustVelocity).toBe(1e4);
+    expect(propellantOf(L)).toBeCloseTo(37, 6);
+    expect(L.fixedThrust).toBe(true);
+    const laden = classFigures(L, L.holdTonnes);
+    expect(laden.dvCapacity).toBeGreaterThan(4500);
+    expect(laden.dvCapacity).toBeLessThan(4600);
     const sys = new System(SOL);
+    const round = (id: string) => {
+      const b = sys.get(id);
+      return descentNeed(b, b.def.radius + 50e3) + ascentNeed(b, 50e3);
+    };
     for (const id of ['moon', 'mars', 'ceres']) {
-      const b = sys.get(id).def, g = b.mu / b.radius ** 2, vOrbit = Math.sqrt(b.mu / b.radius);
-      // Fully laden (20 t aboard), she still lifts at well over twice her weight, and her tanks hold many round trips.
-      const fig = classFigures(L, L.holdTonnes);
-      expect(fig.accel / g).toBeGreaterThan(2.5);
-      expect(fig.dvCapacity).toBeGreaterThan(20 * 2 * vOrbit);
+      const b = sys.get(id).def, g = b.mu / b.radius ** 2;
+      // Fully fuelled and laden (20 t aboard), she lifts at over three times her weight.
+      expect(laden.accel / g).toBeGreaterThan(3);
+      // ...and has the propellant to come down from orbit.
+      expect(laden.dvCapacity).toBeGreaterThan(descentNeed(sys.get(id), b.radius + 50e3));
     }
+    // Down and back up laden on one fill: the Moon and Ceres yes; Mars (powered both ways, no air yet) no.
+    expect(laden.dvCapacity).toBeGreaterThan(round('moon'));
+    expect(laden.dvCapacity).toBeGreaterThan(3 * round('ceres'));
+    expect(laden.dvCapacity).toBeLessThan(round('mars'));
     // Prices: the Packet is the dearest; resale 70% less hull damage.
     expect(SHIP_CLASSES.packet.price).toBeGreaterThan(H.price);
     expect(H.price).toBeGreaterThan(L.price);
@@ -338,11 +353,14 @@ describe('the pinnace on Mars, flown by the landing autopilot', () => {
     expect(td!.down).toBeLessThanOrEqual(TOUCHDOWN.down);
     // Standing on her own legs: her origin 11 m over the ground.
     expect(ship.landed?.height).toBeCloseTo(L.legs!.foot, 0);
+    // Not enough left to climb back: refused, with the reason. Refuelled at the base, she goes.
+    expect(() => SurfacePilot.ascend(ship, body)).toThrow(/Not enough propellant to reach orbit/);
+    expect(ship.propellant).toBeLessThan(0.5);
+    ship.refuel();
     const a2 = SurfacePilot.ascend(ship, body);
     fly(a2, 4 * 3600);
     expect(a2.done && !a2.failed).toBe(true);
     expect(periapsis(ship.el) - body.def.radius).toBeGreaterThan(terrainOf(body.def).max + 5000);
-    // Round trip on a fraction of her tanks.
-    expect(ship.propellant).toBeGreaterThan(0.9);
+    expect(ship.propellant).toBeGreaterThan(0.1);
   }, 240000);
 });

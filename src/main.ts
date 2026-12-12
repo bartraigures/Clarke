@@ -2197,7 +2197,7 @@ function liftOffByHand(): void {
   stopSurface();
   setFlight(true);
   const rm = Math.hypot(ship.r.x, ship.r.y, ship.r.z), g = ship.parent.def.mu / (rm * rm);
-  ship.controls.main = Math.min(1, Math.ceil((150 * g) / ship.accel) / 100);
+  ship.controls.main = Math.min(1, Math.ceil((150 * g) / ship.accelNow) / 100);
   say(`Lifting off: drive ${(ship.controls.main * 100).toFixed(0)}%. = - throttle, x cut, WASD steer, y legs`, 7000);
 }
 /** Where she is over the body she orbits, degrees. */
@@ -2231,9 +2231,9 @@ function surfaceKey(key: string, shift: boolean): boolean {
     if (ship.crashed) return say('Wrecked'), true;
     const b = ship.habitat!, c = b.relPos;
     const g = habReadout(b.def, { x: ship.r.x - c.x, y: ship.r.y - c.y, z: ship.r.z - c.z }, vec3(), ship.q, ship.w, ship.gearNow, NOSE_TIP).g;
-    if (ship.accel <= g) return say(`Too heavy to lift off: her drive gives ${(ship.accel / 9.81).toFixed(2)} g laden, the floor's apparent gravity is ${(g / 9.81).toFixed(2)} g`, 8000), true;
+    if (ship.accelNow <= g) return say(`Too heavy to lift off: her drive gives ${(ship.accelNow / 9.81).toFixed(2)} g laden, the floor's apparent gravity is ${(g / 9.81).toFixed(2)} g`, 8000), true;
     setFlight(true);
-    ship.controls.main = Math.min(1, Math.ceil((115 * g) / ship.accel) / 100);
+    ship.controls.main = Math.min(1, Math.ceil((115 * g) / ship.accelNow) / 100);
     return say(`Lifting off: drive ${(ship.controls.main * 100).toFixed(0)}%. = - throttle, x cut, j l i k against the drift, 2 land, 3 out`, 7000), true;
   }
   if ((key === '1' || key === '2' || key === '3') && ship.habitat && !surface) {
@@ -2298,7 +2298,7 @@ function updateSurface(dt: number): void {
   const ground = cross.ship ? null : groundFor(b);
   sread = null;
   if (ground && !ship.crashed && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - b.def.radius < 100e3) {
-    sread = surfaceReadout(b, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accel, gear: ship.gearNow, sites: sitesOn(b.def.id) });
+    sread = surfaceReadout(b, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accelNow, gear: ship.gearNow, sites: sitesOn(b.def.id) });
   }
   const td = ship.touchdown;
   if (td && td.t !== lastTouchdown) {
@@ -2628,7 +2628,7 @@ function drawLanding(showDock: boolean): boolean {
   const rm = Math.hypot(ship.r.x, ship.r.y, ship.r.z), g = b.def.mu / (rm * rm);
   const lp = landedPad(), L = ship.landed;
   landDisplay.draw(h, marks, {
-    throttle: ship.controls.main, twr: ship.accel / g, gear: ship.gear, hold: ship.controls.hold,
+    throttle: ship.controls.main, twr: ship.accelNow / g, gear: ship.gear, hold: ship.controls.hold,
     leanEast: deg(nose.x * l.east.x + nose.y * l.east.y + nose.z * l.east.z),
     leanNorth: deg(nose.x * l.north.x + nose.y * l.north.y + nose.z * l.north.z),
     landed: L ? (L.clamped ? `clamped nose-first, ${fmtLatLon(L.lat, L.lon)}  u: let go` : lp ? `on ${lp.site.name} pad ${lp.pad.id}  b: services` : `on open ground, ${fmtLatLon(L.lat, L.lon)}`) : null,
@@ -2657,7 +2657,7 @@ function ramaHud(lines: string[]): void {
   if (Math.abs(s2.z) > 0.05) keys.push(`${s2.z > 0 ? 'k' : 'i'} ${Math.abs(s2.z).toFixed(1)}`);
   lines.push(`        drift ${Math.abs(sw).toFixed(1)} m/s ${sw >= 0 ? 'spinward' : 'antispinward'}, ${Math.abs(no).toFixed(1)} m/s ${no >= 0 ? 'north' : 'south'}${keys.length ? `   against it: ${keys.join(', ')} m/s` : ''}`);
   if (habPilot) lines.push(`<b>AUTO</b>   ${habPilot.status}   (1/2/3 or r: take over)`);
-  lines.push(`        apparent g <b>${(r.g / 9.81).toFixed(3)}</b> (${r.g.toFixed(2)} m/s², drive ${(ship.accel / 9.81).toFixed(2)} g)   ${(r.r / 1e3).toFixed(2)} km from the axis   air ${r.rho.toFixed(2)} kg/m³   drive ${(ship.controls.main * 100).toFixed(0)}%   legs ${ship.gear ? 'down' : '<b>up</b>'}`);
+  lines.push(`        apparent g <b>${(r.g / 9.81).toFixed(3)}</b> (${r.g.toFixed(2)} m/s², drive ${(ship.accelNow / 9.81).toFixed(2)} g)   ${(r.r / 1e3).toFixed(2)} km from the axis   air ${r.rho.toFixed(2)} kg/m³   drive ${(ship.controls.main * 100).toFixed(0)}%   legs ${ship.gear ? 'down' : '<b>up</b>'}`);
 }
 
 /** The ship-focus HUD's surface lines. */
@@ -4169,7 +4169,7 @@ const ramaApi = {
     ship.matchSpin = h.spin;
     ship.controls.hold = true;
     const g = (RAMA_FLOOR - height - 58.5) * RAMA_OMEGA ** 2;
-    ship.controls.main = Math.min(1, g / ship.accel);
+    ship.controls.main = Math.min(1, g / ship.accelNow);
     flight.portView = false;
     placeShip();
     setFocus(shipTarget);

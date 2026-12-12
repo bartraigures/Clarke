@@ -73,7 +73,8 @@ export function tradeLine(side: 'buy' | 'sell', r: TradeResult, name: string, do
 /** The fuel line: tanks now, and what filling (or +10%) costs. */
 export function fuelLine(q: FuelQuote, what: string): { ok: boolean; text: string } {
   if (q.to - q.from < 1e-6) return { ok: false, text: 'Tanks are full' };
-  const body = `${what}: ${(q.from * 100).toFixed(1)}% → ${(q.to * 100).toFixed(1)}%, ${fmtTonnes(q.caloricTonnes)} t caloric, ${fmtCr(q.cost)}`;
+  const stuff = q.reactionTonnes > 0 ? `${fmtTonnes(q.reactionTonnes)} t reaction mass` : `${fmtTonnes(q.caloricTonnes)} t caloric`;
+  const body = `${what}: ${(q.from * 100).toFixed(1)}% → ${(q.to * 100).toFixed(1)}%, ${stuff}, ${fmtCr(q.cost)}`;
   return q.ok ? { ok: true, text: body } : { ok: false, text: q.reason ?? body };
 }
 
