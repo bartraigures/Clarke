@@ -42,6 +42,7 @@ import {
   RingField, radialCap, ringBasis, rowLength, sigmaMax, windowOf, type RingPiece, type RingQuality,
 } from '../sim/ringfield';
 import { rng } from '../sim/paintcore';
+import { parsePieceKey } from '../sim/ringpieces';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type N = any;
@@ -70,6 +71,8 @@ const LODS = [{ detail: 3, max: 512, upTo: 30 }, { detail: 2, max: 2048, upTo: 9
 const SHAPES = 6;
 /** Most time a frame may spend listing meshes, ms (a fresh field takes a few frames; then a list is a few ms, when the field has moved). */
 const REBUILD_BUDGET = 5;
+/** Gone pieces (taken or knocked out) the sprites can leave out at once: the nearest to the eye. */
+const GONE_MAX = 16;
 /** Meshes aimed at, by quality (the reach shrinks in a dense ring to keep near this). */
 const MESH_BUDGET = { low: 4000, medium: 10000, high: 36000 } as const;
 
@@ -234,16 +237,21 @@ export class RingNear {
   private lastRebuild = -Infinity;
   private readonly eq: number;
   /** Kept for the per-frame work: nothing is allocated a frame. */
+  /** Gone pieces the sprites leave out (see buildSprites), refreshed each frame. */
+  private readonly goneU = uniformArray(Array.from({ length: GONE_MAX }, () => new THREE.Vector4(-1, -1, 0, 0)), 'vec4');
+  private goneSeen = -1;
+  private goneParsed: { k: number; L: number; row: number; slot: number }[] = [];
   private readonly scratch = {
     v: new THREE.Vector3(), sunP: { x: 0, y: 0, z: 0 }, eyeP: { x: 0, y: 0, z: 0 }, p: { x: 0, y: 0, z: 0 }, e: { x: 0, y: 0, z: 0 },
     mtx: new THREE.Matrix4(), qt: new THREE.Quaternion(), sc: new THREE.Vector3(), zero: new THREE.Vector3(), ax: new THREE.Vector3(),
   };
   private readonly pol: number;
 
-  constructor(def: BodyDef, R: Rings, sun: THREE.PointLight, quality: RingQuality = 'medium') {
+  /** `field`: the field to draw (shared with the ship's collisions and the taken-piece record), or a new one. */
+  constructor(def: BodyDef, R: Rings, sun: THREE.PointLight, quality: RingQuality = 'medium', field?: RingField) {
     this.def = def;
     this.sun = sun;
-    this.field = new RingField(R, def.mu);
+    this.field = field ?? new RingField(R, def.mu);
     this.basis = ringBasis(def);
     this.eq = def.radius;
     this.pol = def.polar ?? def.radius;
@@ -475,7 +483,15 @@ export class RingNear {
       const pr = this.profile(U.xBase.add(float(idx).mul(LANE / step_)));
       const lr = this.lawRow(pr.law).toVar();
       const p = this.perTau(pr.law, k).mul(min(pr.tau, lr.w)).mul(len.mul(LANE / SLOTS));
-      const exists = RingNear.unit(h0).lessThan(p).and(idx.greaterThanEqual(int(0))).and(idx.lessThan(int(LANES)));
+      // Pieces gone from the field (taken or knocked out) near the eye: (class x 4 + slot, lane in the table, row's high and low 16 bits).
+      const code = k.mul(int(4)).add(int(slot));
+      let gone: N = float(0);
+      for (let j = 0; j < GONE_MAX; j++) {
+        const g = this.goneU.element(j);
+        gone = gone.add(select(
+          int(g.x).equal(code).and(int(g.y).equal(idx)).and(R.equal(uint(g.z).mul(uint(65536)).add(uint(g.w)))), float(1), float(0)));
+      }
+      const exists = RingNear.unit(h0).lessThan(p).and(idx.greaterThanEqual(int(0))).and(idx.lessThan(int(LANES))).and(gone.lessThan(0.5));
       // Most slots are empty (about 70% in the A ring, more elsewhere): those stop here, as a point off nowhere.
       const out = vec3(0).toVar();
       v0.assign(vec4(0));
@@ -809,10 +825,38 @@ export class RingNear {
     this.stats.tau = tau;
     this.stats.height = pz;
     this.stats.radiusKm = rho / 1e3;
+    this.goneTick(Le);
     this.stats.frameMs = performance.now() - c0;
     // Meshes: listed afresh when the field has moved enough under the eye (or the table moved).
     this.meshTick(t, lambda, rho, pz);
     return true;
+  }
+
+  /** Pieces gone from the field: the meshes are listed afresh, the sprites told the nearest few. */
+  private goneTick(Le: number): void {
+    const gone = this.field.gone;
+    if (gone.size !== this.goneSeen) {
+      this.goneSeen = gone.size;
+      this.goneParsed = [...gone].map(parsePieceKey).filter((x): x is NonNullable<typeof x> => !!x && x.k < CLASSES);
+      // Cached cells may hold them: make the lists again.
+      this.cells.clear();
+      this.cellCount = this.pieceCount = 0;
+      this.built = null;
+      this.job = null;
+    }
+    const arr = this.goneU.array as THREE.Vector4[];
+    const near = this.goneParsed.length > GONE_MAX
+      ? [...this.goneParsed].sort((a, b) => Math.abs(a.L - Le) - Math.abs(b.L - Le)).slice(0, GONE_MAX)
+      : this.goneParsed;
+    for (let j = 0; j < GONE_MAX; j++) {
+      const g = near[j];
+      const idx = g ? g.L - this.L0 : -1;
+      if (!g || idx < 0 || idx >= LANES) arr[j].set(-1, -1, 0, 0);
+      else {
+        const row = g.row >>> 0;
+        arr[j].set(g.k * 4 + g.slot, idx, Math.floor(row / 65536), row % 65536);
+      }
+    }
   }
 
   /** Should the mesh lists be rebuilt? The furthest a listed piece can have moved relative to the eye since they were made, m. */

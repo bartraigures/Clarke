@@ -1176,6 +1176,19 @@ export class Ship {
     this.q = s.q;
   }
 
+  /**
+   * A blow from outside changes her velocity by dv (system axes, m/s): ring
+   * ice she has swept or struck (sim/ringhit.ts). On rails she takes up the
+   * new orbit; in free flight or a burn the stepping carries it on.
+   */
+  kick(dv: Vec3): void {
+    if (this.docked || this.landed || this.habLanded || this.crashed) return;
+    this.v.x += dv.x; this.v.y += dv.y; this.v.z += dv.z;
+    if (this.free || this.burn) return;
+    this.setOrbitFromState();
+    this.event = findEvent(this.parent, this.el, this.t, true);
+  }
+
   /** The ship is destroyed against a structure. */
   wreck(what: string): void {
     this.crashed = true;

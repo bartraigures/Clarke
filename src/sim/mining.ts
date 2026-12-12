@@ -62,17 +62,21 @@ const G0 = 9.80665;
 
 // ------------------------------------------------------------------ rock
 
-/** C carbon-rich, S stony, M metal, V basaltic (Vesta's kind, mined as stony ore). */
-export type RockType = 'C' | 'S' | 'M' | 'V';
+/**
+ * C carbon-rich, S stony, M metal, V basaltic (Vesta's kind, mined as stony
+ * ore), I water ice (Saturn's ring pieces: nearly pure ice with a little dust;
+ * it is the Water & Volatiles good as it comes, no ore to refine).
+ */
+export type RockType = 'C' | 'S' | 'M' | 'V' | 'I';
 
-export const ROCK_NAME: Record<RockType, string> = { C: 'carbon-rich (C)', S: 'stony (S)', M: 'metal (M)', V: 'basaltic (V)' };
+export const ROCK_NAME: Record<RockType, string> = { C: 'carbon-rich (C)', S: 'stony (S)', M: 'metal (M)', V: 'basaltic (V)', I: 'water ice (I)' };
 
-/** The ore each rock gives. */
-export const ORE_OF: Record<RockType, GoodId> = { C: 'carbonore', S: 'stonyore', V: 'stonyore', M: 'metalore' };
+/** The ore each rock gives (ice is sold as water and volatiles as it is). */
+export const ORE_OF: Record<RockType, GoodId> = { C: 'carbonore', S: 'stonyore', V: 'stonyore', M: 'metalore', I: 'water' };
 
-/** Energies in the rate model above, J/kg. */
-export const DIG_ENERGY: Record<RockType, number> = { C: 3e3, S: 12e3, V: 15e3, M: 300e3 };
-export const CRUSH_ENERGY: Record<RockType, number> = { C: 4e3, S: 35e3, V: 40e3, M: 0 };
+/** Energies in the rate model above, J/kg (porous ring ice: loose, weak, nothing to crush). */
+export const DIG_ENERGY: Record<RockType, number> = { C: 3e3, S: 12e3, V: 15e3, M: 300e3, I: 1e3 };
+export const CRUSH_ENERGY: Record<RockType, number> = { C: 4e3, S: 35e3, V: 40e3, M: 0, I: 0 };
 /** Height the conveyor lifts the ore into the hold, m. */
 export const LIFT_HEIGHT = 40;
 
@@ -81,6 +85,7 @@ export const LIFT_HEIGHT = 40;
  * platinum group), from tug.ts COMPOSITION; V as S.
  */
 export function compositionOf(rock: RockType): { volatiles: number; silicates: number; ironNickel: number; platinumGroup: number } {
+  if (rock === 'I') return { volatiles: 0.97, silicates: 0.03, ironNickel: 0, platinumGroup: 0 }; // ring ice: a few per cent dust (Cuzzi et al. 2009)
   const [volatiles, silicates, ironNickel, platinumGroup] = COMPOSITION[rock === 'V' ? 'S' : rock];
   return { volatiles, silicates, ironNickel, platinumGroup };
 }

@@ -65,10 +65,10 @@ export interface BodyDef {
   spin0?: number;
   /**
    * What its rock is, for mining (src/sim/mining.ts): C carbon-rich, S stony,
-   * M metal, V basaltic (Vesta's kind; mined as stony ore). Left out, mining.ts
+   * M metal, V basaltic (Vesta's kind; mined as stony ore), I water ice (ring pieces). Left out, mining.ts
    * rockOf gives a default from what the body is.
    */
-  rock?: 'C' | 'S' | 'M' | 'V';
+  rock?: 'C' | 'S' | 'M' | 'V' | 'I';
   /** A body that spins about a fixed direction in space (a visitor): that direction, a unit vector in system axes. */
   spinAxis?: Vec3;
   /** For a catalogue planet: its kind words (stars.ts classify) and equilibrium temperature, K, for painting its surface. */

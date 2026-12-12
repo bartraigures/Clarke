@@ -34,7 +34,9 @@ import { buildRock, isRock } from './render/rocks';
 import { buildRingDisc, loadRings, ringedGlobeMaterial } from './render/rings';
 import { regionAt, ringViewDirection, sunElevation, tauAt, type RingView } from './sim/rings';
 import { RingNear, discFade } from './render/ringfield'; // the rings close up: pieces, sprites, haze (docs/rings.md R2)
-import { ringBasis, type RingQuality } from './sim/ringfield';
+import { RingField, pieceId, ringBasis, type RingQuality } from './sim/ringfield';
+import { CAPTURE_MIN, RingRecord, pieceBodyDef, pieceById } from './sim/ringpieces'; // ring pieces taken or knocked out (docs/rings.md R3)
+import { RING_SAFE, RingHitter, hullFor, speedInLayer } from './sim/ringhit'; // the ship among the ring pieces
 import { disposeSurface, paintSurface, surfaceFor, surfaceTextures, type SurfaceImages, type SurfaceSpec, type SurfaceTextures } from './render/planettex';
 import { createStarUi } from './ui/stars';
 import { createStarMap } from './render/starmap';
@@ -179,6 +181,22 @@ const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.5, 1e
 camera.up.set(0, 0, 1);
 const catalogue = await loadCatalogue(`${import.meta.env.BASE_URL}data/stars.json`);
 const rings = await loadRings(import.meta.env.BASE_URL); // ring profiles (render/rings.ts; public/data/rings_*.json)
+/**
+ * Saturn's ring pieces as the game's (docs/rings.md R2, R3): one field shared by
+ * the drawing (render/ringfield.ts), the ship's collisions (sim/ringhit.ts) and
+ * the record of pieces taken or knocked out (sim/ringpieces.ts; saved as the
+ * 'rings' section). Made the first time it is wanted.
+ */
+let ringShared: { field: RingField; record: RingRecord; hitter: RingHitter } | null = null;
+function ringWorld(): typeof ringShared {
+  if (ringShared) return ringShared;
+  const R = rings.get('saturn');
+  if (!R) return null;
+  const def = SOL.find((b) => b.id === 'saturn')!;
+  const field = new RingField(R, def.mu);
+  ringShared = { field, record: new RingRecord(field), hitter: new RingHitter(field, def) };
+  return ringShared;
+}
 const sky = createSky(catalogue, camera);
 scene.add(sky.mesh);
 
@@ -543,6 +561,11 @@ function updateSkins(view: (b: Body) => THREE.Object3D) {
     const px = (k.body.def.radius / Math.max(1, view(k.body).position.length())) * pxPerRadian;
     if (px < 3) continue;
     const rock = buildRock(k.body.def.id, k.body.def.radius);
+    if (k.body.def.id.startsWith('rp:')) {
+      // Ring ice: clean and bright, no dark crater floors (render/ringfield.ts draws the field's pieces so).
+      const c = rock.geometry.getAttribute('color');
+      for (let i = 0; i < c.count; i++) for (let j = 0; j < 3; j++) c.setComponent(i, j, 0.88 + 0.12 * Math.min(1, c.getComponent(i, j)));
+    }
     k.mesh.geometry.dispose();
     k.mesh.geometry = rock.geometry;
     k.material.vertexColors = true;
@@ -1794,6 +1817,7 @@ const plan = createPlanPanel(ship, {
   grapple: () => {
     if (ship.clampedTo) return 'release';
     const rock = rockAtHand(); // a boulder beside her, or the body she is round
+    if (!cross.ship && !ship.docked && !ship.crashed && !!econ.account.grapple && rock === ship.parent && ringTakeable()) return 'clamp'; // a ring piece to take
     return !cross.ship && !ship.docked && !ship.crashed && !!econ.account.grapple && !clampRefusal(rock)
       && (rock !== ship.parent || Math.hypot(ship.r.x, ship.r.y, ship.r.z) < 20 * rock.def.radius + 5000) ? 'clamp' : null;
   },
@@ -2132,7 +2156,7 @@ function warpLimit(): number {
     const wait = ship.burnStart() - state.t;
     while (max > 0 && WARPS[max] * 0.5 > wait) max--;
   }
-  return Math.min(max, airMax()); // easing down to x1,000 by the time she reaches the air
+  return Math.min(max, airMax(), ringWarpMax()); // easing down to x1,000 by the time she reaches the air; slow in the ring's layer at speed
 }
 
 function project(x: number, y: number, z: number, out: { x: number; y: number; visible: boolean }) {
@@ -3280,7 +3304,7 @@ function grappleTick(): void {
 let lastPushNote = -Infinity;
 /** Clamp on at the pole of this rock nearest her, by the autopilot (key 5). */
 function clampAtPole(pole?: 1 | -1): string {
-  const body = rockAtHand();
+  const body = rockAtHand(!!ship.grapple && !ship.clampedTo);
   if (ship.clampedTo) return say(`Already clamped to ${body.def.name}: u lets go`), 'Clamped';
   if (!ship.grapple) return say('No rock grapple fitted (b: station services at a yard)'), 'No grapple';
   const no = clampRefusal(body) ?? enterRock(body);
@@ -3298,7 +3322,7 @@ function clampAtPole(pole?: 1 | -1): string {
  * the spin axis in pulses as the rock turns.
  */
 function clampAtEquator(): string {
-  const body = rockAtHand();
+  const body = rockAtHand(!!ship.grapple && !ship.clampedTo);
   if (ship.clampedTo) return say(`Already clamped to ${body.def.name}: u lets go`), 'Clamped';
   if (!ship.grapple) return say('No rock grapple fitted (b: station services at a yard)'), 'No grapple';
   const no = clampRefusal(body) ?? enterRock(body);
@@ -3311,7 +3335,7 @@ function clampAtEquator(): string {
 }
 function clampAtPoint(lat: number, lon: number): string {
   if (!ship.grapple) return say('No rock grapple fitted (b: station services at a yard)'), 'No grapple';
-  const body = rockAtHand(), no = enterRock(body);
+  const body = rockAtHand(true), no = enterRock(body);
   if (no) return say(no, 7000), no;
   return startSurface(() => SurfacePilot.clamp(ship, body, { lat, lon }, 'radial'));
 }
@@ -3321,7 +3345,7 @@ function releaseRock(): string {
   if (!rock) return say('Not clamped to anything'), 'Not clamped';
   stopSurface();
   ship.release();
-  if (isBoulder(rock)) ship.changeFrame(rock.parent!); // its pull is nothing: count her round the Sun again
+  if (isBoulder(rock) || isRingPiece(rock)) ship.changeFrame(rock.parent!); // its pull is nothing: count her round the Sun (or Saturn) again
   grappleTick();
   setFlight(true);
   say(`Let go of ${rock.def.name}: drifting off at 0.25 m/s. Hand control`, 7000);
@@ -4240,7 +4264,7 @@ const BOULDER_STANDOFF = 300;
 const isBoulder = (b: Body | null | undefined): b is Body => !!b && !!b.def.frame && !!boulderCat.get(b.def.id);
 /** A body by id, bringing a boulder into the world if it is one (for saves and the fleet). */
 function bodyById(id: string): Body {
-  return findBody(id) ?? addBoulder(id) ?? sys.get(id);
+  return findBody(id) ?? addBoulder(id) ?? addRingPiece(id) ?? sys.get(id);
 }
 /** The asteroid whose field a boulder is in (null for anything else). */
 function fieldOf(b: Body): Body | null {
@@ -4255,7 +4279,12 @@ function addBoulder(id: string): Body | undefined {
   if (!fb) return undefined;
   const [b] = sys.add([{ ...fb.def, elements: { ...fb.def.elements! } }]);
   sys.update(state.t);
-  const target: Target = { name: fb.def.name, kind: fb.def.kind, radius: fb.def.radius, pos: b.pos, body: b };
+  looseView(b);
+  return b;
+}
+/** A loose rock's (boulder's or ring piece's) model and label; no orbit line until it is moved. */
+function looseView(b: Body): void {
+  const target: Target = { name: b.def.name, kind: b.def.kind, radius: b.def.radius, pos: b.pos, body: b };
   targets.push(target);
   const v = makeView(target);
   if (v.orbit) {
@@ -4265,7 +4294,49 @@ function addBoulder(id: string): Body | undefined {
   }
   views.push(v);
   viewOfBody.set(b, v);
+}
+/** A ring piece taken out of the field (sim/ringpieces.ts): a body round Saturn from now on, on the orbit the field gave it. */
+const isRingPiece = (b: Body | null | undefined): b is Body => !!b && !!b.def.frame && b.def.id.startsWith('rp:');
+function addRingPiece(id: string): Body | undefined {
+  if (!id.startsWith('rp:')) return undefined;
+  const have = findBody(id);
+  if (have) return have;
+  const w = ringWorld();
+  const pc = w ? pieceById(w.field, id) : null;
+  if (!w || !pc) return undefined;
+  const sat = sys.get('saturn');
+  const [b] = sys.add([pieceBodyDef(w.field, sat.def, pc, state.t)]);
+  sys.update(state.t);
+  w.record.add(id, 'taken', state.t);
+  looseView(b);
   return b;
+}
+/** How far off a ring piece may be for the grapple's pilot to take it, m (looking further costs: ~3 ms at 150 m, 160 ms at 1 km). */
+const TAKE_RANGE = 150;
+/** Is there a ring piece she could take (a metre and up within TAKE_RANGE)? Looked at once a second, near the layer only. */
+let takeableAt = -Infinity, takeable = false;
+function ringTakeable(): boolean {
+  const now = performance.now();
+  if (now - takeableAt < 1000) return takeable;
+  takeableAt = now;
+  const w = ringWorld();
+  takeable = false;
+  if (!w || ship.parent.def.id !== 'saturn' || cross.ship) return false;
+  const B = w.hitter.B, r = ship.r;
+  const p = { x: r.x * B.x.x + r.y * B.x.y + r.z * B.x.z, y: r.x * B.y.x + r.y * B.y.y + r.z * B.y.z, z: r.x * B.z.x + r.y * B.z.y + r.z * B.z.z };
+  if (Math.abs(p.z) > TAKE_RANGE || !(w.field.tau(Math.hypot(p.x, p.y)) > 0)) return false;
+  takeable = w.field.piecesNear(state.t, p, TAKE_RANGE, CAPTURE_MIN, 1).length > 0;
+  return takeable;
+}
+/** The nearest piece of CAPTURE_MIN and up within `within` m of her in Saturn's rings, taken out of the field as a body; null if none. */
+function takeNearestPiece(within = TAKE_RANGE): Body | null {
+  const w = ringWorld();
+  if (!w || ship.parent.def.id !== 'saturn' || cross.ship) return null;
+  const B = w.hitter.B, r = ship.r;
+  const p = { x: r.x * B.x.x + r.y * B.x.y + r.z * B.x.z, y: r.x * B.y.x + r.y * B.y.y + r.z * B.y.z, z: r.x * B.z.x + r.y * B.z.y + r.z * B.z.z };
+  if (Math.abs(p.z) > within + 50) return null;
+  const [x] = w.field.piecesNear(state.t, p, within, CAPTURE_MIN, 1);
+  return x ? addRingPiece(pieceId(x.piece)) ?? null : null;
 }
 function dropBoulder(b: Body): void {
   const v = viewOfBody.get(b);
@@ -4377,20 +4448,26 @@ function bgoTick(): void {
   bgo.hops++;
   bgoSay(`${bgo.hops > 1 ? 'Trimming in on' : 'Hop to'} ${b.def.name}: ${fmtDuration(hop.tof)}, ${fmtSpeed(hop.dv)}`);
 }
-/** The rock the grapple would clamp on to: a boulder within its frame beside her, else the body she is round. */
-function rockAtHand(): Body {
-  if (isBoulder(ship.parent)) return ship.parent;
+/**
+ * The rock the grapple would clamp on to: a boulder or taken ring piece within
+ * its frame beside her, else the body she is round. `take`: in Saturn's rings
+ * with none beside her, take the nearest piece of a metre and up within
+ * TAKE_RANGE out of the field (it becomes a body for good).
+ */
+function rockAtHand(take = false): Body {
+  if (isBoulder(ship.parent) || isRingPiece(ship.parent)) return ship.parent;
   let best: Body | null = null, bestD = Infinity;
   for (const b of sys.bodies) {
-    if (!isBoulder(b) || b.parent !== ship.parent) continue;
+    if (!(isBoulder(b) || isRingPiece(b)) || b.parent !== ship.parent) continue;
     const d = Math.hypot(ship.r.x - b.relPos.x, ship.r.y - b.relPos.y, ship.r.z - b.relPos.z);
     if (d < b.soi && d < bestD) [best, bestD] = [b, d];
   }
+  if (!best && take) best = takeNearestPiece();
   return best ?? ship.parent;
 }
-/** Into a boulder's frame to clamp on (her state re-expressed, nothing else changed); why not, or null. */
+/** Into a boulder's (or ring piece's) frame to clamp on (her state re-expressed, nothing else changed); why not, or null. */
 function enterRock(body: Body): string | null {
-  if (ship.parent === body || !isBoulder(body)) return null;
+  if (ship.parent === body || !(isBoulder(body) || isRingPiece(body))) return null;
   const spin = spinRefusal(body.def, ship.rcsAccel, ship.noseReach);
   if (spin) return spin;
   return ship.changeFrame(body) ? null : `Cannot close on ${body.def.name} now`;
@@ -4702,7 +4779,7 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
       if (!st || st.pc === null) throw new Error('no such star in the catalogue');
       ensureSystem(st);
     },
-    find: (id) => findBody(id) ?? addBoulder(id), // a boulder named by the save comes into the world
+    find: (id) => findBody(id) ?? addBoulder(id) ?? addRingPiece(id), // a boulder or ring piece named by the save comes into the world
     setVisitors,
   });
   mid.changing = true;
@@ -4939,6 +5016,7 @@ renderer.setAnimationLoop(() => {
   stepCrossing(tBefore, state.t - tBefore);
   trafficTick(); // other ships' departures and arrivals move the markets
   npcHoldTick(); // beside another ship: keep with her
+  const ringPre = ringSnap(); // where she starts this frame, for the ring pieces she may meet on the way (ringHitTick)
   if (docking) {
     if (docking.flyTo(state.t)) {
       state.warp = 0;
@@ -4981,6 +5059,7 @@ renderer.setAnimationLoop(() => {
       } else if (!flight.on) setFlight(true); // knocked off its orbit: the pilot has the ship
     }
   }
+  ringHitTick(ringPre); // Saturn's ring pieces: what she swept and struck this frame (sim/ringhit.ts)
   const near = ship.free || ship.docked ? nearStation() : null;
   if (near && ship.free && !docking && near.range < 50) {
     const hit = contact(ship, near.station);
@@ -5326,7 +5405,7 @@ function ringNearFor(): RingNear | null {
   if (ringNear) return ringNear;
   const R = rings.get('saturn');
   if (!R) return null;
-  ringNear = new RingNear(sys.get('saturn').def, R, sunLight, ringQuality);
+  ringNear = new RingNear(sys.get('saturn').def, R, sunLight, ringQuality, ringWorld()!.field);
   scene.add(ringNear.group);
   return ringNear;
 }
@@ -5353,7 +5432,7 @@ function ringLine(): string | null {
   return `ring    ${reg?.name ?? 'outside the rings'}  τ ${tau.toFixed(2)}  ${z >= 0 ? '+' : ''}${fmtDist(z)} off the plane  flow ${rel < 1 ? `${(rel * 100).toFixed(1)} cm/s` : fmtSpeed(rel)}`;
 }
 /** Debug (space.rings.enter): put her in Saturn's ring plane, matched to the local ring (plus relMs). */
-function toRing(km: number, heightM: number, relMs: number, where: 'day' | 'shadow' | number): string {
+function toRing(km: number, heightM: number, relMs: number, where: 'day' | 'shadow' | number, upMs = 0): string {
   if (cross.ship) return 'In star flight';
   const sat = sys.get('saturn');
   if (here() !== sysOf(sat)) return 'Not in the Sun\'s system';
@@ -5374,10 +5453,13 @@ function toRing(km: number, heightM: number, relMs: number, where: 'day' | 'shad
   const out = { x: c * B.x.x + sn * B.y.x, y: c * B.x.y + sn * B.y.y, z: c * B.x.z + sn * B.y.z };
   const along = { x: -sn * B.x.x + c * B.y.x, y: -sn * B.x.y + c * B.y.y, z: -sn * B.x.z + c * B.y.z };
   const r = vec3(out.x * rho + B.z.x * heightM, out.y * rho + B.z.y * heightM, out.z * rho + B.z.z * heightM);
-  const v = vec3(along.x * vc, along.y * vc, along.z * vc);
+  // upMs: towards the sunlit face.
+  const v = vec3(along.x * vc + B.z.x * upMs * side, along.y * vc + B.z.y * upMs * side, along.z * vc + B.z.z * upMs * side);
   const before = here();
   if (ship.docked) undock(ship);
   ship.place(sat, r, v, state.t);
+  ship.hull = 1; // (a test hook: mended, as the other placement hooks do)
+  ringWorld()?.hitter.reset();
   ship.gear = false;
   const fw = vec3(along.x, along.y, along.z), up = vec3(B.z.x, B.z.y, B.z.z);
   const sd = vec3(up.y * fw.z - up.z * fw.y, up.z * fw.x - up.x * fw.z, up.x * fw.y - up.y * fw.x);
@@ -5395,6 +5477,86 @@ function toRing(km: number, heightM: number, relMs: number, where: 'day' | 'shad
   return `In the ring plane at ${km.toLocaleString('en')} km (${reg}, tau ${R ? tauAt(R, rho).toFixed(2) : '?'}), ${Math.abs(heightM)} m ${heightM * side >= 0 ? 'off the sunlit face' : 'off the unlit face'} (${heightM >= 0 ? 'north' : 'south'}), ${relMs} m/s against the ring; ${(((lam - lamSun) * 180) / Math.PI).toFixed(0)}° round from the Sun`;
 }
 
+// ---------- the ship among the ring pieces (sim/ringhit.ts; docs/rings.md R3) ----------
+/** Her state at the start of a frame (null: nothing to sweep). */
+function ringSnap(): { parent: Body; t: number; r: Vec3; v: Vec3; el: typeof ship.el; rails: boolean } | null {
+  if (cross.ship || ship.docked || ship.landed || ship.crashed || ship.habLanded || ship.parent.def.id !== 'saturn' || !ringWorld()) return null;
+  return { parent: ship.parent, t: ship.t, r: { ...ship.r }, v: { ...ship.v }, el: ship.el, rails: !ship.free && !ship.burn };
+}
+let ringNoteAt = -Infinity;
+/** After she has moved: sweep the frame's flight through the ring; the hull, her velocity and the pieces knocked out follow. */
+function ringHitTick(pre: ReturnType<typeof ringSnap>): void {
+  const w = ringWorld();
+  if (!pre || !w || ship.parent !== pre.parent || ship.docked || ship.landed || ship.crashed || ship.habLanded || !(ship.t > pre.t)) return;
+  const mu = ship.parent.def.mu, t0 = pre.t, t1 = ship.t;
+  const r1 = { ...ship.r }, v1 = { ...ship.v };
+  // On rails all frame: her orbit exactly. Otherwise (a burn, free flight): a cubic through both ends' places and velocities.
+  const onRails = pre.rails && !ship.free && !ship.burn && ship.el === pre.el;
+  const path = onRails
+    ? (t: number, r: Vec3, v: Vec3) => void stateAt(ship.el, mu, t, r, v)
+    : (t: number, r: Vec3, v: Vec3) => {
+      const h = t1 - t0, u = (t - t0) / h, u2 = u * u, u3 = u2 * u;
+      const h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+      const d00 = (6 * u2 - 6 * u) / h, d10 = 3 * u2 - 4 * u + 1, d01 = (-6 * u2 + 6 * u) / h, d11 = 3 * u2 - 2 * u;
+      for (const k of ['x', 'y', 'z'] as const) {
+        r[k] = h00 * pre.r[k] + h10 * h * pre.v[k] + h01 * r1[k] + h11 * h * v1[k];
+        v[k] = d00 * pre.r[k] + d10 * pre.v[k] + d01 * r1[k] + d11 * v1[k];
+      }
+    };
+  const res = w.hitter.sweep(path, ship.q, t0, t1, ship.airMass, hullFor(flownClass().id));
+  for (const id of res.knocked) w.record.add(id, 'knocked', state.t);
+  if (!(res.energy > 0)) return;
+  ship.hull = Math.max(0, ship.hull - res.damage);
+  const R = rings.get('saturn')!;
+  const B = w.hitter.B, rho = Math.hypot(r1.x * B.x.x + r1.y * B.x.y + r1.z * B.x.z, r1.x * B.y.x + r1.y * B.y.y + r1.z * B.y.z);
+  const where = regionAt(R, rho)?.name ?? 'rings';
+  if (ship.hull <= 0) {
+    ship.wreck(`the ice of the ${where}`);
+    stopSurface();
+    stopDocking();
+    flight.on = false;
+    auto.target = null;
+    say(`WRECKED in the ${where}: ${res.hits.length} pieces struck at up to ${res.speed.toFixed(1)} m/s`, 12000);
+    return;
+  }
+  if (Math.hypot(res.dv.x, res.dv.y, res.dv.z) > 1e-6) ship.kick(res.dv);
+  const now = performance.now();
+  if (res.damage > 2e-4 && now - ringNoteAt > 1500) {
+    ringNoteAt = now;
+    const big = res.hits.length ? `, ${res.hits.length} piece${res.hits.length > 1 ? 's' : ''} struck (largest ${(2 * Math.max(...res.hits.map((h) => h.radius))).toFixed(1)} m)` : '';
+    say(`RING ICE at ${res.speed.toFixed(1)} m/s${big}: hull ${(ship.hull * 100).toFixed(1)}%`, 5000);
+  }
+}
+/** Warp at most while she moves through the ring's layer against it at RING_SAFE or more: a frame carries her a chunk or two. */
+function ringWarpMax(): number {
+  const w = ringWorld();
+  if (!w || cross.ship || ship.parent.def.id !== 'saturn' || ship.docked || ship.landed) return WARPS.length - 1;
+  const reach = Math.max(...hullFor(flownClass().id).map((h) => Math.hypot(h.at.x, h.at.y, h.at.z) + h.r));
+  const s = speedInLayer(w.hitter, ship.r, ship.v, reach);
+  if (s < RING_SAFE) return WARPS.length - 1;
+  let i = WARPS.length - 1;
+  while (i > 0 && WARPS[i] * (1 / 30) * s > 40) i--;
+  return i;
+}
+registerSaveSection('rings', {
+  save: () => ({ gone: ringWorld()?.record.save() ?? [] }),
+  load: (d) => ringLoad((d as { gone?: unknown } | null)?.gone ?? []),
+  reset: () => ringLoad([]),
+});
+/** From a save: the record, and its taken pieces as bodies (any other piece body made since goes, unless a ship is at it). */
+function ringLoad(list: unknown): void {
+  const w = ringWorld();
+  if (!w) return;
+  w.record.load(list);
+  w.hitter.reset();
+  const keep = new Set(w.record.taken());
+  for (const b of sys.bodies.filter(isRingPiece)) {
+    if (keep.has(b.def.id) || b === ship.parent || fleet.ships.some((fs) => fs.ship.parent === b)) continue;
+    dropBoulder(b);
+  }
+  for (const id of keep) addRingPiece(id);
+}
+
 // For poking at from the console.
 Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
@@ -5407,7 +5569,44 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
   },
   tau: (km: number) => { const R = rings.get('saturn'); return R ? { tau: tauAt(R, km * 1e3), region: regionAt(R, km * 1e3)?.name ?? null } : null; },
   /** Put the ship in the ring plane at `km` from Saturn's centre, `heightM` off it (positive: the sunlit face; negative: the unlit face), moving `relMs` faster than the local ring along it; `where`: 'day', 'shadow' (in Saturn's shadow) or degrees round from the Sun. */
-  enter: (km = 130000, heightM = 30, relMs = 0, where: 'day' | 'shadow' | number = 'day') => toRing(km, heightM, relMs, where),
+  enter: (km = 130000, heightM = 30, relMs = 0, where: 'day' | 'shadow' | number = 'day', upMs = 0) => toRing(km, heightM, relMs, where, upMs),
+  /**
+   * Cross the ring (a test of R3's collisions): `belowM` m off the plane on the unlit side (default 150), moving
+   * at `upMs` m/s straight through it to the sunlit side, nose first (her bow along the pole); hull mended first.
+   */
+  cross: (upMs = 5, km = 130000, belowM = 150, where: 'day' | 'shadow' | number = 'day') => {
+    const msg = toRing(km, -belowM, 0, where, upMs);
+    const B = ringBasis(sys.get('saturn').def), up = vec3(B.z.x, B.z.y, B.z.z), sideways = Math.abs(up.z) < 0.9 ? vec3(0, 0, 1) : vec3(1, 0, 0);
+    const sun = sys.get('sun').pos, sat = sys.get('saturn').pos;
+    const lit = (sun.x - sat.x) * up.x + (sun.y - sat.y) * up.y + (sun.z - sat.z) * up.z >= 0 ? 1 : -1;
+    const fw = vec3(up.x * lit, up.y * lit, up.z * lit);
+    const sd = vec3(fw.y * sideways.z - fw.z * sideways.y, fw.z * sideways.x - fw.x * sideways.z, fw.x * sideways.y - fw.y * sideways.x);
+    const n = Math.hypot(sd.x, sd.y, sd.z);
+    const sdn = vec3(sd.x / n, sd.y / n, sd.z / n);
+    ship.q = qFromAxes(fw, sdn, vec3(fw.y * sdn.z - fw.z * sdn.y, fw.z * sdn.x - fw.x * sdn.z, fw.x * sdn.y - fw.y * sdn.x));
+    return msg;
+  },
+  /** Pieces she could take with the grapple (CAPTURE_MIN and up) within `radiusM`, nearest first: id, distance, size, tonnes. */
+  pieces: (n = 8, radiusM = 150, minSize = CAPTURE_MIN) => {
+    const w = ringWorld();
+    if (!w || ship.parent.def.id !== 'saturn') return 'not at Saturn';
+    const B = w.hitter.B, r = ship.r;
+    const p = { x: r.x * B.x.x + r.y * B.x.y + r.z * B.x.z, y: r.x * B.y.x + r.y * B.y.y + r.z * B.y.z, z: r.x * B.z.x + r.y * B.z.y + r.z * B.z.z };
+    return w.field.piecesNear(state.t, p, radiusM, minSize, n).map(({ piece: pc, d }) => ({
+      id: pieceId(pc), m: +d.toFixed(1), diameterM: +(2 * pc.s).toFixed(2), tonnes: +((4 / 3) * Math.PI * pc.s ** 3 * 0.5).toFixed(2),
+    }));
+  },
+  /** Take a piece out of the field as a body (by id; default the nearest of a metre and up within 150 m) and look at it. Then space.grapple.clampHere() or 5. */
+  take: (id?: string) => {
+    const b = id ? addRingPiece(id) ?? null : takeNearestPiece();
+    if (!b) return id ? `No piece ${id}` : `No piece of a metre or more within ${TAKE_RANGE} m`;
+    const v = viewOfBody.get(b);
+    if (v) setFocus(v.target);
+    state.dist = Math.max(20, b.def.radius * 12);
+    return `${b.def.name} (${b.def.id}), ${(rockMass(b) / 1000).toFixed(1)} t of water ice: out of the field for good. Clamp on: 5`;
+  },
+  /** Pieces out of the field: taken (bodies now) and knocked out by ships. */
+  gone: () => ringWorld()?.record.entries() ?? [],
   /** Ring pieces near the ship (sim/ringfield.ts): within `radiusM`, at least `minSize` m in radius, nearest first. */
   near: (radiusM = 100, minSize = 0.3, n = 20) => {
     const f = ringNearFor();
@@ -5420,7 +5619,7 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
       ms: +(performance.now() - t0).toFixed(1),
       pieces: list.map(({ piece: pc, pos, d }) => ({
         m: +d.toFixed(2), radiusM: +pc.s.toFixed(3), above: +(pos.z - p.z).toFixed(2),
-        id: `${pc.k}:${pc.lane}:${pc.row}:${pc.slot}`, massT: +((4 / 3) * Math.PI * pc.s ** 3 * 0.5).toFixed(3),
+        id: pieceId(pc), massT: +((4 / 3) * Math.PI * pc.s ** 3 * 0.5).toFixed(3),
       })),
     };
   },

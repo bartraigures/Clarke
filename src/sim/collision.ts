@@ -132,6 +132,14 @@ export const SCRAPE = 0.5;
 /** A single blow at this speed destroys an undamaged ship, m/s. */
 export const WRECK = 6;
 
+/**
+ * Hull lost to a blow that delivers `energy` J to a ship of `massKg`: the
+ * energy over the ship's own kinetic energy at WRECK. A ship striking
+ * something immovable at speed v is energy 1/2 M v^2, so (v / WRECK)^2;
+ * ring pieces hitting her (sim/ringhit.ts) give their own energy.
+ */
+export const damageFromEnergy = (energy: number, massKg: number): number => energy / (0.5 * massKg * WRECK * WRECK);
+
 export interface Hit {
   /** How hard the blow was, as a speed: the speed into the surface plus a share of the sliding speed, m/s. */
   speed: number;
@@ -228,7 +236,7 @@ export function collide(ship: Ship, station: Body): Hit | null {
   ship.v.x += k * n.x - 0.2 * (vx + into * n.x); ship.v.y += k * n.y - 0.2 * (vy + into * n.y); ship.v.z += k * n.z - 0.2 * (vz + into * n.z);
   // Sliding along a surface hurts less than striking it square, but it does hurt.
   const speed = into + 0.2 * slide;
-  const damage = speed < SCRAPE ? 0 : (speed / WRECK) ** 2;
+  const damage = speed < SCRAPE ? 0 : damageFromEnergy(0.5 * speed * speed, 1); // (speed / WRECK)^2
   ship.hull = Math.max(0, ship.hull - damage);
   const wrecked = ship.hull <= 0;
   if (wrecked) ship.wreck(station.def.name);

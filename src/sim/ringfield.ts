@@ -205,7 +205,17 @@ export function turned(n: number, t: number): number {
   return wrap(p - q + (e - qe) - k * TAU_LO);
 }
 
+/** A piece's id: class, lane, row and slot (`rp:k:L:row:slot`); the same piece always has the same id. */
+export const pieceKey = (k: number, L: number, row: number, slot: number) => `rp:${k}:${L}:${row}:${slot}`;
+export const pieceId = (pc: RingPiece) => pieceKey(pc.k, pc.lane, pc.row, pc.slot);
+
 export class RingField {
+  /**
+   * Pieces no longer in the field (taken by a ship, or knocked out by one:
+   * sim/ringpieces.ts keeps the record): `cell` leaves them out, and so does
+   * everything built on it.
+   */
+  readonly gone = new Set<string>();
   readonly R: Rings;
   readonly mu: number;
   readonly laws: SizeLaw[] = [];
@@ -222,8 +232,12 @@ export class RingField {
     this.lawIndex = new Uint8Array(n);
     const seen = new Map<SizeLaw, number>();
     for (let i = 0; i < n; i++) {
-      const g = regionAt(R, R.inner + i * R.step);
-      const law = g ? LAWS[g.name] ?? (g.dust >= 0.5 ? DUSTY : PLAIN) : PLAIN;
+      const r = R.inner + i * R.step, km = r / 1e3;
+      const g = regionAt(R, r);
+      // Inside a named gap (Encke, Keeler, Huygens...) what optical depth there is is dusty ringlets: the moonlet
+      // clearing it has swept the big pieces out (and a ship crossing it meets dust, not ice blocks).
+      const gap = R.gaps?.some((x) => km >= x.inner && km <= x.outer);
+      const law = gap ? DUSTY : g ? LAWS[g.name] ?? (g.dust >= 0.5 ? DUSTY : PLAIN) : PLAIN;
       let j = seen.get(law);
       if (j === undefined) {
         j = this.laws.length;
@@ -275,8 +289,8 @@ export class RingField {
     return (L + 0.5) * LANE * wrap(lambda - turned(this.laneRate(L), t));
   }
 
-  /** The pieces of cell (k, L, row): `row` is the true row index (any integer; hashed mod 2^32). */
-  cell(k: number, L: number, row: number, out: RingPiece[] = []): RingPiece[] {
+  /** The pieces of cell (k, L, row): `row` is the true row index (any integer; hashed mod 2^32). Gone pieces are left out unless `withGone`. */
+  cell(k: number, L: number, row: number, out: RingPiece[] = [], withGone = false): RingPiece[] {
     const p = this.cellMean(k, L) / SLOTS;
     if (!(p > 0)) return out;
     const a = (L + 0.5) * LANE, n = Math.sqrt(this.mu / (a * a * a));
@@ -289,6 +303,7 @@ export class RingField {
     for (let j = 0; j < SLOTS; j++) {
       const h0 = pcg((seed + j) >>> 0);
       if (!(unit(h0) < p)) continue;
+      if (!withGone && this.gone.size && this.gone.has(pieceKey(k, L, row, j))) continue;
       const h1 = pcg(h0), h2 = pcg(h1), h3 = pcg(h2), h4 = pcg(h3), h5 = pcg(h4), h6 = pcg(h5), h7 = pcg(h6);
       const s = Math.pow(lo1 + unit(h1) * (hi1 - lo1), 1 / q1);
       out.push({
