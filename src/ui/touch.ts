@@ -19,9 +19,24 @@ html, body { overscroll-behavior: none; touch-action: manipulation; -webkit-user
 #touchpad button { min-width: 58px; min-height: 48px; padding: 2px; font-size: 11px; }
 body.planhidden #plan { display: none !important; }
 body.mapopen #touchpad { display: none; }
-#savebar { bottom: calc(8px + env(safe-area-inset-bottom)) !important; right: calc(104px + env(safe-area-inset-right)) !important; }
-#mapbtn { bottom: calc(8px + env(safe-area-inset-bottom)) !important; right: calc(14px + env(safe-area-inset-right)) !important; }
-#savebar button, #mapbtn { min-height: 44px; padding: 2px 10px; }
+/* On touch the bar has its own Save, Star map and ? buttons: the save bar keeps only Load, New game and
+   Credits, stacked at the right edge halfway down, clear of the touch bar and the autopilot panel. */
+#mapbtn { display: none !important; }
+#savebar { top: 42% !important; bottom: auto !important;
+  right: calc(8px + env(safe-area-inset-right)) !important; flex-direction: column; align-items: stretch; z-index: 21; }
+#savebar button { min-height: 36px; padding: 2px 8px; font-size: 11px; }
+#savebar button:first-child, #savebar button:nth-child(2) { display: none; } /* Controls and Save: on the touch bar */
+/* Phones (narrow): a smaller HUD and smaller buttons so it all fits. */
+@media (max-width: 600px) {
+  #hud { font-size: 9px; line-height: 1.35; top: calc(4px + env(safe-area-inset-top)) !important; left: 6px !important; }
+  .touchbar button { font-size: 11px; padding: 2px 7px; min-height: 40px; min-width: 40px; }
+  #touchbar { max-width: calc(100vw - 16px); gap: 4px; }
+  #touchpad { grid-template-columns: repeat(3, 50px); gap: 4px; }
+  #touchpad button { min-width: 50px; min-height: 42px; font-size: 10px; }
+  #savebar button { min-height: 30px; font-size: 10px; }
+  #plan, #trade, #fleet, #contacts { font-size: 10px; max-width: calc(100vw - 12px); }
+  .label { font-size: 10px; }
+}
 `;
 
 export interface TouchHooks {
