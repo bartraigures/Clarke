@@ -577,6 +577,8 @@ export class Ship {
   pushAim: { dir: PushDirName | 'auto' | Vec3; window: number } = { dir: 'auto', window: PUSH_WINDOW.def };
   /** While pushing by hand: whether the drive fired in the last step (the HUD's cue). */
   pushFiring = false;
+  /** When the last planned push ended (delivered, or the tanks ran dry), ship's clock: the rock's autopilot (pairpilot.ts) plans on from there. */
+  pushEnded = -Infinity;
   /** Why the drive last refused to push a clamped rock (for the HUD), and when. */
   pushNote: { t: number; reason: string } | null = null;
   // ----- in air (aero.ts, airflight.ts) -----
@@ -1766,6 +1768,7 @@ export class Ship {
     const dry = this.dvLeft <= 1e-9;
     if (burn && (burn.remaining <= 1e-9 || dry)) {
       this.burn = null;
+      this.pushEnded = this.t;
       if (dry) this.nodes = [];
       else this.nodes.shift();
       this.armed = this.armed && this.nodes.length > 0;
