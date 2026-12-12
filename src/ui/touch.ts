@@ -33,7 +33,7 @@ body.mapopen #touchpad { display: none; }
   background: rgba(18, 33, 31, 0.95); border: 1px solid #2c4a45; border-radius: 6px; color: #fff; z-index: 1; }
 /* Phones (narrow): a smaller HUD and smaller buttons so it all fits. */
 @media (max-width: 600px) {
-  #hud { font-size: 9px; line-height: 1.35; top: calc(4px + env(safe-area-inset-top)) !important; left: 6px !important; }
+  #hud { font-size: 9px; line-height: 1.35; top: calc(4px + env(safe-area-inset-top)) !important; left: 6px !important; white-space: pre-wrap; max-width: calc(100vw - 12px); }
   .touchbar button { font-size: 11px; padding: 2px 7px; min-height: 40px; min-width: 40px; }
   #touchbar { max-width: calc(100vw - 16px); gap: 4px; }
   #touchpad { grid-template-columns: repeat(3, 50px); gap: 4px; }

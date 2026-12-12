@@ -107,7 +107,7 @@ describe('no landing with a ship on the cradle', () => {
   it('the landing and climbing autopilots refuse, until she is launched', () => {
     const f = setup();
     expect(f.ship.carrying).toBe('Pinnace 1');
-    expect(() => SurfacePilot.land(f.ship, f.moon, { kind: 'point', lat: 0, lon: 30 })).toThrow(/Launch Pinnace 1 first \(or stow her at a station\): the cradle can't carry her through a landing/);
+    expect(() => SurfacePilot.land(f.ship, f.moon, { kind: 'point', lat: 0, lon: 30 })).toThrow(/Launch Pinnace 1 first \(6: fleet, launch\), or dock at a station and stow her there \(6: stow\): the cradle can't carry her through a landing/);
     expect(() => SurfacePilot.ascend(f.ship, f.moon)).toThrow(/Launch Pinnace 1 first/);
     expect(f.fleet.launch(f.index)).toBe(f.index);
     f.fleet.switchTo(0);

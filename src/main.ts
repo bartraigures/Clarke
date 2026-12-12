@@ -97,7 +97,7 @@ import {
   type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
   inertialToFixed, latLon,
 } from './sim/surface';
-import { PARKED, SurfacePilot, autopilotRefusal, choosePad, cradleRefusal, landHereTarget, parkedAt, type SurfaceTarget } from './sim/surfacepilot';
+import { PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, parkedAt, type SurfaceTarget } from './sim/surfacepilot';
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
 import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, usesHeightMap } from './sim/landings';
@@ -2315,7 +2315,24 @@ function goToSite(site: SurfaceSite, mode: PlanMode) {
     return comeInTo(body, mode, arrival);
   }
   if (ship.burn) return;
-  if (ship.carrying && !ship.landed) return void say(cradleRefusal(ship.carrying, 'a landing'), 7000);
+  // A ship that cannot land here (barque, privateer, lugger; or any ship with a lander on her cradle):
+  // fly her to the low orbit over the site, and say how to send the lander (or another ship) down.
+  if ((ship.noLanding || ship.carrying) && !ship.landed) {
+    const then = ship.carrying
+      ? `then launch ${ship.carrying} (6: fleet), switch to her, and Go to ${site.name}`
+      : `${ship.noLanding}`;
+    if (ship.parent === body && !ship.docked) return void say(`Over ${body.def.name}: ${then}`, 9000);
+    if (ship.docked) undock(ship);
+    stopDocking();
+    stopSurface();
+    flight.on = false;
+    ship.setFree(false);
+    if (ship.free) return void say('On a path into the ground: climb clear first');
+    ship.nodes = [];
+    ship.armed = false;
+    Object.assign(auto, { target: body, mode, legs: 0, status: 'Plotting…', arrival: { altitude: siteOrbit(site) } });
+    return void say(`To a low orbit over ${site.name} on ${body.def.name}; ${then}`, 9000);
+  }
   if (ship.landed) {
     return void say(landedPad()?.site.id === site.id ? `Already down at ${site.name}` : 'Standing on the ground: lift off first (3: climb to orbit)');
   }

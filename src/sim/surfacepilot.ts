@@ -79,7 +79,7 @@ export function autopilotRefusal(body: Body, accel: number, rating: AirRating = 
  * through a tail-first landing with her hanging sideways off the keel.
  */
 export const cradleRefusal = (carried: string, what: 'a landing' | 'a lift-off'): string =>
-  `Launch ${carried} first (or stow her at a station): the cradle can't carry her through ${what}`;
+  `Launch ${carried} first (6: fleet, launch), or dock at a station and stow her there (6: stow): the cradle can't carry her through ${what}`;
 
 /**
  * Delta-v the autopilot wants in hand before it starts down from an orbit of
