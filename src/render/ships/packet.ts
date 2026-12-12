@@ -65,6 +65,12 @@ function sectionAt(x: number): Station {
   return STATIONS[STATIONS.length - 1];
 }
 
+/** Height of the middle of the hull's section at x (design units): the axis its faces look away from. */
+export const hullCentreZ = (x: number) => {
+  const s = sectionAt(x);
+  return (s.zt + s.zb) / 2;
+};
+
 /** The eight corners of a section, port roof first, going down the port side and up the starboard. */
 const corners = (s: Station): Pt[] =>
   [[s.wt, s.zt], [s.wm, s.zs], [s.wm, s.zl], [s.wb, s.zb], [-s.wb, s.zb], [-s.wm, s.zl], [-s.wm, s.zs], [-s.wt, s.zt]];
@@ -474,7 +480,8 @@ function portholes(g: THREE.Group, k: Mats, seed: number, glassMat: THREE.Materi
   const lit = spots.map(() => rnd() < 0.3);
   const nLit = lit.filter(Boolean).length;
   const bez = new THREE.InstancedMesh(bezel, k.mech, spots.length);
-  const dark = new THREE.InstancedMesh(disc, glassMat, spots.length - nLit);
+  const dark = new THREE.InstancedMesh(disc, glassMat, Math.max(1, spots.length - nLit));
+  dark.count = spots.length - nLit;
   const glowMat = glow(0xffffff, 'porthole-lit');
   const bright = new THREE.InstancedMesh(disc, glowMat, Math.max(1, nLit));
   bright.count = nLit;
@@ -689,10 +696,10 @@ export function buildPacket(opts: PacketOptions = {}): THREE.Group {
       // A guide petal leaning inwards ahead of the ring: a tapered plate.
       const geo = chamferBox(0.32, 0.04, 0.34, 0.01);
       const pm = new THREE.Mesh(geo, k.panel);
-      pm.position.set(PX + 0.32, 0, 0.98);
+      pm.position.set(PX + 0.05, 0, 1.12); // standing round the capture ring, short of the port face
       pm.rotation.y = 0.35;
       petal.add(pm);
-      box(petal, k.mech, 0.12, 0.1, 0.12, PX + 0.16, 0, 1.02, 0.02);
+      box(petal, k.mech, 0.12, 0.1, 0.12, PX - 0.12, 0, 1.06, 0.02);
       d.add(petal);
     }
     for (let i = 0; i < 6; i++) {

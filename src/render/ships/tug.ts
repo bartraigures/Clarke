@@ -1,12 +1,12 @@
 // Asteroid tug: a compact working boat (41 m, crew of two to four) that
 // catches a small asteroid at its bow and pushes it home. Plain working
-// hardware in the manner of render/carrier.ts: bare lattice truss,
-// foil-wrapped water tanks, dull radiators, a shadow-shielded drive cluster
-// aft, a small white crew module, heavy thruster quads on booms at both ends,
-// and at the bow a ring of six grapple arms round a docking port, the widest
-// part of the ship when the arms are spread. No livery, no markings. Informed
-// by art/concepts/tug-a.png and tug-b.png (drawn larger than this; the layout
-// is theirs, the size is not).
+// hardware: a bare lattice truss, foil-wrapped water tanks, dull radiators, a
+// shadow-shielded drive cluster aft, a small white crew module, heavy
+// thruster quads on booms at both ends, and at the bow a ring of six grapple
+// arms round a docking port, the widest part of the ship when the arms are
+// spread. No livery; hazard banding on the grapple and yellow walkway rails.
+// Informed by art/concepts/tug-a.png and tug-b.png (drawn larger than this;
+// the layout is theirs, the size is not).
 //
 // Local frame as for the Packet: +X forward (bow), +Y port, +Z up. The group
 // is scaled by SCALE like buildPacket's, so children are in design units
@@ -14,11 +14,13 @@
 // out from sim/tug.ts TUG_LAYOUT, in metres; the exported constants below are
 // the same points in design units.
 //
-// To keep draw calls down, the fixed parts are merged into one mesh per
-// material once built; only the grapple arms (two pieces each) and the plume
-// stay separate.
+// Surfaces come from render/hullkit.ts. To keep draw calls down the fixed
+// parts are merged into one mesh per material once built; only the grapple
+// arms (two pieces each, one mesh per material per piece) and the plume stay
+// separate.
 import * as THREE from 'three/webgpu';
 import { TUG_LAYOUT } from '../../sim/tug';
+import { bake, bellMaterial, chamferBox, glass, glow, hazardMaterial, revolve, rodMesh, surface } from '../hullkit';
 
 /** Metres per design unit (the same as the Packet's, so main.ts scales both alike). */
 export const SCALE = 2.5;
@@ -37,20 +39,7 @@ export const TUG_RCS_QUADS: readonly (readonly [number, number, number, number, 
   return [q.x / SCALE, q.y / SCALE, q.z / SCALE, q.y / r, q.z / r] as const;
 });
 
-// ---------- textures and materials (made on first use, so importing this needs no DOM) ----------
-function paint(w: number, h: number, draw: (g: CanvasRenderingContext2D, rnd: () => number) => void, seed: number): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  let s = seed;
-  draw(c.getContext('2d')!, () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296));
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 8;
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  return t;
-}
-
+// ---------- materials (made on first use, so importing this needs no GPU or DOM) ----------
 interface Kit {
   truss: THREE.Material;
   gold: THREE.Material;
@@ -58,228 +47,150 @@ interface Kit {
   white: THREE.Material;
   metal: THREE.Material;
   dark: THREE.Material;
-  bell: THREE.Material;
+  rail: THREE.Material;
+  bellOut: THREE.Material;
+  bellIn: THREE.Material;
   shield: THREE.Material;
   radiator: THREE.Material;
   glass: THREE.Material;
+  lit: THREE.Material;
   lamp: THREE.Material;
+  hazard: THREE.Material;
+  red: THREE.Material;
+  green: THREE.Material;
 }
 let kit: Kit | null = null;
 
 function materials(): Kit {
-  if (kit) return kit;
-  const truss = paint(256, 256, (g) => {
-    g.strokeStyle = '#b9bcc0';
-    g.lineCap = 'square';
-    g.lineWidth = 22;
-    for (const y of [11, 245]) { g.beginPath(); g.moveTo(0, y); g.lineTo(256, y); g.stroke(); }
-    g.lineWidth = 14;
-    g.beginPath(); g.moveTo(7, 0); g.lineTo(7, 256); g.stroke();
-    g.lineWidth = 10;
-    g.strokeStyle = '#9da1a6';
-    g.beginPath(); g.moveTo(0, 0); g.lineTo(256, 256); g.moveTo(0, 256); g.lineTo(256, 0); g.stroke();
-  }, 1);
-  const crinkle = paint(256, 256, (g, rnd) => {
-    g.fillStyle = '#888';
-    g.fillRect(0, 0, 256, 256);
-    for (let k = 0; k < 900; k++) {
-      const v = Math.floor(70 + rnd() * 185);
-      g.fillStyle = `rgb(${v},${v},${v})`;
-      const x = rnd() * 256, y = rnd() * 256;
-      g.beginPath();
-      g.moveTo(x, y);
-      g.lineTo(x + (rnd() - 0.5) * 50, y + (rnd() - 0.5) * 50);
-      g.lineTo(x + (rnd() - 0.5) * 50, y + (rnd() - 0.5) * 50);
-      g.fill();
-    }
-  }, 3);
-  const panels = paint(256, 256, (g, rnd) => {
-    g.fillStyle = '#d6d7d4';
-    g.fillRect(0, 0, 256, 256);
-    for (let y = 0; y < 256; y += 64) {
-      for (let x = 0; x < 256; x += 64) {
-        g.fillStyle = `rgba(0,0,0,${rnd() * 0.08})`;
-        g.fillRect(x, y, 64, 64);
-      }
-    }
-    g.strokeStyle = 'rgba(60,60,60,0.55)';
-    g.lineWidth = 1.5;
-    for (let p = 0; p <= 256; p += 64) { g.beginPath(); g.moveTo(p, 0); g.lineTo(p, 256); g.moveTo(0, p); g.lineTo(256, p); g.stroke(); }
-  }, 5);
-  const pits = paint(256, 256, (g, rnd) => {
-    g.fillStyle = '#6d6f72';
-    g.fillRect(0, 0, 256, 256);
-    for (let k = 0; k < 260; k++) {
-      const x = rnd() * 256, y = rnd() * 256, r = 1 + rnd() * rnd() * 8;
-      g.fillStyle = `rgba(20,18,16,${0.3 + rnd() * 0.5})`;
-      g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
-    }
-  }, 7);
-  const fins = paint(256, 256, (g) => {
-    g.fillStyle = '#4a2620';
-    g.fillRect(0, 0, 256, 256);
-    g.fillStyle = 'rgba(0,0,0,0.4)';
-    for (let y = 0; y < 256; y += 16) g.fillRect(0, y, 256, 5);
-    g.fillStyle = '#3a3b3e';
-    g.fillRect(0, 0, 8, 256);
-    g.fillRect(0, 0, 256, 6);
-  }, 9);
-  fins.repeat.set(1, 2);
-  kit = {
-    truss: new THREE.MeshStandardMaterial({ map: truss, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.55, metalness: 0.6 }),
-    gold: new THREE.MeshStandardMaterial({ color: 0xd9a93c, map: crinkle, roughness: 0.38, metalness: 0.85 }),
-    silver: new THREE.MeshStandardMaterial({ color: 0xd8dadd, map: crinkle, roughness: 0.35, metalness: 0.9 }),
-    white: new THREE.MeshStandardMaterial({ map: panels, roughness: 0.7, metalness: 0.05, flatShading: true }),
-    metal: new THREE.MeshStandardMaterial({ color: 0x9a9ea3, roughness: 0.5, metalness: 0.7, flatShading: true }),
-    dark: new THREE.MeshStandardMaterial({ color: 0x2f3033, roughness: 0.7, metalness: 0.5, flatShading: true }),
-    bell: new THREE.MeshStandardMaterial({ color: 0x2c2826, roughness: 0.45, metalness: 0.85, side: THREE.DoubleSide }),
-    shield: new THREE.MeshStandardMaterial({ map: pits, roughness: 0.9, metalness: 0.3 }),
-    radiator: new THREE.MeshStandardMaterial({ map: fins, emissiveMap: fins, emissive: 0xff4020, emissiveIntensity: 0.35, roughness: 0.9, metalness: 0.1, side: THREE.DoubleSide }),
-    glass: new THREE.MeshStandardMaterial({ color: 0x10161d, emissive: 0xffd98a, emissiveIntensity: 0.6, roughness: 0.2, metalness: 0.3 }),
-    lamp: new THREE.MeshBasicMaterial({ color: 0xfff4dd }),
-  };
-  return kit;
-}
-
-// ---------- merging ----------
-/**
- * Replace every mesh under `root` (but not under any of `skip`) with one merged
- * mesh per material, in root's own coordinates. Geometries must carry
- * position, normal and uv, which all of three's built-in shapes do.
- */
-function bake(root: THREE.Object3D, skip: THREE.Object3D[] = []): void {
-  root.updateMatrixWorld(true);
-  const inv = root.matrixWorld.clone().invert();
-  const groups = new Map<THREE.Material, THREE.BufferGeometry[]>();
-  const found: THREE.Mesh[] = [];
-  const walk = (o: THREE.Object3D) => {
-    if (skip.includes(o)) return;
-    if ((o as THREE.Mesh).isMesh) found.push(o as THREE.Mesh);
-    for (const c of o.children) walk(c);
-  };
-  for (const c of root.children) walk(c);
-  for (const m of found) {
-    const geo = (m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone());
-    geo.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld));
-    const mat = m.material as THREE.Material;
-    if (!groups.has(mat)) groups.set(mat, []);
-    groups.get(mat)!.push(geo);
-    m.removeFromParent();
-  }
-  // Drop the now-empty groups left behind.
-  const prune = (o: THREE.Object3D) => {
-    for (const c of [...o.children]) {
-      if (skip.includes(c)) continue;
-      prune(c);
-      if (!(c as THREE.Mesh).isMesh && c.children.length === 0 && c.type === 'Group' && !c.name) c.removeFromParent();
-    }
-  };
-  prune(root);
-  for (const [mat, geos] of groups) {
-    let n = 0;
-    for (const g of geos) n += g.attributes.position.count;
-    const pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), uv = new Float32Array(n * 2);
-    let at = 0;
-    for (const g of geos) {
-      const c = g.attributes.position.count;
-      pos.set(g.attributes.position.array as Float32Array, at * 3);
-      nor.set(g.attributes.normal.array as Float32Array, at * 3);
-      if (g.attributes.uv) uv.set(g.attributes.uv.array as Float32Array, at * 2);
-      at += c;
-      g.dispose();
-    }
-    const merged = new THREE.BufferGeometry();
-    merged.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    merged.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
-    merged.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-    merged.computeBoundingSphere();
-    root.add(new THREE.Mesh(merged, mat));
-  }
+  return (kit ??= {
+    truss: surface({ name: 'tug-truss', color: 0xa9adb2, detail: 'machinery', roughness: 0.42, metalness: 0.85, wear: 0.1, grime: 0.4 }),
+    gold: surface({ name: 'tug-foil-gold', color: 0xd2a640, detail: 'foil', roughness: 0.28, metalness: 1, grime: 0.15 }),
+    silver: surface({ name: 'tug-foil-silver', color: 0xd4d7db, detail: 'foil', roughness: 0.24, metalness: 1, grime: 0.15 }),
+    white: surface({ name: 'tug-white', color: 0xd9d9d4, detail: 'plating', roughness: 0.6, metalness: 0.05, wear: 0.35, grime: 0.45 }),
+    metal: surface({ name: 'tug-metal', color: 0x9a9ea3, detail: 'machinery', roughness: 0.4, metalness: 0.8, wear: 0.15, grime: 0.35 }),
+    dark: surface({ name: 'tug-dark', color: 0x2f3033, detail: 'machinery', roughness: 0.6, metalness: 0.5, wear: 0.35, grime: 0.3 }),
+    rail: surface({ name: 'tug-rail', color: 0xd9a520, detail: 'machinery', roughness: 0.55, metalness: 0.2, wear: 0.4, grime: 0.3 }),
+    bellOut: bellMaterial(false),
+    bellIn: bellMaterial(true),
+    shield: surface({ name: 'tug-shield', color: 0x6d6f72, detail: 'machinery', roughness: 0.85, metalness: 0.35, wear: 0.2, grime: 0.6 }),
+    radiator: surface({ name: 'tug-radiator', color: 0x3c2a26, detail: 'radiator', roughness: 0.75, metalness: 0.3, grime: 0.2, emissive: [0xff4020, 0.12], side: THREE.DoubleSide }),
+    glass: glass('tug-glass'),
+    lit: glow(0xd9b47a, 'tug-window-lit'),
+    lamp: glow(0xfff4dd, 'tug-floodlight'),
+    hazard: hazardMaterial(),
+    red: glow(0xff3020, 'tug-light-port'),
+    green: glow(0x30ff60, 'tug-light-stbd'),
+  });
 }
 
 // ---------- building blocks (all in metres; the metres group is scaled into design units) ----------
-const X = new THREE.Vector3(1, 0, 0), Y = new THREE.Vector3(0, 1, 0);
+const V = (x: number, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const X = V(1);
 
-function box(g: THREE.Object3D, mat: THREE.Material, sx: number, sy: number, sz: number, x: number, y: number, z: number): THREE.Mesh {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat);
+function add(g: THREE.Object3D, geo: THREE.BufferGeometry, mat: THREE.Material, x = 0, y = 0, z = 0, keepUV = false): THREE.Mesh {
+  const m = new THREE.Mesh(geo, mat);
   m.position.set(x, y, z);
+  if (keepUV) m.userData.uv = 'keep';
   g.add(m);
   return m;
 }
 
-/** Cylinder or frustum along X from x0 (radius r0) to x1 (radius r1), centred on (y, z). */
-function tube(g: THREE.Object3D, mat: THREE.Material, x0: number, x1: number, r0: number, r1: number, sides: number, y = 0, z = 0): THREE.Mesh {
-  const m = new THREE.Mesh(new THREE.CylinderGeometry(r1, r0, x1 - x0, sides), mat);
-  m.rotation.z = -Math.PI / 2;
-  m.position.set((x0 + x1) / 2, y, z);
-  g.add(m);
-  return m;
+function box(g: THREE.Object3D, mat: THREE.Material, sx: number, sy: number, sz: number, x: number, y: number, z: number, b = 0.04): THREE.Mesh {
+  return add(g, chamferBox(sx, sy, sz, b), mat, x, y, z);
 }
 
-/** A round bar from a to b. */
+/** Revolved part along X, centred on (y, z). */
+function lathe(g: THREE.Object3D, mat: THREE.Material, profile: [number, number][], sides: number, y = 0, z = 0, keepUV = false): THREE.Mesh {
+  return add(g, revolve(profile, sides), mat, 0, y, z, keepUV);
+}
+
 function rod(g: THREE.Object3D, mat: THREE.Material, a: THREE.Vector3, b: THREE.Vector3, r: number, sides = 6): THREE.Mesh {
-  const d = b.clone().sub(a);
-  const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, d.length(), sides), mat);
-  m.position.copy(a).add(b).multiplyScalar(0.5);
-  m.quaternion.setFromUnitVectors(Y, d.normalize());
+  const m = rodMesh(mat, a, b, r, sides);
   g.add(m);
   return m;
 }
 
-/** Open lattice beam of square section `w` from a to b: four see-through faces and four solid corner longerons. */
-function lattice(g: THREE.Object3D, k: Kit, a: THREE.Vector3, b: THREE.Vector3, w: number): void {
-  const beam = new THREE.Group();
+/**
+ * Open lattice beam of square section `w` from a to b: four corner longerons,
+ * a batten frame every bay (one bay per `w` of length) and a diagonal across
+ * each face of each bay, alternating. Real geometry, merged later.
+ */
+function lattice(g: THREE.Object3D, mat: THREE.Material, a: THREE.Vector3, b: THREE.Vector3, w: number): void {
   const d = b.clone().sub(a);
   const L = d.length();
-  beam.position.copy(a).add(b).multiplyScalar(0.5);
-  beam.quaternion.setFromUnitVectors(X, d.normalize());
-  // One bay of the truss pattern per `w` of length: stretch the uvs, so every beam shares one material.
+  const q = new THREE.Quaternion().setFromUnitVectors(X, d.clone().normalize());
+  const at = (s: number, cy: number, cz: number) => V(s, (cy * w) / 2, (cz * w) / 2).applyQuaternion(q).add(a);
   const bays = Math.max(1, Math.round(L / w));
-  for (let n = 0; n < 4; n++) {
-    const turn = new THREE.Group();
-    turn.rotation.x = (n * Math.PI) / 2;
-    const geo = new THREE.PlaneGeometry(L, w);
-    const uv = geo.attributes.uv;
-    for (let i = 0; i < uv.count; i++) uv.setX(i, uv.getX(i) * bays);
-    const p = new THREE.Mesh(geo, k.truss);
-    p.position.z = w / 2;
-    turn.add(p);
-    beam.add(turn);
+  const rl = w * 0.045, rb = w * 0.025;
+  const C: [number, number][] = [[1, 1], [-1, 1], [-1, -1], [1, -1]];
+  for (const [cy, cz] of C) rod(g, mat, at(0, cy, cz), at(L, cy, cz), rl, 6);
+  for (let i = 0; i <= bays; i++) {
+    const s = (i / bays) * L;
+    for (let k = 0; k < 4; k++) rod(g, mat, at(s, ...C[k]), at(s, ...C[(k + 1) % 4]), rb, 4);
+    if (i === bays) break;
+    const s1 = ((i + 1) / bays) * L;
+    for (let k = 0; k < 4; k++) {
+      const [p, n] = (i + k) % 2 ? [C[k], C[(k + 1) % 4]] : [C[(k + 1) % 4], C[k]];
+      rod(g, mat, at(s, ...p), at(s1, ...n), rb, 4);
+    }
   }
-  // Longerons stay visible edge-on, where the alpha-tested faces vanish.
-  for (const [sy, sz] of [[1, 1], [-1, 1], [-1, -1], [1, -1]]) {
-    box(beam, k.metal, L, w * 0.08, w * 0.08, 0, (sy * w) / 2, (sz * w) / 2);
-  }
-  g.add(beam);
 }
 
-/** A thruster quad, local +Z outboard: housing and five nozzles (fore, aft, both ways across, out). About 1.3 m across. */
+/** A thruster quad, local +Z outboard: housing on a pedestal, blanketed cap, five small bells (fore, aft, both ways across, out). About 1.3 m across. */
 function quad(g: THREE.Object3D, k: Kit, x: number, y: number, z: number, outY: number, outZ: number): void {
   const q = new THREE.Group();
   q.position.set(x, y, z);
   q.rotation.x = Math.atan2(outZ, outY) - Math.PI / 2;
-  box(q, k.dark, 0.9, 0.9, 0.55, 0, 0, 0.2);
-  box(q, k.metal, 0.75, 0.75, 0.12, 0, 0, 0.53);
+  box(q, k.dark, 0.9, 0.9, 0.55, 0, 0, 0.2, 0.08);
+  box(q, k.gold, 0.6, 0.6, 0.05, 0, 0, 0.49, 0.02);
+  box(q, k.metal, 0.5, 0.5, 0.4, 0, 0, -0.25, 0.04); // pedestal onto the boom
+  const prof: [number, number][] = [[-0.18, 0.08], [-0.06, 0.13], [0.06, 0.17], [0.18, 0.2]];
+  const inner = revolve(prof, 10, true), outer = revolve(prof.map(([px, r]) => [px, r + 0.012] as [number, number]), 10);
+  const lip = revolve([[0.16, 0.2], [0.16, 0.218], [0.18, 0.218], [0.18, 0.2]], 10);
   for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]]) {
-    const n = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.08, 0.36, 10, 1, true), k.bell);
+    const n = new THREE.Group();
     n.position.set(dx * 0.6, dy * 0.6, 0.25 + dz * 0.45);
-    n.quaternion.setFromUnitVectors(Y, new THREE.Vector3(dx, dy, dz));
+    n.quaternion.setFromUnitVectors(X, V(dx, dy, dz));
+    add(n, outer, k.bellOut, 0, 0, 0, true);
+    add(n, inner, k.bellIn, 0, 0, 0, true);
+    add(n, lip, k.metal);
+    box(n, k.metal, 0.12, 0.14, 0.14, -0.24, 0, 0, 0.02); // valve
     q.add(n);
   }
   g.add(q);
 }
 
-/** A foil-wrapped water tank along X: a cylinder with domed ends, three straps. */
-function tank(g: THREE.Object3D, k: Kit, foil: THREE.Material, x: number, y: number, z: number, r: number, len: number): void {
-  const t = new THREE.Mesh(new THREE.CapsuleGeometry(r, len, 6, 20), foil);
-  t.rotation.z = -Math.PI / 2;
-  t.position.set(x, y, z);
-  g.add(t);
-  for (const dx of [-len / 2, 0, len / 2]) {
-    const strap = new THREE.Mesh(new THREE.TorusGeometry(r * 1.01, 0.05, 6, 24), k.metal);
-    strap.rotation.y = Math.PI / 2;
-    strap.position.set(x + dx, y, z);
-    g.add(strap);
+/** A foil-wrapped water tank along X: cylinder with domed ends, blanket bands alternating gold and silver, straps and saddles. */
+function tank(g: THREE.Object3D, k: Kit, x: number, y: number, z: number, r: number, len: number, startGold: boolean): void {
+  const segs = 3;
+  for (let i = 0; i < segs; i++) {
+    const x0 = x - len / 2 + (i * len) / segs, x1 = x0 + len / segs;
+    const mat = (i % 2 === 0) === startGold ? k.gold : k.silver;
+    lathe(g, mat, [[x0, r], [x1, r]], 28, y, z);
+  }
+  const dome = (xc: number, dir: number, mat: THREE.Material) => {
+    const prof: [number, number][] = [];
+    for (let i = 0; i <= 6; i++) { const a = (i / 6) * (Math.PI / 2); prof.push([xc + dir * Math.sin(a) * r * 0.75, Math.cos(a) * r]); }
+    if (dir < 0) prof.reverse();
+    lathe(g, mat, prof, 28, y, z);
+  };
+  const lastGold = ((segs - 1) % 2 === 0) === startGold;
+  dome(x + len / 2, 1, lastGold ? k.gold : k.silver);
+  dome(x - len / 2, -1, startGold ? k.gold : k.silver);
+  for (let i = 0; i <= segs; i++) {
+    const xs = x - len / 2 + (i * len) / segs;
+    lathe(g, k.metal, [[xs - 0.08, r], [xs - 0.08, r + 0.05], [xs + 0.08, r + 0.05], [xs + 0.08, r]], 28, y, z);
+  }
+}
+
+/** A grab rail on stanchions, standing h off a surface whose outward normal is n. */
+function handrail(g: THREE.Object3D, mat: THREE.Material, a: THREE.Vector3, b: THREE.Vector3, n: THREE.Vector3, h = 0.15): void {
+  const off = n.clone().multiplyScalar(h);
+  rod(g, mat, a.clone().add(off), b.clone().add(off), 0.025, 5);
+  const L = a.distanceTo(b), c = Math.max(2, Math.round(L / 0.8) + 1);
+  for (let i = 0; i < c; i++) {
+    const p = a.clone().lerp(b, i / (c - 1));
+    rod(g, mat, p, p.clone().add(off), 0.02, 4);
   }
 }
 
@@ -323,34 +234,43 @@ function buildGrapple(k: Kit): THREE.Group {
   g.name = 'grapple';
   const R = TUG_LAYOUT.ringRadius;
   const P = TUG_LAYOUT.port.pos.x;
-  // Hub, with the docking port at its nose.
-  tube(g, k.dark, 12.5, 15.6, 1.4, 1.4, 16);
-  tube(g, k.metal, 15.6, 16.3, 1.15, 1.0, 16);
-  tube(g, k.white, 16.3, P, 0.85, 0.85, 20);
-  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.8, 0.12, 8, 24), k.metal);
-  collar.rotation.y = Math.PI / 2;
-  collar.position.x = P;
-  g.add(collar);
-  // Ring frame: two hoops braced together, six spokes to the hub.
-  for (const [x, r] of [[RING_X, 0.22], [RING_X - 1.2, 0.16]] as const) {
-    const hoop = new THREE.Mesh(new THREE.TorusGeometry(R, r, 8, 48), k.metal);
-    hoop.rotation.y = Math.PI / 2;
-    hoop.position.x = x;
-    g.add(hoop);
+  // Hub, with the docking port at its nose: collar, capture ring, three guide petals, latches.
+  lathe(g, k.dark, [[12.5, 0], [12.5, 1.3], [12.6, 1.4], [15.5, 1.4], [15.6, 1.3], [15.6, 0]], 20);
+  lathe(g, k.metal, [[15.6, 0], [15.6, 1.15], [16.3, 1.0], [16.3, 0]], 20);
+  lathe(g, k.white, [[16.3, 0], [16.3, 0.85], [P - 0.15, 0.85], [P - 0.15, 0]], 24);
+  lathe(g, k.metal, [[P - 0.15, 0.6], [P - 0.15, 0.95], [P, 0.92], [P, 0.6], [P - 0.15, 0.6]], 24); // capture ring
+  lathe(g, k.dark, [[P - 0.05, 0.6], [P - 0.05, 0]], 24); // hatch face
+  for (let i = 0; i < 3; i++) {
+    const a = (i * Math.PI * 2) / 3 + Math.PI / 2;
+    const p = new THREE.Group();
+    p.rotation.x = a;
+    const petal = box(p, k.white, 0.4, 0.05, 0.45, P + 0.12, 0, 0.82, 0.015);
+    petal.rotation.y = 0.45;
+    g.add(p);
+  }
+  for (let i = 0; i < 6; i++) {
+    const a = (i * Math.PI) / 3 + Math.PI / 6;
+    box(g, k.metal, 0.18, 0.14, 0.14, P - 0.25, 0.95 * Math.cos(a), 0.95 * Math.sin(a), 0.02);
+  }
+  // Ring frame: two hoops (box-section, chamfered) braced together, six spokes to the hub.
+  for (const [x, t, h] of [[RING_X, 0.22, 0.5], [RING_X - 1.2, 0.16, 0.36]] as const) {
+    lathe(g, k.metal, [[x - t, R - h / 2], [x - t, R + h / 2], [x + t, R + h / 2], [x + t, R - h / 2], [x - t, R - h / 2]], 64);
   }
   for (let n = 0; n < 12; n++) {
     const a = (n * Math.PI) / 6, c = Math.cos(a), s = Math.sin(a);
     const b = ((n + 1) * Math.PI) / 6;
-    rod(g, k.metal, new THREE.Vector3(RING_X, R * c, R * s), new THREE.Vector3(RING_X - 1.2, R * Math.cos(b), R * Math.sin(b)), 0.07);
+    rod(g, k.metal, V(RING_X, R * c, R * s), V(RING_X - 1.2, R * Math.cos(b), R * Math.sin(b)), 0.07);
     if (n % 2 === 0) {
-      rod(g, k.dark, new THREE.Vector3(RING_X - 0.5, 1.4 * c, 1.4 * s), new THREE.Vector3(RING_X - 0.5, R * c, R * s), 0.14, 8);
-      rod(g, k.metal, new THREE.Vector3(12.8, 1.4 * c, 1.4 * s), new THREE.Vector3(RING_X - 1.2, R * c, R * s), 0.08);
+      rod(g, k.dark, V(RING_X - 0.5, 1.4 * c, 1.4 * s), V(RING_X - 0.5, (R - 0.2) * c, (R - 0.2) * s), 0.14, 8);
+      rod(g, k.metal, V(12.8, 1.4 * c, 1.4 * s), V(RING_X - 1.2, (R - 0.15) * c, (R - 0.15) * s), 0.08);
     }
   }
-  // Floodlights on the ring, for working a rock in its own shadow.
+  // Floodlights on the ring, for working a rock in its own shadow: housing and a lit lens, facing forward.
   for (let n = 0; n < 6; n++) {
     const a = (n * Math.PI) / 3;
-    box(g, k.lamp, 0.18, 0.35, 0.35, RING_X + 0.3, (R - 0.6) * Math.cos(a), (R - 0.6) * Math.sin(a));
+    const c = Math.cos(a), s = Math.sin(a);
+    box(g, k.dark, 0.3, 0.45, 0.45, RING_X + 0.32, (R - 0.6) * c, (R - 0.6) * s, 0.05);
+    add(g, new THREE.CircleGeometry(0.17, 12).rotateY(Math.PI / 2), k.lamp, RING_X + 0.48, (R - 0.6) * c, (R - 0.6) * s);
   }
   // Six arms between the spokes: shoulder on the ring, upper arm, elbow, forearm, clamp pad.
   const arms: Arm[] = [];
@@ -360,21 +280,25 @@ function buildGrapple(k: Kit): THREE.Group {
     const root = new THREE.Group();
     root.position.set(RING_X + 0.25, R * Math.cos(az), R * Math.sin(az));
     root.rotation.x = az; // local +Y points radially outward, +Z along the ring
-    box(root, k.dark, 0.65, 0.6, 0.75, 0, 0, 0); // shoulder housing (fixed, merged with the ring)
+    box(root, k.dark, 0.65, 0.6, 0.75, 0, 0, 0, 0.08); // shoulder housing (fixed, merged with the ring)
+    box(root, k.hazard, 0.5, 0.62, 0.5, 0.1, 0, 0, 0.04); // hazard band on the housing
+    for (const z of [-0.4, 0.4]) box(root, k.metal, 0.5, 0.5, 0.06, 0, 0, z, 0.02); // clevis cheeks
     const shoulder = new THREE.Group();
     root.add(shoulder);
-    box(shoulder, k.metal, UPPER, 0.38, 0.42, UPPER / 2, 0, 0);
-    rod(shoulder, k.bell, new THREE.Vector3(0.25, -0.3, 0.15), new THREE.Vector3(UPPER * 0.75, -0.24, 0.15), 0.07); // hydraulic ram
+    add(shoulder, revolve([[-0.45, 0], [-0.45, 0.2], [0.45, 0.2], [0.45, 0]], 12), k.metal).rotation.y = Math.PI / 2; // shoulder pin, across the arm
+    box(shoulder, k.metal, UPPER, 0.38, 0.42, UPPER / 2, 0, 0, 0.06);
+    rod(shoulder, k.metal, V(0.25, -0.3, 0.15), V(UPPER * 0.45, -0.27, 0.15), 0.1, 8); // hydraulic ram: cylinder
+    rod(shoulder, k.metal, V(UPPER * 0.42, -0.27, 0.15), V(UPPER * 0.75, -0.24, 0.15), 0.05, 8); // and its rod
     const elbow = new THREE.Group();
     elbow.position.x = UPPER;
     shoulder.add(elbow);
-    tube(elbow, k.dark, -0.22, 0.22, 0.3, 0.3, 10).rotation.set(Math.PI / 2, 0, 0); // elbow pin, across the arm
-    box(elbow, k.metal, FORE, 0.32, 0.36, FORE / 2, 0, 0);
+    add(elbow, revolve([[-0.24, 0], [-0.24, 0.3], [0.24, 0.3], [0.24, 0]], 12), k.metal).rotation.y = Math.PI / 2; // elbow pin, across the arm
+    box(elbow, k.metal, FORE, 0.32, 0.36, FORE / 2, 0, 0, 0.05);
     // Pad: a broad plate with anchor teeth, facing along the forearm.
-    box(elbow, k.dark, 0.25, 1.1, 1.25, FORE + 0.1, 0, 0);
-    box(elbow, k.metal, 0.1, 0.9, 1.05, FORE + 0.27, 0, 0);
+    box(elbow, k.dark, 0.25, 1.1, 1.25, FORE + 0.1, 0, 0, 0.05);
+    box(elbow, k.metal, 0.1, 0.9, 1.05, FORE + 0.27, 0, 0, 0.02);
     for (const [py, pz] of [[0.32, 0.38], [-0.32, 0.38], [0.32, -0.38], [-0.32, -0.38]]) {
-      const tooth = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.25, 6), k.bell);
+      const tooth = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.25, 6), k.dark);
       tooth.rotation.z = -Math.PI / 2;
       tooth.position.set(FORE + 0.43, py, pz);
       elbow.add(tooth);
@@ -384,10 +308,10 @@ function buildGrapple(k: Kit): THREE.Group {
     moving.push(shoulder);
   }
   // Merge: the fixed frame into one mesh per material; each arm into an upper and a lower piece.
-  bake(g, moving);
+  bake(g, 1, moving);
   for (const a of arms) {
-    bake(a.shoulder, [a.elbow]);
-    bake(a.elbow);
+    bake(a.shoulder, 1, [a.elbow]);
+    bake(a.elbow, 1);
   }
   g.userData.arms = arms;
   poseArms(arms, 0.5);
@@ -409,78 +333,113 @@ export function buildTug(opts: TugOptions = {}): THREE.Group {
   g.add(m);
   const hull = new THREE.Group(); // the fixed structure, merged at the end
   m.add(hull);
-  const v = (x: number, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 
-  // Spine: a 1.8 m lattice truss from the shield to the grapple hub.
-  lattice(hull, k, v(-15.2), v(12.6), 1.8);
+  // Spine: a 1.8 m lattice truss from the shield to the grapple hub, with a pipe run and a walkway rail along it.
+  lattice(hull, k.truss, V(-15.2), V(12.6), 1.8);
+  for (const [y, z, r] of [[0.55, 0.55, 0.1], [0.3, 0.55, 0.07], [-0.55, -0.55, 0.1]] as const) {
+    rod(hull, k.dark, V(-14.6, y, z), V(12.2, y, z), r, 8);
+    for (let x = -14; x < 12; x += 2.2) box(hull, k.metal, 0.12, 0.25, 0.25, x, y, z, 0.02); // pipe clamps
+  }
+  // Walkway rails along both sides of the truss, broken by the radiator pylons.
+  for (const s of [1, -1]) for (const [x0, x1] of [[-12.5, -6.6], [-5.4, 0.5]]) handrail(hull, k.rail, V(x0, s * 0.9, 0), V(x1, s * 0.9, 0), V(0, s, 0), 0.3);
 
-  // Water tanks: four on the diagonals round the spine, 300 m^3 in all; foil gold above, silver below.
+  // Water tanks: four on the diagonals round the spine, 300 m^3 in all, in blanket bands of gold and silver foil.
   for (const [y, z] of [[1, 1], [-1, 1], [-1, -1], [1, -1]]) {
     const ty = 2.12 * y, tz = 2.12 * z;
-    tank(hull, k, z > 0 ? k.gold : k.silver, -6, ty, tz, 1.6, 8);
-    for (const dx of [-3, 3]) rod(hull, k.metal, v(-6 + dx, 0.85 * y, 0.85 * z), v(-6 + dx, ty * 0.6, tz * 0.6), 0.09);
-  }
-  tube(hull, k.dark, -11, 0, 0.14, 0.14, 6, 0.6, 0.6); // feed line
-
-  // Radiators: a lattice pylon each side between the tanks, carrying a dull-red panel 4.6 to 10 m out.
-  for (const side of [1, -1]) {
-    lattice(hull, k, v(-6, side * 0.9, 0), v(-6, side * 4.6, 0), 0.5);
-    lattice(hull, k, v(-11, side * 4.6, 0), v(-1, side * 4.6, 0), 0.35);
-    for (const [y0, y1] of [[4.8, 7.3], [7.5, 10]]) {
-      const p = new THREE.Mesh(new THREE.BoxGeometry(10, y1 - y0, 0.08), k.radiator);
-      p.position.set(-6, (side * (y0 + y1)) / 2, 0);
-      hull.add(p);
-      box(hull, k.dark, 10.2, 0.12, 0.14, -6, side * y1, 0); // edge spar
+    tank(hull, k, -6, ty, tz, 1.6, 8, (y + z) % 4 === 0);
+    for (const dx of [-3, 3]) {
+      rod(hull, k.metal, V(-6 + dx, 0.85 * y, 0.85 * z), V(-6 + dx, ty * 0.62, tz * 0.62), 0.09);
+      box(hull, k.dark, 0.3, 0.45, 0.45, -6 + dx, 0.88 * y, 0.88 * z, 0.04); // strut foot on the truss
     }
   }
+  rod(hull, k.dark, V(-11), V(0), 0.14, 8).position.set(-5.5, 0.6, 0.6); // feed line
 
-  // Crew module: one pressurised deck for two to four, forward of the tanks, a few small windows.
-  box(hull, k.white, 5.5, 4, 4, 3.5, 0, 0);
-  box(hull, k.metal, 5.7, 4.15, 0.15, 3.5, 0, -2.05);
+  // Radiators: a lattice pylon each side between the tanks, carrying a dull-red panel 4.6 to 10 m out, with coolant headers.
   for (const side of [1, -1]) {
-    for (const x of [1.6, 2.5, 4.6]) box(hull, k.glass, 0.4, 0.06, 0.4, x, side * 2.01, 0.6);
-    box(hull, k.dark, 1.0, 0.12, 1.4, 5.4, side * 2.04, -0.4); // hatch
+    lattice(hull, k.truss, V(-6, side * 0.9, 0), V(-6, side * 4.6, 0), 0.5);
+    lattice(hull, k.truss, V(-11, side * 4.6, 0), V(-1, side * 4.6, 0), 0.35);
+    for (const [y0, y1] of [[4.8, 7.3], [7.5, 10]]) {
+      box(hull, k.radiator, 10, y1 - y0, 0.08, -6, (side * (y0 + y1)) / 2, 0, 0.01);
+      box(hull, k.dark, 10.2, 0.12, 0.14, -6, side * y1, 0, 0.03); // edge spar
+      for (const x of [-11.05, -0.95]) rod(hull, k.metal, V(x, side * y0, 0), V(x, side * y1, 0), 0.07, 8); // headers
+    }
+    rod(hull, k.metal, V(-11.05, side * 4.6, 0.1), V(-11.05, side * 0.9, 0.1), 0.06, 6); // supply line back to the spine
   }
-  box(hull, k.dark, 1.6, 1.6, 0.5, 2.0, 0, 2.25); // equipment bay on the roof
-  rod(hull, k.metal, v(5, 0.8, 2), v(5, 0.8, 3.8), 0.05); // antenna mast
-  const dish = new THREE.Mesh(new THREE.SphereGeometry(0.55, 14, 6, 0, Math.PI * 2, 0, Math.PI / 3), k.white);
-  dish.position.set(5, 0.8, 3.6);
-  hull.add(dish);
-  for (const [y, z] of [[2.1, 0], [-2.1, 0], [0, 2.1]]) rod(hull, k.metal, v(0.9, y, z - 1.5), v(0.9, y, z + 1.5), 0.03, 4); // handrails
+
+  // Crew module: one pressurised deck for two to four, forward of the tanks; chamfered, with framed windows, a hatch, rails.
+  box(hull, k.white, 5.5, 4, 4, 3.5, 0, 0, 0.45);
+  box(hull, k.metal, 5.7, 4.15, 0.15, 3.5, 0, -2.05, 0.04);
+  const winRnd = [true, false, true];
+  for (const side of [1, -1]) {
+    [1.6, 2.5, 4.6].forEach((x, i) => {
+      box(hull, k.dark, 0.6, 0.08, 0.6, x, side * 2.0, 0.6, 0.02);
+      const pane = add(hull, new THREE.PlaneGeometry(0.42, 0.42), winRnd[i] === side > 0 ? k.lit : k.glass, x, side * 2.045, 0.6);
+      pane.quaternion.setFromUnitVectors(V(0, 0, 1), V(0, side, 0));
+    });
+    // Hatch: frame, hazard band, door, handle; a lamp over it; rails either side.
+    box(hull, k.dark, 1.25, 0.1, 1.65, 5.4, side * 2.0, -0.4, 0.03);
+    box(hull, k.hazard, 1.15, 0.11, 1.55, 5.4, side * 2.0, -0.4, 0.02);
+    box(hull, k.white, 1.0, 0.14, 1.4, 5.4, side * 2.02, -0.4, 0.04);
+    box(hull, k.metal, 0.08, 0.06, 0.3, 5.75, side * 2.1, -0.4, 0.01);
+    box(hull, k.dark, 0.3, 0.14, 0.14, 5.4, side * 2.04, 0.55, 0.03);
+    add(hull, new THREE.PlaneGeometry(0.2, 0.08), k.lamp, 5.4, side * 2.115, 0.55).quaternion.setFromUnitVectors(V(0, 0, 1), V(0, side, 0));
+    for (const x of [4.6, 6.2]) handrail(hull, k.rail, V(x, side * 2.0, -1.1), V(x, side * 2.0, 0.3), V(0, side, 0), 0.12);
+    // Running light on the module's outboard top edge: red to port, green to starboard.
+    box(hull, k.dark, 0.25, 0.2, 0.2, 6.0, side * 1.95, 1.9, 0.03);
+    add(hull, new THREE.SphereGeometry(0.09, 8, 6), side > 0 ? k.red : k.green, 6.0, side * 2.08, 1.9);
+  }
+  box(hull, k.dark, 1.6, 1.6, 0.5, 2.0, 0, 2.25, 0.08); // equipment bay on the roof
+  for (let i = 0; i < 4; i++) box(hull, k.metal, 1.3, 0.06, 0.04, 2.0, -0.45 + i * 0.3, 2.52, 0.01); // louvres
+  handrail(hull, k.rail, V(1.0, 1.4, 2.0), V(6.0, 1.4, 2.0), V(0, 0, 1), 0.15);
+  handrail(hull, k.rail, V(1.0, -1.4, 2.0), V(6.0, -1.4, 2.0), V(0, 0, 1), 0.15);
+  // Antenna mast and dish.
+  rod(hull, k.metal, V(5, 0.8, 2), V(5, 0.8, 3.5), 0.05, 6);
+  {
+    const dish = new THREE.Group();
+    dish.position.set(5, 0.8, 3.55);
+    dish.rotation.y = -Math.PI / 2 + 0.5; // facing up and a little forward
+    const prof: [number, number][] = [];
+    for (let i = 0; i <= 6; i++) { const r = (i / 6) * 0.55; prof.push([0.14 * (r / 0.55) ** 2, r]); }
+    add(dish, revolve(prof, 18, true), k.white);
+    add(dish, revolve(prof.map(([x, r]) => [x - 0.02, r] as [number, number]).reverse(), 18, true), k.metal);
+    add(dish, revolve([[0.12, 0.55], [0.14, 0.55]], 18), k.metal);
+    rod(dish, k.metal, V(0, 0, 0), V(0.38, 0, 0), 0.015, 4);
+    hull.add(dish);
+  }
 
   // Thruster booms out to the four bow quads and the four stern quads.
   for (const [x, quads] of [[11, TUG_LAYOUT.rcsQuads.slice(0, 4)], [-14, TUG_LAYOUT.rcsQuads.slice(4)]] as const) {
     for (const q of quads) {
       const r = Math.hypot(q.y, q.z), oy = q.y / r, oz = q.z / r;
-      const tip = v(x, q.y - oy * 0.45, q.z - oz * 0.45);
-      lattice(hull, k, v(x, oy * 1.2, oz * 1.2), tip, 0.4);
-      rod(hull, k.metal, v(x - Math.sign(x) * 2.5, oy * 1.2, oz * 1.2), tip, 0.06); // brace back to the spine
+      const tip = V(x, q.y - oy * 0.65, q.z - oz * 0.65);
+      lattice(hull, k.truss, V(x, oy * 1.2, oz * 1.2), tip, 0.4);
+      rod(hull, k.metal, V(x - Math.sign(x) * 2.5, oy * 1.2, oz * 1.2), tip, 0.06); // brace back to the spine
       quad(hull, k, q.x, q.y, q.z, oy, oz);
     }
   }
 
   // Aft: reactor, shadow shield, thrust frame and a cluster of three small engines.
   const E = TUG_LAYOUT.engine.x;
-  tube(hull, k.dark, -15, -12.6, 1.4, 1.2, 14); // reactor
-  tube(hull, k.shield, -15.7, -15.2, 3.6, 3.6, 40);
-  tube(hull, k.metal, -15.8, -15.1, 3.7, 3.7, 40); // shield rim
-  tube(hull, k.dark, -16.8, -15.7, 1.0, 1.7, 12); // thrust frame
-  const profile: THREE.Vector2[] = [];
-  for (let n = 0; n <= 12; n++) {
-    const s = n / 12;
-    profile.push(new THREE.Vector2(0.22 + 0.73 * Math.pow(s, 0.6), s * 2.9));
-  }
-  const bellGeo = new THREE.LatheGeometry(profile, 24);
+  lathe(hull, k.dark, [[-15, 0], [-15, 1.4], [-12.6, 1.2], [-12.6, 0]], 16); // reactor vessel
+  for (const x of [-14.4, -13.2]) lathe(hull, k.metal, [[x - 0.1, 1.33], [x - 0.1, 1.45], [x + 0.1, 1.43], [x + 0.1, 1.3]], 16);
+  lathe(hull, k.shield, [[-15.7, 0], [-15.7, 3.6], [-15.2, 3.6], [-15.2, 0]], 48);
+  lathe(hull, k.metal, [[-15.8, 3.5], [-15.8, 3.7], [-15.1, 3.7], [-15.1, 3.5], [-15.8, 3.5]], 48); // shield rim
+  lathe(hull, k.dark, [[-16.8, 0], [-16.8, 1.0], [-15.7, 1.7], [-15.7, 0]], 12); // thrust frame
   for (let n = 0; n < 3; n++) {
     const a = Math.PI / 2 + (n * 2 * Math.PI) / 3;
     const y = 1.05 * Math.cos(a), z = 1.05 * Math.sin(a);
-    tube(hull, k.dark, -17.3, -16.8, 0.32, 0.42, 10, y, z); // chamber
-    const bell = new THREE.Mesh(bellGeo, k.bell);
-    bell.rotation.z = Math.PI / 2; // opens aft
-    bell.position.set(E + 2.9, y, z);
-    hull.add(bell);
+    lathe(hull, k.dark, [[-17.3, 0], [-17.3, 0.32], [-16.8, 0.42], [-16.8, 0]], 12, y, z); // chamber
+    const prof: [number, number][] = [];
+    for (let i = 0; i <= 8; i++) { const s = i / 8; prof.push([E + 2.9 - s * 2.9, 0.22 + 0.64 * Math.pow(s, 0.6)]); }
+    lathe(hull, k.bellIn, prof, 24, y, z, true);
+    add(hull, revolve(prof.map(([x, r]) => [x, r + 0.025] as [number, number]), 24, true), k.bellOut, 0, y, z, true);
+    lathe(hull, k.metal, [[E - 0.05, 0.85], [E - 0.05, 0.92], [E + 0.07, 0.92], [E + 0.07, 0.85], [E - 0.05, 0.85]], 24, y, z); // exit lip
+    rod(hull, k.metal, V(-16.8, y * 0.4, z * 0.4), V(-17.0, y * 1.4, z * 1.4), 0.05, 6); // feed
   }
-  bake(hull);
+  // Stern light, white, on the shield rim.
+  box(hull, k.dark, 0.25, 0.25, 0.25, -15.45, 0, 3.85, 0.03);
+  add(hull, new THREE.SphereGeometry(0.09, 8, 6), k.lamp, -15.45, 0, 4.0);
+  bake(hull, 1);
 
   m.add(buildGrapple(k));
 
@@ -501,3 +460,4 @@ export function buildTug(opts: TugOptions = {}): THREE.Group {
   if (opts.grapple !== undefined) setGrapple(g, opts.grapple);
   return g;
 }
+

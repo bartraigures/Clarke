@@ -1,0 +1,146 @@
+// Headless checks on the ship models: they build without a DOM, carry no
+// broken triangles, keep their outer figures and the names and constants
+// main.ts, rcs.ts and sim/ rely on, stay within a draw-call budget, and have
+// no parts adrift; and the procedural textures tile.
+import { describe, expect, test } from 'vitest';
+import * as THREE from 'three/webgpu';
+import { buildPacket, hullCentreZ, paintPacketAtlas, RCS_NOZZLES, RCS_QUADS, SCALE } from './packet';
+import { buildTug, setGrapple, TUG_ENGINE, TUG_GRAPPLE, TUG_PORT, TUG_RCS_QUADS } from './tug';
+import { buildLander, buildLandingLegs, LANDER, setLegDeploy } from './lander';
+import { inspect, inwardFraction, strays, type ShipReport } from './shipcheck';
+import { heightToNormal, machineryTile, platingTile, revolve, chamferBox } from '../hullkit';
+
+const metres = (o: THREE.Object3D) => new THREE.Group().add(o);
+
+function sane(r: ShipReport, budget: number) {
+  expect(r.nan).toBe(0);
+  expect(r.degenerate).toBe(0);
+  expect(r.drawCalls).toBeLessThanOrEqual(budget);
+  // Nothing wholly outside the ship's own overall bounds by more than a metre (strays are parts in empty space).
+  expect(strays(r, r.box, 1)).toEqual([]);
+}
+
+describe('Packet', () => {
+  const p = buildPacket({ numeral: '27', seed: 3 });
+  const r = inspect(metres(p));
+
+  test('is whole, light on draw calls, and keeps her size', () => {
+    sane(r, 40);
+    const s = r.box.getSize(new THREE.Vector3());
+    expect(s.x).toBeGreaterThan(112);
+    expect(s.x).toBeLessThan(118);
+    expect(s.y).toBeLessThan(31);
+    expect(r.box.max.x).toBeLessThan(57.5); // nothing past the docking port face (57 m) bar the collar lip
+    expect(r.triangles).toBeLessThan(60000);
+  });
+
+  test('her hull shell faces outward', () => {
+    const hull = p.getObjectByName('hull') as THREE.Mesh;
+    expect(hull).toBeTruthy();
+    expect(inwardFraction(hull, 'x', (x) => [0, hullCentreZ(x)])).toBe(0);
+  });
+
+  test('keeps what main.ts and rcs.ts look up', () => {
+    const plume = p.getObjectByName('plume')!;
+    expect(plume).toBeTruthy();
+    expect(plume.visible).toBe(false);
+    expect(SCALE).toBe(2.5);
+    expect(RCS_QUADS.length).toBe(8);
+    expect(RCS_QUADS[0]).toEqual([13.5, 0, 1.85, 0, 1]);
+    expect(RCS_QUADS[7]).toEqual([-15, -4.3, -0.6, -1, 0]);
+    expect(RCS_NOZZLES).toEqual([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]]);
+  });
+
+  test('legs reach the gear figures when down, and fold along the hull when up', () => {
+    const legs = buildLandingLegs();
+    const g = new THREE.Group().add(legs); // design units, as in buildPacket's group
+    setLegDeploy(legs, 1);
+    let lo = inspect(g).box;
+    expect(lo.min.x).toBeCloseTo(-23.4, 1); // soles at sim/surface.ts PACKET_GEAR.foot (58.5 m)
+    setLegDeploy(legs, 0);
+    lo = inspect(g).box;
+    expect(lo.min.x).toBeGreaterThan(-17.2);
+    expect(lo.max.x).toBeLessThan(-8);
+  });
+
+  test('her paint is deterministic per seed and differs between hulls', () => {
+    const a = paintPacketAtlas({ numeral: '7', accent: '#d4502a', seed: 1, weathering: 0.5 });
+    const b = paintPacketAtlas({ numeral: '7', accent: '#d4502a', seed: 1, weathering: 0.5 });
+    const c = paintPacketAtlas({ numeral: '12', accent: '#2a6fd4', seed: 2, weathering: 0.9 });
+    expect(a.length).toBe(2048 * 1536 * 4);
+    expect(a).toEqual(b);
+    expect(a).not.toEqual(c);
+  });
+});
+
+describe('tug', () => {
+  test('is whole in every grapple pose', () => {
+    const t = buildTug();
+    for (const open of [0, 0.5, 1]) {
+      setGrapple(t, open);
+      const r = inspect(metres(t));
+      sane(r, 45);
+      expect(r.box.getSize(new THREE.Vector3()).x).toBeGreaterThan(36);
+    }
+    expect(t.getObjectByName('plume')!.visible).toBe(false);
+    expect(t.getObjectByName('grapple')).toBeTruthy();
+  });
+
+  test('keeps the layout figures sim/tug.ts gives', () => {
+    expect(TUG_PORT.pos).toEqual([17 / 2.5, 0, 0]);
+    expect(TUG_GRAPPLE).toEqual([19.5 / 2.5, 0, 0]);
+    expect(TUG_ENGINE).toEqual([-20 / 2.5, 0, 0]);
+    expect(TUG_RCS_QUADS.length).toBe(8);
+    // The engine bells end at the engine exit plane.
+    const r = inspect(metres(buildTug()));
+    expect(r.box.min.x).toBeGreaterThan(-20.2);
+    expect(r.box.min.x).toBeLessThan(-19.8);
+  });
+});
+
+describe('lander', () => {
+  const l = buildLander();
+  const r = inspect(metres(l));
+  test('is whole and stands on its feet', () => {
+    sane(r, 20);
+    expect(r.box.min.x).toBeCloseTo(-LANDER.foot, 1);
+    expect(r.box.max.x).toBeGreaterThan(LANDER.port - 0.1);
+    expect(r.box.max.x).toBeLessThan(LANDER.port + 0.6); // guide petals stand a little proud of the port face
+    expect(l.getObjectByName('plume')!.visible).toBe(false);
+  });
+  test('shares geometry and materials between copies', () => {
+    const a = buildLander(), b = buildLander();
+    const meshes = (o: THREE.Object3D) => { const m: THREE.Mesh[] = []; o.traverse((c) => { if ((c as THREE.Mesh).isMesh) m.push(c as THREE.Mesh); }); return m; };
+    expect(meshes(a)[0].geometry).toBe(meshes(b)[0].geometry);
+  });
+});
+
+describe('hull kit', () => {
+  test('detail tiles wrap without a step at their edges', () => {
+    for (const t of [platingTile(5, 256), machineryTile(6, 128)]) {
+      const n = heightToNormal(t);
+      const S = t.size;
+      let edge = 0, inner = 0;
+      for (let y = 0; y < S; y++) {
+        // Slope across the wrap versus across an interior column.
+        edge += Math.abs(t.height[y * S] - t.height[y * S + S - 1]);
+        inner += Math.abs(t.height[y * S + S / 2] - t.height[y * S + S / 2 - 1]);
+      }
+      expect(edge).toBeLessThan(inner * 3 + 1e-6);
+      // Normals are unit-ish and mostly facing out.
+      let up = 0;
+      for (let i = 0; i < S * S; i++) if (n[i * 4 + 2] > 200) up++;
+      expect(up / (S * S)).toBeGreaterThan(0.8);
+    }
+  });
+
+  test('chamfered boxes and revolved shells face outward', () => {
+    const g = new THREE.Group().add(new THREE.Mesh(chamferBox(2, 1, 0.5, 0.1)));
+    expect(inspect(g).degenerate).toBe(0);
+    expect(inwardFraction(g.children[0] as THREE.Mesh, 'z')).toBe(0);
+    const tube = new THREE.Mesh(revolve([[0, 1], [3, 1]], 16));
+    expect(inwardFraction(tube, 'x')).toBe(0);
+    const inner = new THREE.Mesh(revolve([[0, 1], [3, 1]], 16, true));
+    expect(inwardFraction(inner, 'x')).toBe(1);
+  });
+});
