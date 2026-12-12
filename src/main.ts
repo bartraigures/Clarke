@@ -19,6 +19,8 @@ import { modelNozzles } from './render/ships/nozzles';
 import { radiatorHeat } from './render/hullkit';
 import { createFx } from './render/fx';
 import { createAirSky } from './render/airsky';
+import { globeHaze, hazeFigures, setHaze } from './render/groundcover';
+import { groundCover } from './sim/groundcover';
 import { attachExhaust, carrierDrive } from './render/plume';
 import { createReentry, type ReentryInput } from './render/reentry';
 import { createPlanPanel, shipDestinations, type ArrivalChoice, type Destination } from './ui/plan';
@@ -58,7 +60,7 @@ import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
 import { GOODS, addSites, carrierPassage, cargoMass, createEconomy, goodById, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
-import { MINING_GEAR, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
+import { MINING_GEAR, rockOf, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
 import { createMiningPanel } from './ui/mining';
 import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
 import {
@@ -90,7 +92,7 @@ import { PARKED, SurfacePilot, autopilotRefusal, choosePad, cradleRefusal, landH
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
 import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, usesHeightMap } from './sim/landings';
-import { paintedTypeOf, seaAt, seaColour, siteMarket, systemSites, type GeneratedSite } from './sim/worldground';
+import { paintedTypeOf, worldOf, seaAt, seaColour, siteMarket, systemSites, type GeneratedSite } from './sim/worldground';
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type TerrainPatch } from './render/worldrelief';
 import { releaseGeometryAfterUpload, releaseTextureAfterUpload, released } from './render/release';
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
@@ -99,6 +101,7 @@ import { ShipShadows, airFill, shadowSwitch, sunAngle, type ShadowInput } from '
 import { TerrainShadows, type TerrainInput } from './render/terrainshadow';
 import { CasterShadows, type CasterInput } from './render/castershadows';
 import { RockLayer } from './render/rockfield';
+import { ScrubLayer } from './render/scrub';
 import { HAZARD_SIZE, rocksNear } from './sim/rockfield';
 import { LANDER, buildLander, buildLandingLegs, setLegDeploy } from './render/ships/lander';
 import { createLandingDisplay, padMarks } from './ui/landing';
@@ -716,6 +719,8 @@ function makeView(target: Target): View {
       if (landingRule(def).ground && !usesHeightMap(def)) {
         const m = material as THREE.MeshStandardMaterial;
         reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m, sphere) });
+        // Under a thick air the globe round the patch takes the same haze as the patch (render/groundcover.ts; none from outside the air).
+        if (groundCover(def)) globeHaze(m);
       } else if (landingRule(def).ground && usesHeightMap(def)) {
         // The Moon: its relief is loadTerrain's; the close-up patch is drawn in a hole in it as on the generated worlds.
         const m = material as THREE.MeshStandardMaterial;
@@ -2415,6 +2420,8 @@ const PATCH_ALT = 25e3;
 const PATCH_MS = 5;
 const patchMat = groundMaterial();
 const rockLayer = new RockLayer();
+/** Bushes near the eye on vegetated ground (render/scrub.ts; nothing on other worlds). */
+const scrubLayer = new ScrubLayer();
 const closeUp = {
   body: null as Body | null,
   patch: null as TerrainPatch | null,
@@ -2441,6 +2448,7 @@ function dropPatch() {
   closeUp.body = null;
   rockLayer.group.removeFromParent();
   rockLayer.clear();
+  scrubLayer.group.removeFromParent();
 }
 /** A height-map body's patch waits for its ground and for its relief mesh to be the one drawn (the patch blends into it). */
 function patchReady(b: Body, k: Relief): boolean {
@@ -2501,6 +2509,7 @@ function updatePatch(): void {
     closeUp.body = b;
     step.value.mesh.frustumCulled = false; // placed afresh each frame, camera-relative
     step.value.mesh.add(rockLayer.group);
+    step.value.mesh.add(scrubLayer.group);
     scene.add(step.value.mesh);
     const g = step.value.mesh.geometry;
     closeUp.lastBuild = {
@@ -2530,8 +2539,10 @@ function placePatch(cx: number, cy: number, cz: number): void {
   // Ground colours from a map seen from orbit through an air come out too dark for land under that air: lifted to a floor
   // (render/grounddetail.ts set), for any world with air.
   patchMat.set(k.material.map, k.material.color, airOf(b.def) ? GROUND_FLOOR : 0);
-  patchMat.patch({ r0: p.r0, maskRadius: p.maskRadius, R: b.def.radius, detailAxes: p.detailAxes });
+  patchMat.patch({ r0: p.r0, maskRadius: p.maskRadius, R: b.def.radius, detailAxes: p.detailAxes, lat: p.lat });
   rockLayer.setMap(k.material.map, k.material.color);
+  rockLayer.cover(!!groundCover(b.def), rockOf(b.def));
+  scrubLayer.setMap(k.material.map, k.material.color);
   // The sun in the patch's axes.
   const sun = here().root.pos;
   let sx = sun.x - b.pos.x - fr.origin.x, sy = sun.y - b.pos.y - fr.origin.y, sz = sun.z - b.pos.z - fr.origin.z;
@@ -2553,6 +2564,8 @@ function updateRocks(): void {
   qInv.copy(p.mesh.quaternion).invert();
   eyeLocal.copy(p.mesh.position).negate().applyQuaternion(qInv);
   rockLayer.update(b.def, sitesOn(b.def.id), p.shape, [eyeLocal.x, eyeLocal.y, eyeLocal.z]);
+  const w = worldOf(b.def);
+  if (w) scrubLayer.update({ id: b.def.id, radius: w.R, seed: w.seed }, groundCover(b.def), sitesOn(b.def.id), p.shape, [eyeLocal.x, eyeLocal.y, eyeLocal.z]);
 }
 
 /**
@@ -3418,6 +3431,8 @@ const surfaceApi = {
       lastBuild: closeUp.lastBuild,
       detail: { ...patchMat.info(), anchor: closeUp.anchor, style: closeUp.body ? groundStyle(closeUp.body.def) : null },
       rocks: { ...rockLayer.stats, enabled: rockLayer.enabled, triangles: rockLayer.triangles(), drawCalls: rockLayer.group.children.filter((m) => (m as THREE.InstancedMesh).count > 0).length },
+      scrub: { ...scrubLayer.stats, enabled: scrubLayer.enabled },
+      cover: closeUp.body ? groundCover(closeUp.body.def) : null,
     };
   },
   /** Close-range detail on the ground on or off (off: the globe's colours and the patch's own shading). */
@@ -3426,6 +3441,10 @@ const surfaceApi = {
   quality: (q: DetailQuality = 'medium') => (patchMat.quality(q), shadows.setQuality(q), terrainShadows.setQuality(q), casterShadows.setQuality(q), patchMat.info()),
   /** Grey ground: the detail's own shading and albedo without the globe's colours (to judge the detail). */
   grey: (on = true) => (patchMat.grey(on), on),
+  /** Try other ground-cover figures here (sim/groundcover.ts GroundCover: cover, dry, green, sat, contrast, vary, tints), uniforms only, until the next body. */
+  cover: (o: Record<string, unknown> = {}) => patchMat.tuneCover(o),
+  /** Bushes on vegetated ground on or off (render/scrub.ts). */
+  scrub: (on = true) => (scrubLayer.enabled = on),
   /** Rocks on or off. */
   rocks: (on = true) => {
     rockLayer.enabled = on;
@@ -6012,7 +6031,13 @@ renderer.setAnimationLoop(() => {
     }
   }
   placeWorld(cx, cy, cz);
-  airSky.update({ x: cx, y: cy, z: cz }, cross.ship ? null : airAround(cx, cy, cz), sunLight.position, sunLight.intensity / 3.2, here().star ? starTemperature(here().star!) ?? 5772 : 5772);
+  {
+    const airBody = cross.ship ? null : airAround(cx, cy, cz), starK = here().star ? starTemperature(here().star!) ?? 5772 : 5772;
+    airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunLight.intensity / 3.2, starK);
+    // The air's haze on the ground under a thick air (render/groundcover.ts): from the sky's own figures.
+    const a = airSky.last;
+    setHaze(airBody && a.drawn && groundCover(airBody.def) ? hazeFigures(airBody.def, a.heightKm * 1e3, a.muSun, a.gain, starK) : null, sunLight.position);
+  }
   {
     const [r, g, bl] = airSky.skylight, m = Math.max(r, g, bl);
     skyLight.intensity = m > 0 ? sunLight.intensity * m : 0;

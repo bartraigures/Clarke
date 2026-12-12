@@ -14,8 +14,10 @@
 // instance lists are rebuilt only when the eye has moved 8 m, the patch has
 // changed or new rocks have come in.
 import * as THREE from 'three/webgpu';
-import { attribute, float, fract, length, positionWorld, smoothstep, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { attribute, dot, float, fract, length, max, mix, positionWorld, smoothstep, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
 import { blankMap } from './grounddetail';
+import { hazeNodes } from './groundcover';
+import type { RockType } from '../sim/mining';
 import { rockField, rockReach, ROCK_CLASSES, ROCK_MIN, ROCK_SHAPES, type Rock, type RockField } from '../sim/rockfield';
 import type { BodyDef } from '../sim/sol';
 import type { SurfaceSite } from '../sim/surface';
@@ -121,6 +123,11 @@ export class RockLayer {
   private readonly map: THREE.TextureNode;
   private readonly tint = uniform(new THREE.Color(0xffffff));
   private readonly blank: THREE.Texture;
+  /** The rocks' own material, and (built on first use) the one for ground under a thick air (rock-coloured, hazed). */
+  private readonly plainMaterial: THREE.Material;
+  private coverMaterial: THREE.Material | null = null;
+  private readonly rockTone = uniform(new THREE.Vector3(0.2, 0.19, 0.17));
+  private covered = false;
   private field: RockField | null = null;
   private shape: PatchShape | null = null;
   private seats = new Map<number, Seat>();
@@ -169,6 +176,7 @@ export class RockLayer {
     const material = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0, vertexColors: true });
     // The ground's colour where the rock lies, a little brighter (fresh rock, less weathered than the regolith), by its own shade.
     material.colorNode = vec4(this.map.rgb.mul(this.tint).mul(info.z).mul(1.1), float(1));
+    this.plainMaterial = material;
     // Soft contact shadows: a dark blur stretched away from the sun under each near rock, so it sits on the ground.
     const blobMat = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false });
     const r = length(uv().sub(0.5).mul(vec2(1, 1)));
@@ -198,6 +206,32 @@ export class RockLayer {
       }
     }
     this.group.name = 'rocks';
+  }
+
+  /**
+   * Ground with a cover (sim/groundcover.ts; a world with thick air) or not:
+   * there the rocks are the world's rock (its type: stony grey-brown,
+   * carbon-rich near black, metal grey, basalt dark, ice pale), a quarter of the map's own hue, and
+   * hazed by the air (render/groundcover.ts). Elsewhere the material is the
+   * plain one, unchanged.
+   */
+  cover(on: boolean, rock: RockType | null = 'S'): void {
+    const tone: Record<RockType, [number, number, number]> = { S: [0.21, 0.195, 0.175], C: [0.075, 0.072, 0.07], M: [0.26, 0.26, 0.27], V: [0.11, 0.105, 0.1], I: [0.55, 0.58, 0.62] };
+    this.rockTone.value.set(...tone[rock ?? 'S']);
+    if (on === this.covered) return;
+    this.covered = on;
+    if (on && !this.coverMaterial) {
+      const info = attribute('rockInfo', 'vec3');
+      const m = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0, vertexColors: true });
+      const c = this.map.rgb.mul(this.tint);
+      const hue = c.div(max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-3));
+      const { T, add } = hazeNodes();
+      m.colorNode = vec4(vec3(this.rockTone).mul(mix(vec3(1), hue, 0.25)).mul(info.z).mul(T), float(1));
+      m.emissiveNode = add;
+      this.coverMaterial = m;
+    }
+    const mat = on ? this.coverMaterial! : this.plainMaterial;
+    for (const s of this.meshes) s.mesh.material = mat;
   }
 
   /** Follow the globe's map and tint (as the patch does). */

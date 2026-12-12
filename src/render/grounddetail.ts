@@ -75,6 +75,8 @@ import type { BodyDef } from '../sim/sol';
 import { rangeBearing } from '../sim/surface';
 import { airClassOf, worldOf, type Material } from '../sim/worldground';
 import { rng } from '../sim/paintcore';
+import { groundCover, snowLine, type GroundCover } from '../sim/groundcover';
+import { coverColourNode, coverUniforms, hazeNodes } from './groundcover';
 
 /** Texels a side of each detail texture. */
 export const DETAIL_SIZE = 512;
@@ -530,14 +532,26 @@ export const GROUND_FAMILIES: Record<GroundFamily, [[number, number, number, num
   scrub: [[0.05, 0.9, 0.15, 0.05], [0, 0.28, 0, 0]],
 };
 
-/** A body's ground: its first family, its second, and the material (worldground.ts) that marks the second. */
+/**
+ * A body's ground: its first family, its second, the material (worldground.ts)
+ * that marks the second, and what covers it under a thick air (sim/groundcover.ts;
+ * null on every other world, whose ground shader is then exactly as before).
+ */
 export interface GroundStyle {
   primary: GroundFamily;
   secondary: GroundFamily;
   secondaryMaterial: Material | null;
+  cover?: GroundCover | null;
+  /** The body's mean radius, m (for the cover's noise and snow line). */
+  radius?: number;
 }
 
 export function groundStyle(def: BodyDef): GroundStyle {
+  const st = familiesOf(def);
+  return { ...st, cover: groundCover(def), radius: def.radius };
+}
+
+function familiesOf(def: BodyDef): GroundStyle {
   const w = worldOf(def);
   const type = w?.type ?? 'airless';
   if (def.id === 'io') return { primary: 'basalt', secondary: 'rock', secondaryMaterial: null };
@@ -695,8 +709,8 @@ export interface GroundMaterial {
   /** Follow the globe's map and tint. */
   /** The map and its tint; `floor` lifts dark ground to at least that linear luminance (at most 3 times), 0 for none. */
   set(tex: THREE.Texture | null, colour: THREE.Color, floor?: number): void;
-  /** A new patch: its centre radius, mask, and detail axes. */
-  patch(p: { r0: number; maskRadius: number; R: number; detailAxes: readonly number[] }): void;
+  /** A new patch: its centre radius, mask, and detail axes (and its latitude, deg, for the cover's snow line). */
+  patch(p: { r0: number; maskRadius: number; R: number; detailAxes: readonly number[]; lat?: number }): void;
   /**
    * A finely drawn site (render/apollo11.ts) in the patch: the patch is not
    * drawn within `radius` of (x, y), patch axes, m; the site's own ground (its
@@ -716,6 +730,8 @@ export interface GroundMaterial {
   quality(q: DetailQuality): void;
   /** Debug: show only the detail's albedo and shading (grey ground). */
   grey(on: boolean): void;
+  /** Try other figures for the present body's ground cover (sim/groundcover.ts; uniforms only, until the next body). Null: none here. */
+  tuneCover(o: Partial<GroundCover>): GroundCover | null;
   /** What it is doing. */
   info(): { ready: boolean; quality: DetailQuality; detail: boolean; makingMs: number; bytes: number; fetches: { worst: number; typical: number } };
 }
@@ -808,8 +824,12 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
   const on = uniform(0), greyOn = uniform(0);
   // Where the second texture is used: the secondary ground's share (bodies with one), else bare rock's on steep slopes.
   const secondByMaterial = uniform(0);
+  // The ground cover under a thick air (render/groundcover.ts): its own materials, so nothing else changes.
+  const coverU = coverUniforms();
+  const mapBlur = texture(blank, vec2(fract(uv().x), uv().y)).level(float(3));
+  let cover: GroundCover | null = null, coverR = 1, coverSnow = false;
 
-  const build = (q: DetailQuality | 'off'): THREE.MeshStandardMaterial => {
+  const build = (q: DetailQuality | 'off', covered = false): THREE.MeshStandardMaterial => {
     const material = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0 });
     const gnd = attribute('ground', 'vec4');
     // A finely drawn site's ground (w 2) and its boot prints (w 3..4): see printPixels.
@@ -827,9 +847,22 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     const siteAlb = select(isSite.and(isPrint.not()), gnd.x, float(1));
     const mapped = mapNode.rgb.mul(tint);
     const lifted = mapped.mul(clampN(albFloor.div(max(dot(mapped, vec3(0.2126, 0.7152, 0.0722)), 1e-3)), 1, GROUND_LIFT_MAX));
-    const base = mix(lifted.mul(siteAlb), vec3(0.5), greyOn);
+    let ground: THREE.Node<'vec3'> = lifted;
+    if (covered) {
+      // Vegetation, soil, rock and snow in patches from km to cm, the map's own hue and variation, saturation capped.
+      const blurMapped = mapBlur.rgb.mul(tint);
+      const blurred = blurMapped.mul(clampN(albFloor.div(max(dot(blurMapped, vec3(0.2126, 0.7152, 0.0722)), 1e-3)), 1, GROUND_LIFT_MAX));
+      const dxyC = attribute('detail', 'vec2');
+      const fpC = max(length(dFdx(dxyC)), length(dFdy(dxyC)));
+      const alt = length(positionLocal.add(vec3(0, 0, r0))).sub(coverU.u.R);
+      ground = coverColourNode(coverU.u, lifted, blurred, uv(), dxyC, fpC, gnd.y, alt, gnd.x, gnd.z, DETAIL_PERIOD);
+    }
+    const base = mix(ground.mul(siteAlb), vec3(0.5), greyOn);
+    // The air's haze over the ground (render/groundcover.ts): what reaches the eye of its light, and the air's own.
+    const haze = covered ? hazeNodes() : null;
     if (q === 'off') {
-      material.colorNode = vec4(base, float(1));
+      material.colorNode = vec4(haze ? base.mul(haze.T) : base, float(1));
+      if (haze) material.emissiveNode = haze.add;
       return material;
     }
     const Q = QUALITY[q];
@@ -945,13 +978,18 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     const flatL = max(dot(normalLocal, sunDir), 0);
     const ratio = max(dot(nLocal, sunDir), 0).mul(float(1).sub(shadowed)).div(flatL.max(0.02));
     material.emissiveNode = base.mul(albF).mul(sunLight).mul(flatL).mul(FILL).mul(saturate(float(1).sub(ratio))).mul(on);
+    if (haze) {
+      material.colorNode = vec4(base.mul(albF).mul(blue).mul(float(1).sub(shadowed)).mul(haze.T), float(1));
+      material.emissiveNode = (material.emissiveNode as THREE.Node<'vec3'>).mul(haze.T).add(haze.add);
+    }
     return material;
   };
 
-  const materials = new Map<DetailQuality | 'off', THREE.MeshStandardMaterial>();
+  const materials = new Map<string, THREE.MeshStandardMaterial>();
   const get = (q: DetailQuality | 'off') => {
-    let m = materials.get(q);
-    if (!m) materials.set(q, (m = build(q)));
+    const key = cover ? `${q}+cover` : q;
+    let m = materials.get(key);
+    if (!m) materials.set(key, (m = build(q, !!cover)));
     return m;
   };
   let quality: DetailQuality = initial, wanted = true, ready = false, makingMs = 0;
@@ -983,11 +1021,13 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     },
     set(tex, colour, fl = 0) {
       mapNode.value = tex ?? blank;
+      mapBlur.value = tex ?? blank;
       tint.value.copy(colour);
       albFloor.value = fl;
     },
     patch(p) {
       r0.value = p.r0;
+      if (cover && p.lat !== undefined) coverU.u.snowLine.value = snowLine(cover, p.lat);
       tanMask.value = Math.tan(p.maskRadius / p.R);
       axes.value.set(p.detailAxes[0], p.detailAxes[1], p.detailAxes[2], p.detailAxes[3]);
     },
@@ -996,6 +1036,14 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       holeR.value = radius;
     },
     style(st) {
+      // The cover is uniforms only (and which material: the covered one, built once).
+      const c = st.cover ?? null;
+      if (c !== cover) {
+        cover = c;
+        coverR = st.radius ?? 1;
+        coverSnow = st.secondaryMaterial === 'snow';
+        if (c) coverU.set(c, coverR, coverSnow);
+      }
       if (styleKey(st) === made && !mixJob) return;
       if (want && styleKey(want) === styleKey(st)) return;
       want = st;
@@ -1051,6 +1099,12 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     },
     grey(v) {
       greyOn.value = v ? 1 : 0;
+    },
+    tuneCover(o) {
+      if (!cover) return null;
+      const t = { ...cover, ...o, tints: { ...cover.tints, ...(o.tints ?? {}) } };
+      coverU.set(t, coverR, coverSnow);
+      return t;
     },
     info() {
       return { ready, quality, detail: wanted, makingMs: Math.round(makingMs), bytes: detailAtlasBytes(), fetches: FETCHES[quality] };
