@@ -25,7 +25,7 @@ import { qFromAxes, qmul, qrotate } from './quat';
 import { Ship, type ShipSnapshot } from './ship';
 import type { Body } from './system';
 import { CAPTURE, portOf, stationPorts } from './docking';
-import { REACTION_MAX, caloricFraction, cargoMass, dvSpentAt, goodById, type Account, type CargoLot, type GoodId } from './trade';
+import { REACTION_MAX, caloricFraction, cargoMass, dvSpentAt, goodById, landerWaterQuote, type Account, type CargoLot, type Economy, type GoodId, type WaterQuote } from './trade';
 import { offsetLatLon, type Landed } from './surface';
 import { fittedMass, gearById } from './mining';
 import { armsResale, armsState, cleanArms } from './arms';
@@ -65,6 +65,8 @@ export interface FleetShip {
   /** Which of her host's cradle slots (sim/cradles.ts), by index; null if free. */
   slot: number | null;
   hire: Hire | null;
+  /** Water in her lander tanks, tonnes (her class's landerWater is the most; 0 for a class with none). Real mass, like cargo. */
+  water: number;
 }
 
 export interface FleetShipSnap {
@@ -79,6 +81,8 @@ export interface FleetShipSnap {
   /** Her host's cradle slot. Saves made before the barque (one cradle, the Packet's) have none: slot 0. */
   slot?: number | null;
   hire: Hire | null;
+  /** Water in her lander tanks, tonnes. Version 8 on; older saves have none (empty tanks). */
+  water?: number;
 }
 
 export interface FleetSnap {
@@ -159,6 +163,9 @@ export interface HoldRefuel {
   /** Her tanks before and after, fraction by mass. */
   from: number;
   to: number;
+  /** Of `tonnes`: out of the host's lander water tanks, and out of her hold (the tanks first). */
+  fromTanks: number;
+  fromHold: number;
 }
 
 /** How far from a landed host's axis a ship torn off (or set down off) her cradle comes to rest, m. */
@@ -183,7 +190,7 @@ export class Fleet {
     cls: ClassId = 'packet',
     name = SHIP_CLASSES[cls].name,
   ) {
-    this.ships = [{ id: 's1', name, cls, ship: cockpit, stores: emptyStores(cls), carriedBy: null, slot: null, hire: null }];
+    this.ships = [{ id: 's1', name, cls, ship: cockpit, stores: emptyStores(cls), carriedBy: null, slot: null, hire: null, water: 0 }];
     fitClass(cockpit, SHIP_CLASSES[cls]);
   }
 
@@ -212,10 +219,10 @@ export class Fleet {
     return fs.stores;
   }
 
-  /** What she carries beyond her dry mass, tonnes: hold, fittings, and any ship on her cradle. */
+  /** What she carries beyond her dry mass, tonnes: hold, fittings, lander water, and any ship on her cradle. */
   loadOf(fs: FleetShip): number {
     const st = accountOf(this.storesOf(fs));
-    return cargoMass(st) + fittedMass(st) + this.carriedMass(fs);
+    return cargoMass(st) + fittedMass(st) + (fs.water ?? 0) + this.carriedMass(fs);
   }
 
   /** The mass of the ships riding on her cradles, tonnes (propellant aboard included). */
@@ -224,7 +231,7 @@ export class Fleet {
     for (const c of this.ships) {
       if (c.carriedBy !== host.id) continue;
       const st = accountOf(this.storesOf(c));
-      m += massNow(SHIP_CLASSES[c.cls], cargoMass(st) + fittedMass(st), c.ship.propellant);
+      m += massNow(SHIP_CLASSES[c.cls], cargoMass(st) + fittedMass(st) + (c.water ?? 0), c.ship.propellant);
     }
     return m;
   }
@@ -473,7 +480,7 @@ export class Fleet {
     const n = this.ships.filter((s) => s.cls === cls).length + 1;
     do this.seq++; while (this.byId(`s${this.seq}`));
     const id = `s${this.seq}`;
-    const fs: FleetShip = { id, name: `${SHIP_CLASSES[cls].name} ${n}`, cls, ship, stores: emptyStores(cls), carriedBy: null, slot: null, hire };
+    const fs: FleetShip = { id, name: `${SHIP_CLASSES[cls].name} ${n}`, cls, ship, stores: emptyStores(cls), carriedBy: null, slot: null, hire, water: 0 };
     this.ships.push(fs);
     return fs;
   }
@@ -788,6 +795,38 @@ export class Fleet {
       `${fs.name} fell ${fall.toFixed(0)} m to the ground beside her, wrecked. ${host.name}'s hull ${(host.ship.hull * 100).toFixed(0)}%`;
   }
 
+  // ------------------------------------------------------------ lander water
+
+  /** Her lander water tanks' capacity, tonnes (0: none). */
+  static waterCapacity(fs: FleetShip): number {
+    return SHIP_CLASSES[fs.cls].landerWater;
+  }
+
+  /** Her lander water: level and capacity, tonnes. */
+  water(fs: FleetShip = this.current): { name: string; level: number; capacity: number } {
+    return { name: fs.name, level: fs.water ?? 0, capacity: Fleet.waterCapacity(fs) };
+  }
+
+  /**
+   * Buy water into the flown ship's lander tanks at the station (or base) she
+   * is docked at, `stationId` (null: she is not docked anywhere with a
+   * market), up to `tonnes` more (default: fill them). Priced and taken off
+   * the market like any purchase (trade.ts landerWaterQuote). commit false:
+   * just quote. Her drive and tanks follow the new mass.
+   */
+  fillWater(econ: Economy, stationId: string | null, t: number, tonnes = Infinity, commit = true): WaterQuote {
+    const fs = this.current, level = fs.water ?? 0, capacity = Fleet.waterCapacity(fs);
+    const none: WaterQuote = { ok: false, from: level, to: level, capacity, tonnes: 0, cost: 0 };
+    if (!(capacity > 0)) return { ...none, reason: `A ${SHIP_CLASSES[fs.cls].name.toLowerCase()} has no lander water tanks` };
+    if (!stationId) return { ...none, reason: 'Dock at a station to take on lander water' };
+    const q = landerWaterQuote(econ, stationId, t, level, capacity, level + Math.max(0, tonnes), commit);
+    if (commit && q.ok) {
+      fs.water = q.to;
+      this.reload(fs);
+    }
+    return q;
+  }
+
   // ------------------------------------------------------------ refuelling from the hold
 
   /** Water (Water & Volatiles) in a ship's hold, tonnes. */
@@ -798,8 +837,8 @@ export class Fleet {
   }
 
   /**
-   * Refuel a lander on a host's cradle from the water in the host's hold
-   * (commit false: just quote). Her drive heats water or the hydrogen cracked
+   * Refuel a lander on a host's cradle from the host's lander water tanks
+   * first, then the water in her hold (commit false: just quote). Her drive heats water or the hydrogen cracked
    * from it, so the hold's Water & Volatiles go into her tanks tonne for tonne,
    * up to `tonnes` (default: as much as she takes), her tanks' room, or the
    * water aboard, whichever is least. The drive's small caloric share
@@ -810,7 +849,7 @@ export class Fleet {
    */
   refuelFromHost(i: number, tonnes = Infinity, commit = true): HoldRefuel {
     const fs = this.ships[i];
-    const none = { tonnes: 0, caloricTonnes: 0, from: fs?.ship.propellant ?? 0, to: fs?.ship.propellant ?? 0 };
+    const none = { tonnes: 0, caloricTonnes: 0, from: fs?.ship.propellant ?? 0, to: fs?.ship.propellant ?? 0, fromTanks: 0, fromHold: 0 };
     const no = (reason: string): HoldRefuel => ({ ok: false, reason, ...none });
     if (!fs) return no('No such ship');
     if (!fs.carriedBy) return no(`${fs.name} is not on a cradle: refuel her from a host's hold only while she rides on it`);
@@ -820,19 +859,25 @@ export class Fleet {
     if (c.tank.exhaustVelocity > REACTION_MAX) return no(`${fs.name}'s drive does not run on water`);
     const P = propellantOf(c), from = s.propellant;
     const room = Math.max(0, P * (1 - from));
-    const water = this.waterAboard(host);
+    const tanks = host.water ?? 0, inHold = this.waterAboard(host), water = tanks + inHold;
     if (room < 1e-6) return no(`${fs.name}'s tanks are full`);
-    if (water <= 0) return no(`No water in ${host.name}'s hold: buy Water & Volatiles into her hold at a station (b: station services), then refuel ${fs.name} here`);
+    if (water <= 0) {
+      return no(Fleet.waterCapacity(host) > 0
+        ? `No water in ${host.name}'s lander tanks or hold: fill her lander water at a station (b: station services), then refuel ${fs.name} here`
+        : `No water in ${host.name}'s hold: buy Water & Volatiles into her hold at a station (b: station services), then refuel ${fs.name} here`);
+    }
     const take = Math.min(room, water, Math.max(0, tonnes));
+    const fromTanks = Math.min(tanks, take), fromHold = take - fromTanks;
     if (!(take > 0)) return no('Nothing to move');
     const caloricTonnes = take * caloricFraction(c.tank.exhaustVelocity);
     const hc = SHIP_CLASSES[host.cls], hP = propellantOf(hc), hf = host.ship.propellant;
     if (caloricTonnes > hP * hf) return no(`${host.name}'s tanks are dry: no caloric to heat it with`);
     const to = Math.min(1, from + take / P);
-    if (!commit) return { ok: true, tonnes: take, caloricTonnes, from, to };
-    // Out of the hold, lot by lot (the average price paid goes with the units).
+    if (!commit) return { ok: true, tonnes: take, caloricTonnes, from, to, fromTanks, fromHold };
+    host.water = tanks - fromTanks;
+    // The rest out of the hold, lot by lot (the average price paid goes with the units).
     const hold = this.storesOf(host).hold;
-    let left = take;
+    let left = fromHold;
     for (let k = 0; k < hold.length && left > 0; k++) {
       const l = hold[k];
       if (l.good !== 'water') continue;
@@ -845,7 +890,7 @@ export class Fleet {
     s.dvSpent = to >= 1 - 1e-12 ? 0 : dvSpentAt(s, to);
     host.ship.dvSpent = dvSpentAt(host.ship, hf - caloricTonnes / hP);
     this.reload(host);
-    return { ok: true, tonnes: take, caloricTonnes, from, to: s.propellant };
+    return { ok: true, tonnes: take, caloricTonnes, from, to: s.propellant, fromTanks, fromHold };
   }
 
   // ------------------------------------------------------------ wrecks
@@ -980,13 +1025,15 @@ export class Fleet {
   }
 
   /** One line of figures for each ship. */
-  list(): { i: number; id: string; name: string; cls: string; where: string; fuel: number; cargo: number; hold: number; hull: number; active: boolean; carried: string | null; slot: number | null; cradles: string; hired: boolean; wreck: boolean; owed: number | null }[] {
+  list(): { i: number; id: string; name: string; cls: string; where: string; fuel: number; cargo: number; hold: number; hull: number; active: boolean; carried: string | null; slot: number | null; cradles: string; water: number; waterCap: number; hired: boolean; wreck: boolean; owed: number | null }[] {
     return this.ships.map((fs, i) => {
-      const st = this.storesOf(fs);
+      const st = this.storesOf(fs), cap = Fleet.waterCapacity(fs), water = fs.water ?? 0;
+      const tanks = cap > 0 ? `water ${Math.round(water).toLocaleString('en-GB')}/${cap.toLocaleString('en-GB')} t` : '';
+      const cradles = [this.cradleLine(fs), tanks].filter(Boolean).join('; ');
       return {
         i, id: fs.id, name: fs.name, cls: SHIP_CLASSES[fs.cls].name, where: this.where(fs),
         fuel: fs.ship.propellant, cargo: cargoMass(accountOf(st)), hold: st.holdCapacity, hull: fs.ship.hull,
-        active: i === this.active, carried: fs.carriedBy, slot: fs.carriedBy ? fs.slot ?? 0 : null, cradles: this.cradleLine(fs), hired: !!fs.hire,
+        active: i === this.active, carried: fs.carriedBy, slot: fs.carriedBy ? fs.slot ?? 0 : null, cradles, water, waterCap: cap, hired: !!fs.hire,
         wreck: fs.ship.crashed, owed: this.owed(fs),
       };
     });
@@ -1005,6 +1052,7 @@ export class Fleet {
         carriedBy: fs.carriedBy,
         slot: fs.carriedBy ? fs.slot ?? 0 : null,
         hire: fs.hire ? { ...fs.hire } : null,
+        water: fs.water ?? 0,
       })),
     };
   }
@@ -1030,7 +1078,9 @@ export class Fleet {
       const stores = f.stores ? copyStores(f.stores) : emptyStores(f.cls);
       stores.hold = stores.hold.filter((l) => goodById(l.good as GoodId) && l.units > 0);
       stores.arms = cleanArms(f.cls, stores.arms);
-      ships.push({ id: f.id, name: f.name, cls: f.cls, ship, stores, carriedBy: f.carriedBy, slot: f.carriedBy ? f.slot ?? null : null, hire: f.hire ? { ...f.hire } : null });
+      const cap = SHIP_CLASSES[f.cls].landerWater, w = Number(f.water ?? 0);
+      ships.push({ id: f.id, name: f.name, cls: f.cls, ship, stores, carriedBy: f.carriedBy, slot: f.carriedBy ? f.slot ?? null : null, hire: f.hire ? { ...f.hire } : null,
+        water: Number.isFinite(w) ? Math.max(0, Math.min(cap, w)) : 0 });
     });
     this.ships = ships;
     this.active = snap.active;
@@ -1070,7 +1120,7 @@ export class Fleet {
 
   /** A fleet of one: the flown ship, of this class (a new game, or an old save). */
   reset(cockpit: Ship, cls: ClassId = 'packet'): void {
-    this.ships = [{ id: 's1', name: SHIP_CLASSES[cls].name, cls, ship: cockpit, stores: emptyStores(cls), carriedBy: null, slot: null, hire: null }];
+    this.ships = [{ id: 's1', name: SHIP_CLASSES[cls].name, cls, ship: cockpit, stores: emptyStores(cls), carriedBy: null, slot: null, hire: null, water: 0 }];
     this.active = 0;
     this.seq = 1;
     this.refit(this.current);
@@ -1080,5 +1130,5 @@ export class Fleet {
 /** The saved fleet of an old save: the one ship she flew, a Packet. */
 export const fleetOfOne = (): FleetSnap => ({
   active: 0, seq: 1,
-  ships: [{ id: 's1', name: 'Packet', cls: 'packet', ship: null, stores: null, carriedBy: null, hire: null }],
+  ships: [{ id: 's1', name: 'Packet', cls: 'packet', ship: null, stores: null, carriedBy: null, hire: null, water: 0 }],
 });

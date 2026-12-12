@@ -47,6 +47,12 @@ export interface ShipClass {
   dryTonnes: number;
   /** Hold, tonnes. */
   holdTonnes: number;
+  /**
+   * Lander water tanks, tonnes: water kept for the landers on her cradles,
+   * apart from the hold (sim/fleet.ts refuelFromHost takes from these first).
+   * Bought at a station like fuel; real mass while aboard. 0: none.
+   */
+  landerWater: number;
   /** Unladen tanks, full: delta-v and exhaust speed. */
   tank: Tank;
   /** Main drive acceleration with full tanks and an empty hold, m/s^2. */
@@ -329,9 +335,15 @@ const PINNACE_FULL = PINNACE.dryTonnes + PINNACE.propellantTonnes;
 //  - Drive: 0.5 g with full tanks and an empty hold, 26 MN: half the
 //    Packet's acceleration, on a ship built for long hauls, not fast mail.
 //  - Hold 150 t: stores, samples and spares; she is not a trader.
+//  - Lander water 500 t, in its own tanks beside the hold (owner, 2026-12-12):
+//    one lighter takes about 160 t from empty and each pinnace 37 t, so a
+//    full set of tanks fills all three landers twice over. Real mass: full,
+//    it costs her about 850 of her 7,000 km/s (6,150 left) and
+//    0.46 g for 0.5 g (sim/landerwater.test.ts).
 export const BARQUE_FIGURES = {
   dryTonnes: 2600,
   holdTonnes: 150,
+  landerWater: 500,
   dvCapacity: 7e6,
   accel: 0.5 * 9.81,
   price: 2_400_000,
@@ -351,7 +363,8 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     id: 'packet', name: 'Packet',
     blurb: 'Mail, passengers and light cargo: 112 m, five decks, a 300 t hold and a lander cradle under the keel. Lands tail-first.',
     length: 112, radius: 22.5 * 2.5,
-    dryTonnes: PACKET_DRY_MASS, holdTonnes: PACKET_HOLD_TONNES, tank: { ...PACKET_TANK }, accel: 9.81, fixedThrust: false,
+    // Lander water 40 t: one pinnace fill (37 t) for her one cradle.
+    dryTonnes: PACKET_DRY_MASS, holdTonnes: PACKET_HOLD_TONNES, landerWater: 40, tank: { ...PACKET_TANK }, accel: 9.81, fixedThrust: false,
     rcsAccel: 0.25, rcsAngular: 0.06,
     legs: PACKET_GEAR, belly: BELLY_GEAR, noseTip: NOSE_TIP, port: SHIP_PORT,
     fits: { gear: true, grapple: true }, cradles: SLOTS.packet!,
@@ -365,7 +378,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     id: 'hoy', name: 'Hoy',
     blurb: 'Asteroid tug: 41 m, crew of three, 150 t dry on 300 t of water at 120 km/s. Strong and slow; no hold to speak of, no legs.',
     length: TUG_LAYOUT.length, radius: 25,
-    dryTonnes: TUG.dryMass / 1000, holdTonnes: 10,
+    dryTonnes: TUG.dryMass / 1000, holdTonnes: 10, landerWater: 0,
     tank: { dvCapacity: HOY.dvCapacity, dvSpent: 0, exhaustVelocity: TUG.exhaustVelocity }, accel: HOY.accel, fixedThrust: false,
     rcsAccel: HOY.rcsAccel, rcsAngular: HOY.rcsAngular,
     // No legs: set down she stands on her engine cluster (exits 20 m aft of her origin).
@@ -382,7 +395,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     blurb: 'Lander for airless worlds: 28 m tall on four legs, 45 t dry, 20 t of crew and cargo, 37 t of hydrogen at 10 km/s: 4.5 km/s laden, ' +
       'a round trip to the Moon on a fill. Mars only where she can refuel to climb back. Rides the Packet\'s cradle, or either of a barque\'s pinnace cradles.',
     length: 28.4, radius: 16,
-    dryTonnes: PINNACE.dryTonnes, holdTonnes: PINNACE.payloadTonnes,
+    dryTonnes: PINNACE.dryTonnes, holdTonnes: PINNACE.payloadTonnes, landerWater: 0,
     // See PINNACE above.
     tank: { dvCapacity: PINNACE.exhaustVelocity * Math.log(PINNACE_FULL / PINNACE.dryTonnes), dvSpent: 0, exhaustVelocity: PINNACE.exhaustVelocity },
     accel: PINNACE.thrust / (PINNACE_FULL * 1000), fixedThrust: true,
@@ -402,7 +415,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     blurb: 'Air lander: a 40 m cone on a 16 m ablative shield, entering base first, with four trim flaps, for worlds with air (once entry is modelled) as well as airless ones. ' +
       '76 t dry, 20 t of crew and cargo, 160 t of hydrogen at 10 km/s; eight engines lift her at 1.5 g even off Earth fully fuelled and laden. Station-based, or carried on a barque\'s middle cradle: too big for the Packet\'s.',
     length: LIGHTER.foot + LIGHTER.port, radius: 26,
-    dryTonnes: LIGHTER.dryTonnes, holdTonnes: LIGHTER.payloadTonnes,
+    dryTonnes: LIGHTER.dryTonnes, holdTonnes: LIGHTER.payloadTonnes, landerWater: 0,
     tank: LIGHTER_NOW.tank, accel: LIGHTER_NOW.accel, fixedThrust: true,
     // Thruster quads round the cabin and between the bays, on a 256 t hull.
     rcsAccel: 0.3, rcsAngular: 0.06,
@@ -427,7 +440,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     blurb: 'Exploration mother ship: 180 m of open truss, a spinning habitat ring, survey radar, telescope and probe launchers at the bow, ' +
       'and cradles on her back for two pinnaces and a lighter. 2,600 t dry, 7,000 km/s, 0.5 g; a 150 t hold. Never lands; rides an Indiaman\'s great berth between the stars.',
     length: BARQUE.length, radius: 60,
-    dryTonnes: BARQUE_FIGURES.dryTonnes, holdTonnes: BARQUE_FIGURES.holdTonnes,
+    dryTonnes: BARQUE_FIGURES.dryTonnes, holdTonnes: BARQUE_FIGURES.holdTonnes, landerWater: BARQUE_FIGURES.landerWater,
     tank: { dvCapacity: BARQUE_FIGURES.dvCapacity, dvSpent: 0, exhaustVelocity: 1e7 }, accel: BARQUE_FIGURES.accel, fixedThrust: false,
     // Thruster clusters at both ends of a long, heavy hull: slow to turn.
     rcsAccel: 0.12, rcsAngular: 0.015,
@@ -446,7 +459,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     blurb: 'Armed raider: 96 m of open truss with a spinal coilgun, two laser turret mounts, point defence, a drone rack bay and a boarding clamp at the bow. ' +
       '900 t dry, 10,000 km/s, 2.5 g (2.35 g with her 150 t hold full); a crew of 40 and berths for 20 more as prize crews. Weapons are fitted at a yard. Never lands.',
     length: PRIVATEER.length, radius: 34,
-    dryTonnes: PRIVATEER.dryTonnes, holdTonnes: PRIVATEER.holdTonnes,
+    dryTonnes: PRIVATEER.dryTonnes, holdTonnes: PRIVATEER.holdTonnes, landerWater: 0,
     tank: { dvCapacity: PRIVATEER.dvCapacity, dvSpent: 0, exhaustVelocity: 1e7 }, accel: PRIVATEER.accel, fixedThrust: false,
     // Big thruster clusters at bow and stern on a light, long hull: she turns quickly for her size.
     rcsAccel: 0.4, rcsAngular: 0.08,
@@ -464,7 +477,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     blurb: 'Small privateer: 60 m, an open truss round four foil tanks, a patched crew module, one turret mount, one point-defence mount and a boarding clamp at the nose. ' +
       '360 t dry, 8,000 km/s, 2 g; a 60 t hold; a crew of 15 and berths for 5 more. Never lands.',
     length: LUGGER.length, radius: 22,
-    dryTonnes: LUGGER.dryTonnes, holdTonnes: LUGGER.holdTonnes,
+    dryTonnes: LUGGER.dryTonnes, holdTonnes: LUGGER.holdTonnes, landerWater: 0,
     tank: { dvCapacity: LUGGER.dvCapacity, dvSpent: 0, exhaustVelocity: 1e7 }, accel: LUGGER.accel, fixedThrust: false,
     rcsAccel: 0.5, rcsAngular: 0.15,
     legs: null, belly: { foot: -LUGGER.stern, span: 3 }, noseTip: LUGGER.bow, port: LUGGER.port,

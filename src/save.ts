@@ -42,8 +42,11 @@ import { isClassId } from './sim/shipclass';
  *      radiators out or folded, and its clock). Older saves have neither: their
  *      ships load cold, radiators out, and their hull figure spread evenly over
  *      the parts (a sound ship is sound in every part).
+ *   8: lander water (src/sim/shipclass.ts landerWater; the barque's 500 t, the
+ *      Packet's 40 t). Every fleet ship (the flown one too) gains `water`, the
+ *      tonnes in her lander tanks. Older saves have empty tanks.
  */
-export const SAVE_VERSION = 7;
+export const SAVE_VERSION = 8;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -144,6 +147,13 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
   }),
   // Version 6 had no parts or heat: absent, they load sound (the hull figure spread evenly) and cold (ship.ts restore).
   6: (s) => ({ ...s, version: 7 }),
+  // Version 7 had no lander water tanks: every fleet ship's are empty.
+  7: (s) => ({
+    ...s, version: 8,
+    fleet: s.fleet && Array.isArray(s.fleet.ships)
+      ? { ...s.fleet, ships: s.fleet.ships.map((x: any) => (x && typeof x === 'object' ? { ...x, water: 0 } : x)) }
+      : s.fleet,
+  }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */
@@ -347,6 +357,8 @@ function check(s: any): void {
     if (x.carriedBy !== null) str(x.carriedBy, `${w}.carriedBy`);
     // (A cradle slot, since the barque: missing in older saves, which had the Packet's one cradle.)
     if (x.slot !== undefined && x.slot !== null && !(Number.isInteger(x.slot) && x.slot >= 0)) fail(`${w}.slot`);
+    // Lander water, tonnes (version 8).
+    if (x.water !== undefined && !(typeof x.water === 'number' && Number.isFinite(x.water) && x.water >= 0)) fail(`${w}.water`);
     if (x.hire !== null) { str(obj(x.hire, `${w}.hire`).station, `${w}.hire`); num(x.hire.rate, `${w}.hire`); num(x.hire.since, `${w}.hire`); }
   });
   for (const x of ships) if (x.carriedBy !== null && (!ids.has(x.carriedBy) || x.carriedBy === x.id)) fail('fleet.carriedBy');

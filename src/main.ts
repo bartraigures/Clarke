@@ -1602,7 +1602,7 @@ function passageFare(order: StarOrder, cruise: number): { cost: number; carrier:
   const d = star ? star.pc! * PARSEC : 0;
   const from = shipFromSol(vec3());
   const dist = star ? Math.hypot(star.dir[0] * d - from.x, star.dir[1] * d - from.y, star.dir[2] * d - from.z) : Math.hypot(from.x, from.y, from.z);
-  const { cost } = carrierPassage(dist, cruise, cargoMass(econ.account), flownClass().dryTonnes + fittedMass(econ.account) + fleet.carriedMass(fleet.current)); // the gear and a carried lander ride as ship
+  const { cost } = carrierPassage(dist, cruise, cargoMass(econ.account), flownClass().dryTonnes + fittedMass(econ.account) + fleet.current.water + fleet.carriedMass(fleet.current)); // the gear, lander water and a carried lander ride as ship
   return { cost, carrier, to: star ? starLabel(star) : 'Sol', star: index };
 }
 
@@ -3918,6 +3918,8 @@ const tradeUi = createTradeUi({
   fits: () => flownClass().fits,
   armsClass: () => fleet.current.cls,
   crew: () => ({ crew: flownClass().crew, prizeCrew: flownClass().prizeCrew }),
+  landerWater: () => fleet.water(),
+  fillLanderWater: (tonnes, commit) => fleet.fillWater(econ, waterMarket(), state.t, tonnes, commit),
   passage: () => {
     if (away()) return paidPassage ? `Passage paid${cross.dest ? ` to ${cross.dest.name}` : ''}.` : null;
     // An example fare: home to Sol, or from Sol to the nearest named star.
@@ -5188,7 +5190,20 @@ function refuelFromHost(i?: number, tonnes?: number): string {
   if (k < 0) return say('Nothing on her cradle'), 'Nothing on her cradle';
   const fs = fleet.ships[k], r = fleet.refuelFromHost(k, tonnes ?? Infinity);
   if (!r.ok) return say(r.reason!, 6000), r.reason!;
-  const m = `${fs.name} took ${r.tonnes.toFixed(1)} t of water from ${fleet.byId(fs.carriedBy!)?.name ?? 'her host'}'s hold: tanks ${(r.to * 100).toFixed(0)}%, ${(fs.ship.dvLeft / 1e3).toFixed(2)} km/s`;
+  const host = fleet.byId(fs.carriedBy!)?.name ?? 'her host';
+  const src = [r.fromTanks > 0 ? `${r.fromTanks.toFixed(1)} t from ${host}'s lander tanks` : '', r.fromHold > 0 ? `${r.fromHold.toFixed(1)} t from ${host}'s hold` : ''].filter(Boolean).join(' and ');
+  const m = `${fs.name} took ${r.tonnes.toFixed(1)} t of water (${src}): tanks ${(r.to * 100).toFixed(0)}%, ${(fs.ship.dvLeft / 1e3).toFixed(2)} km/s`;
+  return say(m, 6000), m;
+}
+/** The market the flown ship can buy lander water at: the station she is docked at, or the base whose pad she stands on; null if none. */
+function waterMarket(): string | null {
+  const st = ship.docked?.station;
+  return st ? (isVisitor(st) ? null : st.def.id) : landedMarket()?.id ?? null;
+}
+/** Buy lander water into the flown ship's tanks where she is docked, up to `tonnes` more (default: fill). */
+function fillLanderWater(tonnes?: number): string {
+  const q = fleet.fillWater(econ, waterMarket(), state.t, tonnes ?? Infinity);
+  const m = q.ok ? `${fleet.current.name}'s lander water ${q.from.toFixed(0)} → ${q.to.toFixed(0)} of ${q.capacity} t: ${q.tonnes.toFixed(1)} t for ${fmtCr(q.cost)}` : q.reason!;
   return say(m, 6000), m;
 }
 /** Stow the pinnace on the flown ship's cradle (or ship i) at a free port of the station her host is docked at. */
@@ -5322,6 +5337,10 @@ const fleetApi = {
   launch: (i?: number) => launchLander(i),
   /** Refuel the pinnace on a cradle (default: the flown ship's) from the water in her host's hold, up to `tonnes` (default: full). */
   refuelFromHost: (i?: number, tonnes?: number) => refuelFromHost(i, tonnes),
+  /** The flown ship's lander water tanks (or ship i's): level and capacity, tonnes. */
+  water: (i?: number) => { const fs = i === undefined ? fleet.current : fleet.ships[i]; return fs ? fleet.water(fs) : null; },
+  /** Buy lander water where the flown ship is docked, up to `tonnes` more (default: fill the tanks). */
+  fillWater: (tonnes?: number) => fillLanderWater(tonnes),
   /** Stow the pinnace on a docked host's cradle at a free port of that station. */
   stow: (i?: number) => stowLander(i),
   view: (i: number) => viewShip(i),

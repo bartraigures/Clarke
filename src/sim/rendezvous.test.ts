@@ -33,7 +33,7 @@ function pair(parentId: string, packetEl: { a: number; e: number; i: number; lan
   const fleet = new Fleet(pin, () => econ.account, (id) => sys.get(id), 'lander');
   const packet = new Ship(P, { ...packetEl, epoch: t }, t);
   fitClass(packet, SHIP_CLASSES.packet);
-  const host: FleetShip = { id: 's2', name: 'Packet', cls: 'packet', ship: packet, stores: { holdCapacity: 300, hold: [], gear: null, grapple: null, arms: {} }, carriedBy: null, slot: null, hire: null };
+  const host: FleetShip = { id: 's2', name: 'Packet', cls: 'packet', ship: packet, stores: { holdCapacity: 300, hold: [], gear: null, grapple: null, arms: {} }, carriedBy: null, slot: null, hire: null, water: 0 };
   fleet.ships.push(host);
   return { sys, P, fleet, pin, packet, host };
 }
