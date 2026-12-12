@@ -90,6 +90,8 @@ export class TiledMap {
   /** The last selection, for space.tiles. */
   wanted: Wanted[] = [];
   loads = 0;
+  /** A copy into the atlas threw: no more fetches (the base alone shows). */
+  broken = false;
 
   constructor(
     readonly info: TileInfo,
@@ -233,7 +235,7 @@ export class TiledMap {
       s.fade = Math.min(1, s.fade + dt / FADE_S);
       this.setEntry(s.key!, i, true, s.fade);
     });
-    if (now - this.lastSelect < SELECT_S) return;
+    if (this.broken || now - this.lastSelect < SELECT_S) return;
     const dtc = now - this.prevT;
     let ahead: [number, number, number] | null = null;
     if (this.prevCam && dtc > 0 && dtc < 2) {
@@ -290,12 +292,23 @@ export class TiledMap {
       t.generateMipmaps = false;
       t.minFilter = THREE.LinearFilter;
       const atlas = this.makeAtlas(t);
-      if ((atlas as THREE.CompressedTexture).isCompressedTexture !== !!(t as THREE.CompressedTexture).isCompressedTexture || atlas.format !== t.format) {
-        this.slots[slot].key = null; // a tile in another format than the atlas: never (one loader a globe)
+      // (Both sides as booleans: a DataTexture has no isCompressedTexture at all, and undefined !== false
+      // threw every JPEG tile away here once.)
+      if (!!(atlas as THREE.CompressedTexture).isCompressedTexture !== !!(t as THREE.CompressedTexture).isCompressedTexture || atlas.format !== t.format) {
+        warnOnce('format', `planettiles: a ${this.info.name} tile is not in the atlas's format; tiles of one globe must all be JPEG or all KTX2`);
+        this.slots[slot].key = null;
         this.where.delete(id);
         return void t.dispose();
       }
-      this.copyIn(t, atlas, slot);
+      try {
+        this.copyIn(t, atlas, slot);
+      } catch (e) {
+        warnOnce('copy', `planettiles: copying a tile into the ${this.info.name} atlas failed; tiles are off for it`, e);
+        this.slots[slot].key = null;
+        this.where.delete(id);
+        this.broken = true;
+        return void t.dispose();
+      }
       t.dispose();
       this.slots[slot].ready = true;
       this.setEntry(key, slot, true, 0);
@@ -314,6 +327,14 @@ export class TiledMap {
       loads: this.loads,
     };
   }
+}
+
+const warned = new Set<string>();
+/** console.warn once per kind for the page's life. */
+function warnOnce(kind: string, msg: string, e?: unknown): void {
+  if (warned.has(kind)) return;
+  warned.add(kind);
+  console.warn(msg, e ?? '');
 }
 
 /** GPU bytes of an atlas (no mips): its blocks if compressed, else four bytes a texel. */

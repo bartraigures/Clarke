@@ -114,3 +114,75 @@ describe('tiled photographs: compressed tiles', () => {
     });
   }
 });
+
+describe('tiled photographs: the fetch, copy and hold cycle', () => {
+  /** A JPEG-like loader: an uncompressed texture, handed back `lagFrames` frames after it is asked for (as the network would). */
+  function slowLoader(lagFrames: number) {
+    const queue: { due: number; url: string; ok: (t: THREE.Texture) => void }[] = [];
+    const urls: string[] = [];
+    let frame = 0;
+    return {
+      urls,
+      load(url: string, ok: (t: THREE.Texture) => void) { urls.push(url); queue.push({ due: frame + lagFrames, url, ok }); },
+      /** One frame on: whatever is due arrives. */
+      tick() {
+        frame++;
+        for (const q of queue.splice(0).filter((q) => (q.due <= frame ? (q.ok(Object.assign(new THREE.Texture(), { image: { width: 1032, height: 1032 } })), false) : true))) queue.push(q);
+      },
+    };
+  }
+  /** A steady eye 400 km over Earth (radii), as `space.surface.toOrbit('earth', 400)`. */
+  const leo: [number, number, number] = [0, 0.3, 1.0628 * Math.sqrt(1 - 0.09)];
+
+  function run(map: TiledMap, loader: ReturnType<typeof slowLoader>, seconds: number, from = 0) {
+    const dt = 1 / 60;
+    for (let i = 0; i < seconds * 60; i++) {
+      loader.tick();
+      map.update(leo, 2144, from + i * dt, dt);
+    }
+    return from + seconds * 60 * dt;
+  }
+
+  it('JPEG tiles end up held and faded in, and fetching stops (one fetch a tile)', () => {
+    const copies: string[] = [];
+    const renderer = { copyTextureToTexture: (_a: THREE.Texture, _b: THREE.Texture, _r: null, p: THREE.Vector2) => copies.push(`${p.x},${p.y}`) };
+    const loader = slowLoader(6);
+    const map = new TiledMap(EARTH, '/t/', true, 4, renderer, undefined, null);
+    (map as unknown as { loader: unknown }).loader = loader; // the real TextureLoader's place: same contract
+    let t = run(map, loader, 6);
+    const r = map.report();
+    expect(map.wanted.length).toBeGreaterThan(3);
+    expect(r.held.length).toBe(map.wanted.length);
+    expect(r.held.every((h) => !h.includes('loading') && h.endsWith('1.00'))).toBe(true);
+    expect(map.resident).toBe(map.wanted.length);
+    expect(copies.length).toBe(map.wanted.length);
+    const loads = map.loads;
+    expect(loads).toBe(map.wanted.length);
+    t = run(map, loader, 3, t);
+    expect(map.loads).toBe(loads); // nothing fetched again with the eye still
+    expect(map.atlas).not.toBeNull();
+    expect(map.bytes).toBe(4128 * 4128 * 4);
+    void t;
+  });
+
+  it('a copy that throws: warned once, and no more fetching', () => {
+    const warns: unknown[] = [];
+    const was = console.warn;
+    console.warn = (...a: unknown[]) => void warns.push(a);
+    try {
+      const renderer = { copyTextureToTexture: () => { throw new Error('no copy'); } };
+      const loader = slowLoader(2);
+      const map = new TiledMap({ ...EARTH, name: 'earth-broken' }, '/t/', true, 4, renderer, undefined, null);
+      (map as unknown as { loader: unknown }).loader = loader;
+      run(map, loader, 3);
+      expect(map.broken).toBe(true);
+      expect(warns.length).toBe(1);
+      const loads = map.loads;
+      run(map, loader, 2, 3);
+      expect(map.loads).toBe(loads);
+      expect(map.resident).toBe(0);
+    } finally {
+      console.warn = was;
+    }
+  });
+});
