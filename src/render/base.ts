@@ -277,9 +277,7 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
   const has = (p: Parameters<typeof works.parts.has>[0]) => works.parts.has(p);
   const groundHex = opts.ground ?? LUNAR_GROUND;
   soil = soilOf(groundHex);
-  const { REGOLITH, MOUND, SINTER } = soil;
-  const gc = new THREE.Color(groundHex);
-  const [gr, gg, gb] = [Math.round(gc.r * 255), Math.round(gc.g * 255), Math.round(gc.b * 255)];
+  const { MOUND, SINTER } = soil;
   const root = new THREE.Group();
   root.name = `base-${site.id}`;
   const g = new THREE.Group();
@@ -295,12 +293,13 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
   const WHITE_LAMP = lamp(0xfff1d6, 2.2), RED_LAMP = lamp(0xff3020, 2.5), AMBER_LAMP = lamp(0xffb347, 2.0), DOOR = lamp(0xffd9a0, 1.2);
   const lights: [THREE.PointLight, number][] = [];
 
-  // ---- the apron: graded regolith, flat, with rover tracks; a skirt hides its edge
+  // ---- the apron: the ground itself is the graded apron (the close-up terrain patch draws it level, in the ground's own
+  // colours, its detail fine-grained there: render/grounddetail.ts); over it lies a see-through decal of what the base has
+  // done to it: rover tracks, the blast-swept halo and soot round each pad. No disc of its own colour, no edge.
   const A = site.level.apron;
   {
     const S = 2048, PX = S / (2 * A), C = S / 2;
     const map = canvasTexture(S, S, (cg, r) => {
-      dust(cg, S, S, r, `rgb(${gr}, ${gg}, ${gb})`, 60000);
       // Rover tracks: twin lines from the habitat to each pad and round the works.
       cg.lineCap = 'round';
       const track = (pts: [number, number][]) => {
@@ -340,17 +339,21 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
         cg.fillStyle = soot;
         cg.fillRect(x - (p.radius + 45) * PX, y - (p.radius + 45) * PX, 2 * (p.radius + 45) * PX, 2 * (p.radius + 45) * PX);
       }
-      // Fade the apron's edge into the ground around it.
-      const fade = cg.createRadialGradient(C, C, 0.85 * C, C, C, C);
-      fade.addColorStop(0, `rgba(${gr}, ${gg}, ${gb}, 0)`);
-      fade.addColorStop(1, `rgba(${gr}, ${gg}, ${gb}, 1)`);
+      // Tracks and halos fade out towards the apron's edge.
+      cg.globalCompositeOperation = 'destination-in';
+      const fade = cg.createRadialGradient(C, C, 0.8 * C, C, C, C);
+      fade.addColorStop(0, 'rgba(0, 0, 0, 1)');
+      fade.addColorStop(1, 'rgba(0, 0, 0, 0)');
       cg.fillStyle = fade;
       cg.fillRect(0, 0, S, S);
+      cg.globalCompositeOperation = 'source-over';
     }, (opts.seed ?? 1871) + 5);
-    const apron = new THREE.Mesh(new THREE.CircleGeometry(A, 128), new THREE.MeshStandardMaterial({ map, roughness: 1, metalness: 0 }));
+    // Above the drawn ground (worldground.ts APRON_DROP: 0.15 m under the plane) and under the pads' faces (+0.02).
+    const decal = new THREE.MeshPhysicalMaterial({ map, transparent: true, depthWrite: false, roughness: 1, metalness: 0, specularIntensity: 0 });
+    const apron = new THREE.Mesh(new THREE.CircleGeometry(A, 128), decal);
     apron.rotation.x = -Math.PI / 2;
-    put(g, apron, 0, 0, -0.15);
-    put(g, new THREE.Mesh(new THREE.CylinderGeometry(A, A + 6, 5, 128, 1, true), REGOLITH), 0, 0, -2.65);
+    apron.renderOrder = 1;
+    put(g, apron, 0, 0, -0.05);
   }
 
   // ---- landing pads

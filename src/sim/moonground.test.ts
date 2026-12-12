@@ -20,6 +20,7 @@ import {
 } from './surface';
 import { SurfacePilot, choosePad, parkedAt } from './surfacepilot';
 import { heightMapSmooth, latticePatch, patchShape, worldOf } from './worldground';
+import { rocksNear } from './rockfield';
 
 const T0 = 3.1e8;
 const sys = new System(SOL);
@@ -143,6 +144,14 @@ describe('the Moon\'s ground near the surface', () => {
       expect(sum / 72).toBeLessThan(5);
       expect(worst).toBeLessThan(40);
     }
+  });
+
+  it('has rocks to see on the open regolith near Midbay (3.5 km west of the base, where the levelled ground is)', () => {
+    const q = offsetLatLon(MIDBAY.lat, MIDBAY.lon, -3500, 0, R);
+    const near = rocksNear(moon.def, SITES, q.lat, q.lon, 50), big = rocksNear(moon.def, SITES, q.lat, q.lon, 300, 1);
+    say(`Moon, 3.5 km west of Midbay: ${near.length} rocks within 50 m (largest ${Math.max(0, ...near.map((r) => r.size)).toFixed(2)} m), ${big.length} of 1 m+ within 300 m`);
+    expect(near.length).toBeGreaterThan(15);
+    expect(big.length).toBeGreaterThan(10);
   });
 
   it('is built in time slices quick enough (Moon patch)', () => {
