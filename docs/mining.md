@@ -1,6 +1,6 @@
 # Asteroid mining and rock capture: plan
 
-Status 2026-12-12: **stage 1 decisions settled (see "Owner's decisions"); stage 1a in progress.** The owner asked for two things (2026-12-11): "mining of asteroids", and "capture of small asteroids with special ships" (tow a whole rock to a station or refinery). Everything below the "Owner's words" section is a proposal by Claude. Settle the open questions with the owner before building.
+Status 2026-12-12: **stage 1a built (sim/mining.ts, ui/mining.ts, render/ships/miningrig.ts; not yet seen in a browser); stage 1b (landing on lumpy asteroids) next.** The owner asked for two things (2026-12-11): "mining of asteroids", and "capture of small asteroids with special ships" (tow a whole rock to a station or refinery). Everything below the "Owner's words" section is a proposal by Claude. Settle the open questions with the owner before building.
 
 ## Owner's words (the only fixed requirements)
 
@@ -43,6 +43,14 @@ The only fiction is caloric fuel. Everything else is real:
 - **Milligravity is real:** on small rocks a ship weighs almost nothing, escape speed is walking pace, and an unanchored ship drifts off; spinning rocks have real centrifugal and Coriolis effects at the surface.
 - **Pushing rocks:** thrust off the combined centre of mass turns the pair; spin has to be removed with real torque and propellant.
 - **No instant actions:** loading, transfers and despinning take the time the physics implies; time warp gives the same result as real time.
+
+## Stage 1a as built
+
+- Ores: `carbonore` (34 cr/t base), `stonyore` (2.2), `metalore` (55), bought only by refineries, sold by none. Refineries: Port Tranquil (stony, carbon-rich), Mars Roads (stony, metal), frontier stations of barren/hot worlds (all three) and icy worlds (stony, metal). No refinery buys the ore its own world gives in plenty at a high price.
+- Rate: `rate = eta P / (e_dig / grade + e_crush + g h)`, P = 300 kW, eta = 0.35, e_dig C 3 / S 12 / V 15 / M 300 kJ/kg, e_crush C 4 / S 35 / V 40 / M 0 kJ/kg, h = 40 m. At grade 1: C 54, S 8, M 1.3 t/h. Grade 0.3-1.0 per 2 km cell.
+- Balance (mining.test.ts): trading Earth-Moon on Economy earns ~180-290 cr/day; mining trips at mean grade earn 230-280 cr/day (Moon stony to Tranquil, Mars stony to Mars Roads, Ceres carbon-rich to Tranquil, Psyche metal to Mars Roads). `miningCycle` takes `tonnes` a trip, for retuning when ore containers come.
+- Ore stores (`OreStore`): mining fills stores in turn; the hold is the only one now. An external ore container is another store (its own room and put), and its mass and contents go into `shipLoad`.
+- 1b caution: Phobos and Deimos are C-type next to Mars Roads, but Mars Roads buys no carbon-rich ore, so they still need the trip to Port Tranquil.
 
 ## What already exists
 

@@ -76,11 +76,12 @@ const PARSEC_LY = 3.261563777;
 
 export type GoodId =
   | 'water' | 'caloric' | 'structural' | 'alloys' | 'rareearths' | 'fissiles' | 'food'
-  | 'machinery' | 'instruments' | 'medicines' | 'seedstock' | 'finegoods' | 'art' | 'specimens';
+  | 'machinery' | 'instruments' | 'medicines' | 'seedstock' | 'finegoods' | 'art' | 'specimens'
+  | 'carbonore' | 'stonyore' | 'metalore';
 
 export type Category =
   | 'volatiles' | 'fuel' | 'construction' | 'metals' | 'radioactives' | 'provisions'
-  | 'manufactures' | 'biologicals' | 'luxury' | 'cultural' | 'science';
+  | 'manufactures' | 'biologicals' | 'luxury' | 'cultural' | 'science' | 'ore';
 
 export interface Good {
   id: GoodId;
@@ -96,6 +97,8 @@ export interface Good {
   tauDays: number;
   /** Dangerous to carry (radioactive, energetic): wider spread, and a flag for later rules. */
   hazard: boolean;
+  /** Raw ore from mining (src/sim/mining.ts): bought only by refineries, never sold to ships. */
+  ore?: boolean;
   blurb: string;
 }
 
@@ -136,6 +139,15 @@ export const GOODS: readonly Good[] = [
     blurb: 'Originals, instruments and keepsakes: what cannot be sent by radio.' },
   { id: 'specimens', name: 'Specimens & Cores', category: 'science', unitMass: 0.02, base: 360, depth: 30, tauDays: 42, hazard: false,
     blurb: 'Rock cores, ices and samples from other worlds, for the laboratories.' },
+  // Run-of-mine ore, dug by a ship's own mining gear (src/sim/mining.ts). Cheap and bulky; only
+  // refineries buy it, and none sells it. Prices are set by src/sim/mining.test.ts's balance check
+  // (a full mining cycle earns about what trading does); metal pays most a tonne but lies far out.
+  { id: 'carbonore', name: 'Carbonaceous Ore', category: 'ore', unitMass: 1, base: 34, depth: 4000, tauDays: 30, hazard: false, ore: true,
+    blurb: 'Dark carbon-rich regolith: clays, organics and bound water, for the volatile works.' },
+  { id: 'stonyore', name: 'Stony Ore', category: 'ore', unitMass: 1, base: 2.2, depth: 4000, tauDays: 30, hazard: false, ore: true,
+    blurb: 'Crushed silicate rock with grains of nickel-iron, for sintering and smelting.' },
+  { id: 'metalore', name: 'Metal Ore', category: 'ore', unitMass: 1, base: 55, depth: 3000, tauDays: 30, hazard: false, ore: true,
+    blurb: 'Cut blocks of native nickel-iron with platinum-group traces, for the smelters.' },
 ];
 
 const GOOD_INDEX = new Map(GOODS.map((g, i) => [g.id, i]));
@@ -305,6 +317,31 @@ const FRONTIER_IMPORTS: Affinities = {
 /** What a frontier settlement learns to make for itself as it grows (times D). */
 const FRONTIER_MAKES: Affinities = { instruments: 0.3, medicines: 0.3, machinery: 0.5, finegoods: 0.2 };
 
+/**
+ * Refineries: the stations that buy ore, and which. Each takes the ores its
+ * works can use and its own world does not already give it in plenty, so no
+ * ore is dug next door to the refinery that pays most for it.
+ *   Port Tranquil: regolith for sintering, and carbon-rich ore for the volatiles
+ *                  its caloric works distil.
+ *   Mars Roads:    stony and metal ore for its smelters.
+ *   Frontier:      barren and hot worlds' stations take all three; icy worlds'
+ *                  (water in plenty) stony and metal only.
+ * High Dock, the surface bases and the carriers buy none.
+ */
+const SOL_REFINERIES: Record<string, GoodId[]> = { tranquil: ['stonyore', 'carbonore'], marsroads: ['stonyore', 'metalore'] };
+const ENV_REFINERIES: Partial<Record<Environment, GoodId[]>> = {
+  barren: ['carbonore', 'stonyore', 'metalore'], hot: ['carbonore', 'stonyore', 'metalore'], icy: ['stonyore', 'metalore'],
+};
+/** How strongly a refinery wants its ore (affinity: it consumes, never produces). */
+const REFINERY_AFFINITY = -0.8;
+
+/** The ores a station buys (empty: no refinery). */
+export function refineryOres(econ: Economy, stationId: string): GoodId[] {
+  const p = stationProfile(econ, stationId);
+  if (!p) return [];
+  return GOODS.filter((g, gi) => g.ore && p.goods[gi].traded).map((g) => g.id);
+}
+
 /** What a carrier keeps in her stores for berthed ships. */
 const CARRIER_GOODS: Affinities = { water: 0, caloric: 0.3, food: -0.2, medicines: -0.3 };
 
@@ -387,6 +424,14 @@ function buildProfile(site: StationSite): StationProfile {
     });
   }
 
+  // Ore: traded only at a refinery, which always consumes it.
+  const refines = kind === 'carrier' ? [] : kind === 'sol' ? SOL_REFINERIES[site.id] ?? [] : ENV_REFINERIES[env] ?? [];
+  GOODS.forEach((g, i) => {
+    if (!g.ore) return;
+    traded[i] = refines.includes(g.id);
+    a[i] = kind === 'frontier' ? REFINERY_AFFINITY + 0.2 * (unit(seed, i, 13) - 0.5) : REFINERY_AFFINITY;
+  });
+
   const goods: GoodProfile[] = GOODS.map((g, i) => {
     const af = Math.max(-1, Math.min(1, a[i]));
     const eqStock = traded[i] ? (g.depth * (depthFloor + dev) * (1 + 0.6 * af) * depthScale) / g.unitMass : 0;
@@ -436,6 +481,8 @@ export interface Account {
   /** Hold capacity, tonnes. */
   holdCapacity: number;
   hold: CargoLot[];
+  /** Fitted equipment (src/sim/mining.ts MINING_GEAR's id), or null. Its mass counts in the ship's (mining.ts shipLoad). */
+  gear: string | null;
 }
 
 export interface MarketState {
@@ -454,9 +501,9 @@ export interface Economy {
   profiles: Map<string, StationProfile>;
 }
 
-export function createEconomy(opts: { credits?: number; holdCapacity?: number; hold?: CargoLot[] } = {}): Economy {
+export function createEconomy(opts: { credits?: number; holdCapacity?: number; hold?: CargoLot[]; gear?: string | null } = {}): Economy {
   const econ: Economy = {
-    account: { credits: opts.credits ?? START_CREDITS, holdCapacity: opts.holdCapacity ?? PACKET_HOLD_TONNES, hold: (opts.hold ?? []).map((l) => ({ ...l })) },
+    account: { credits: opts.credits ?? START_CREDITS, holdCapacity: opts.holdCapacity ?? PACKET_HOLD_TONNES, hold: (opts.hold ?? []).map((l) => ({ ...l })), gear: opts.gear ?? null },
     markets: new Map(),
     sites: new Map(),
     profiles: new Map(),
@@ -646,6 +693,7 @@ function tradeBuy(econ: Economy, stationId: string, goodId: GoodId, units: numbe
   const r = prepare(econ, stationId, goodId, units);
   if ('error' in r) return fail(r.error, goodId, units, acc.credits);
   const { p, gi, g } = r;
+  if (g.ore) return fail(`${p.name} buys ${g.name} for its refinery; it sells none`, goodId, units, acc.credits);
   const S = stockAt(econ, p, gi, t);
   const have = Math.floor(S + 1e-9);
   if (units > have) return fail(have > 0 ? `Only ${have} units of ${g.name} in stock` : `${p.name} has no ${g.name} to sell`, goodId, units, acc.credits);
@@ -697,7 +745,7 @@ export const sell = (econ: Economy, stationId: string, goodId: GoodId, units: nu
 export function maxBuy(econ: Economy, stationId: string, goodId: GoodId, t: number): { units: number; limit: 'stock' | 'hold' | 'credits' | 'none' } {
   const p = stationProfile(econ, stationId);
   const gi = GOOD_INDEX.get(goodId);
-  if (!p || gi === undefined || !p.goods[gi].traded) return { units: 0, limit: 'none' };
+  if (!p || gi === undefined || !p.goods[gi].traded || GOODS[gi].ore) return { units: 0, limit: 'none' };
   const g = GOODS[gi], acc = econ.account;
   const S = stockAt(econ, p, gi, t);
   const byStock = Math.floor(S + 1e-9);
@@ -969,7 +1017,7 @@ export function estimateRoute(econ: Economy, r: Route): RouteEstimate {
   const lines: RouteEstimate['lines'] = [];
   for (const { good, units } of r.cargo) {
     const gi = GOOD_INDEX.get(good);
-    if (gi === undefined || !pf.goods[gi].traded || !pt.goods[gi].traded) return { ...empty, ok: false, reason: `${goodById(good)?.name ?? good} is not traded at both ends` };
+    if (gi === undefined || !pf.goods[gi].traded || !pt.goods[gi].traded || GOODS[gi].ore) return { ...empty, ok: false, reason: `${goodById(good)?.name ?? good} is not traded at both ends` };
     const Sb = stockAt(econ, pf, gi, r.tBuy);
     if (units > Sb) return { ...empty, ok: false, reason: `Only ${Math.floor(Sb)} units of ${GOODS[gi].name} at ${pf.name}` };
     const cost = Math.ceil(buyCost(pricing(pf, gi, r.tBuy), Sb, units));
@@ -1003,7 +1051,7 @@ export function bestTrades(econ: Economy, from: string, to: string, tBuy: number
   const hold = opts.holdTonnes ?? econ.account.holdCapacity - cargoMass(econ.account);
   const out: TradeIdea[] = [];
   GOODS.forEach((g, gi) => {
-    if (!pf.goods[gi].traded || !pt.goods[gi].traded) return;
+    if (!pf.goods[gi].traded || !pt.goods[gi].traded || g.ore) return;
     const cb = pricing(pf, gi, tBuy), Sb = stockAt(econ, pf, gi, tBuy);
     const { c: cs, S: Ss } = sellPricing(econ, pt, gi, tSell, opts.knownAt);
     const cost = (q: number) => Math.ceil(buyCost(cb, Sb, q));
@@ -1034,7 +1082,7 @@ export const ECONOMY_VERSION = 1;
 
 export interface EconomySnapshot {
   version: number;
-  account: { credits: number; holdCapacity: number; hold: { good: string; units: number; paid: number }[] };
+  account: { credits: number; holdCapacity: number; hold: { good: string; units: number; paid: number }[]; gear?: string | null };
   markets: Record<string, { t: number; stock: Record<string, number> }>;
 }
 
@@ -1046,7 +1094,7 @@ export function snapshot(econ: Economy): EconomySnapshot {
     markets[id] = { t: st.t, stock };
   }
   const a = econ.account;
-  return { version: ECONOMY_VERSION, account: { credits: a.credits, holdCapacity: a.holdCapacity, hold: a.hold.map((l) => ({ ...l })) }, markets };
+  return { version: ECONOMY_VERSION, account: { credits: a.credits, holdCapacity: a.holdCapacity, hold: a.hold.map((l) => ({ ...l })), ...(a.gear ? { gear: a.gear } : {}) }, markets };
 }
 
 /**
@@ -1057,7 +1105,8 @@ export function snapshot(econ: Economy): EconomySnapshot {
 export function restore(snap: EconomySnapshot): Economy {
   if (!snap || snap.version !== ECONOMY_VERSION) throw new Error(`Unsupported economy save version ${snap?.version}`);
   const hold = snap.account.hold.filter((l) => goodById(l.good) && l.units > 0).map((l) => ({ good: l.good as GoodId, units: l.units, paid: l.paid }));
-  const econ = createEconomy({ credits: snap.account.credits, holdCapacity: snap.account.holdCapacity, hold });
+  const gear = typeof snap.account.gear === 'string' ? snap.account.gear : null; // older saves: none fitted
+  const econ = createEconomy({ credits: snap.account.credits, holdCapacity: snap.account.holdCapacity, hold, gear });
   for (const [id, m] of Object.entries(snap.markets)) {
     econ.markets.set(id, { t: m.t, stock: GOODS.map((g) => (typeof m.stock[g.id] === 'number' ? m.stock[g.id] : NaN)) });
   }

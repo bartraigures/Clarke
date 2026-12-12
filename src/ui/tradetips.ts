@@ -73,6 +73,11 @@ A fare between stars is the carrier's fuel bill shared out: 3 cr per tonne of yo
   hints: `Hints (updated every 3 s)
 "best at": for goods in your hold, the other station or base in this system that would pay most for all of it now, and the gain over what you paid.
 "Buy … here, sell at": the most profitable single cargo from here to each other station or base (best two shown), sized to your credits and free hold, priced for when you would arrive on a fast transfer at your present drive (bases add 3 hours for the descent). Fuel is not counted.`,
+  gear: `Mining gear
+A 45 t excavator rig: a boom with a cutter drum and a conveyor into the hold, driven by 300 kW from the ship's own plant (no caloric). Fitted, it rides under the keel and digs while landed (key 4).
+Its 45 t counts against acceleration and Δv like cargo, whether digging or not. Dig rate depends on the rock: loose carbon-rich ground is fast, stony slower, metal must be milled and is slowest.`,
+  gearfit: 'Fit mining gear\nBuy and fit the rig here. Point at it for the price.',
+  gearoff: 'Remove the gear\nThe yard takes it back at half price and the ship is 45 t lighter.',
   close: 'Close (b)\nb opens it again while docked, or landed on a pad.',
 };
 
@@ -81,7 +86,7 @@ export const TRADE_TIP_IDS: Record<string, string> = {
   'trade-account': 'account', 'trade-qty': 'qty', 'trade-qbuy': 'qbuy', 'trade-qsell': 'qsell', 'trade-quote': 'quote',
   'trade-fuel': 'fuel', 'trade-fuel10': 'fuel10', 'trade-fuelfill': 'fuelfill',
   'trade-hull': 'hull', 'trade-rep10': 'rep10', 'trade-repfull': 'repfull',
-  'trade-perf': 'perf', 'trade-carrier': 'carrier', 'trade-hints': 'hints', 'trade-close': 'close',
+  'trade-gear': 'gear', 'trade-gearfit': 'gearfit', 'trade-gearoff': 'gearoff', 'trade-perf': 'perf', 'trade-carrier': 'carrier', 'trade-hints': 'hints', 'trade-close': 'close',
 };
 
 /** Section headings (by their text) and their tips. */
