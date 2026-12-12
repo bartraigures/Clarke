@@ -23,7 +23,7 @@ import { createPlanPanel, shipDestinations, type ArrivalChoice, type Destination
 import { createSky } from './render/sky';
 import { buildStation, spinStation } from './render/station';
 import { createDockingDisplay } from './ui/docking';
-import { SHIP_PORT, approach, contact, undock, type Approach } from './sim/docking';
+import { SHIP_PORT, approach, contact, stationPorts, undock, type Approach } from './sim/docking';
 import { qFromAxes, qslerp } from './sim/quat';
 import { DockPilot, canDock } from './sim/dockpilot';
 import { CradlePilot, cradleApproachView } from './sim/cradlepilot';
@@ -106,6 +106,7 @@ import { siteGroundJob, siteTable, tranquilityJob, type SiteGround, type Tranqui
 import { LINES as LINE_NAMES, Traffic, solPorts, type NpcShip } from './sim/traffic';
 import { createTrafficView, npcLabel } from './render/traffic';
 import { NPC_CLASSES } from './sim/npcclass';
+import { NearField } from './sim/nearfield';
 import { contactList, type ContactFilter, type Observer } from './sim/contacts';
 import { stateIn } from './sim/legestimate';
 import { createContactsPanel } from './ui/contacts';
@@ -889,6 +890,10 @@ const tradeSites: StationSite[][] = [];
 // absence, the queue starts again rather than replaying years.
 const traffic = new Traffic({ sys, ports: solPorts(sys, knownSites()), econ: () => econ, t: state.t });
 const trafficView = createTrafficView({ traffic, scene, layer: labelLayer, pick: (s) => focusNpc(s) });
+// Stage N2 (sim/nearfield.ts): ships within a few hundred km fly real port tracks, at real ports and pads;
+// traffic.where places them there. The models read nearField.ships() (position, attitude, drive).
+const nearField = new NearField(traffic);
+let nearT = state.t;
 /** The camera can follow one of them: this target is moved to her each frame. */
 const npcTarget: Target = { name: '', kind: 'ship', radius: 100, pos: vec3(), body: null };
 let npcFocus: NpcShip | null = null;
@@ -909,7 +914,23 @@ function trafficTick() {
   if (!inSol()) return;
   // 0.4 ms a frame; more if far behind (just back in Sol, or a slow frame at the top warp).
   traffic.advance(state.t, traffic.lag(state.t) > 30 * 86400 ? 1.5 : 0.4);
+  nearTick();
   if (npcFocus) trafficView.position(npcFocus, state.t, npcTarget.pos);
+}
+/** The near field: the player's whereabouts, and her port while docked or docking. */
+function nearTick() {
+  const dt = state.t - nearT;
+  nearT = state.t;
+  nearField.on = inSol();
+  if (!(docking instanceof DockPilot)) nearField.releasePilot();
+  if (!nearField.on) return nearField.update(state.t, dt, { pos: shipTarget.pos, vel: vec3(), parent: ship.parent, docked: null, landed: false }, null);
+  const st = ship.docked?.station;
+  let docked: { station: string; port: number } | null = null;
+  if (st && st.def.kind === 'station') docked = { station: st.def.id, port: stationPorts(st).indexOf(approach(ship, st).port) };
+  const p = ship.parent;
+  nearField.update(state.t, dt, {
+    pos: shipTarget.pos, vel: vec3(p.vel.x + ship.v.x, p.vel.y + ship.v.y, p.vel.z + ship.v.z), parent: ship.parent, docked, landed: !!ship.landed,
+  }, state.focus === shipTarget ? null : state.focus.pos);
 }
 /** The arrivals and departures board for a port, one line each. */
 function trafficBoard(id: string, limit = 10): string[] {
@@ -2054,7 +2075,9 @@ function startDocking(station: Body) {
   flight.on = false;
   held.clear();
   flight.lights = true;
-  docking = new DockPilot(ship, station);
+  // A port no other ship holds (sim/harbour.ts), the nearest; held for her while she docks.
+  const free = inSol() && station.def.kind === 'station' ? nearField.portForPlayer(station.def.id, shipTarget.pos, state.t) : null;
+  docking = new DockPilot(ship, station, free);
 }
 
 function dockedNote(): string {
@@ -4520,6 +4543,13 @@ const npcApi = {
   },
   /** Arrivals and departures at a port. */
   board: (id = 'highdock', limit = 20) => trafficBoard(id, limit),
+  /** Stage N2: ships flown near the player (within 200 km of her or the camera's focus), nearest first. */
+  promoted: () => nearField.list(),
+  /** Stage N2: who is in which port (or pad) of a station or base now, then moorings and the hard standing. */
+  ports: (id = 'highdock') => nearField.ports(id, state.t).map((x) => `${x.place}: ${x.ship ?? '-'}${x.ship ? ` (${x.state})` : ''}`),
+  /** Stage N2: the promoted ships' full state for the models (system-frame position, attitude, drive, throttle). */
+  nearShips: () => nearField.ships(),
+  nearField,
   stats: () => ({ ...traffic.stats, done: traffic.done, lag: traffic.lag(state.t), view: trafficView.counts() }),
   /** Throw the event queue away and start it from now (nothing replayed). */
   warmStart: () => traffic.restart(state.t),

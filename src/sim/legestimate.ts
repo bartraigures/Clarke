@@ -44,6 +44,8 @@ export interface Port {
   ground: number;
   /** Market site id (trade.ts), or null: nothing bought or sold there. */
   market: string | null;
+  /** A base's landing pads: metres east and north of the port's point, and the pad's radius (stage N2 port tracks). */
+  pads?: { east: number; north: number; radius: number }[];
 }
 
 export type VoyageMode = 'economy' | 'fast' | 'local';
