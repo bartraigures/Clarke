@@ -26,6 +26,8 @@ import { HabPilot } from './sim/habpilot';
 import { ENTER, EYE_IN, HAB_WARP, axial, habReadout, hoverState, within } from './sim/spinhab';
 import { collide } from './sim/collision';
 import { buildRock, isRock } from './render/rocks';
+import { buildRingDisc, loadRings, ringedGlobeMaterial } from './render/rings';
+import { regionAt, ringViewDirection, sunElevation, tauAt, type RingView } from './sim/rings';
 import { disposeSurface, paintSurface, surfaceFor, surfaceTextures, type SurfaceImages, type SurfaceSpec, type SurfaceTextures } from './render/planettex';
 import { createStarUi } from './ui/stars';
 import { createStarMap } from './render/starmap';
@@ -153,6 +155,7 @@ scene.background = new THREE.Color(0x000000);
 const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.5, 1e14);
 camera.up.set(0, 0, 1);
 const catalogue = await loadCatalogue(`${import.meta.env.BASE_URL}data/stars.json`);
+const rings = await loadRings(import.meta.env.BASE_URL); // ring profiles (render/rings.ts; public/data/rings_*.json)
 const sky = createSky(catalogue, camera);
 scene.add(sky.mesh);
 
@@ -559,8 +562,10 @@ function makeView(target: Target): View {
   } else {
     const { def } = body;
     const detail = def.kind === 'planet' || def.kind === 'star' ? 256 : 64;
+    const ringData = def.rings ? rings.get(def.id) : undefined;
     const material =
-      def.kind === 'star'
+      ringData ? (ringedGlobeMaterial(def, ringData, sunLight) as unknown as THREE.MeshStandardMaterial) // render/rings.ts: node material with the rings' shadow; map and colour slots as a standard one
+      : def.kind === 'star'
         ? new THREE.MeshBasicMaterial({ color: def.color })
         : landingRule(def).landable
           // Ground a ship can land on: matte, no specular glint even at grazing views (regolith is not glossy), as the close-up patch is drawn (render/grounddetail.ts).
@@ -568,10 +573,10 @@ function makeView(target: Target): View {
           : new THREE.MeshStandardMaterial({ color: def.color, roughness: 1, metalness: 0 });
     const sphere = new THREE.Mesh(new THREE.SphereGeometry(1, detail, detail / 2), material);
     sphere.rotation.x = Math.PI / 2; // poles along +z; rotation.y then turns it about its axis
-    sphere.scale.setScalar(def.radius);
+    sphere.scale.set(def.radius, def.polar ?? def.radius, def.radius); // oblate when it has a polar radius (Saturn)
     spin = sphere;
     object = new THREE.Group().add(sphere);
-    object.rotation.x = ((def.tilt ?? 0) * Math.PI) / 180;
+    object.rotation.set(((def.tilt ?? 0) * Math.PI) / 180, 0, ((def.node ?? 0) * Math.PI) / 180, 'ZXY'); // Rz(node) Rx(tilt), as sim/surface.ts bodyFrame
     if (isRock(def.id, def.kind, def.radius)) {
       // A lumpy shape, made the first time the body is big enough on screen to tell.
       rocks.push({ body, mesh: sphere, material: material as THREE.MeshStandardMaterial, target });
@@ -599,24 +604,7 @@ function makeView(target: Target): View {
       sphere.add(clouds);
       addSkin({ body, mesh: clouds, material: clouds.material, slot: 'alphaMap', name: 'earth_clouds', terrain: false });
     }
-    if (def.rings) {
-      const geo = new THREE.RingGeometry(def.rings.inner, def.rings.outer, 256, 1);
-      // Map the texture across the ring's width: u runs from the inner edge to the outer.
-      const pos = geo.attributes.position, uv = geo.attributes.uv;
-      for (let k = 0; k < pos.count; k++) {
-        const r = Math.hypot(pos.getX(k), pos.getY(k));
-        uv.setXY(k, (r - def.rings.inner) / (def.rings.outer - def.rings.inner), 0.5);
-      }
-      const ringMat = new THREE.MeshBasicMaterial({ color: def.rings.color, side: THREE.DoubleSide, transparent: true, opacity: 0.55, depthWrite: false });
-      object.add(new THREE.Mesh(geo, ringMat)); // lies in the equatorial plane of the tilted group
-      loadMap(`${def.id}_ring.png`, (map) => {
-        if (!map) return;
-        ringMat.map = map;
-        ringMat.color.set(0xffffff);
-        ringMat.opacity = 1;
-        ringMat.needsUpdate = true;
-      });
-    }
+    if (ringData) object.add(buildRingDisc(def, ringData, sunLight)); // render/rings.ts: real profile, lit and shadowed
   }
   if (body?.parent) {
     orbit = makeLine(orbitPoints(body), orbitColour(body), 0.6);
@@ -4026,3 +4014,23 @@ renderer.setAnimationLoop(() => {
 // For poking at from the console.
 Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
+/** window.space.rings: Saturn's rings (sim/rings.ts, render/rings.ts). view('lit'|'unlit'|'shadow'|'ringshadow'|'edge', km) puts the camera there. */
+(window as unknown as { space: Record<string, unknown> }).space.rings = {
+  info: () => {
+    const b = sys.get('saturn'), z = bodyFrame(b, state.t).z, sun = sys.get('sun').pos;
+    const B = sunElevation({ x: b.pos.x - sun.x, y: b.pos.y - sun.y, z: b.pos.z - sun.z }, z);
+    return { sunElevationDeg: +(B * 180 / Math.PI).toFixed(3), litFace: B >= 0 ? 'north' : 'south', date: new Date((state.t + J2000_UNIX) * 1000).toISOString().slice(0, 10) };
+  },
+  tau: (km: number) => { const R = rings.get('saturn'); return R ? { tau: tauAt(R, km * 1e3), region: regionAt(R, km * 1e3)?.name ?? null } : null; },
+  view: (kind: RingView = 'lit', km = 450000) => {
+    const t = targets.find((x) => x.body?.def.id === 'saturn');
+    if (!t?.body) return 'no Saturn here';
+    setFocus(t);
+    const sun = sys.get('sun').pos, p = t.body.pos, l = Math.hypot(sun.x - p.x, sun.y - p.y, sun.z - p.z);
+    const d = ringViewDirection(kind, bodyFrame(t.body, state.t).z, { x: (sun.x - p.x) / l, y: (sun.y - p.y) / l, z: (sun.z - p.z) / l });
+    state.yaw = Math.atan2(d.y, d.x);
+    state.pitch = Math.asin(Math.max(-1, Math.min(1, d.z)));
+    state.dist = km * 1e3;
+    return kind;
+  },
+};
