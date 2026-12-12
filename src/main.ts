@@ -32,6 +32,8 @@ import { collide } from './sim/collision';
 import { buildRock, isRock } from './render/rocks';
 import { buildRingDisc, loadRings, ringedGlobeMaterial } from './render/rings';
 import { regionAt, ringViewDirection, sunElevation, tauAt, type RingView } from './sim/rings';
+import { RingNear, discFade } from './render/ringfield'; // the rings close up: pieces, sprites, haze (docs/rings.md R2)
+import { ringBasis, type RingQuality } from './sim/ringfield';
 import { disposeSurface, paintSurface, surfaceFor, surfaceTextures, type SurfaceImages, type SurfaceSpec, type SurfaceTextures } from './render/planettex';
 import { createStarUi } from './ui/stars';
 import { createStarMap } from './render/starmap';
@@ -616,7 +618,7 @@ function makeView(target: Target): View {
       sphere.add(clouds);
       addSkin({ body, mesh: clouds, material: clouds.material, slot: 'alphaMap', name: 'earth_clouds', terrain: false });
     }
-    if (ringData) object.add(buildRingDisc(def, ringData, sunLight)); // render/rings.ts: real profile, lit and shadowed
+    if (ringData) object.add(buildRingDisc(def, ringData, sunLight, discFade(def.id))); // render/rings.ts: real profile, lit and shadowed; fades out near the ring plane, where render/ringfield.ts's haze takes over
   }
   if (body?.parent) {
     orbit = makeLine(orbitPoints(body), orbitColour(body), 0.6);
@@ -4674,6 +4676,7 @@ renderer.setAnimationLoop(() => {
     if (eyeIn) viewOfBody.get(here().root)!.object.visible = false;
   }
   updateRocks(); // the rocks near the eye, on the patch just placed
+  updateRingNear(cx, cy, cz); // Saturn's ring pieces round the eye, when it is near the ring plane
   updateSkins((b) => viewOfBody.get(b)!.object);
   // The lamps stay in the scene and are dimmed to nothing when off; on, fx dims them as the lit station comes close.
   fx.floods(lamps, flight.lights, near ? near.range : Infinity, FLOOD_POWER, dt);
@@ -4847,10 +4850,87 @@ renderer.setAnimationLoop(() => {
     const H = here();
     lines.push(`${H === SOLSYS ? 'sun    ' : 'star   '} ${fmtDist(Math.hypot(f.pos.x, f.pos.y, f.pos.z))}${H === SOLSYS ? '' : `   ${H.name}, ${fmtLy(Math.hypot(H.origin.x, H.origin.y, H.origin.z))} from Sol`}`);
   }
+  const rl = ringLine();
+  if (rl) lines.push(rl);
   // The message line, when the docking display (which shows it otherwise) is not up.
   if (!showDock && !showLand && performance.now() < flight.noteUntil) lines.push(`<b>${flight.note.replace(/[<&]/g, (ch) => (ch === '<' ? '&lt;' : '&amp;'))}</b>`);
   hud.innerHTML = lines.join('\n');
 });
+
+// ---------- Saturn's rings close up (render/ringfield.ts, sim/ringfield.ts; docs/rings.md R2) ----------
+let ringNear: RingNear | null = null;
+let ringNearOn = true;
+let ringQuality: RingQuality = 'medium';
+/** The near field for Saturn, made the first time the eye comes within 100,000 km of the rings. */
+function ringNearFor(): RingNear | null {
+  if (ringNear) return ringNear;
+  const R = rings.get('saturn');
+  if (!R) return null;
+  ringNear = new RingNear(sys.get('saturn').def, R, sunLight, ringQuality);
+  scene.add(ringNear.group);
+  return ringNear;
+}
+function updateRingNear(cx: number, cy: number, cz: number): void {
+  const R = rings.get('saturn');
+  const sat = R && !cross.ship ? sys.get('saturn') : null;
+  if (!R || !sat || here() !== sysOf(sat) || !ringNearOn) { ringNear?.hide(); return; }
+  const e = { x: cx - sat.pos.x, y: cy - sat.pos.y, z: cz - sat.pos.z };
+  if (Math.hypot(e.x, e.y, e.z) > R.outer + 100e3) { ringNear?.hide(); return; }
+  ringNearFor()?.update(e, state.t, camera, innerHeight);
+}
+/** The HUD's ring line: where in the rings the ship is, and how fast the local ring moves past her. */
+function ringLine(): string | null {
+  if (!ringNear?.stats.on || ship.parent.def.id !== 'saturn' || ship.docked) return null;
+  const B = ringBasis(ship.parent.def), r = ship.r, v = ship.v;
+  const z = r.x * B.z.x + r.y * B.z.y + r.z * B.z.z;
+  if (Math.abs(z) > 20e3) return null;
+  const px = r.x - z * B.z.x, py = r.y - z * B.z.y, pz = r.z - z * B.z.z, rho = Math.hypot(px, py, pz);
+  const R = rings.get('saturn')!, tau = tauAt(R, rho), reg = regionAt(R, rho);
+  // The ring's flow there: a circular orbit's speed along the ring, prograde round the pole.
+  const vc = Math.sqrt(ship.parent.def.mu / rho);
+  const ex = (B.z.y * pz - B.z.z * py) / rho, ey = (B.z.z * px - B.z.x * pz) / rho, ez = (B.z.x * py - B.z.y * px) / rho;
+  const rel = Math.hypot(v.x - vc * ex, v.y - vc * ey, v.z - vc * ez);
+  return `ring    ${reg?.name ?? 'outside the rings'}  τ ${tau.toFixed(2)}  ${z >= 0 ? '+' : ''}${fmtDist(z)} off the plane  flow ${rel < 1 ? `${(rel * 100).toFixed(1)} cm/s` : fmtSpeed(rel)}`;
+}
+/** Debug (space.rings.enter): put her in Saturn's ring plane, matched to the local ring (plus relMs). */
+function toRing(km: number, heightM: number, relMs: number, where: 'day' | 'shadow' | number): string {
+  if (cross.ship) return 'In star flight';
+  const sat = sys.get('saturn');
+  if (here() !== sysOf(sat)) return 'Not in the Sun\'s system';
+  stopSurface();
+  stopDocking();
+  auto.target = null;
+  flight.on = flight.portView = false;
+  held.clear();
+  const B = ringBasis(sat.def), sun = sys.get('sun').pos;
+  const s = { x: sun.x - sat.pos.x, y: sun.y - sat.pos.y, z: sun.z - sat.pos.z };
+  const lamSun = Math.atan2(s.x * B.y.x + s.y * B.y.y + s.z * B.y.z, s.x * B.x.x + s.y * B.x.y + s.z * B.x.z);
+  const lam = lamSun + ((where === 'day' ? 50 : where === 'shadow' ? 180 : where) * Math.PI) / 180;
+  const rho = km * 1e3, vc = Math.sqrt(sat.def.mu / rho) + relMs;
+  const c = Math.cos(lam), sn = Math.sin(lam);
+  const out = { x: c * B.x.x + sn * B.y.x, y: c * B.x.y + sn * B.y.y, z: c * B.x.z + sn * B.y.z };
+  const along = { x: -sn * B.x.x + c * B.y.x, y: -sn * B.x.y + c * B.y.y, z: -sn * B.x.z + c * B.y.z };
+  const r = vec3(out.x * rho + B.z.x * heightM, out.y * rho + B.z.y * heightM, out.z * rho + B.z.z * heightM);
+  const v = vec3(along.x * vc, along.y * vc, along.z * vc);
+  const before = here();
+  if (ship.docked) undock(ship);
+  ship.place(sat, r, v, state.t);
+  ship.gear = false;
+  const fw = vec3(along.x, along.y, along.z), up = vec3(B.z.x, B.z.y, B.z.z);
+  const sd = vec3(up.y * fw.z - up.z * fw.y, up.z * fw.x - up.x * fw.z, up.x * fw.y - up.y * fw.x);
+  ship.q = qFromAxes(fw, sd, up);
+  attitudeSet = true;
+  trajectoryKey = '';
+  state.warp = 0;
+  placeShip();
+  if (here() !== before) sky.viewFrom(here().origin.x, here().origin.y, here().origin.z);
+  listDestinations();
+  setFocus(shipTarget);
+  state.dist = 300;
+  const R = rings.get('saturn');
+  const reg = R ? regionAt(R, rho)?.name ?? 'outside the rings' : 'no ring data';
+  return `In the ring plane at ${km.toLocaleString('en')} km (${reg}, tau ${R ? tauAt(R, rho).toFixed(2) : '?'}), ${heightM} m above it, ${relMs} m/s against the ring; ${(((lam - lamSun) * 180) / Math.PI).toFixed(0)}° round from the Sun`;
+}
 
 // For poking at from the console.
 Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, boulders: boulderApi, fleet: fleetApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
@@ -4863,6 +4943,30 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
     return { sunElevationDeg: +(B * 180 / Math.PI).toFixed(3), litFace: B >= 0 ? 'north' : 'south', date: new Date((state.t + J2000_UNIX) * 1000).toISOString().slice(0, 10) };
   },
   tau: (km: number) => { const R = rings.get('saturn'); return R ? { tau: tauAt(R, km * 1e3), region: regionAt(R, km * 1e3)?.name ?? null } : null; },
+  /** Put the ship in the ring plane at `km` from Saturn's centre, `heightM` above it (north), moving `relMs` faster than the local ring along it; `where`: 'day', 'shadow' (in Saturn's shadow) or degrees round from the Sun. */
+  enter: (km = 130000, heightM = 30, relMs = 0, where: 'day' | 'shadow' | number = 'day') => toRing(km, heightM, relMs, where),
+  /** Ring pieces near the ship (sim/ringfield.ts): within `radiusM`, at least `minSize` m in radius, nearest first. */
+  near: (radiusM = 100, minSize = 0.3, n = 20) => {
+    const f = ringNearFor();
+    if (!f || ship.parent.def.id !== 'saturn') return 'not at Saturn';
+    const B = ringBasis(ship.parent.def), r = ship.r;
+    const p = { x: r.x * B.x.x + r.y * B.x.y + r.z * B.x.z, y: r.x * B.y.x + r.y * B.y.y + r.z * B.y.z, z: r.x * B.z.x + r.y * B.z.y + r.z * B.z.z };
+    const t0 = performance.now();
+    const list = f.field.piecesNear(state.t, p, radiusM, minSize, n);
+    return {
+      ms: +(performance.now() - t0).toFixed(1),
+      pieces: list.map(({ piece: pc, pos, d }) => ({
+        m: +d.toFixed(2), radiusM: +pc.s.toFixed(3), above: +(pos.z - p.z).toFixed(2),
+        id: `${pc.k}:${pc.lane}:${pc.row}:${pc.slot}`, massT: +((4 / 3) * Math.PI * pc.s ** 3 * 0.5).toFixed(3),
+      })),
+    };
+  },
+  /** The near field's figures: pieces drawn, draw calls, CPU times, the eye's place in the rings. */
+  field: () => (ringNear ? { ...ringNear.stats, drawCalls: ringNear.drawCalls() } : 'not built (the eye has not been near the rings)'),
+  /** Sprite budget: 'low' | 'medium' | 'high'. */
+  quality: (q: RingQuality) => { ringQuality = q; ringNear?.setQuality(q); return q; },
+  /** Switch the near field off (R1's disc alone) or on. */
+  on: (v = true) => { ringNearOn = v; return v; },
   view: (kind: RingView = 'lit', km = 450000) => {
     const t = targets.find((x) => x.body?.def.id === 'saturn');
     if (!t?.body) return 'no Saturn here';

@@ -83,8 +83,12 @@ function profileSampler(R: Rings, tex: THREE.DataTexture) {
 const hg = (g: number, cosScatter: F) => float(1 - g * g).div(pow(float(1 + g * g).sub(cosScatter.mul(2 * g)), 1.5));
 const hFn = (mu: F, w: F) => mu.mul(2).add(1).div(mu.mul(2).mul(sqrt(max(float(1).sub(w), 0))).add(1));
 
-/** The ring disc for a ringed body: add it to the body's tilted group. */
-export function buildRingDisc(def: BodyDef, R: Rings, sun: THREE.PointLight): THREE.Mesh {
+/**
+ * The ring disc for a ringed body: add it to the body's tilted group. `fade`
+ * (0..1) scales its opacity and light: render/ringfield.ts's haze takes over
+ * from it near the ring plane.
+ */
+export function buildRingDisc(def: BodyDef, R: Rings, sun: THREE.PointLight, fade?: THREE.Node<'float'>): THREE.Mesh {
   const tex = ringTexture(R);
   const sample = profileSampler(R, tex);
   const eq = def.radius, pol = def.polar ?? def.radius;
@@ -138,7 +142,7 @@ export function buildRingDisc(def: BodyDef, R: Rings, sun: THREE.PointLight): TH
     // I/F to radiance under this light: a white Lambert plate facing it gives I/F = 1 and radiance intensity/pi.
     const radiance = albedo.div(w).mul(iof).mul(sunI).div(Math.PI) as V3;
     const alpha = float(1).sub(exp(tau.negate().div(mu)));
-    return vec4(radiance.div(max(alpha, 1e-6)), alpha); // premultiplied: the output multiplies by alpha again
+    return vec4(radiance.div(max(alpha, 1e-6)), fade ? alpha.mul(fade) : alpha); // premultiplied: the output multiplies by alpha again
   })();
 
   const geo = new THREE.RingGeometry(R.inner, R.outer, 720, 6);
