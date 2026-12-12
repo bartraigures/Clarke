@@ -40,6 +40,12 @@ export interface BodyDef {
    */
   elements0?: Elements;
   /**
+   * The parent it had before a push carried it into another's sphere of
+   * influence (grapple.ts rehomeRock: a boulder pushed into Mars orbit, say);
+   * absent while it is still round its first parent.
+   */
+  parent0?: string;
+  /**
    * A loose boulder's working frame (src/sim/boulderfield.ts): the radius, m,
    * of the frame a ship is counted in round it, in place of its Laplace sphere
    * (metres, for a rock of a thousand tonnes). Entered only on request (the

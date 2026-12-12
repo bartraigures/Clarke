@@ -656,7 +656,7 @@ export function equatorPoint(ground: Ground, nearLon = 0): { lat: number; lon: n
 
 // ------------------------------------------------------------------ moved rocks
 
-/** A rock off its own orbit, for the save. */
+/** A rock off its own orbit, for the save: its parent now (another than its first, if a push carried it across a sphere of influence). */
 export interface MovedRock { id: string; parent: string; el: Elements }
 
 /**
@@ -669,31 +669,63 @@ export function moveRock(body: Body, el: Elements): void {
   if (body.parent) body.soi = sphereOfInfluence(body.def, body.parent.def.mu);
 }
 
+/**
+ * Put a body on an orbit round another parent: a pushed rock carried across
+ * a sphere of influence (ship.ts, a clamped pair coasting or pushing into a
+ * planet's sphere, or out of it). Its first orbit and parent are kept
+ * (elements0, parent0) so that it can be put back. `el` is round `to`.
+ * The System's list of bodies is not reordered: a rock always comes after
+ * the planets and moons it can be carried to (they are made first).
+ */
+export function rehomeRock(body: Body, to: Body, el: Elements): void {
+  const def = body.def, from = body.parent;
+  if (from && from !== to) {
+    const k = from.children.indexOf(body);
+    if (k >= 0) from.children.splice(k, 1);
+  }
+  if (!to.children.includes(body)) to.children.push(body);
+  const parent0 = def.parent0 ?? def.parent;
+  body.def = { ...def, parent: to.def.id, elements: { ...el }, elements0: def.elements0 ?? def.elements };
+  if (parent0 && parent0 !== to.def.id) body.def.parent0 = parent0;
+  else delete body.def.parent0;
+  body.parent = to;
+  body.orbitMu = to.def.mu + body.def.mu;
+  body.soi = sphereOfInfluence(body.def, to.def.mu);
+}
+
 /** Every body that has been moved, as the save keeps them. */
 export const movedRocks = (bodies: readonly Body[]): MovedRock[] =>
   bodies.filter((b) => b.def.elements0 && b.def.elements && b.parent).map((b) => ({ id: b.def.id, parent: b.parent!.def.id, el: { ...b.def.elements! } }));
 
-/** Put a body back on its own orbit. */
-export function unmoveRock(body: Body): void {
-  const def = body.def;
-  if (!def.elements0) return;
-  const { elements0, ...rest } = def;
-  body.def = { ...rest, elements: elements0 };
+/** Put a body back on its own orbit (round its own first parent, found by `find`). */
+export function unmoveRock(body: Body, find?: (id: string) => Body | undefined): void {
+  if (!body.def.elements0) return;
+  const home = body.def.parent0 ? find?.(body.def.parent0) : undefined;
+  if (home) rehomeRock(body, home, body.def.elements0);
+  const { elements0, parent0: _p, ...rest } = body.def;
+  void _p;
+  body.def = { ...rest, elements: elements0! };
   if (body.parent) body.soi = sphereOfInfluence(body.def, body.parent.def.mu);
 }
 
 /**
  * After a load: every body moved now goes back to its own orbit, then those
- * the save lists go where it has them. Returns the bodies changed (for their
- * orbit lines). A rock is never moved to another parent.
+ * the save lists go where it has them, round the parent it has (a rock
+ * carried into a planet's sphere goes back round that planet). Returns the
+ * bodies changed (for their orbit lines).
  */
 export function restoreMovedRocks(bodies: readonly Body[], list: readonly MovedRock[], find: (id: string) => Body | undefined): Body[] {
   const changed = new Set<Body>();
-  for (const b of bodies) if (b.def.elements0) (unmoveRock(b), changed.add(b));
+  for (const b of [...bodies]) if (b.def.elements0) (unmoveRock(b, find), changed.add(b));
   for (const m of list) {
     const b = find(m.id);
-    if (!b || b.parent?.def.id !== m.parent) continue;
-    moveRock(b, m.el);
+    if (!b) continue;
+    if (b.parent?.def.id === m.parent) moveRock(b, m.el);
+    else {
+      const to = find(m.parent);
+      if (!to) continue;
+      rehomeRock(b, to, m.el);
+    }
     changed.add(b);
   }
   return [...changed];

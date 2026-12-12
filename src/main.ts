@@ -35,7 +35,7 @@ import { buildRingDisc, loadRings, ringedGlobeMaterial } from './render/rings';
 import { regionAt, ringViewDirection, sunElevation, tauAt, type RingView } from './sim/rings';
 import { RingNear, discFade } from './render/ringfield'; // the rings close up: pieces, sprites, haze (docs/rings.md R2)
 import { RingField, pieceId, ringBasis, type RingQuality } from './sim/ringfield';
-import { CAPTURE_MIN, RingRecord, pieceBodyDef, pieceById } from './sim/ringpieces'; // ring pieces taken or knocked out (docs/rings.md R3)
+import { CAPTURE_MIN, RingRecord, pieceBodyDef, pieceById, pieceMass } from './sim/ringpieces'; // ring pieces taken or knocked out (docs/rings.md R3)
 import { RING_SAFE, RingHitter, hullFor, speedInLayer } from './sim/ringhit'; // the ship among the ring pieces
 import { disposeSurface, paintSurface, surfaceFor, surfaceTextures, type SurfaceImages, type SurfaceSpec, type SurfaceTextures } from './render/planettex';
 import { createStarUi } from './ui/stars';
@@ -57,8 +57,12 @@ import { createMiningPanel } from './ui/mining';
 import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
 import {
   GRAPPLE, clampRefusal, equatorPoint, grappleById, isPushDirName, movedRocks, polePoint, pushPhase, pushWindow, rockMass,
-  type PushDirName,
+  G as GRAV, type PushDirName,
 } from './sim/grapple';
+import {
+  Captures, HAUL_ROCK_NAME, cappedStores, deliveryRefusal, dugKg, haulBuyers, haulValue, isGone, massNow, newLedger, oreLeftT, recordTaken,
+  restoreLedger, rockGrade, rockSite, snapshotLedger, type Haul, type HaulRock,
+} from './sim/capture';
 import { buildGrapple } from './render/ships/grapple';
 import { BoulderCatalogue, berthGap, oreValue, planHop, spinRefusal } from './sim/boulderfield';
 import { Fleet, cradleOrigin, type FleetShip } from './sim/fleet';
@@ -82,6 +86,7 @@ import { paintedTypeOf, siteMarket, systemSites, type GeneratedSite } from './si
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, type TerrainPatch } from './render/worldrelief';
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
 import { DETAIL_PERIOD, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
+import { ShipShadows, airFill, shadowSwitch, sunAngle, type ShadowInput } from './render/shadows';
 import { RockLayer } from './render/rockfield';
 import { HAZARD_SIZE, rocksNear } from './sim/rockfield';
 import { LANDER, buildLander, buildLandingLegs, setLegDeploy } from './render/ships/lander';
@@ -202,6 +207,15 @@ scene.add(sky.mesh);
 
 const sunLight = new THREE.PointLight(0xffffff, 3.2, 0, 0); // decay 0: constant with distance
 scene.add(sunLight, new THREE.AmbientLight(0xffffff, 0.02));
+// The flown ship's shadow on the ground while she is low (render/shadows.ts): the Sun's light takes it as its own custom shadow
+// node, set before anything is compiled; only meshes marked receiveShadow (the ground, rocks, bases) sample it.
+const shadows = new ShipShadows();
+renderer.shadowMap.enabled = true;
+sunLight.castShadow = true;
+(sunLight.shadow as unknown as { shadowNode: THREE.Node }).shadowNode = shadows.node;
+shadows.prime(renderer);
+/** Mark every mesh under an object as receiving the ship's shadow. */
+const receiveShadows = (o: THREE.Object3D) => o.traverse((m) => { m.receiveShadow = true; });
 // ---------- fx (render/fx.ts): HDR pipeline, bloom, exposure, glare, glows; window.space.fx ----------
 const fx = createFx(renderer, scene, camera, sunLight);
 
@@ -2096,6 +2110,7 @@ addEventListener('keydown', (e) => {
   if (key === '4') return void toggleMining(); // mining, while landed
   if (key === '6') return void fleetPanel.toggle(); // the fleet (k is taken: hand control's slide down)
   if (key === '7') return void contactsPanel.toggle(); // other ships, as seen (sim/contacts.ts)
+  if (key === '8') return void deliverRock(); // hand a captured rock over at the station beside it (sim/capture.ts)
   if (surfaceKey(key, e.shiftKey)) return e.preventDefault(); // landing: throttle, legs, lift-off, landing autopilot
   if (flight.on) {
     if (key === 't') return void (ship.controls.hold = !ship.controls.hold);
@@ -2220,6 +2235,7 @@ const PATCH_ALT = 25e3;
 const PATCH_MS = 5;
 const patchMat = groundMaterial();
 const rockLayer = new RockLayer();
+receiveShadows(rockLayer.group);
 const closeUp = {
   body: null as Body | null,
   patch: null as TerrainPatch | null,
@@ -2305,6 +2321,7 @@ function updatePatch(): void {
     closeUp.patch = step.value;
     closeUp.body = b;
     step.value.mesh.frustumCulled = false; // placed afresh each frame, camera-relative
+    step.value.mesh.receiveShadow = true; // the ship's shadow (render/shadows.ts)
     step.value.mesh.add(rockLayer.group);
     scene.add(step.value.mesh);
     const g = step.value.mesh.geometry;
@@ -2356,6 +2373,43 @@ function updateRocks(): void {
   qInv.copy(p.mesh.quaternion).invert();
   eyeLocal.copy(p.mesh.position).negate().applyQuaternion(qInv);
   rockLayer.update(b.def, sitesOn(b.def.id), p.shape, [eyeLocal.x, eyeLocal.y, eyeLocal.z]);
+}
+
+/**
+ * Each frame, just before the main render: the flown ship's shadow map
+ * (render/shadows.ts), while she is within a few km of drawn ground (the
+ * terrain patch) with the Sun up; nothing otherwise. Casters: her model (legs,
+ * rig, grapple, cradle) and a pinnace riding her cradle.
+ */
+let shadowOn = false;
+const shadowCasters: THREE.Object3D[] = [];
+const shadowIn: ShadowInput = { anchor: shipView.object, casters: shadowCasters, sun: [0, 0, 1], up: [0, 0, 1], ground: [0, 0, 0], sunAngle: 0, fill: 0 };
+const fillOf = new Map<string, number>();
+function updateShadows(): void {
+  const b = ship.parent, p = closeUp.patch, sp = shipView.object.position, r = sread;
+  const drawn = shadows.enabled && !cross.ship && !!r && !!p && p.mesh.visible && closeUp.body === b && sunLight.intensity > 0 && shipView.object.visible;
+  let sx = sunLight.position.x - sp.x, sy = sunLight.position.y - sp.y, sz = sunLight.position.z - sp.z;
+  const sd = Math.hypot(sx, sy, sz) || 1;
+  sx /= sd; sy /= sd; sz /= sd;
+  const rl = Math.hypot(ship.r.x, ship.r.y, ship.r.z) || 1, ux = ship.r.x / rl, uy = ship.r.y / rl, uz = ship.r.z / rl;
+  shadowOn = shadowSwitch(shadowOn, { altitude: r ? r.altitude : Infinity, sunSin: sx * ux + sy * uy + sz * uz, eyeDist: sp.length(), ground: drawn });
+  if (!shadowOn || !r) return shadows.off();
+  const hO = r.altitudeMean - (r.ground - b.def.radius); // her origin over the ground below
+  const inp = shadowIn;
+  inp.sun[0] = sx; inp.sun[1] = sy; inp.sun[2] = sz;
+  inp.up[0] = ux; inp.up[1] = uy; inp.up[2] = uz;
+  inp.ground[0] = sp.x - ux * hO; inp.ground[1] = sp.y - uy * hO; inp.ground[2] = sp.z - uz * hO;
+  inp.sunAngle = sunAngle(here().root.def.radius, sd);
+  let fill = fillOf.get(b.def.id);
+  if (fill === undefined) fillOf.set(b.def.id, (fill = airFill(b.def)));
+  inp.fill = fill;
+  shadowCasters.length = 0;
+  shadowCasters.push(shipView.object);
+  for (const fs of fleet.carried(fleet.current)) {
+    const fv = fleetViews.get(fs.id);
+    if (fv) shadowCasters.push(fv.view.object);
+  }
+  shadows.update(renderer, shadowIn);
 }
 
 const fmtLatLon = (lat: number, lon: number) =>
@@ -2606,6 +2660,7 @@ function placeSurface(cx: number, cy: number, cz: number): void {
         l.position.set(pad.east, pad.north, LANDER.foot);
         base.add(l);
       }
+      receiveShadows(base); // pads, buildings and parked shuttles take the ship's shadow
       scene.add(base);
       bases.set(site.id, base);
     }
@@ -2671,7 +2726,10 @@ function placeApollo(cx: number, cy: number, cz: number): void {
       if (!s.done) continue;
       apollo.hw = s.value;
       apollo.hwJob = null;
-      for (const g of [apollo.hw.large, apollo.hw.small]) scene.add(g);
+      for (const g of [apollo.hw.large, apollo.hw.small]) {
+        receiveShadows(g);
+        scene.add(g);
+      }
       break;
     }
     if (!apollo.hw) return hide();
@@ -2699,6 +2757,7 @@ function placeApollo(cx: number, cy: number, cz: number): void {
       const s = apollo.job.next();
       if (s.done) {
         apollo.ground = s.value;
+        receiveShadows(apollo.ground.mesh);
         apollo.job = null;
         break;
       }
@@ -3055,7 +3114,7 @@ const surfaceApi = {
   /** Close-range detail on the ground on or off (off: the globe's colours and the patch's own shading). */
   detail: (on = true) => (patchMat.detail(on), on),
   /** Detail quality: 'low' | 'medium' (default) | 'high' (render/grounddetail.ts QUALITY; fetches per pixel in ground().detail). */
-  quality: (q: DetailQuality = 'medium') => (patchMat.quality(q), patchMat.info()),
+  quality: (q: DetailQuality = 'medium') => (patchMat.quality(q), shadows.setQuality(q), patchMat.info()),
   /** Grey ground: the detail's own shading and albedo without the globe's colours (to judge the detail). */
   grey: (on = true) => (patchMat.grey(on), on),
   /** Rocks on or off. */
@@ -3185,11 +3244,12 @@ let rigDeploy = 0;
 let refineryCache = { at: -Infinity, key: '', best: null as { name: string; value: number } | null };
 function miningSite() {
   const L = ship.landed, g = gearById(econ.account.gear);
+  if (L && g && captures.sourceOf(ship.parent)) return rockSite(ship.parent.def, g); // a captured rock, clamped or on her legs: worked whole (sim/capture.ts)
   return L && !L.clamped && g ? siteAt(ship.parent.def, L.lat, L.lon, g) : null; // (clamped nose-first the excavator cannot reach the ground)
 }
 function startDig(): string {
   if (!ship.landed) return say('Mining: land first'), 'Not landed';
-  if (ship.landed.clamped) return say('Mining: clamped nose-first, the excavator cannot reach the ground; land on her legs'), 'Clamped';
+  if (ship.landed.clamped && !captures.sourceOf(ship.parent)) return say('Mining: clamped nose-first, the excavator cannot reach the ground; land on her legs'), 'Clamped';
   if (!econ.account.gear) return say('Mining: no gear fitted (b: station services at a yard)'), 'No gear';
   if (landedPad()) return say("Mining: not on a base's pad; land on open ground"), 'On a pad';
   const site = miningSite();
@@ -3211,8 +3271,12 @@ function miningTick(): void {
     stopMining(mining);
     return void say(ship.landed ? 'Mining stopped' : 'Mining stopped: lifted off');
   }
-  const r = mineTo(mining, site, state.t, oreStores);
+  // A captured rock is dug away whole: no more ore than is left in it, its mass going down as it comes aboard.
+  const rock = captures.sourceOf(ship.parent) ? ship.parent : null;
+  const r = mineTo(mining, site, state.t, rock ? cappedStores(oreStores, () => oreLeftT(rockMass(rock), site.grade)) : oreStores);
+  if (rock && r.added) rockDug(rock, r.added, site.grade);
   if (r.added) cargoChanged();
+  if (rock && oreLeftT(rockMass(rock), site.grade) < 1) return void rockUsedUp(rock);
   if (r.full) say('Hold full: mining stopped', 8000);
 }
 /** The mining panel, while landed. */
@@ -3351,6 +3415,15 @@ function releaseRock(): string {
   say(`Let go of ${rock.def.name}: drifting off at 0.25 m/s. Hand control`, 7000);
   return 'Released';
 }
+/** A captured rock's line: what it is, what it would fetch and where, and how it stands against the nearest station. */
+function rockLine(rock: Body): string | null {
+  const h = captures.haul(rock);
+  if (!h) return null;
+  const best = haulBuyers(econ, stations.map((b) => b.def.id), h)[0], at = stationBeside(rock);
+  const near = at ? deliveryRefusal(at.gap, at.speed, at.st.def.name) : null;
+  return `rock    ${HAUL_ROCK_NAME[h.rock]}, grade ${Math.round(h.grade * 100)}%   ${best ? `worth ${best.credits.toLocaleString('en-GB')} cr at ${best.name}` : 'no station here takes rock'}` +
+    (at ? `   ${near ? `${fmtDist(at.gap)} from ${at.st.def.name} at ${fmtSpeed(at.speed)}` : `<b>alongside ${at.st.def.name}</b>: 8 delivers it`}` : '');
+}
 /** The HUD's lines while clamped. */
 function grappleHud(lines: string[]): void {
   const L = ship.landed!, rock = ship.parent;
@@ -3360,6 +3433,8 @@ function grappleHud(lines: string[]): void {
   const t = (kg: number) => `${Math.round(kg / 1000).toLocaleString('en-GB')} t`;
   lines.push(`<b>CLAMPED</b> nose-first to ${rock.def.name}   ${fmtLatLon(L.lat, L.lon)}   u: let go`);
   lines.push(`pair    ${t(M)} rock + ${t(fig.mass - M)} ship = ${t(fig.mass)}   push ${(fig.push / 1e6).toFixed(1)} MN   accel ${ship.accel.toExponential(2)} m/s²   Δv left ${fmtSpeed(ship.dvLeft)}`);
+  const rl = rockLine(rock);
+  if (rl) lines.push(rl);
   if (rep) {
     const deg = (x: number) => (x * 180 / Math.PI).toFixed(0);
     const reach = rep.polar ? `at a pole: pushes along the spin axis (${rep.axis.z < 0 ? 'south' : 'north'}ward)` : `nose sweeps a cone of ${deg(rep.offAxis)}° round the spin axis`;
@@ -4001,7 +4076,11 @@ function fleetRows(): FleetRow[] {
   // On a cradle: "refuel" while her host has water in the hold; "stow" while her host is docked.
   return fleet.list().map((r) => {
     const host = r.carried ? fleet.byId(r.carried) : undefined;
-    return { ...r, launch: !!r.carried, refuel: !!host && fleet.waterAboard(host) > 0, stow: !!host?.ship.docked };
+    // Clamped to a captured rock: its mass, make-up and best price too.
+    const rock = fleet.ships[r.i].ship.clampedTo, h = rock ? captures.haul(rock) : null;
+    const best = h ? haulBuyers(econ, stations.map((b) => b.def.id), h)[0] : undefined;
+    const where = h ? `${r.where} (${Math.round(h.kg / 1000).toLocaleString('en-GB')} t ${HAUL_ROCK_NAME[h.rock]}${best ? `, ~${best.credits.toLocaleString('en-GB')} cr` : ''})` : r.where;
+    return { ...r, where, launch: !!r.carried, refuel: !!host && fleet.waterAboard(host) > 0, stow: !!host?.ship.docked };
   });
 }
 /** Refuel the pinnace on the flown ship's cradle (or ship i) from the water in her host's hold, up to `tonnes`. */
@@ -4255,6 +4334,8 @@ function setVisitors(list: VisitorSnap[]): void {
 // fleet ship) are bodies in the System with a model and a label; the rest
 // come and go as she moves. A boulder's frame is entered only to clamp on.
 const boulderCat = new BoulderCatalogue(SOL);
+/** Rocks sold or mined away, and mass dug out of those left (sim/capture.ts; the save's 'rocks' section). */
+let rockLedger = newLedger();
 /** Boulders made bodies at most at once by nearness (more are kept for the reasons above). */
 const BOULDERS_LIVE = 12;
 /** Made bodies within this distance of her; listed in the Boulders row (the nearest eight) within BOULDERS_LIST. */
@@ -4272,12 +4353,12 @@ function fieldOf(b: Body): Body | null {
   return fb ? findBody(fb.field) ?? null : null;
 }
 /** Make a catalogued boulder a body, with its model and label (no orbit line until it is moved). */
-function addBoulder(id: string): Body | undefined {
+function addBoulder(id: string, evenIfGone = false): Body | undefined {
   const have = findBody(id);
   if (have) return have;
   const fb = boulderCat.get(id);
-  if (!fb) return undefined;
-  const [b] = sys.add([{ ...fb.def, elements: { ...fb.def.elements! } }]);
+  if (!fb || (!evenIfGone && isGone(rockLedger, id))) return undefined; // (a save may name one its own ledger still has: sections load last)
+  const [b] = sys.add([{ ...fb.def, mu: GRAV * massNow(rockLedger, id, fb.boulder.mass), elements: { ...fb.def.elements! } }]);
   sys.update(state.t);
   looseView(b);
   return b;
@@ -4296,16 +4377,18 @@ function looseView(b: Body): void {
   viewOfBody.set(b, v);
 }
 /** A ring piece taken out of the field (sim/ringpieces.ts): a body round Saturn from now on, on the orbit the field gave it. */
-const isRingPiece = (b: Body | null | undefined): b is Body => !!b && !!b.def.frame && b.def.id.startsWith('rp:');
-function addRingPiece(id: string): Body | undefined {
+const isRingPiece = (b: Body | null | undefined): boolean => !!b && !!b.def.frame && b.def.id.startsWith('rp:');
+function addRingPiece(id: string, evenIfGone = false): Body | undefined {
   if (!id.startsWith('rp:')) return undefined;
   const have = findBody(id);
   if (have) return have;
   const w = ringWorld();
   const pc = w ? pieceById(w.field, id) : null;
-  if (!w || !pc) return undefined;
+  if (!w || !pc || (!evenIfGone && isGone(rockLedger, id))) return undefined; // (sold or dug away: never back)
   const sat = sys.get('saturn');
-  const [b] = sys.add([pieceBodyDef(w.field, sat.def, pc, state.t)]);
+  // Made at the time it was taken (its orbit then), and as heavy as the digging has left it.
+  const def = pieceBodyDef(w.field, sat.def, pc, w.record.has(id) ? w.record.entries().find((e) => e.id === id)!.t : state.t);
+  const [b] = sys.add([{ ...def, mu: GRAV * massNow(rockLedger, id, pieceMass(pc.s)) }]);
   sys.update(state.t);
   w.record.add(id, 'taken', state.t);
   looseView(b);
@@ -4364,8 +4447,10 @@ function boulderKeep(b: Body): boolean {
 function boulderScan(n: number, radius: number) {
   if (cross.ship || here() !== SOLSYS) return [];
   return boulderCat.near(shipTarget.pos, state.t, n, radius, (fb) => {
+    if (isGone(rockLedger, fb.def.id)) return false;
     const b = sys.has(fb.def.id) ? sys.get(fb.def.id) : null;
-    return b?.def.elements0 ? b.def.elements! : null;
+    if (!b?.def.elements0) return null;
+    return b.parent?.def.kind === 'star' ? b.def.elements! : { pos: b.pos, vel: b.vel }; // (pushed round a planet: where it is)
   });
 }
 let boulderRows: { id: string; text: string }[] = [];
@@ -4495,7 +4580,9 @@ const boulderApi = {
     for (const fb of f.boulders) {
       if (!p) break;
       const live = sys.has(fb.def.id) ? sys.get(fb.def.id) : null;
-      stateAt(live?.def.elements ?? fb.def.elements!, SOL[0].mu + fb.def.mu, state.t, q);
+      if (isGone(rockLedger, fb.def.id)) continue;
+      if (live) Object.assign(q, live.pos);
+      else stateAt(fb.def.elements!, SOL[0].mu + fb.def.mu, state.t, q);
       best = Math.min(best, Math.hypot(q.x - p.pos.x, q.y - p.pos.y, q.z - p.pos.z));
     }
     return { field: f.parentDef.id, nearestKm: Number.isFinite(best) ? Math.round(best / 1e3) : null, parentMoved: !!p?.def.elements0, hillKm: Math.round(f.hill / 1e3), reachKm: Math.round(f.extent / 1e3) };
@@ -4511,7 +4598,8 @@ const boulderApi = {
     if (!fb) return `No boulder ${i}`;
     const b = findBody(fb.def.id), el = b?.def.elements ?? fb.def.elements!;
     const p = vec3();
-    stateAt(el, SOL[0].mu + fb.def.mu, state.t, p);
+    if (b) Object.assign(p, b.pos);
+    else stateAt(el, SOL[0].mu + fb.def.mu, state.t, p);
     const c = flownClass(), load = shipLoad(econ.account) + fleet.carriedMass(fleet.current);
     const f = classFigures(c, load, fb.boulder.mass / 1000);
     const price = { C: goodById('carbonore')!.base, S: goodById('stonyore')!.base, M: goodById('metalore')!.base };
@@ -4521,7 +4609,8 @@ const boulderApi = {
       resourcesT: Object.fromEntries(Object.entries(fb.boulder.resources).map(([k, v]) => [k, +v.toFixed(3)])),
       oreValueCr: Math.round(oreValue(fb, price)),
       km: +(Math.hypot(p.x - shipTarget.pos.x, p.y - shipTarget.pos.y, p.z - shipTarget.pos.z) / 1e3).toFixed(2),
-      moved: !!b?.def.elements0, live: !!b,
+      moved: !!b?.def.elements0, live: !!b, round: b?.parent?.def.id ?? 'sun', gone: rockLedger.gone.find((g) => g.id === fb.def.id) ?? null,
+      tonnesNow: +(massNow(rockLedger, fb.def.id, fb.boulder.mass) / 1000).toFixed(1), grade: +rockGrade(fb.def).toFixed(3),
       spin: spinRefusal(fb.def, ship.rcsAccel, ship.noseReach) ?? 'she can follow its turn',
       // The flown ship clamped to it, on full tanks: the rocket equation on the pair.
       pair: { ship: c.name, dvFullTanksMs: Math.round(f.dvCapacity), accelMs2: +f.accel.toFixed(3), pushMN: +(f.push / 1e6).toFixed(2) },
@@ -4530,7 +4619,138 @@ const boulderApi = {
   },
   status: () => bgo.status,
   catalogue: boulderCat,
+  /** Hand over the rock she is clamped to (or the one named, or one beside the station she is docked at) at the station beside it. */
+  deliver: (id?: string) => deliverRock(id),
+  /** What a rock (default: the one she is clamped to) would fetch whole, at each station that takes it, and where it stands against the nearest. */
+  value: (id?: string) => rockQuote(id),
+  /** Rocks gone, and mass dug out of those left. */
+  ledger: () => snapshotLedger(rockLedger),
 };
+// ---------- captured rocks: sold whole at a station, or mined away (sim/capture.ts) ----------
+// Every source of capturable rocks registers here (the boulder fields now;
+// ring pieces are meant to be another): what one is as a Haul, and how to
+// take it out of the world. Delivering and mining go through this alone.
+const captures = new Captures<Body>();
+captures.add({
+  name: 'boulders',
+  owns: (b) => isBoulder(b),
+  haul: (b): Haul => ({ id: b.def.id, name: b.def.name, rock: (b.def.rock ?? 'S') as HaulRock, kg: rockMass(b), grade: rockGrade(b.def) }),
+  remove: (b) => dropBoulder(b),
+});
+captures.add({
+  name: 'ring pieces',
+  owns: (b) => isRingPiece(b),
+  haul: (b): Haul => ({ id: b.def.id, name: b.def.name, rock: 'I', kg: rockMass(b), grade: rockGrade(b.def) }),
+  remove: (b) => dropBoulder(b),
+});
+registerSaveSection('rocks', {
+  save: () => snapshotLedger(rockLedger),
+  load: (d) => void ((rockLedger = restoreLedger(d)), syncRocks()),
+  reset: () => void ((rockLedger = newLedger()), syncRocks()), // (an older save: every rock as made)
+});
+/** A rock's mass set (dug): its GM, and its orbit's. */
+function setRockKg(b: Body, kg: number): void {
+  b.def = { ...b.def, mu: GRAV * Math.max(0, kg) };
+  if (b.parent) b.orbitMu = b.parent.def.mu + b.def.mu;
+}
+/** After a load: the boulders in the world as the ledger has them (gone ones out, dug ones lighter). */
+function syncRocks(): void {
+  for (const b of sys.bodies.filter((x) => isBoulder(x) || isRingPiece(x))) {
+    const made = isRingPiece(b) ? pieceMass(b.def.radius) : boulderCat.get(b.def.id)!.boulder.mass;
+    if (!isGone(rockLedger, b.def.id)) setRockKg(b, massNow(rockLedger, b.def.id, made));
+    else if (ship.parent !== b && !fleet.ships.some((fs) => fs.ship.parent === b)) dropBoulder(b);
+  }
+  cargoChanged();
+}
+/** Ore dug out of a captured rock: it is lighter by the ore and the waste thrown off with it. */
+function rockDug(rock: Body, tonnes: number, grade: number): void {
+  const kg = Math.min(rockMass(rock), dugKg(tonnes, grade));
+  recordTaken(rockLedger, rock.def.id, kg);
+  setRockKg(rock, rockMass(rock) - kg);
+}
+/** A captured rock dug down to its last tonne of ore: she lets go, and the rest (waste) is gone with it. */
+function rockUsedUp(rock: Body): void {
+  stopMining(mining);
+  const kg = rockMass(rock);
+  if (ship.clampedTo === rock) releaseRock();
+  else if (ship.landed && ship.parent === rock) {
+    stopSurface();
+    ship.liftOffNow(0.25);
+    if (rock.parent) ship.changeFrame(rock.parent);
+    setFlight(true);
+  }
+  forgetRock(rock);
+  captures.remove(rock, rockLedger, { id: rock.def.id, how: 'mined', t: state.t, kg });
+  say(`${rock.def.name} is dug out: the last ${Math.round(kg / 1000).toLocaleString('en-GB')} t was waste, thrown off. Hand control`, 9000);
+}
+/** Nothing points at a rock about to leave the world. */
+function forgetRock(rock: Body): void {
+  if (bgo.target === rock) bgo.target = null;
+  if (state.focus.body === rock) setFocus(shipTarget);
+  trajectoryKey = '';
+}
+/** The nearest station of this system to a rock: gap (m) and speed (m/s) against it. */
+function stationBeside(rock: Body): { st: Body; gap: number; speed: number } | null {
+  let best: { st: Body; gap: number; speed: number } | null = null;
+  for (const st of stations) {
+    const gap = Math.hypot(rock.pos.x - st.pos.x, rock.pos.y - st.pos.y, rock.pos.z - st.pos.z);
+    if (!best || gap < best.gap) best = { st, gap, speed: Math.hypot(rock.vel.x - st.vel.x, rock.vel.y - st.vel.y, rock.vel.z - st.vel.z) };
+  }
+  return best;
+}
+/** The rock meant: the one named, else the one she is clamped to, else a captured rock beside the station she is docked at. */
+function rockMeant(id?: string): Body | null {
+  if (id) return findBody(id) ?? null;
+  if (ship.clampedTo) return ship.clampedTo;
+  const st = ship.docked?.station;
+  if (!st) return null;
+  let best: Body | null = null, bestD = Infinity;
+  for (const b of sys.bodies) {
+    if (!captures.sourceOf(b)) continue;
+    const d = Math.hypot(b.pos.x - st.pos.x, b.pos.y - st.pos.y, b.pos.z - st.pos.z);
+    if (d < bestD) [best, bestD] = [b, d];
+  }
+  return best;
+}
+/** What a rock would fetch, where, and whether it can be handed over now. */
+function rockQuote(id?: string) {
+  const rock = rockMeant(id), h = rock ? captures.haul(rock) : null;
+  if (!rock || !h) return id ? `No captured rock ${id} in the world` : 'Not clamped to a rock';
+  const at = stationBeside(rock);
+  const buyers = haulBuyers(econ, stations.map((b) => b.def.id), h);
+  return {
+    id: h.id, name: h.name, rock: h.rock, tonnes: +(h.kg / 1000).toFixed(1), grade: +h.grade.toFixed(3),
+    buyers: buyers.map((x) => ({ station: x.id, name: x.name, credits: x.credits, ore: x.ore })),
+    nearest: at ? { station: at.st.def.id, km: +(at.gap / 1000).toFixed(2), speedMs: +at.speed.toFixed(2), refusal: deliveryRefusal(at.gap, at.speed, at.st.def.name), credits: haulValue(econ, at.st.def.id, h).credits } : null,
+  };
+}
+/** Sell a captured rock whole at the station beside it (key 8): it leaves the world for good. */
+function deliverRock(id?: string): string {
+  const rock = rockMeant(id);
+  const no = (m: string) => (say(m, 8000), m);
+  if (!rock) return no('Nothing to deliver: clamp on to a rock and bring it alongside a station, or dock beside one you have parked there');
+  const h = captures.haul(rock);
+  if (!h) return no(`${rock.def.name} is not a rock a station buys whole`);
+  if (ship.clampedTo === rock && (ship.burn || ship.controls.main > 0)) return no('Pushing: finish the push first');
+  if (fleet.ships.some((fs) => fs !== fleet.current && fs.ship.parent === rock)) return no(`Another of your ships is on ${rock.def.name}: let her go first`);
+  const at = stationBeside(rock);
+  if (!at) return no('No station in this system');
+  const why = deliveryRefusal(at.gap, at.speed, at.st.def.name);
+  if (why) return no(why);
+  const q = haulValue(econ, at.st.def.id, h);
+  if (!q.ok) {
+    const who = haulBuyers(econ, stations.map((b) => b.def.id), h).map((x) => x.name);
+    return no(`${q.reason}. ${who.length ? `${who.join(', ')} ${who.length > 1 ? 'take' : 'takes'} rock` : 'No station in this system takes rock'}`);
+  }
+  if (ship.clampedTo === rock) releaseRock();
+  forgetRock(rock);
+  econ.account.credits += q.credits;
+  captures.remove(rock, rockLedger, { id: h.id, how: 'sold', t: state.t, at: at.st.def.id, credits: q.credits, kg: h.kg });
+  autosave(); // (as at a dock: money changed hands)
+  const m = `Sold ${h.name} whole to ${at.st.def.name}: ${Math.round(q.tonnes).toLocaleString('en-GB')} t of ${HAUL_ROCK_NAME[h.rock]} rock for ${q.credits.toLocaleString('en-GB')} cr` +
+    (q.ore > 0 ? ` (${Math.round(q.mass).toLocaleString('en-GB')} for its mass, ${Math.round(q.ore).toLocaleString('en-GB')} for its ore)` : ' (for its mass: no refinery here for its ore)');
+  return say(m, 10000), m;
+}
 /** Rama appears: perihelion `days` from now, coming in across the Earth's orbit. */
 function createRama(days = 120): string {
   const b = addVisitor(makeRama(state.t, { daysToPerihelion: days }));
@@ -4779,7 +4999,7 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
       if (!st || st.pc === null) throw new Error('no such star in the catalogue');
       ensureSystem(st);
     },
-    find: (id) => findBody(id) ?? addBoulder(id) ?? addRingPiece(id), // a boulder or ring piece named by the save comes into the world
+    find: (id) => findBody(id) ?? addBoulder(id, true) ?? addRingPiece(id, true), // a boulder or ring piece named by the save comes into the world
     setVisitors,
   });
   mid.changing = true;
@@ -5273,7 +5493,9 @@ renderer.setAnimationLoop(() => {
   } else {
     starUi.update();
     fx.update(dt, sunLight.intensity / 3.2); // exposure, glows, glare
+    updateShadows(); // the ship's shadow map, while she is low over drawn ground (render/shadows.ts)
     fx.render(); // render/fx.ts: through the HDR pipeline, or plain renderer.render if that is off or failed
+    shadows.renderDebug(renderer);
   }
   insetFrame.style.display = reticle.style.display = flight.portView ? '' : 'none';
   if (flight.portView && !starMap.open) {
@@ -5561,6 +5783,26 @@ function ringLoad(list: unknown): void {
 Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 /** window.space.rings: Saturn's rings (sim/rings.ts, render/rings.ts). view('lit'|'unlit'|'shadow'|'ringshadow'|'edge', km) puts the camera there. */
+/** window.space.shadows: the flown ship's shadow on the ground (render/shadows.ts). */
+(window as unknown as { space: Record<string, unknown> }).space.shadows = {
+  /** On or off (on by default; drawn only while she is within a few km of drawn ground with the Sun up). */
+  on: (v = true) => {
+    shadows.enabled = v;
+    if (!v) shadows.off();
+    return shadows.info();
+  },
+  /** Frustum (half-width, far, reach, texel), map size, casters, fill, penumbra strength, CPU ms of the pass. */
+  info: () => ({ ...shadows.info(), switchedOn: shadowOn }),
+  /** Show the map in the lower left corner. */
+  debug: (v = true) => (shadows.debug(v), v),
+  /** Her own hull takes the map too (normal-offset bias; off by default; recompiles her materials once). */
+  self: (v = true) => {
+    const roots: THREE.Object3D[] = [shipView.object];
+    for (const fv of fleetViews.values()) roots.push(fv.view.object);
+    shadows.self(v, roots);
+    return v;
+  },
+};
 (window as unknown as { space: Record<string, unknown> }).space.rings = {
   info: () => {
     const b = sys.get('saturn'), z = bodyFrame(b, state.t).z, sun = sys.get('sun').pos;
