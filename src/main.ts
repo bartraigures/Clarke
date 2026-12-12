@@ -8,7 +8,7 @@ import { AU, J2000_UNIX, SOL, type BodyDef, type BodyKind } from './sim/sol';
 import { System, type Body } from './sim/system';
 import { NOSE_TIP, Ship, findEvent, predict, type Patch } from './sim/ship';
 import { parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
-import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_REACH, RAMA_TOP, fromBody, inShipAxes, isVisitor, makeRama, ramaDef, spinVector, toBody, visitorBasis, visitorClearance } from './sim/rama';
+import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_OMEGA, RAMA_REACH, RAMA_TOP, fromBody, inShipAxes, isVisitor, makeRama, ramaDef, spinVector, toBody, visitorBasis, visitorClearance } from './sim/rama';
 import { FIRST_BAND_MID, buildRama, buildRamaInterior, spinRama } from './render/rama';
 import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
 import { buildRcs } from './render/ships/rcs';
@@ -21,7 +21,8 @@ import { createDockingDisplay } from './ui/docking';
 import { SHIP_PORT, approach, contact, undock, type Approach } from './sim/docking';
 import { qFromAxes, qslerp } from './sim/quat';
 import { DockPilot, canDock } from './sim/dockpilot';
-import { HAB_WARP, axial, habReadout, hoverState, within } from './sim/spinhab';
+import { HabPilot } from './sim/habpilot';
+import { ENTER, EYE_IN, HAB_WARP, axial, habReadout, hoverState, within } from './sim/spinhab';
 import { collide } from './sim/collision';
 import { buildRock, isRock } from './render/rocks';
 import { disposeSurface, paintSurface, surfaceFor, surfaceTextures, type SurfaceImages, type SurfaceSpec, type SurfaceTextures } from './render/planettex';
@@ -1680,6 +1681,21 @@ function dockedNote(): string {
   return `Docked at ${st?.def.name ?? 'the station'}. Station services: b`;
 }
 
+/** The autopilot inside Rama (land, or climb and out), while it has the ship. */
+let habPilot: HabPilot | null = null;
+function stopHabPilot() {
+  habPilot?.letGo();
+  habPilot = null;
+}
+function startHabPilot(mode: 'land' | 'climb') {
+  const b = ship.habitat;
+  if (!b || ship.habLanded || ship.crashed) return;
+  setFlight(true); // (stops any other autopilot)
+  held.clear();
+  habPilot = new HabPilot(ship, b, mode);
+  say(mode === 'land' ? 'Landing autopilot: down where she is. 1/2/3 or r: take over' : 'Autopilot: up to the axis and out through the north passage. 1/2/3 or r: take over', 6000);
+}
+
 function stopDocking() {
   docking?.letGo();
   docking = null;
@@ -1687,9 +1703,10 @@ function stopDocking() {
 
 function setFlight(on: boolean) {
   if (on && (ship.burn || ship.crashed)) return;
-  const takeOver = !!docking || !!surface; // the landing autopilot too
+  const takeOver = !!docking || !!surface || !!habPilot; // the landing autopilots too
   stopDocking();
   stopSurface();
+  stopHabPilot();
   if (takeOver && !on) on = true; // r during an automatic docking hands the ship to the pilot
   flight.on = on;
   held.clear();
@@ -2146,13 +2163,17 @@ function surfaceKey(key: string, shift: boolean): boolean {
   }
   if (key === 'u' && ship.habLanded) {
     if (ship.crashed) return say('Wrecked'), true;
+    const b = ship.habitat!, c = b.relPos;
+    const g = habReadout(b.def, { x: ship.r.x - c.x, y: ship.r.y - c.y, z: ship.r.z - c.z }, vec3(), ship.q, ship.w, ship.gearNow, NOSE_TIP).g;
+    if (ship.accel <= g) return say(`Too heavy to lift off: her drive gives ${(ship.accel / 9.81).toFixed(2)} g laden, the floor's apparent gravity is ${(g / 9.81).toFixed(2)} g`, 8000), true;
     setFlight(true);
-    ship.controls.main = 1;
-    ship.habLiftOff();
-    return say('Off the floor, drive full: the drive alone barely beats 1 g here, hold h (thrusters forward) as well. = - throttle, x cut', 8000), true;
+    ship.controls.main = Math.min(1, Math.ceil((115 * g) / ship.accel) / 100);
+    return say(`Lifting off: drive ${(ship.controls.main * 100).toFixed(0)}%. = - throttle, x cut, j l i k against the drift, 2 land, 3 out`, 7000), true;
   }
   if ((key === '1' || key === '2' || key === '3') && ship.habitat && !surface) {
-    return say(`No landing autopilot inside ${ship.habitat.def.name}: land by hand (= - z x throttle, WASD, y legs)`), true;
+    if (habPilot) return stopHabPilot(), setFlight(true), say('Autopilot off: you have control'), true;
+    if (ship.habLanded) return say(key === '3' ? 'Lift off first (u), then 3' : 'Already down'), true;
+    return startHabPilot(key === '3' ? 'climb' : 'land'), true;
   }
   if (key === '1' || key === '2' || key === '3') {
     if (surface) {
@@ -2557,6 +2578,12 @@ function ramaHud(lines: string[]): void {
     return;
   }
   lines.push(`<b>INSIDE ${b.def.name.toUpperCase()}</b>   height <b>${fmtDist(Math.max(0, r.height))}</b>   vertical ${fmtSpeed(r.vertical)}   across ${fmtSpeed(r.across)} (through its air)   tilt ${r.tilt.toFixed(1)}°`);
+  // Which way the drift goes, and the thruster keys that work against it (j/l her left/right, i/k her up/down).
+  const sw = r.spinward, no = r.north, s2 = r.acrossShip, keys: string[] = [];
+  if (Math.abs(s2.y) > 0.05) keys.push(`${s2.y > 0 ? 'l' : 'j'} ${Math.abs(s2.y).toFixed(1)}`);
+  if (Math.abs(s2.z) > 0.05) keys.push(`${s2.z > 0 ? 'k' : 'i'} ${Math.abs(s2.z).toFixed(1)}`);
+  lines.push(`        drift ${Math.abs(sw).toFixed(1)} m/s ${sw >= 0 ? 'spinward' : 'antispinward'}, ${Math.abs(no).toFixed(1)} m/s ${no >= 0 ? 'north' : 'south'}${keys.length ? `   against it: ${keys.join(', ')} m/s` : ''}`);
+  if (habPilot) lines.push(`<b>AUTO</b>   ${habPilot.status}   (1/2/3 or r: take over)`);
   lines.push(`        apparent g <b>${(r.g / 9.81).toFixed(3)}</b> (${r.g.toFixed(2)} m/s², drive ${(ship.accel / 9.81).toFixed(2)} g)   ${(r.r / 1e3).toFixed(2)} km from the axis   air ${r.rho.toFixed(2)} kg/m³   drive ${(ship.controls.main * 100).toFixed(0)}%   legs ${ship.gear ? 'down' : '<b>up</b>'}`);
 }
 
@@ -3102,6 +3129,13 @@ function createRama(days = 120): string {
 const ramaBody = () => findBody(RAMA_ID) ?? null;
 /** Debug: the eye inside Rama (space.rama.eyeInside): `along` m from its middle toward the north cap, `height` m over the floor. */
 const ramaEye = { on: false, along: -20000, height: 300 };
+/** The placement hooks are for testing: they mend the hull and clear any crash, so testing can go on. */
+function repairForTest(): void {
+  stopHabPilot();
+  ship.hull = 1;
+  ship.touchdown = null;
+  flight.noteUntil = 0;
+}
 const ramaApi = {
   /** Bring Rama in (replacing any there is), its perihelion this many days from now. */
   create: (daysToPerihelion = 120) => createRama(daysToPerihelion),
@@ -3133,6 +3167,7 @@ const ramaApi = {
     flight.on = flight.portView = false;
     held.clear();
     if (ship.docked) undock(ship);
+    repairForTest();
     ship.place(b.parent!, { ...b.relPos }, { ...b.relVel }, state.t);
     ship.holdStation(b, RAMA_HULL + km * 1e3);
     attitudeSet = false;
@@ -3159,6 +3194,7 @@ const ramaApi = {
     auto.target = null;
     held.clear();
     if (ship.docked) undock(ship);
+    repairForTest();
     const { ex, ey, ez } = visitorBasis(b.def);
     const h = RAMA_TOP + height + 57; // her nose is 57 m ahead of her middle
     ship.place(b.parent!, { x: b.relPos.x + ez.x * h, y: b.relPos.y + ez.y * h, z: b.relPos.z + ez.z * h }, { ...b.relVel }, state.t);
@@ -3191,6 +3227,7 @@ const ramaApi = {
     auto.target = null;
     held.clear();
     if (ship.docked) undock(ship);
+    repairForTest();
     const lim = RAMA_HALF - 800;
     along = Math.max(-lim, Math.min(lim, along));
     height = Math.max(0.5, Math.min(RAMA_FLOOR - 200, height));
@@ -3206,7 +3243,7 @@ const ramaApi = {
     ship.enterHabitat(b);
     ship.matchSpin = h.spin;
     ship.controls.hold = true;
-    const g = (RAMA_FLOOR - height - 58.5) * (2 * Math.PI / 200) ** 2;
+    const g = (RAMA_FLOOR - height - 58.5) * RAMA_OMEGA ** 2;
     ship.controls.main = Math.min(1, g / ship.accel);
     flight.portView = false;
     placeShip();
@@ -3518,6 +3555,12 @@ renderer.setAnimationLoop(() => {
     if (docking.phase === 'docked' || ship.crashed) docking = null;
   } else if (surface) {
     surfaceTick(); // the landing autopilot has her
+  } else if (habPilot) {
+    if (habPilot.flyTo(state.t)) {
+      state.warp = 0;
+      say(habPilot.result === 'out' ? habPilot.status : `${habPilot.result === 'landed' ? 'Down' : 'Lost'}: ${habPilot.status}`, 8000);
+      habPilot = null;
+    }
   } else {
     fly();
     ship.advance(state.t);
@@ -3548,7 +3591,7 @@ renderer.setAnimationLoop(() => {
   const rama = ramaBody();
   if (rama && ship.free && !ship.habitat && ship.parent === rama.parent && !ship.crashed) {
     const c = rama.relPos;
-    if (within(rama.def, { x: ship.r.x - c.x, y: ship.r.y - c.y, z: ship.r.z - c.z })) {
+    if (within(rama.def, { x: ship.r.x - c.x, y: ship.r.y - c.y, z: ship.r.z - c.z }, ENTER)) {
       ship.enterHabitat(rama);
       say(`Inside ${rama.def.name}: its air turns with it. Down is away from the axis`, 7000);
     }
@@ -3675,7 +3718,7 @@ renderer.setAnimationLoop(() => {
   // Inside Rama the Sun is behind 100 m of hull: no globe or glare showing through it.
   {
     const rb = ramaBody();
-    const eyeIn = !!rb && (ramaEye.on || within(rb.def, { x: cx - rb.pos.x, y: cy - rb.pos.y, z: cz - rb.pos.z }, -50));
+    const eyeIn = !!rb && (ramaEye.on || within(rb.def, { x: cx - rb.pos.x, y: cy - rb.pos.y, z: cz - rb.pos.z }, EYE_IN));
     if (eyeIn) viewOfBody.get(here().root)!.object.visible = false;
   }
   updateRocks(); // the rocks near the eye, on the patch just placed

@@ -99,14 +99,14 @@ describe('Rama on a hyperbolic orbit', () => {
 });
 
 describe('Rama spinning', () => {
-  it('turns once in 200 s about an axis along its orbit normal, exactly at any date', () => {
+  it('turns once in 240 s (0.56 g on the floor) about an axis along its orbit normal, exactly at any date', () => {
     const { rama } = withRama();
     const n = orbitNormal(rama.def.elements!);
     expect(len(n)).toBeCloseTo(1, 12);
     expect(rama.def.spinAxis).toEqual(n);
     expect(spinAngle(8.5e8)).toBeCloseTo(spinAngle(8.5e8 + 1000 * RAMA_PERIOD), 6);
-    expect(spinAngle(50)).toBeCloseTo(Math.PI / 2, 12);
-    expect(RAMA_OMEGA ** 2 * RAMA_FLOOR).toBeGreaterThan(9.8);
+    expect(spinAngle(60)).toBeCloseTo(Math.PI / 2, 12);
+    expect(RAMA_OMEGA ** 2 * RAMA_FLOOR).toBeCloseTo(5.48, 2);
     // Body axes and system axes go back and forth.
     const t = 8.5e8 + 37.3;
     const p = toBody(rama.def, 1234, -5678, 910, t), q = fromBody(rama.def, p.x, p.y, p.z, t);
@@ -117,7 +117,7 @@ describe('Rama spinning', () => {
     expect(ramaBodyClearance(RAMA_HULL + 5000, 0, 0)).toBeCloseTo(5000, 6);
     expect(ramaBodyClearance(0, RAMA_HULL - 50, 1000)).toBeLessThan(0); // in the hull
     expect(ramaBodyClearance(0, RAMA_FLOOR - 1000, 0)).toBeCloseTo(1000, 6); // inside, over the floor
-    expect(ramaBodyClearance(0, 0, 0)).toBeGreaterThan(9000); // on the axis, in the middle
+    expect(ramaBodyClearance(0, 0, 0)).toBeGreaterThan(7000); // on the axis, in the middle
     expect(ramaBodyClearance(0, 5000, RAMA_HALF + 1000)).toBeCloseTo(1000, 6); // off the north cap
     expect(ramaBodyClearance(0, 5000, -RAMA_HALF - 1000)).toBeCloseTo(1000, 6); // off the south cap
     expect(ramaBodyClearance(800, 0, RAMA_HALF + 50)).toBeLessThan(0); // in the hub

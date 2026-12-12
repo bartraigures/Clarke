@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { stateAt, vec3, type Vec3 } from './kepler';
 import { collide } from './collision';
 import { RAMA_FLOOR, RAMA_HALF, RAMA_CAP_WALL, RAMA_OMEGA, RAMA_TOP, fromBody, makeRama, spinVector, toBody, visitorBasis } from './rama';
-import { AIR, airDensity, airVelocity, apparentG, axial, habReadout, habStep, hoverState, within } from './spinhab';
+import { AIR, ENTER, airDensity, airVelocity, apparentG, axial, habReadout, habStep, hoverState, within } from './spinhab';
 import { NOSE_TIP, Ship } from './ship';
 import { qFromAxes, qrotate } from './quat';
 import { PACKET_GEAR } from './surface';
@@ -47,21 +47,21 @@ describe('Rama’s air', () => {
   it('is 1 kg/m^3 on the floor and thinner toward the axis, turning with it', () => {
     const { rama } = world();
     expect(airDensity(RAMA_FLOOR)).toBeCloseTo(1, 12);
-    expect(airDensity(0)).toBeGreaterThan(0.5);
-    expect(airDensity(0)).toBeLessThan(0.6);
-    const p = fromBody(rama.def, 9000, 0, 0, T0);
-    expect(len(airVelocity(rama.def, p))).toBeCloseTo(RAMA_OMEGA * 9000, 9);
-    expect(apparentG(RAMA_FLOOR)).toBeCloseTo(9.87, 2);
+    expect(airDensity(0)).toBeGreaterThan(0.7);
+    expect(airDensity(0)).toBeLessThan(0.8);
+    const p = fromBody(rama.def, 7000, 0, 0, T0);
+    expect(len(airVelocity(rama.def, p))).toBeCloseTo(RAMA_OMEGA * 7000, 9);
+    expect(apparentG(RAMA_FLOOR)).toBeCloseTo(5.48, 2);
   });
 
   it('is inside the cavity and the passage, and not outside the hull', () => {
     const { rama } = world();
     const at = (x: number, z: number) => within(rama.def, fromBody(rama.def, x, 0, z, T0));
     expect(at(5000, 0)).toBe(true);
-    expect(at(9990, 20000)).toBe(true);
+    expect(at(RAMA_FLOOR - 10, 20000)).toBe(true);
     expect(at(50, RAMA_TOP + 100)).toBe(true);
     expect(at(50, RAMA_TOP + 1000)).toBe(false);
-    expect(at(10050, 0)).toBe(false);
+    expect(at(RAMA_FLOOR + 50, 0)).toBe(false);
     expect(at(1000, RAMA_HALF)).toBe(false);
   });
 });
@@ -97,7 +97,7 @@ describe('Falling inside', () => {
     expect(Math.abs(axial(rama.def, rel(ship, rama).p).r - r0)).toBeLessThan(2);
     ship.controls.main = 0;
     ship.advance(ship.t + 10);
-    expect(axial(rama.def, rel(ship, rama).p).r - r0).toBeGreaterThan(300); // about g t^2 / 2 = 490 m less drag
+    expect(axial(rama.def, rel(ship, rama).p).r - r0).toBeGreaterThan(150); // about g t^2 / 2 = 230 m less drag
   });
 
   it('the turning air brings a body moving through it round to move with it', () => {
@@ -157,11 +157,14 @@ describe('On the floor', () => {
     expect(copy.habitat).toBe(rama);
     expect(len(vec3(copy.r.x - ship.r.x, copy.r.y - ship.r.y, copy.r.z - ship.r.z))).toBeLessThan(1e-3);
 
-    // The drive alone (9.81 m/s^2) is just short of the floor's 9.81-9.87: thrusters forward as well lift her.
+    // A laden ship whose drive is short of the floor's 0.56 g stays down; the Packet's lifts her at 60%.
+    const full = ship.accel;
+    ship.accel = 5;
     ship.controls.main = 1;
     ship.advance(ship.t + 1);
     expect(ship.habLanded).not.toBeNull();
-    ship.controls.thrust.x = 1;
+    ship.accel = full;
+    ship.controls.main = 0.6;
     ship.advance(ship.t + 0.1);
     expect(ship.habLanded).toBeNull();
     expect(ship.free).toBe(true);
@@ -190,7 +193,7 @@ describe('The passage', () => {
     let entered = false;
     for (let k = 0; k < 600; k++) {
       const { p } = rel(ship, rama);
-      if (!ship.habitat && within(rama.def, p)) { ship.enterHabitat(rama); entered = true; }
+      if (!ship.habitat && within(rama.def, p, ENTER)) { ship.enterHabitat(rama); entered = true; }
       ship.advance(ship.t + 0.5);
       expect(collide(ship, rama)).toBeNull();
     }
