@@ -483,9 +483,26 @@ function planDescent(ship: Ship): LegPlan {
 function planCapture(ship: Ship): LegPlan {
   const P = ship.parent;
   if (periapsis(ship.el) < P.def.radius * 1.02) return failed(`Trajectory hits ${P.def.name}`);
-  const node = circulariseAtPeriapsis(P, ship.el, ship.t + 30);
+  const node = circulariseAtPeriapsis(P, ship.el, ship.t + 30) ?? brakeIntoCircleNow(P, ship);
   if (!node) return failed(`Already past closest approach to ${P.def.name}`);
   return planned(`Capturing at ${P.def.name}: burn in ${fmtT(node.t - ship.t)}, ${fmtV(nodeMagnitude(node))}`, [node]);
+}
+
+/**
+ * Past the closest point and climbing away (or about to leave): brake now
+ * into a round orbit at her present distance. It costs more than braking at
+ * the low point would have, but is the only capture left; the next leg
+ * shapes the orbit as asked. Null if she is falling straight in or out.
+ */
+function brakeIntoCircleNow(P: Body, ship: Ship): ManeuverNode | null {
+  const t = ship.t + 30;
+  const { r, v } = stateOf(P, ship.el, t);
+  const ru = unit(r);
+  const radial = v.x * ru.x + v.y * ru.y + v.z * ru.z;
+  const across = sub(v, mul(ru, radial));
+  if (len(across) < 1e-6 * len(v)) return null;
+  const vc = Math.sqrt(P.def.mu / len(r));
+  return nodeFromDeltaV(r, v, sub(mul(unit(across), vc), v), t);
 }
 
 /** Re-express a state relative to `parent` in the system (star-centred) frame. */
