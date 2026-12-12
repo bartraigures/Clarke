@@ -11,7 +11,8 @@ export interface LandingMark {
   lon: number;
   label: string;
   radius: number;
-  kind: 'free' | 'parked' | 'aim';
+  /** keepout: a protected place (Tranquility Base) and its ring. */
+  kind: 'free' | 'parked' | 'aim' | 'keepout';
 }
 
 export interface LandingFlags {
@@ -29,6 +30,8 @@ export interface LandingFlags {
   auto: string | null;
   note: string;
   bodyRadius: number;
+  /** A warning to show (inside a protected zone). */
+  warn?: string;
 }
 
 const fmtM = (m: number) => (Math.abs(m) < 10000 ? `${m.toFixed(0)} m` : `${(m / 1000).toFixed(1)} km`);
@@ -52,7 +55,7 @@ export function createLandingDisplay() {
       const b = (rb.bearing * Math.PI) / 180;
       return { m, e: rb.range * Math.sin(b), n: rb.range * Math.cos(b), range: rb.range };
     });
-    const nearest = placed.reduce((a, p) => Math.min(a, p.range), Infinity);
+    const nearest = placed.reduce((a, p) => (p.m.kind === 'keepout' ? a : Math.min(a, p.range)), Infinity);
     if (nearest < 20000) reach = Math.max(reach, nearest);
     const full = [50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000].find((x) => x >= reach * 1.15) ?? 50000;
     const k = R / full;
@@ -74,8 +77,9 @@ export function createLandingDisplay() {
     // Pads and the aim, as rings at their true size (or a dot when small).
     for (const { m, e, n } of placed) {
       const x = C + e * k, y = C - n * k;
-      if (x < -40 || x > S + 40 || y < -40 || y > S + 40) continue;
-      g.strokeStyle = m.kind === 'aim' ? '#ffcf8a' : m.kind === 'free' ? '#7dffb0' : '#6f8a7e';
+      const rr = Math.max(5, m.radius * k);
+      if (x + rr < -40 || x - rr > S + 40 || y + rr < -40 || y - rr > S + 40) continue;
+      g.strokeStyle = m.kind === 'aim' ? '#ffcf8a' : m.kind === 'free' ? '#7dffb0' : m.kind === 'keepout' ? '#ff7d6a' : '#6f8a7e';
       g.lineWidth = m.kind === 'aim' ? 3 : 2;
       g.beginPath();
       g.arc(x, y, Math.max(5, m.radius * k), 0, Math.PI * 2);
@@ -124,6 +128,7 @@ export function createLandingDisplay() {
           `takes ${TOUCHDOWN.down} m/s down, ${TOUCHDOWN.side} across, ${(TOUCHDOWN.tilt * 180 / Math.PI).toFixed(0)}°`,
         ];
     if (f.auto) lines.push(`<b>AUTO</b> ${f.auto}`);
+    if (f.warn) lines.push(`<span class="bad">${f.warn.replace(/[<&]/g, (ch) => (ch === '<' ? '&lt;' : '&amp;'))}</span>`);
     if (f.note) lines.push(`<b>${f.note.replace(/[<&]/g, (ch) => (ch === '<' ? '&lt;' : '&amp;'))}</b>`);
     read.innerHTML = lines.join('\n');
   }

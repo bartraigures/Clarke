@@ -22,6 +22,7 @@ import {
 } from './surface';
 import type { Body } from './system';
 import { rockGround, rockRange } from './rockground';
+import { withSite } from './apollo11';
 import { attachHeightMap, descentOptions, groundFor, isLumpy, judgeTouchdown, landability, surfaceAt, terrainRangeOf, type Landability, type SurfaceInfo } from './worldground';
 
 /** Bodies whose ground is a measured height map (main.ts fetches it): their bases and terrain are set here by hand. */
@@ -97,7 +98,8 @@ export function heightMapGround(def: BodyDef, map: HeightMap): Ground {
   const hit = mapGrounds.get(def.id);
   if (hit && hit.map === map && hit.sites === sites) return hit.ground;
   attachHeightMap(def.id, map);
-  const ground = groundFor(def, sites);
+  // Tranquility Base's craters (Little West, Double Crater), too small for the 20 m lattice, pressed in (sim/apollo11.ts).
+  const ground = withSite(def.id, groundFor(def, sites));
   mapGrounds.set(def.id, { map, sites, ground });
   return ground;
 }

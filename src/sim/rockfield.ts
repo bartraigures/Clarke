@@ -42,6 +42,7 @@ import type { BodyDef } from './sol';
 import { offsetLatLon, rangeBearing, type Ground, type SurfaceSite } from './surface';
 import { hash4, remix, smooth } from './paintcore';
 import { BASE_KEEPOUT } from './baseworks';
+import { inSiteDisc } from './apollo11';
 import { groundFor, worldOf, type Material, type PointInfo } from './worldground';
 
 const D = Math.PI / 180;
@@ -277,6 +278,8 @@ export class RockField {
 
   /** Inside a site's apron (and its margin), on or by a pad, or among its works (the mass driver reaches past the apron): no rocks. */
   private cleared(lat: number, lon: number, size: number): boolean {
+    // Tranquility Base's finely drawn ground (sim/apollo11.ts): its craters are not in the lattice the rocks sit on.
+    if (inSiteDisc(this.def.id, lat, lon, 10 + size)) return true;
     for (const s of this.sites) {
       const { range, bearing } = rangeBearing(s.lat, s.lon, lat, lon, this.R);
       if (range < s.level.apron + SITE_CLEAR + size) return true;
