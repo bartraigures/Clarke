@@ -13,6 +13,15 @@ Companion plans: `docs/atmospheres.md` (drag, heating, shields, landers, the fir
 
 ---
 
+
+### Owner's answers (2026-12-12)
+
+1. **Radiation:** "no!" No deaths, sickness or losses. Just show the dose on a dial.
+2. **Helium-3 as a good, and liquid hydrogen for landers:** yes.
+3. **Floating stations:** Venus first, then the gas giants.
+4. **Packet dives and climbs at Saturn and Uranus:** "maybe need a special ship or special add-on drive you can fit at cost". So the Packet stays held at 1 g. A purchasable booster-drive fitting, or a dedicated ship, unlocks deep giant work.
+5. **Jupiter craft:** a new strong torch class named **tender**.
+
 ## What the code does today
 
 | Piece | Where | State |
