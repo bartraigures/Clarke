@@ -65,7 +65,7 @@ export function fleetHtml(rows: FleetRow[], yard: YardView | null): string {
   for (const r of rows) {
     const btn = (act: string, label: string, tip: string) => `<button data-act="${act}" data-i="${r.i}" title="${esc(tip)}">${label}</button>`;
     const acts = [
-      r.active ? '<b>flown</b>' : r.carried ? '' : btn('fly', 'fly', 'Fly her: she gets the camera and the helm'),
+      r.active ? '<b>flown</b>' : r.carried || r.wreck ? '' : btn('fly', 'fly', 'Fly her: she gets the camera and the helm'),
       btn('view', 'view', 'Put the camera on her'),
       btn('rename', 'rename', 'Give her a new name'),
       r.launch ? btn('launch', 'launch', 'Cast her off the cradle and fly her (her host must be in open space, not docked or landed)') : '',
