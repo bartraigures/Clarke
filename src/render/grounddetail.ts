@@ -707,6 +707,12 @@ export interface GroundMaterial {
   detail(on: boolean): void;
   /** The quality level (QUALITY). */
   quality(q: DetailQuality): void;
+  /**
+   * The flown ship's shadow (render/shadows.ts) on or off: on, `material` is
+   * a variant whose colour is multiplied by the shadow node given to
+   * groundMaterial; off, the very material it would be without one.
+   */
+  shadowed(on: boolean): void;
   /** Debug: show only the detail's albedo and shading (grey ground). */
   grey(on: boolean): void;
   /** What it is doing. */
@@ -771,7 +777,7 @@ const noiseN = (p: THREE.Node<'vec2'>) => {
  * (and a plain one), compiled when first used; all share their uniforms and
  * textures, so every change is a uniform or a texture's contents.
  */
-export function groundMaterial(initial: DetailQuality = 'medium'): GroundMaterial {
+export function groundMaterial(initial: DetailQuality = 'medium', shadowNode: THREE.Node | null = null): GroundMaterial {
   const blank = blankMap();
   const mapNode = texture(blank, vec2(fract(uv().x), uv().y));
   const tint = uniform(new THREE.Color(0xffffff));
@@ -786,7 +792,9 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
   // Where the second texture is used: the secondary ground's share (bodies with one), else bare rock's on steep slopes.
   const secondByMaterial = uniform(0);
 
-  const build = (q: DetailQuality | 'off'): THREE.MeshStandardMaterial => {
+  const build = (q: DetailQuality | 'off', shade: THREE.Node | null): THREE.MeshStandardMaterial => {
+    // The ship's shadow, when this is the shadowed variant: share of the sunlight reaching the ground (1 lit).
+    const lit = (shade ?? float(1)) as unknown as N;
     const material = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0 });
     const gnd = attribute('ground', 'vec4');
     // A finely drawn site's ground (w 2) and its boot prints (w 3..4): see printPixels.
@@ -804,7 +812,7 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     const siteAlb = select(isSite.and(isPrint.not()), gnd.x, float(1));
     const base = mix(mapNode.rgb.mul(tint).mul(siteAlb), vec3(0.5), greyOn);
     if (q === 'off') {
-      material.colorNode = vec4(base, float(1));
+      material.colorNode = vec4(shade ? base.mul(lit) : base, float(1));
       return material;
     }
     const Q = QUALITY[q];
@@ -915,18 +923,22 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     const away = saturate(float(1).sub(dot(nLocal, sunDir).mul(3))).mul(blueW).mul(on);
     const blue = mix(vec3(1), vec3(0.85, 0.92, 1.08), away);
     const shadowed = shadow.mul(SHADOW_MAX).mul(sunUp).mul(on);
-    material.colorNode = vec4(base.mul(albF).mul(blue).mul(float(1).sub(shadowed)), float(1));
+    const shaded = base.mul(albF).mul(blue).mul(float(1).sub(shadowed));
+    material.colorNode = vec4(shade ? shaded.mul(lit) : shaded, float(1));
     // The light the sunlit ground round about scatters back: fills what the detail darkens (never black), adds nothing to flat lit ground.
     const flatL = max(dot(normalLocal, sunDir), 0);
     const ratio = max(dot(nLocal, sunDir), 0).mul(float(1).sub(shadowed)).div(flatL.max(0.02));
-    material.emissiveNode = base.mul(albF).mul(sunLight).mul(flatL).mul(FILL).mul(saturate(float(1).sub(ratio))).mul(on);
+    const fillE = base.mul(albF).mul(sunLight).mul(flatL).mul(FILL).mul(saturate(float(1).sub(ratio))).mul(on);
+    material.emissiveNode = shade ? fillE.mul(lit) : fillE;
     return material;
   };
 
-  const materials = new Map<DetailQuality | 'off', THREE.MeshStandardMaterial>();
+  const materials = new Map<string, THREE.MeshStandardMaterial>();
+  let shadowOn = false;
   const get = (q: DetailQuality | 'off') => {
-    let m = materials.get(q);
-    if (!m) materials.set(q, (m = build(q)));
+    const key = shadowOn && shadowNode ? `${q}|shadow` : q;
+    let m = materials.get(key);
+    if (!m) materials.set(key, (m = build(q, shadowOn ? shadowNode : null)));
     return m;
   };
   let quality: DetailQuality = initial, wanted = true, ready = false, makingMs = 0;
@@ -1022,6 +1034,9 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     },
     quality(q) {
       quality = q;
+    },
+    shadowed(on) {
+      shadowOn = on;
     },
     grey(v) {
       greyOn.value = v ? 1 : 0;

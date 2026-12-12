@@ -22,24 +22,29 @@
 //   the comparison needs next to no bias: the shadow meets her feet.
 //
 // RECEIVING
-//   The Sun is main.ts's point light; three.js multiplies a light's colour by
-//   its shadow node for every mesh that receives shadows, so the shadow takes
-//   the DIRECT sunlight only; the scene's small ambient and the ground
-//   detail's own fill stay. The node (ShipShadows.node) is set as the light's
-//   custom shadow node, so three.js draws no shadow map of its own for it.
-//   Receivers (receiveShadow = true): the terrain patch (the ground detail
-//   shader), the rocks, Tranquility Base's ground disc, bases and their pads
-//   and buildings. A small PCF: a 5-tap search for the blocker's distance,
-//   then 8 taps on a Vogel disc turned per pixel; the filter radius is the
-//   Sun's real penumbra (the blocker's distance from the ground times the
-//   Sun's angular diameter there: 9 mm per metre at the Moon), at least about
-//   a texel, so the shadow is crisp at her feet and soft from her nose; where
-//   that penumbra is wider than the filter reaches (MAX_SPREAD texels: from
-//   a few hundred metres up) the shadow is drawn fainter by the shortfall.
-//   Not filtered: a fixed disc would band; the turned one leaves a fine grain
-//   in wide penumbrae instead. On airless worlds the shadow is near black (AIRLESS_FILL: what the sunlit
-//   ground round about and her own lit hull scatter in); with air the sky
-//   fills it (airFill, from the air's optical depth: Mars ~0.4, Titan ~0.8).
+//   The node (ShipShadows.node: the share of sunlight reaching a fragment,
+//   1 lit) multiplies the colour of the receivers' SHADOWED VARIANTS: the
+//   terrain patch's material (render/grounddetail.ts groundMaterial, which
+//   Tranquility Base's ground disc shares) and the rocks' (render/rockfield.ts).
+//   The variants are used only while the map is drawn; otherwise the
+//   receivers draw with their own materials, exactly as without shadows.
+//   (A first version made the node the Sun light's custom three.js shadow
+//   node, with receiveShadow on the receivers: in the browser that left the
+//   patch black and the rocks unlit even with the pass off. Nothing of
+//   three.js's shadow machinery is used now: no shadowMap.enabled, castShadow
+//   or receiveShadow.) Bases and their buildings do not take it yet.
+//   A small PCF: a 5-tap search for the blocker's distance, then 8 taps on
+//   a Vogel disc turned per pixel; the filter radius is the Sun's real
+//   penumbra (the blocker's distance from the ground times the Sun's angular
+//   diameter there: 9 mm per metre at the Moon), at least about a texel, so
+//   the shadow is crisp at her feet and soft from her nose; where that
+//   penumbra is wider than the filter reaches (MAX_SPREAD texels: from a few
+//   hundred metres up) the shadow is drawn fainter by the shortfall. Not
+//   filtered: a fixed disc would band; the turned one leaves a fine grain in
+//   wide penumbrae instead. On airless worlds the shadow is near black
+//   (AIRLESS_FILL: what the sunlit ground round about and her own lit hull
+//   scatter in; it multiplies the colour, so the scene's tiny ambient is
+//   darkened too); with air the sky fills it (airFill, from the air's optical depth: Mars ~0.4, Titan ~0.8).
 //
 // CAMERA-RELATIVE
 //   Everything is placed relative to her drawn position: the map's origin is
@@ -49,17 +54,17 @@
 //   Nothing is ever far from the origin in float32.
 //
 // COST
-//   Off (the default far from the ground): no pass, and one uniform branch in
-//   the receivers. On: one pass of her opaque meshes (a few tens of draw
-//   calls; the Packet is 13 meshes, ~30k triangles) into 2048^2 R32F, and in
+//   Off (the default far from the ground): no pass, and the receivers draw
+//   with their own materials (shaders bit for bit as without shadows). On:
+//   one pass of her opaque meshes (a few tens of draw calls; the Packet is 13 meshes, ~30k triangles) into 2048^2 R32F, and in
 //   the receivers 5 fetches where the map covers the ground and 13 inside the
 //   shadow: estimated 0.1-0.4 ms on an M-series GPU at 1080p (budget 1 ms).
-//   SELF-SHADOWING (her hull taking the map) is optional and off: self(true).
+//   No self-shadowing (her hull does not take the map).
 //   No allocation per frame.
 //
 // Units: metres.
 import * as THREE from 'three/webgpu';
-import { Fn, If, clamp, cos, dot, float, fract, normalWorld, positionView, positionWorld, screenCoordinate, select, sin, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { Fn, If, clamp, cos, dot, float, fract, positionView, positionWorld, screenCoordinate, select, sin, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
 import type { BodyDef } from '../sim/sol';
 import { airOf, pressure } from '../sim/aero';
 
@@ -87,7 +92,7 @@ export const MAX_SPREAD = 24;
 export const MIN_SPREAD = 1.25;
 /** Share of the direct light left in her shadow on an airless world. */
 export const AIRLESS_FILL = 0.04;
-/** Comparison bias, m (half a texel is added; two with self-shadowing). */
+/** Comparison bias, m (half a texel is added). */
 export const SHADOW_BIAS = 0.02;
 
 /** The light-space frustum: a camera at `origin` looking along `dir` (the way the light travels), `right` and `up` across it. */
@@ -243,12 +248,11 @@ export interface ShadowInput {
 }
 
 /**
- * The ship's shadow map and its receiving node. Make one; set
- * `light.shadow.shadowNode = shadows.node`, `light.castShadow = true` and
- * `renderer.shadowMap.enabled = true` before anything is drawn; mark the
- * receivers with `receiveShadow`; each frame, once she and the ground are
- * placed and just before the main render, call update() with her and the Sun
- * (or off()).
+ * The ship's shadow map and its receiving node. Make one and give `node` to
+ * the receivers' shadowed variants (groundMaterial, RockLayer); each frame,
+ * once she and the ground are placed and just before the main render, call
+ * update() with her and the Sun (or off()), and draw the receivers with
+ * their shadowed variants only while `active`.
  */
 export class ShipShadows {
   readonly target: THREE.RenderTarget;
@@ -282,7 +286,6 @@ export class ShipShadows {
   private ms = 0;
   private radius = 0;
   private strengthNow = 1;
-  private selfOn = false;
   private debugOn = false;
   private debugScene: THREE.Scene | null = null;
   private debugCam: THREE.OrthographicCamera | null = null;
@@ -303,7 +306,6 @@ export class ShipShadows {
     fill: uniform(AIRLESS_FILL),
     /** Overall darkness (1: as physics has it). */
     strength: uniform(1),
-    normalOffset: uniform(0),
     span: uniform(1),
   };
   private anchorObj: THREE.Object3D | null = null;
@@ -332,7 +334,7 @@ export class ShipShadows {
     return Fn(() => {
       const lit = float(1).toVar();
       If(u.on.greaterThan(0.5), () => {
-        const rel = positionWorld.add(normalWorld.mul(u.normalOffset)).sub(u.anchor.add(u.offset)).toVar();
+        const rel = positionWorld.sub(u.anchor.add(u.offset)).toVar();
         const sx = dot(rel, u.right).mul(u.invHalf).mul(0.5).add(0.5);
         const sy = dot(rel, u.up).mul(u.invHalf).mul(0.5).add(0.5);
         const at = vec2(sx, sy).toVar();
@@ -390,18 +392,6 @@ export class ShipShadows {
   off(): void {
     this.active = false;
     this.u.on.value = 0;
-  }
-
-  /**
-   * Self-shadowing: her own meshes receive the map too (normal-offset and a
-   * larger bias against acne). Off by default; switching recompiles her
-   * materials once.
-   */
-  self(on: boolean, roots: readonly THREE.Object3D[]): void {
-    this.selfOn = on;
-    for (const r of roots) r.traverse((o) => {
-      if ((o as THREE.Mesh).isMesh) o.receiveShadow = on;
-    });
   }
 
   /** Draw the map for this frame: once she, her passenger and the ground are placed for the main camera. */
@@ -471,8 +461,7 @@ export class ShipShadows {
     u.span.value = 2 * f.half;
     // For info: how faint the shadow of her centre is drawn (the shader fades each pixel by its own blocker's distance).
     this.strengthNow = penumbraStrength(Math.max(0, height) / Math.max(SHADOW_MIN_SIN, dot3(inp.sun, inp.up)), inp.sunAngle, f.texel);
-    u.normalOffset.value = this.selfOn ? 1.5 * f.texel : 0;
-    u.bias.value = SHADOW_BIAS + (this.selfOn ? 2 * f.texel : 0.5 * f.texel);
+    u.bias.value = SHADOW_BIAS + 0.5 * f.texel;
     // The pass.
     const prevTarget = renderer.getRenderTarget(), prevAlpha = renderer.getClearAlpha(), prevAuto = renderer.autoClear;
     renderer.getClearColor(this.clear);
@@ -529,13 +518,46 @@ export class ShipShadows {
     renderer.autoClear = prevAuto;
   }
 
+  /**
+   * The receiving node's sum on the CPU, from the same uniforms (for tests):
+   * the share of sunlight reaching a scene point (camera-relative, m), with
+   * `sample(u, v)` standing for the map (0 nothing, else depth + 1). The
+   * filter's per-pixel turn is taken as nil.
+   */
+  litAt(p: V3, sample: (u: number, v: number) => number): number {
+    const u = this.u;
+    if (u.on.value <= 0.5) return 1;
+    const a = this.anchorObj?.position ?? u.anchor.value, o = u.offset.value;
+    const rel: V3 = [p[0] - a.x - o.x, p[1] - a.y - o.y, p[2] - a.z - o.z];
+    const v3 = (w: THREE.Vector3) => rel[0] * w.x + rel[1] * w.y + rel[2] * w.z;
+    const sx = v3(u.right.value) * u.invHalf.value * 0.5 + 0.5, sy = v3(u.up.value) * u.invHalf.value * 0.5 + 0.5;
+    const d = v3(u.dir.value) - u.bias.value;
+    if (!(sx > 0 && sx < 1 && sy > 0 && sy < 1 && d > 0)) return 1;
+    const cl = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
+    const rS = cl((d - u.nearest.value) * u.penK.value, u.minR.value, u.maxR.value);
+    let sum = 0, hits = 0;
+    for (const [ox, oy] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const v = sample(sx + ox * rS, sy + oy * rS);
+      if (v > 0 && v - 1 < d) { sum += v - 1; hits++; }
+    }
+    if (!hits) return 1;
+    const raw = (d - sum / hits) * u.penK.value, rP = cl(raw, u.minR.value, u.maxR.value);
+    const k = cl(u.maxR.value / Math.max(raw, 1e-9), 0.1, 1) * u.strength.value;
+    let occ = 0;
+    for (const [ox, oy] of VOGEL) {
+      const v = sample(sx + ox * rP, sy + oy * rP);
+      if (v > 0 && v - 1 < d) occ++;
+    }
+    return 1 - (occ / FILTER_TAPS) * (1 - u.fill.value) * k;
+  }
+
   info() {
     const f = this.frustum;
     return {
       enabled: this.enabled, active: this.active, size: this.size, quality: this.quality,
       frustum: this.active ? { half: +f.half.toFixed(2), far: Math.round(f.far), reach: Math.round(f.reach), texelCm: +(f.texel * 100).toFixed(2) } : null,
       radius: +this.radius.toFixed(1), casters: this.casters, fill: +this.u.fill.value.toFixed(3), centreStrength: +this.strengthNow.toFixed(3),
-      self: this.selfOn, debug: this.debugOn,
+      debug: this.debugOn,
       /** Main-thread time of the pass (gather, fit, submit), ms (smoothed). GPU time is not measured here. */
       cpuMs: +this.ms.toFixed(3),
       bytes: this.size * this.size * (4 + 4),

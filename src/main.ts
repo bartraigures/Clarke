@@ -207,15 +207,10 @@ scene.add(sky.mesh);
 
 const sunLight = new THREE.PointLight(0xffffff, 3.2, 0, 0); // decay 0: constant with distance
 scene.add(sunLight, new THREE.AmbientLight(0xffffff, 0.02));
-// The flown ship's shadow on the ground while she is low (render/shadows.ts): the Sun's light takes it as its own custom shadow
-// node, set before anything is compiled; only meshes marked receiveShadow (the ground, rocks, bases) sample it.
+// The flown ship's shadow on the ground while she is low (render/shadows.ts): its node goes into the ground's and the rocks'
+// shadowed material variants, drawn only while the map is (updateShadows); otherwise they draw with their own materials.
 const shadows = new ShipShadows();
-renderer.shadowMap.enabled = true;
-sunLight.castShadow = true;
-(sunLight.shadow as unknown as { shadowNode: THREE.Node }).shadowNode = shadows.node;
 shadows.prime(renderer);
-/** Mark every mesh under an object as receiving the ship's shadow. */
-const receiveShadows = (o: THREE.Object3D) => o.traverse((m) => { m.receiveShadow = true; });
 // ---------- fx (render/fx.ts): HDR pipeline, bloom, exposure, glare, glows; window.space.fx ----------
 const fx = createFx(renderer, scene, camera, sunLight);
 
@@ -2233,9 +2228,8 @@ const bases = new Map<string, THREE.Group>();
  */
 const PATCH_ALT = 25e3;
 const PATCH_MS = 5;
-const patchMat = groundMaterial();
-const rockLayer = new RockLayer();
-receiveShadows(rockLayer.group);
+const patchMat = groundMaterial('medium', shadows.node);
+const rockLayer = new RockLayer(shadows.node);
 const closeUp = {
   body: null as Body | null,
   patch: null as TerrainPatch | null,
@@ -2321,7 +2315,6 @@ function updatePatch(): void {
     closeUp.patch = step.value;
     closeUp.body = b;
     step.value.mesh.frustumCulled = false; // placed afresh each frame, camera-relative
-    step.value.mesh.receiveShadow = true; // the ship's shadow (render/shadows.ts)
     step.value.mesh.add(rockLayer.group);
     scene.add(step.value.mesh);
     const g = step.value.mesh.geometry;
@@ -2393,7 +2386,7 @@ function updateShadows(): void {
   sx /= sd; sy /= sd; sz /= sd;
   const rl = Math.hypot(ship.r.x, ship.r.y, ship.r.z) || 1, ux = ship.r.x / rl, uy = ship.r.y / rl, uz = ship.r.z / rl;
   shadowOn = shadowSwitch(shadowOn, { altitude: r ? r.altitude : Infinity, sunSin: sx * ux + sy * uy + sz * uz, eyeDist: sp.length(), ground: drawn });
-  if (!shadowOn || !r) return shadows.off();
+  if (!shadowOn || !r) return shadowedGround(false);
   const hO = r.altitudeMean - (r.ground - b.def.radius); // her origin over the ground below
   const inp = shadowIn;
   inp.sun[0] = sx; inp.sun[1] = sy; inp.sun[2] = sz;
@@ -2410,6 +2403,17 @@ function updateShadows(): void {
     if (fv) shadowCasters.push(fv.view.object);
   }
   shadows.update(renderer, shadowIn);
+  shadowedGround(shadows.active);
+}
+/** The ground and rocks drawn with their shadowed variants (the map drawn this frame) or their own materials. */
+function shadowedGround(on: boolean): void {
+  if (!on) shadows.off();
+  patchMat.shadowed(on);
+  rockLayer.shadowed(on);
+  const p = closeUp.patch;
+  if (p) p.mesh.material = patchMat.material;
+  const sg = apollo.ground;
+  if (sg && sg.mesh.material !== patchMat.material) sg.mesh.material = sg.prints.material = patchMat.material;
 }
 
 const fmtLatLon = (lat: number, lon: number) =>
@@ -2660,7 +2664,6 @@ function placeSurface(cx: number, cy: number, cz: number): void {
         l.position.set(pad.east, pad.north, LANDER.foot);
         base.add(l);
       }
-      receiveShadows(base); // pads, buildings and parked shuttles take the ship's shadow
       scene.add(base);
       bases.set(site.id, base);
     }
@@ -2726,10 +2729,7 @@ function placeApollo(cx: number, cy: number, cz: number): void {
       if (!s.done) continue;
       apollo.hw = s.value;
       apollo.hwJob = null;
-      for (const g of [apollo.hw.large, apollo.hw.small]) {
-        receiveShadows(g);
-        scene.add(g);
-      }
+      for (const g of [apollo.hw.large, apollo.hw.small]) scene.add(g);
       break;
     }
     if (!apollo.hw) return hide();
@@ -2757,7 +2757,6 @@ function placeApollo(cx: number, cy: number, cz: number): void {
       const s = apollo.job.next();
       if (s.done) {
         apollo.ground = s.value;
-        receiveShadows(apollo.ground.mesh);
         apollo.job = null;
         break;
       }
@@ -5795,13 +5794,6 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
   info: () => ({ ...shadows.info(), switchedOn: shadowOn }),
   /** Show the map in the lower left corner. */
   debug: (v = true) => (shadows.debug(v), v),
-  /** Her own hull takes the map too (normal-offset bias; off by default; recompiles her materials once). */
-  self: (v = true) => {
-    const roots: THREE.Object3D[] = [shipView.object];
-    for (const fv of fleetViews.values()) roots.push(fv.view.object);
-    shadows.self(v, roots);
-    return v;
-  },
 };
 (window as unknown as { space: Record<string, unknown> }).space.rings = {
   info: () => {
