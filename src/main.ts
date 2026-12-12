@@ -95,6 +95,7 @@ import { NPC_CLASSES } from './sim/npcclass';
 import { contactList, type ContactFilter, type Observer } from './sim/contacts';
 import { stateIn } from './sim/legestimate';
 import { createContactsPanel } from './ui/contacts';
+import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, arrivalWhy, isNpcBody, npcGoal, npcIdOf, npcStandoff, type NpcGoal } from './sim/npcmeet';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
 const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
@@ -849,12 +850,150 @@ function homePort(): string | null {
   }
   return best;
 }
+// ---------- the autopilot to another ship (sim/npcmeet.ts): from the contacts panel's Go, or space.npc.fly ----------
+/** The ship being gone to: on a rendezvous (the autopilot's target is her stand-in) or to the port she lies at or is bound for. */
+let npcChase: { id: string; goal: NpcGoal['kind']; port: string | null } | null = null;
+/** Holding station beside her: her stand-in is re-fitted now and then, as thruster work would keep the two together. */
+let npcHold: { id: string; next: number } | null = null;
+let npcRecheck = 0;
+const npcPortWords = (p: { kind: string; name: string }) => (p.kind === 'station' ? `docked at ${p.name}` : p.kind === 'surface' ? `landed at ${p.name}` : `at the workings, ${p.name}`);
+
+/** Send the flown ship to NPC ship `id`: a rendezvous if she coasts in this sphere, else the port she lies at or is bound for. */
+function flyToNpc(id: string, mode: PlanMode = 'now'): string {
+  const s = traffic.byId(id) ?? traffic.ships.find((x) => x.name === id);
+  if (!s) return `No ship ${id}`;
+  const name = npcLabel(s);
+  if (!inSol()) return say('Other ships are known only in Sol'), 'Not in Sol';
+  if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
+  if (ship.burn) return say('Burning: wait for the burn to finish'), 'Burning';
+  if (ship.landed) {
+    const m = climbToOrbit();
+    if (!surface) return m;
+    afterClimb = { id: NPC_BODY_PREFIX + s.id, mode, arrival: {} };
+    return say(`Climbing to orbit, then on to ${name}`, 6000), m;
+  }
+  const g = npcGoal(traffic, s, state.t, ship.parent);
+  npcHold = null;
+  const free = () => {
+    if (ship.docked) undock(ship);
+    stopDocking();
+    stopSurface();
+    flight.on = false;
+    ship.setFree(false);
+    if (ship.free) return say('On a path into the ground: climb to orbit first (3)'), false;
+    ship.nodes = [];
+    ship.armed = false;
+    return true;
+  };
+  const when = (t: number) => (Number.isFinite(t) ? fmtDuration(Math.max(0, t - state.t)) : 'no time set');
+  if (g.kind === 'orbit') {
+    if (!free()) return 'Into the ground';
+    npcChase = { id: s.id, goal: 'orbit', port: null };
+    Object.assign(auto, { target: g.body, mode, legs: 0, status: 'Plotting…', arrival: npcArrival(g) });
+    const m = `Autopilot: to ${name}, coasting for ${g.to.name} (arrives in ${when(g.arrive)}). Planned on her published timetable, not on where she is seen`;
+    return say(m, 8000), m;
+  }
+  const port = g.port;
+  const why = g.kind === 'port'
+    ? `${name} is ${npcPortWords(port)}${g.to && Number.isFinite(g.sails) ? `; sails for ${g.to.name} in ${when(g.sails)}` : ''}`
+    : `Meeting ${name} at ${port.name} on arrival in ${when(g.arrive)}: ${arrivalWhy(g)}`;
+  if (npcChase?.id === s.id && npcChase.goal === g.kind && npcChase.port === port.id && auto.target) return why; // already on the way
+  npcChase = { id: s.id, goal: g.kind, port: port.id };
+  if (port.kind === 'surface') {
+    const site = knownSites().find((x) => x.id === port.id);
+    if (!site) return say(`${port.name} is not a known site`), 'Unknown site';
+    goToSite(site, mode);
+  } else if (port.kind === 'site') {
+    // The workings: down beside the diggings, as beside one of your own ships on the ground.
+    const dLat = ((BESIDE_PORT / port.ground) * 180) / Math.PI;
+    const lat = port.lat + (port.lat + dLat > 89 ? -dLat : dLat);
+    if (ship.parent === port.body) { landAt(lat, port.lon); return say(why, 8000), why; }
+    if (!free()) return 'Into the ground';
+    Object.assign(auto, { target: port.body, mode, legs: 0, status: 'Plotting…', arrival: { altitude: descentFor(port.body, port.ground, ship.accel).orbit, landAt: { lat, lon: port.lon } } });
+  } else {
+    if (!free()) return 'Into the ground';
+    Object.assign(auto, { target: port.body, mode, legs: 0, status: 'Plotting…', arrival: { standoff: 1000 } });
+  }
+  return say(why, 9000), why;
+}
+/** The arrival asked of the autopilot for a rendezvous with her: a berth a few hundred metres off, reached before her arc ends. */
+function npcArrival(g: NpcGoal & { kind: 'orbit' }): ArrivalChoice {
+  const by = g.until - ARRIVE_BEFORE;
+  return { standoff: npcStandoff(g.body, Math.min(by, state.t + 2 * 86400)), by };
+}
+/** Each autopilot tick with her stand-in as the target: bring it up to her path now, or re-plan if she has left it. False: stop here. */
+function npcAutopilotTick(): boolean {
+  const s = traffic.byId(npcIdOf(auto.target!)!);
+  const g = s && inSol() ? npcGoal(traffic, s, state.t, ship.parent, true) : null;
+  if (!s || !g) {
+    auto.status = 'She is no longer to be found';
+    auto.target = null;
+    return false;
+  }
+  if (g.kind !== 'orbit') {
+    // She has reached port, lit her drive, or left this sphere: on to where she is going.
+    auto.target = null;
+    flyToNpc(s.id, auto.mode);
+    return false;
+  }
+  auto.target = g.body;
+  auto.arrival = { ...auto.arrival, ...npcArrival(g) };
+  return true;
+}
+/** A rendezvous leg could not be planned: meet her at her destination instead. */
+function npcPlanFailed(why: string): void {
+  const s = traffic.byId(npcIdOf(auto.target!)!);
+  auto.target = null;
+  if (!s) return;
+  const w = traffic.where(s, state.t);
+  if (!w.to) return;
+  npcChase = { id: s.id, goal: 'arrival', port: w.to.id };
+  const m = `${why}. Meeting ${npcLabel(s)} at ${w.to.name} on arrival in ${fmtDuration(Math.max(0, w.next - state.t))} instead`;
+  auto.target = w.to.kind === 'station' ? w.to.body : null;
+  if (w.to.kind === 'station') Object.assign(auto, { legs: 0, arrival: { standoff: 1000 } });
+  else if (w.to.kind === 'surface') { const site = knownSites().find((x) => x.id === w.to!.id); if (site) goToSite(site, auto.mode); }
+  auto.status = m;
+  say(m, 9000);
+}
+/** While holding station beside her: keep with her along her arc; let her go when she leaves it. */
+function npcHoldTick(): void {
+  // The one ship drawn as a placeholder box near the camera: the one held beside, gone to, or looked at.
+  const markId = npcHold?.id ?? (npcChase?.goal === 'orbit' ? npcChase.id : null);
+  trafficView.marked = (markId ? traffic.byId(markId) : null) ?? npcFocus;
+  if (npcChase && !npcHold && !auto.target && !surface && !docking) npcChase = null; // arrived, or another course chosen
+  else if (npcChase && npcChase.goal !== 'orbit' && auto.target && !isNpcBody(auto.target) && !ship.burn && !ship.nodes.length && state.t >= npcRecheck) {
+    // On the way to her port: if she has sailed, or arrived somewhere else, or now coasts in this sphere, go on to her there.
+    npcRecheck = state.t + 3600;
+    const s = traffic.byId(npcChase.id);
+    const g = s ? npcGoal(traffic, s, state.t, ship.parent) : null;
+    if (s && g && (g.kind !== npcChase.goal || ('port' in g && g.port.id !== npcChase.port))) {
+      auto.target = null;
+      say(`${npcLabel(s)} has ${g.kind === 'port' ? `put in: ${npcPortWords(g.port)}` : 'sailed'}. Re-planning`, 6000);
+      flyToNpc(s.id, auto.mode);
+    }
+  }
+  if (!npcHold || ship.burn || ship.nodes.length || auto.target || docking || surface) { if (npcHold && (ship.burn || auto.target || docking || surface)) npcHold = null; return; }
+  if (state.t < npcHold.next) return;
+  npcHold.next = state.t + 600;
+  const s = traffic.byId(npcHold.id);
+  const g = s && inSol() ? npcGoal(traffic, s, state.t, ship.parent, true) : null;
+  if (!s || !g || g.kind !== 'orbit') {
+    if (s) say(`${npcLabel(s)} has left her course beside you${g && g.kind !== 'orbit' ? `: ${g.kind === 'port' ? npcPortWords(g.port) : `bound for ${g.port.name}`}` : ''}. Holding ends`, 8000);
+    npcHold = null;
+    return;
+  }
+  const gap = Math.hypot(ship.r.x - g.body.relPos.x, ship.r.y - g.body.relPos.y, ship.r.z - g.body.relPos.z);
+  if (gap > 20e3) { npcHold = null; return; }
+  ship.holdStation(g.body, berthBehind(g.body, reachOf(g.body) + standoffFor(g.body, npcStandoff(g.body, state.t))));
+}
+
 const contactsPanel = createContactsPanel({
   list: (f: ContactFilter) => (inSol() ? contactList(traffic, observe(), state.t, f, 40, true) : null),
   ports: () => traffic.ports.map((p) => ({ id: p.id, name: p.kind === 'site' ? `${p.name} (workings)` : p.name })),
   homePort,
   board: (id) => (inSol() ? trafficBoard(id, 30) : []),
   pick: (id) => { const s = traffic.byId(id); if (s && inSol()) focusNpc(s); },
+  go: (id) => flyToNpc(id),
   labels: (range) => (trafficView.wide = range > 0 ? { range, centre: shipTarget.pos } : null),
   now: () => state.t,
 });
@@ -1394,6 +1533,8 @@ function autopilotTick() {
     }
     auto.target = g.body;
   }
+  // Another ship (sim/npcmeet.ts): her stand-in brought up to her path now, or on to where she is going.
+  if (isNpcBody(auto.target) && !npcAutopilotTick()) return;
   if (auto.legs >= 16) {
     auto.status = `Gave up on ${auto.target.def.name} after ${auto.legs} legs`;
     auto.target = null;
@@ -1401,6 +1542,11 @@ function autopilotTick() {
   }
   const leg = planLeg(ship, auto.target, auto.mode, auto.arrival);
   auto.status = leg.message;
+  if (isNpcBody(auto.target)) {
+    if (leg.status === 'failed') return npcPlanFailed(leg.message);
+    // Beside her: the berth a few hundred metres off her hull as she moves now; then keep with her (npcHoldTick).
+    if (leg.status === 'arrived') { auto.arrival.standoff = npcStandoff(auto.target, state.t); npcHold = { id: npcIdOf(auto.target)!, next: state.t + 600 }; }
+  }
   if (auto.mode === 'cheapest') auto.mode = 'now'; // only the first departure waits for a window
   if (leg.status === 'arrived' && !(auto.target.soi > 0)) {
     // A station, or a body too small to orbit: share its orbit from here on,
@@ -2349,7 +2495,8 @@ function surfaceTick(): void {
     surface = null;
     afterClimb = null;
     // In orbit after a climb asked for by Go to one of your ships: on to her.
-    if (next) {
+    if (next?.id.startsWith(NPC_BODY_PREFIX)) flyToNpc(next.id.slice(NPC_BODY_PREFIX.length), next.mode);
+    else if (next) {
       const i = fleet.indexOf(next.id);
       if (i >= 0) goToShip(i, next.mode, next.arrival);
     }
@@ -3937,6 +4084,12 @@ const npcApi = {
   show: (on = true) => (trafficView.on = on),
   /** The contacts panel (key 7): open it, set its filter ('all' | 'near' | 'burning' | 'port'), range index, port, labels (range index or false). */
   contacts: (o: { filter?: string; range?: number; port?: string; labels?: number | false } = {}) => { contactsPanel.setOpen(true); contactsPanel.set(o); },
+  /** The autopilot to her (sim/npcmeet.ts): a rendezvous if she coasts in your sphere, else her port. opts.mode: 'now' | 'cheapest' | 'fast'. */
+  fly: (id: string, opts: { mode?: PlanMode } = {}) => flyToNpc(id, opts.mode ?? 'now'),
+  /** Where the autopilot would meet her now, and the chase and hold in hand. */
+  goal: (id: string) => { const s = traffic.byId(id); if (!s) return null; const g = npcGoal(traffic, s, state.t, ship.parent); return { kind: g.kind, port: g.kind === 'orbit' ? null : g.port.name, why: g.kind === 'arrival' ? arrivalWhy(g) : null, chase: npcChase, hold: npcHold }; },
+  /** Distance and relative speed to her (her true position), m and m/s. */
+  gap: (id: string) => { const s = traffic.byId(id); if (!s) return null; const p = trafficView.position(s, state.t, vec3()); return { m: Math.hypot(p.x - shipTarget.pos.x, p.y - shipTarget.pos.y, p.z - shipTarget.pos.z) }; },
   /** The contacts list as text, as the panel computes it. */
   seen: (filter: ContactFilter = { kind: 'all' }, limit = 10) => contactList(traffic, observe(), state.t, filter, limit)
     .map((c) => `${c.ship.id} ${npcLabel(c.ship)} ${fmtDist(c.dist)} closing ${fmtSpeed(c.closing)} seen ${c.age.toFixed(1)} s ago ${c.state}${c.burning ? ' burning' : ''}`),
@@ -4783,6 +4936,7 @@ renderer.setAnimationLoop(() => {
   sys.update(state.t);
   stepCrossing(tBefore, state.t - tBefore);
   trafficTick(); // other ships' departures and arrivals move the markets
+  npcHoldTick(); // beside another ship: keep with her
   if (docking) {
     if (docking.flyTo(state.t)) {
       state.warp = 0;

@@ -25,6 +25,17 @@ Owner (2026-12-12): "can i view traffic when i'm out and about?"
 - **Cost:** a pre-pass on present positions picks candidates, only the 40 listed get the light-time solution; about 1-3 ms a refresh, 2.5 refreshes a second while open.
 - Debug: `space.npc.contacts({filter, range, port, labels})`, `space.npc.seen(filter, n)`.
 
+### Built: going to another ship (autopilot)
+
+Owner (2026-12-12): "From the NPC panel, can we navigate to them?" `sim/npcmeet.ts`, on the own-ship rendezvous pattern (`sim/rendezvous.ts`):
+- **Go** on each contacts row, or `space.npc.fly(id, {mode})`. The autopilot plans on her true, published timetable, not on where she is seen a light-time ago.
+- **Coasting on an arc in your own sphere** (round the body you are round): a stand-in Body `npc:<id>` whose orbit is fitted to her exact state on the arc (segPos plus the arc's slow end correction), refreshed every leg; planLeg treats her as a station. Transfers must arrive two hours before her arc ends (`Arrival.by`, new in autopilot.ts); a target on a lopsided orbit is met where it is, without first circularising (autopilot.ts). The asked stand-off is scaled by her speed so the berth is a few hundred metres off her hull (`npcStandoff`). Then the ship holds station, re-fitted every 10 min of game time, until she leaves her arc. Tested: four of the first five ships found coasting out of High Dock met at 470-976 m and 0.00-0.05 m/s (3.2-3.5 km/s, 42-82 h).
+- **In port:** to the port (station: hold 1 km off, `g` to dock; base: down on a pad; workings: down 400 m beside), saying when she sails.
+- **Under thrust (torch legs), on a short hop, in the last 3 h of an arc, or coasting round another body** (for instance between the planets while you are at Earth: a chase there would take months and tens of km/s, longer than her arc): to her destination, to meet her on arrival. If a rendezvous leg cannot be planned, the same.
+- **Re-planning:** each leg re-fits her stand-in; if she has reached port, lit her drive or left your sphere, the goal moves to her port or destination. On the way to a port, a check every game hour follows her if she sails or puts in elsewhere.
+- **Seen:** a placeholder box of her length (a quarter as broad, along her path) within 300 km of the camera, for the ship gone to, held beside or looked at; her label as before. Models come with N2.
+- Not in the Go to menu (the contacts panel lists them, nearest first, with filters).
+
 ## Owner's words (the only fixed requirements)
 
 - "Plan NPCs" (2026-12-12).

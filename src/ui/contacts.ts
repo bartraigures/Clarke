@@ -26,6 +26,8 @@ export interface ContactsHooks {
   homePort(): string | null;
   board(portId: string): string[];
   pick(shipId: string): void;
+  /** The autopilot to her (sim/npcmeet.ts); returns what it says. */
+  go(shipId: string): string;
   /** Label every ship under way within this range of the flown ship (0: off, only near the camera's focus). */
   labels(range: number): void;
   now(): number;
@@ -84,14 +86,15 @@ export function contactsHtml(rows: Sighting[] | null, now: number, focusId: stri
   if (!rows) return '<div class="dim">No traffic records outside Sol.</div>';
   if (!rows.length) return '<div class="dim">No ships match.</div>';
   const out: string[] = [];
-  out.push('<table><thead><tr><th class="name">Ship</th><th class="name">Class</th><th class="name">Owner</th><th>Range</th><th>Closing</th><th>Seen</th><th class="name">Doing</th><th class="name">Cargo</th></tr></thead><tbody>');
+  out.push('<table><thead><tr><th class="name">Ship</th><th class="name">Class</th><th class="name">Owner</th><th>Range</th><th>Closing</th><th>Seen</th><th class="name">Doing</th><th class="name">Cargo</th><th></th></tr></thead><tbody>');
   for (const c of rows) {
     const s = c.ship;
     const cargo = c.state === 'under way' ? cargoText(c.voyage?.cargo) : '';
     out.push(`<tr data-id="${s.id}"${s.id === focusId ? ' class="on"' : ''} title="Put the camera on her (c: back to your ship)">` +
       `<td class="name">${esc(s.name)}</td><td class="name">${esc(NPC_CLASSES[s.cls].name)}</td><td class="name dim">${esc(LINES[s.line])}</td>` +
       `<td>${fmtDist(c.dist)}</td><td>${c.state === 'under way' ? fmtClosing(c.closing) : ''}</td><td class="dim">${fmtAge(c.age)}</td>` +
-      `<td class="name">${esc(doing(c, now))}</td><td class="name dim">${esc(cargo)}</td></tr>`);
+      `<td class="name">${esc(doing(c, now))}</td><td class="name dim">${esc(cargo)}</td>` +
+      `<td><button data-go="${s.id}" title="Autopilot to her: beside her if she coasts in your sphere, else to the port she lies at or is bound for. Planned on her published timetable">go</button></td></tr>`);
   }
   out.push('</tbody></table>');
   return out.join('');
@@ -108,7 +111,7 @@ export function createContactsPanel(hooks: ContactsHooks) {
     `<select id="contacts-range" title="Near me: within">${rangeOpts(2)}</select>` +
     '<select id="contacts-port" title="Port (for the filter and the board)"></select><span class="grow"></span>' +
     `<label><input type="checkbox" id="contacts-labels"> label ships within</label><select id="contacts-label-range">${rangeOpts(2)}</select></div>` +
-    '<div id="contacts-body"></div><div class="sub" id="contacts-board-title">BOARD</div><div id="contacts-board"></div>';
+    '<div id="contacts-body"></div><div id="contacts-note"></div><div class="sub" id="contacts-board-title">BOARD</div><div id="contacts-board"></div>';
   document.body.append(el);
   const $ = <T extends HTMLElement>(id: string) => el.querySelector(`#${id}`) as T;
   const body = $<HTMLDivElement>('contacts-body'), board = $<HTMLDivElement>('contacts-board'), boardTitle = $<HTMLDivElement>('contacts-board-title');
@@ -124,7 +127,10 @@ export function createContactsPanel(hooks: ContactsHooks) {
   const setLabels = () => hooks.labels(labelBox.checked ? RANGES[Number(labelRange.value)].m : 0);
   labelBox.addEventListener('change', () => { labelBox.blur(); setLabels(); });
   labelRange.addEventListener('change', () => { labelRange.blur(); setLabels(); });
+  const note = $<HTMLDivElement>('contacts-note');
   body.addEventListener('click', (e) => {
+    const go = (e.target as HTMLElement).closest('button[data-go]') as HTMLButtonElement | null;
+    if (go) { note.textContent = hooks.go(go.dataset.go!); go.blur(); return; }
     const tr = (e.target as HTMLElement).closest('tr[data-id]') as HTMLTableRowElement | null;
     if (!tr) return;
     focusId = tr.dataset.id!;
