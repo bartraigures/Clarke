@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { buy, createEconomy, GOODS, marketView, PACKET_HOLD_TONNES } from '../sim/trade';
-import { TRADE_TIPS, tradeTipSource } from './tradetips';
+import { buy, createEconomy, GOODS, marketView, PACKET_HOLD_TONNES, SOL_MARKET } from '../sim/trade';
+import { SOL_LEAN, TRADE_TIPS, tradeTipSource } from './tradetips';
 
 const T0 = 8e8;
 
@@ -34,7 +34,7 @@ describe('station services tips', () => {
     // Food bought at Earth's port is worth more at Mars, which consumes it.
     expect(src('good:food', null)).toContain('Best sale in this system: Foodstuffs ×20: best at');
     expect(src('role:specimens', null)).toMatch(/^C: High Dock consumes this/);
-    expect(src('buy:water', null)).toMatch(/spread of about [5-7]%/);
+    expect(src('buy:water', null)).toMatch(/spread of 5%/);
   });
 
   it('says nothing when not docked, or for keys it does not know', () => {
@@ -44,7 +44,16 @@ describe('station services tips', () => {
     expect(src('nonsense', null)).toBeNull();
   });
 
-  it('quotes the hold size the model uses', () => {
+  it('quotes the hold size, the spread and the price leans the model uses', () => {
     expect(TRADE_TIPS.perf).toContain(`${PACKET_HOLD_TONNES} t`);
+    expect(TRADE_TIPS['col.sell']).toContain(`It is ${SOL_MARKET.spread * 100}% of the price at Sol's stations`);
+    // The strongest lean in Sol's tables is 0.9: a producer's price against a consumer's.
+    const ratio = Math.exp(2 * 0.9 * SOL_MARKET.k);
+    expect(SOL_LEAN).toContain(`about ${ratio.toFixed(1)} times`);
+    expect(TRADE_TIPS['col.pc']).toContain(SOL_LEAN);
+    expect(src('role:specimens', null)).toContain(SOL_LEAN);
+    // And it is so: Port Tranquil makes caloric (0.9), High Dock uses it (-0.5).
+    const mid = (id: string) => marketView(createEconomy(), id, T0)!.lines.find((l) => l.good === 'caloric')!.mid;
+    expect(mid('highdock') / mid('tranquil')).toBeGreaterThan(1.5);
   });
 });

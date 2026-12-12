@@ -201,13 +201,17 @@ describe('refineries', () => {
 /**
  * The trading benchmark: the best in-system run (High Dock and Port Tranquil
  * on Economy transfers, 5 days a leg and 2 in port), buying each time the
- * single most profitable cargo, fuel paid, over 120 days. Credits a day.
+ * single most profitable cargo, fuel paid, over 120 days. Credits a day at a
+ * steady working purse: profit is banked after each leg, so the figure is what
+ * that much capital earns, not what it grows into.
  */
 function tradingPerDay(purse: number): number {
   const econ: Economy = createEconomy({ credits: purse });
-  let t = T0, at = 'highdock';
+  let t = T0, at = 'highdock', banked = 0;
   const leg = 5 * DAY, dv = 4e3;
   while (t < T0 + 120 * DAY) {
+    banked += econ.account.credits - purse;
+    econ.account.credits = purse;
     const to = at === 'highdock' ? 'tranquil' : 'highdock';
     const i = bestTrades(econ, at, to, t, t + leg, { credits: econ.account.credits - 100, limit: 1 })[0];
     econ.account.credits -= caloricCost(econ, at, t, tripFuel(dv, i ? i.tonnes : 0).caloricTonnes);
@@ -217,7 +221,8 @@ function tradingPerDay(purse: number): number {
     at = to;
     t += 2 * DAY;
   }
-  return (econ.account.credits - purse) / ((t - T0) / DAY);
+  banked += econ.account.credits - purse;
+  return banked / ((t - T0) / DAY);
 }
 
 /** Representative mining trips, one per ore, at a typical grade. */
@@ -233,18 +238,24 @@ const BALANCE_TRIPS = (tonnes = PACKET_HOLD_TONNES) => [
 ].map((x) => ({ ...x, tonnes }));
 
 describe('balance', () => {
-  it('earns about what trading does, a day, on a full mining trip', () => {
+  it('trades for 2,000 to 3,000 cr a day on 25,000 cr, and mines for about the same', () => {
     const trade10 = tradingPerDay(10_000), trade25 = tradingPerDay(25_000), trade100 = tradingPerDay(100_000);
     const grade = 0.53; // the mean grade
     const rows = BALANCE_TRIPS().map((s) => ({ s, e: miningCycle({ ...s, grade, t: T0 }) }));
     console.log(`\nTrading High Dock <-> Port Tranquil (Economy): ${trade10.toFixed(0)} cr/day on 10,000 cr, ${trade25.toFixed(0)} on 25,000, ${trade100.toFixed(0)} on 100,000\n` +
       `Mining, ${PACKET_HOLD_TONNES} t a trip, grade ${grade}:\n` +
       rows.map(({ s, e }) => `  ${s.name.padEnd(38)} dig ${e.digDays.toFixed(1).padStart(5)} d  travel ${e.travelDays.toFixed(1).padStart(5)} d (at ${(e.accel / 9.81).toFixed(2)} g)  ore ${e.revenue.toFixed(0).padStart(6)}  fuel ${e.fuel.toFixed(0).padStart(5)}  net ${e.profit.toFixed(0).padStart(6)}  ${e.perDay.toFixed(0).padStart(4)} cr/day`).join('\n'));
+    // The owner's target (2026-12-12): about ten times the old ~210 cr/day, so 2,000 to 3,000 a day on
+    // 25,000 cr, growing with capital (a richer merchant fills more of the hold with dear goods).
+    expect(trade25).toBeGreaterThan(2000);
+    expect(trade25).toBeLessThan(3000);
+    expect(trade10).toBeLessThan(0.6 * trade25);
+    expect(trade100).toBeGreaterThan(2.5 * trade25);
+    // Mining about level with trading on 25,000 cr.
     const ref = trade25;
-    expect(ref).toBeGreaterThan(150);
     for (const { s, e } of rows) {
-      expect(e.perDay, s.name).toBeGreaterThan(0.6 * ref);
-      expect(e.perDay, s.name).toBeLessThan(1.6 * ref);
+      expect(e.perDay, s.name).toBeGreaterThan(0.75 * ref);
+      expect(e.perDay, s.name).toBeLessThan(1.35 * ref);
     }
     // Metal pays most a tonne, and a trip; stony least.
     const perTonne = (r: (typeof rows)[number]) => r.e.revenue / r.s.tonnes;

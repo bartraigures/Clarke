@@ -48,10 +48,11 @@
 // an affinity a in -1..1, the balance of production p and consumption c,
 // a = (p - c) / (p + c). From these:
 //   equilibrium stock  S_eq = depth_g * (f + D) * (1 + 0.6 a)   (tonnes; f = 0.1 in Sol, 0.25 on the
-//                      frontier, where every settlement keeps stores; carriers a tenth of that)
+//                      frontier, where every settlement keeps stores; carriers a tenth of that;
+//                      Sol's markets twice that: SOL_MARKET.depthScale)
 //   equilibrium price  P_eq(t) = base_g * exp(-k a + drift(t))
-// where k is how strongly local supply sets the price (0.115 in Sol, where
-// markets are joined up; 0.5 + 0.5 (1 - D) on the frontier).
+// where k is how strongly local supply sets the price (SOL_MARKET.k = 0.45 in
+// Sol; 0.5 + 0.5 (1 - D) on the frontier, where there is less of everything).
 // Mid price at stock S is
 //   P(S) = P_eq * sqrt((S_eq + h) / (S + h)),  h = S_eq / 4
 // so an empty market asks about 2.2x, and a glutted one falls off slowly.
@@ -62,8 +63,14 @@
 // form: S(t) = S_eq + (S0 - S_eq) exp(-(t - t0) / tau). The drift is smooth
 // seeded value noise in log price (a system-wide part with a 6-year and a
 // 1.7-year scale, and a station part with a 0.8-year scale): at most about
-// +-12% in Sol and +-37% on the frontier, so prices decades on are different
+// +-9% in Sol and +-27% on the frontier, so prices decades on are different
 // but never absurd.
+//
+// Balance (retuned 2026-12-12; src/sim/mining.test.ts measures it): the best
+// Economy loop in Sol, High Dock and Port Tranquil, earns about 2,300 cr a day
+// on a steady 25,000 cr purse (950 on 10,000, 6,800 on 100,000, 17,000 on a
+// million); mining a full hold earns about the same. Before the retune it was
+// about 210 a day, too little to ever pay for a carrier crossing.
 import { C, G0 } from './voyage';
 import { DAY, SOL, type BodyDef } from './sol';
 import { SITES } from './surface';
@@ -135,18 +142,25 @@ export const GOODS: readonly Good[] = [
     blurb: 'Frozen seed, cultures and livestock embryos for new farms.' },
   { id: 'finegoods', name: 'Fine Goods', category: 'luxury', unitMass: 0.1, base: 450, depth: 250, tauDays: 28, hazard: false,
     blurb: 'Wine, tea, silk and tobacco: the comforts of a long voyage.' },
-  { id: 'art', name: 'Art & Heirlooms', category: 'cultural', unitMass: 0.02, base: 500, depth: 30, tauDays: 42, hazard: false,
+  // Art and Specimens are the exotic goods of the star trade (out and home): their base prices were
+  // raised 2026-12-12 (500 -> 1,200 and 360 -> 900) so each market holds more value and a big
+  // merchant's capital goes further on a carrier crossing (60,000 and 45,000 cr a tonne).
+  { id: 'art', name: 'Art & Heirlooms', category: 'cultural', unitMass: 0.02, base: 1200, depth: 30, tauDays: 42, hazard: false,
     blurb: 'Originals, instruments and keepsakes: what cannot be sent by radio.' },
-  { id: 'specimens', name: 'Specimens & Cores', category: 'science', unitMass: 0.02, base: 360, depth: 30, tauDays: 42, hazard: false,
+  { id: 'specimens', name: 'Specimens & Cores', category: 'science', unitMass: 0.02, base: 900, depth: 30, tauDays: 42, hazard: false,
     blurb: 'Rock cores, ices and samples from other worlds, for the laboratories.' },
-  // Run-of-mine ore, dug by a ship's own mining gear (src/sim/mining.ts). Cheap and bulky; only
-  // refineries buy it, and none sells it. Prices are set by src/sim/mining.test.ts's balance check
-  // (a full mining cycle earns about what trading does); metal pays most a tonne but lies far out.
-  { id: 'carbonore', name: 'Carbonaceous Ore', category: 'ore', unitMass: 1, base: 34, depth: 4000, tauDays: 30, hazard: false, ore: true,
+  // Run-of-mine ore, dug by a ship's own mining gear (src/sim/mining.ts). Bulky; only refineries
+  // buy it, and none sells it. Prices are set by src/sim/mining.test.ts's balance check (a full
+  // 300 t hold, dug and delivered, earns a day about what trading does on 25,000 cr); metal pays
+  // most a tonne but lies far out. Retuned 2026-12-12 with trading's tenfold rise: carbon-rich
+  // 34 -> 75, stony 2.2 -> 13.5, metal 55 -> 220 (its platinum-group traces, ~25 g/t, carry it).
+  // These are dear for raw ore because a hold is small; ore containers of 1,000 t (docs/mining.md
+  // stage 1e) should bring them down again.
+  { id: 'carbonore', name: 'Carbonaceous Ore', category: 'ore', unitMass: 1, base: 75, depth: 4000, tauDays: 30, hazard: false, ore: true,
     blurb: 'Dark carbon-rich regolith: clays, organics and bound water, for the volatile works.' },
-  { id: 'stonyore', name: 'Stony Ore', category: 'ore', unitMass: 1, base: 2.2, depth: 4000, tauDays: 30, hazard: false, ore: true,
+  { id: 'stonyore', name: 'Stony Ore', category: 'ore', unitMass: 1, base: 13.5, depth: 4000, tauDays: 30, hazard: false, ore: true,
     blurb: 'Crushed silicate rock with grains of nickel-iron, for sintering and smelting.' },
-  { id: 'metalore', name: 'Metal Ore', category: 'ore', unitMass: 1, base: 55, depth: 3000, tauDays: 30, hazard: false, ore: true,
+  { id: 'metalore', name: 'Metal Ore', category: 'ore', unitMass: 1, base: 220, depth: 3000, tauDays: 30, hazard: false, ore: true,
     blurb: 'Cut blocks of native nickel-iron with platinum-group traces, for the smelters.' },
 ];
 
@@ -277,6 +291,25 @@ export interface StationProfile {
 
 type Affinities = Partial<Record<GoodId, number>>;
 
+/**
+ * Sol's markets (retuned 2026-12-12, when trading paid about a tenth of what the
+ * owner wanted; see the balance note at the top).
+ *   k 0.115 -> 0.45: how far a producer's or consumer's lean moves the price. At
+ *     0.115 the strongest lean moved it 12% at most, so after the 5% spread a
+ *     Packet-load cleared a few hundred credits. The new figure says what a lean
+ *     costs in Sol: goods lifted out of Earth's well or shipped up from the Moon
+ *     go by slow bulk freighter, and the freight shows in the price. A strong
+ *     producer (|a| 0.9) sells at about two-thirds of the usual price, a strong
+ *     consumer pays about half again: up to about 2.2x between them. The
+ *     frontier's k (0.68 to 1.0) is still steeper.
+ *   depthScale 1 -> 2: Sol's markets hold twice the stock of the plain formula
+ *     (the old, populous economy), so big orders do not flatten a price in one
+ *     go and earnings keep growing with capital: a merchant with 100,000 cr
+ *     earns about three times what one with 25,000 does.
+ *   spread 0.05: unchanged (quoted in src/ui/tradetips.ts).
+ */
+export const SOL_MARKET = { k: 0.45, depthScale: 2, spread: 0.05 } as const;
+
 const SOL_TABLE: Record<string, { env: Environment; dev: number; a: Affinities }> = {
   // Earth: farms, factories and money; short of everything that must be lifted from a deep well.
   highdock: { env: 'earth', dev: 1, a: {
@@ -393,10 +426,11 @@ function buildProfile(site: StationSite): StationProfile {
     kind = 'sol';
     const known = SOL_TABLE[site.id];
     dev = known ? known.dev : 0.4;
-    k = 0.115;
-    spread = 0.05;
+    k = SOL_MARKET.k;
+    spread = SOL_MARKET.spread;
     driftSys = 0.05;
     driftOwn = 0.04;
+    depthScale = SOL_MARKET.depthScale;
     GOODS.forEach((g, i) => {
       if (known) a[i] = known.a[g.id] ?? 0;
       else {
@@ -605,6 +639,8 @@ export interface MarketLine {
   buy: number;
   sell: number;
   mid: number;
+  /** The bid-ask spread here, as a fraction of mid (0 when not traded). */
+  spread: number;
   /** Where the price is heading over the next week, with no further trading. */
   trend: Trend;
   role: 'produces' | 'consumes' | 'trades';
@@ -630,7 +666,7 @@ export function marketView(econ: Economy, stationId: string, t: number): MarketV
     const held = econ.account.hold.find((l) => l.good === g.id)?.units ?? 0;
     const role = gp.affinity > 0.25 ? 'produces' : gp.affinity < -0.25 ? 'consumes' : 'trades';
     if (!gp.traded) {
-      return { good: g.id, name: g.name, unitMass: g.unitMass, traded: false, stock: 0, eqStock: 0, buy: 0, sell: 0, mid: 0, trend: 'flat', role, production: 0, consumption: 0, held };
+      return { good: g.id, name: g.name, unitMass: g.unitMass, traded: false, stock: 0, eqStock: 0, buy: 0, sell: 0, mid: 0, spread: 0, trend: 'flat', role, production: 0, consumption: 0, held };
     }
     const c = pricing(p, gi, t);
     const S = stockAt(econ, p, gi, t);
@@ -640,7 +676,7 @@ export function marketView(econ: Economy, stationId: string, t: number): MarketV
     return {
       good: g.id, name: g.name, unitMass: g.unitMass, traded: true,
       stock: Math.floor(S + 1e-9), eqStock: Math.round(gp.eqStock),
-      buy: Math.ceil(mid * (1 + c.spread / 2)), sell: Math.floor(mid * (1 - c.spread / 2)), mid,
+      buy: Math.ceil(mid * (1 + c.spread / 2)), sell: Math.floor(mid * (1 - c.spread / 2)), mid, spread: c.spread,
       trend, role, production: gp.production, consumption: gp.consumption, held,
     };
   });

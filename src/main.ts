@@ -2417,16 +2417,17 @@ const tradeUi = createTradeUi({
     const at = st ? st.pos : landedMarket() ? shipTarget.pos : null;
     if (!at || away()) return [];
     const H = here();
-    const list = stations.filter((b) => b !== st && sysOf(b) === H).map((b) => ({
-      id: b.def.id, name: b.def.name,
-      travel: travelGuess(Math.hypot(b.pos.x - at.x, b.pos.y - at.y, b.pos.z - at.z), ship.accel),
-    }));
+    const list = stations.filter((b) => b !== st && sysOf(b) === H).map((b) => {
+      const distance = Math.hypot(b.pos.x - at.x, b.pos.y - at.y, b.pos.z - at.z);
+      return { id: b.def.id, name: b.def.name, travel: travelGuess(distance, ship.accel), distance };
+    });
     // Surface bases too: the trip there, and three hours for the descent.
     const mine = landedMarket()?.id;
     for (const site of landingSites()) {
       if (site.id === mine) continue;
       const b = sys.get(site.body);
-      list.push({ id: site.id, name: site.name, travel: travelGuess(Math.hypot(b.pos.x - at.x, b.pos.y - at.y, b.pos.z - at.z), ship.accel) + 3 * 3600 });
+      const distance = Math.hypot(b.pos.x - at.x, b.pos.y - at.y, b.pos.z - at.z);
+      list.push({ id: site.id, name: site.name, travel: travelGuess(distance, ship.accel) + 3 * 3600, distance });
     }
     return list;
   },
