@@ -1,0 +1,152 @@
+import { describe, expect, it } from 'vitest';
+import {
+  adaptExposure, apparentSize, beaconFlash, exposureFor, floodIntensity, plumeShape, puffStep, spool, starLook,
+  PUFF_DECAY, type PuffState,
+} from './fxmath';
+
+describe('spool', () => {
+  it('moves towards the target without overshoot, faster up than down', () => {
+    let up = 0, down = 1;
+    for (let i = 0; i < 10; i++) {
+      up = spool(up, 1, 0.05, 0.2, 0.6);
+      down = spool(down, 0, 0.05, 0.2, 0.6);
+      expect(up).toBeLessThanOrEqual(1);
+      expect(down).toBeGreaterThanOrEqual(0);
+    }
+    expect(up).toBeGreaterThan(1 - down);
+  });
+  it('holds still for no time, jumps for no lag', () => {
+    expect(spool(0.3, 1, 0, 0.2, 0.2)).toBe(0.3);
+    expect(spool(0.3, 1, 0.1, 0, 0)).toBe(1);
+  });
+});
+
+describe('plumeShape', () => {
+  it('is dark when off and full at full throttle', () => {
+    expect(plumeShape(0, 40).intensity).toBe(0);
+    const full = plumeShape(1, 40);
+    expect(full.intensity).toBeCloseTo(1);
+    expect(full.core).toBeCloseTo(1);
+    expect(full.tail).toBeCloseTo(40);
+  });
+  it('grows steadily with throttle', () => {
+    let prev = plumeShape(0, 40);
+    for (let l = 0.05; l <= 1.0001; l += 0.05) {
+      const s = plumeShape(l, 40);
+      expect(s.intensity).toBeGreaterThan(prev.intensity);
+      expect(s.core).toBeGreaterThanOrEqual(prev.core);
+      expect(s.tail).toBeGreaterThan(prev.tail);
+      prev = s;
+    }
+  });
+  it('clamps out-of-range throttle', () => {
+    expect(plumeShape(3, 40)).toEqual(plumeShape(1, 40));
+    expect(plumeShape(-1, 40).intensity).toBe(0);
+  });
+});
+
+describe('apparentSize', () => {
+  it('keeps a minimum on-screen size far away and the true size close in', () => {
+    expect(apparentSize(10, 100, 3, 1e-3)).toBe(10);
+    expect(apparentSize(10, 1e9, 3, 1e-3)).toBeCloseTo(3e6);
+  });
+});
+
+describe('puffStep', () => {
+  const rest: PuffState = { level: 0, kick: 0, cmd: 0 };
+  const run = (s: PuffState, cmd: number, seconds: number, dt = 1 / 60) => {
+    for (let t = 0; t < seconds - 1e-9; t += dt) s = puffStep(s, cmd, dt);
+    return s;
+  };
+  it('comes up within a few frames, with an ignition flash that dies away', () => {
+    const s1 = puffStep(rest, 1, 1 / 60);
+    expect(s1.level).toBeGreaterThan(0.4);
+    expect(s1.kick).toBeGreaterThan(0.8);
+    const s2 = run(s1, 1, 0.5);
+    expect(s2.level).toBeGreaterThan(0.99);
+    expect(s2.kick).toBeLessThan(0.01);
+  });
+  it('tails off over about a tenth of a second, not at once', () => {
+    const on = run(rest, 1, 0.3);
+    const off1 = puffStep(on, 0, 1 / 60);
+    expect(off1.level).toBeGreaterThan(0.6);
+    const off = run(on, 0, 5 * PUFF_DECAY);
+    expect(off.level).toBeLessThan(0.01);
+  });
+  it('fine control gives a weaker jet', () => {
+    expect(run(rest, 0.1, 0.5).level).toBeLessThan(run(rest, 1, 0.5).level);
+  });
+  it('does not re-flash while held on', () => {
+    const on = run(rest, 1, 0.3);
+    expect(puffStep(on, 1, 1 / 60).kick).toBeLessThan(on.kick + 1e-12);
+  });
+});
+
+describe('exposure', () => {
+  it('is the base in full light and never increases with more light', () => {
+    expect(exposureFor(1)).toBeCloseTo(1);
+    let prev = Infinity;
+    for (let l = 0; l <= 2; l += 0.01) {
+      const e = exposureFor(l);
+      expect(e).toBeLessThanOrEqual(prev + 1e-12);
+      prev = e;
+    }
+  });
+  it('opens up to the limit in the dark', () => {
+    expect(exposureFor(0)).toBeCloseTo(3.5);
+    expect(exposureFor(0, 1, 2)).toBeCloseTo(2);
+  });
+  it('adapts smoothly towards the target', () => {
+    let e = 1;
+    const seen: number[] = [];
+    for (let i = 0; i < 300; i++) seen.push((e = adaptExposure(e, 3, 1 / 60)));
+    for (let i = 1; i < seen.length; i++) expect(seen[i]).toBeGreaterThanOrEqual(seen[i - 1]);
+    expect(e).toBeGreaterThan(2.9);
+    expect(adaptExposure(2, 2, 0.1)).toBeCloseTo(2);
+  });
+});
+
+describe('floodIntensity', () => {
+  it('dims as the lit surface comes closer, and is full far off', () => {
+    const max = 5000, target = 2;
+    expect(floodIntensity(Infinity, max, target)).toBe(max);
+    expect(floodIntensity(1e4, max, target)).toBe(max);
+    let prev = 0;
+    for (let r = 1; r < 200; r += 1) {
+      const i = floodIntensity(r, max, target);
+      expect(i).toBeGreaterThanOrEqual(prev);
+      expect(i).toBeLessThanOrEqual(max);
+      expect(i).toBeGreaterThanOrEqual(max * 0.05);
+      prev = i;
+    }
+  });
+  it('puts about the target illuminance on the surface in the dimming range', () => {
+    const i = floodIntensity(30, 5000, 2);
+    expect(i / 30 ** 2).toBeCloseTo(2);
+  });
+});
+
+describe('starLook', () => {
+  it('makes brighter stars brighter and bigger, within limits', () => {
+    let prev = starLook(-2);
+    for (let m = -1.5; m <= 8; m += 0.5) {
+      const s = starLook(m);
+      expect(s.glow).toBeLessThanOrEqual(prev.glow);
+      expect(s.px).toBeLessThanOrEqual(prev.px);
+      prev = s;
+    }
+    expect(starLook(0).glow / starLook(5).glow).toBeGreaterThan(15);
+    expect(starLook(20).glow).toBeGreaterThan(0);
+  });
+});
+
+describe('beaconFlash', () => {
+  it('flashes once a period and is mostly dark', () => {
+    expect(beaconFlash(0)).toBe(1);
+    expect(beaconFlash(0.8)).toBeLessThan(0.01);
+    expect(beaconFlash(1.6)).toBeCloseTo(1);
+    let lit = 0;
+    for (let t = 0; t < 16; t += 0.01) lit += beaconFlash(t) > 0.5 ? 1 : 0;
+    expect(lit / 1600).toBeLessThan(0.25);
+  });
+});

@@ -1,0 +1,128 @@
+// The pure arithmetic behind the effects in fx.ts, plume.ts and ships/rcs.ts:
+// spooling, plume shape against throttle, thruster-puff envelopes, exposure,
+// floodlight dimming and star brightness. No three.js here, so it is easy to test.
+
+/**
+ * Ease a value towards a target, faster on the way up than down (or as given):
+ * first-order lag with separate time constants, seconds. Never overshoots.
+ */
+export function spool(current: number, target: number, dt: number, tauUp: number, tauDown: number): number {
+  const tau = target > current ? tauUp : tauDown;
+  if (!(dt > 0)) return current;
+  if (tau <= 0) return target;
+  return target + (current - target) * Math.exp(-dt / tau);
+}
+
+/** What a drive plume looks like at a (spooled) throttle level. */
+export interface PlumeShape {
+  /** Overall brightness multiplier, 0 when off. */
+  intensity: number;
+  /** Length multiplier for the core and shock structure (1 at full throttle). */
+  core: number;
+  /** Length of the faint outer plume, in nozzle radii. */
+  tail: number;
+}
+
+/**
+ * Plume shape against throttle 0..1. Brightness rises a little faster than
+ * linear at the bottom (a guttering drive is dim) and is 1 at full; the
+ * plume lengthens with chamber pressure but never vanishes into a dot.
+ */
+export function plumeShape(level: number, tailAtFull: number): PlumeShape {
+  const l = Math.min(1, Math.max(0, level));
+  if (l <= 0) return { intensity: 0, core: 0.35, tail: tailAtFull * 0.3 };
+  return {
+    intensity: Math.pow(l, 1.3),
+    core: 0.35 + 0.65 * Math.sqrt(l),
+    tail: tailAtFull * (0.3 + 0.7 * l),
+  };
+}
+
+/**
+ * Apparent size of a far-off light, in world units, for something of the
+ * given true size at the given distance: never smaller than minPx screen
+ * pixels (pxAngle radians each).
+ */
+export function apparentSize(trueSize: number, distance: number, minPx: number, pxAngle: number): number {
+  return Math.max(trueSize, minPx * pxAngle * Math.max(0, distance));
+}
+
+/** Per-nozzle state for a thruster puff. */
+export interface PuffState {
+  /** Smoothed jet level, 0..1. */
+  level: number;
+  /** Ignition flash, 0..1, decaying. */
+  kick: number;
+  /** Last command seen (for detecting a fresh ignition). */
+  cmd: number;
+}
+
+export const PUFF_ATTACK = 0.025; // s, valve opening
+export const PUFF_DECAY = 0.09; // s, gas tailing off after the valve shuts
+export const PUFF_KICK = 0.07; // s, the bright first burst of an ignition
+
+/**
+ * Advance one nozzle's puff by dt for a commanded level 0..1. The jet comes
+ * up in a few hundredths of a second and dies in about a tenth, so short taps
+ * still show and nothing pops; a fresh ignition (from near zero) adds a brief
+ * brighter root.
+ */
+export function puffStep(s: PuffState, cmd: number, dt: number): PuffState {
+  const c = Math.min(1, Math.max(0, cmd));
+  const level = spool(s.level, c, dt, PUFF_ATTACK, PUFF_DECAY);
+  let kick = s.kick * Math.exp(-Math.max(0, dt) / PUFF_KICK);
+  if (c > 0.005 && s.cmd <= 0.005) kick = Math.max(kick, Math.sqrt(c));
+  return { level, kick, cmd: c };
+}
+
+/**
+ * Exposure for the light falling on the scene, as a fraction (0..1+) of
+ * full sunlight at the world's usual brightness. 1 in sunlight; rises as the
+ * light fails (between the stars), up to `maxGain` times, so a ship lit only
+ * by its own floodlights still reads. Never increases with more light.
+ */
+export function exposureFor(light: number, base = 1, maxGain = 3.5, floor = 0.03): number {
+  const l = Math.max(0, light);
+  // Gain such that light=1 gives 1 and light=0 gives maxGain: g = ((l+f)/(1+f))^-p.
+  const p = Math.log(maxGain) / Math.log((1 + floor) / floor);
+  const g = Math.pow((l + floor) / (1 + floor), -p);
+  return base * Math.min(maxGain, Math.max(1 / maxGain, g));
+}
+
+/** Ease exposure in log space (the eye adapts in ratios), time constant tau seconds. */
+export function adaptExposure(current: number, target: number, dt: number, tau = 1.2): number {
+  if (!(current > 0)) return target;
+  const k = 1 - Math.exp(-Math.max(0, dt) / tau);
+  return Math.exp(Math.log(current) + (Math.log(target) - Math.log(current)) * k);
+}
+
+/**
+ * Floodlight intensity (candela) for a lit surface at `range` metres: enough
+ * to put `target` lux on it, never more than `max`, never less than a
+ * twentieth of `max` (so the beam is never cut to nothing). Infinity range: full power.
+ */
+export function floodIntensity(range: number, max: number, target: number): number {
+  if (!Number.isFinite(range)) return max;
+  const r = Math.max(1, range);
+  return Math.min(max, Math.max(max * 0.05, target * r * r));
+}
+
+/**
+ * Star brightness (linear, before exposure) and size in pixels for an
+ * apparent magnitude. A step of 5 magnitudes is 100 times the light; on a
+ * screen that is far too wide a range, so it is squeezed (to about 16 times
+ * per 5 magnitudes in brightness, plus size), keeping the order clear so
+ * constellations stand out from the background.
+ */
+export function starLook(mag: number): { glow: number; px: number } {
+  const glow = Math.min(4, Math.max(0.07, 1.4 * Math.pow(10, -0.24 * mag)));
+  const px = Math.min(10, Math.max(2.0, 7.2 - 0.95 * mag));
+  return { glow, px };
+}
+
+/** Beacon flash: 0..1 at time t (s), a short bright flash every `period` s with a soft tail. */
+export function beaconFlash(t: number, period = 1.6, phase = 0, on = 0.12): number {
+  const x = (((t / period + phase) % 1) + 1) % 1;
+  if (x < on) return 1;
+  return Math.exp(-(x - on) * 18);
+}
