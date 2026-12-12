@@ -1,0 +1,27 @@
+{
+ "name": "pluto",
+ "source": "pluto_16k.jpg",
+ "width": 16384,
+ "height": 8192,
+ "tile": 1024,
+ "pad": 4,
+ "base": {
+  "w": 4096,
+  "h": 2048,
+  "file": "base.jpg"
+ },
+ "levels": [
+  {
+   "w": 8192,
+   "h": 4096,
+   "nx": 8,
+   "ny": 4
+  },
+  {
+   "w": 16384,
+   "h": 8192,
+   "nx": 16,
+   "ny": 8
+  }
+ ]
+}

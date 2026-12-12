@@ -100,9 +100,9 @@ export function hazeNodes(): { T: V3; add: V3 } {
  * colour (map times colour) dimmed, the air's light added. Off (HAZE.on 0)
  * it draws as before.
  */
-export function globeHaze(material: THREE.MeshStandardMaterial): void {
+export function globeHaze(material: THREE.MeshStandardMaterial, colour: { rgb: V3 } = materialColor as unknown as { rgb: V3 }): void {
   const { T, add } = hazeNodes();
-  material.colorNode = vec4(materialColor.rgb.mul(T), 1);
+  material.colorNode = vec4(colour.rgb.mul(T), 1); // `colour`: map times colour, or a tiled photograph's (render/planettiles.ts)
   material.emissiveNode = materialEmissive.rgb.mul(T).add(add);
   material.needsUpdate = true;
 }
