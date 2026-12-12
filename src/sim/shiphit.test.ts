@@ -10,7 +10,7 @@ import { System } from './system';
 import { Ship } from './ship';
 import { HULL, SCRAPE, WRECK, collide, fromStation, layout } from './collision';
 import { HULLS, hullFor, hullReach } from './hulls';
-import { RESTITUTION, dockedAttitude, dockedOrigin, hullGap, portClear, resolveShips, sweepShips, type HullBody, type RelMotion } from './shiphit';
+import { RESTITUTION, aimAt, dockedAttitude, dockedOrigin, hullGap, portClear, resolveShips, sweepShips, type HullBody, type RelMotion } from './shiphit';
 import { SHIP_CLASSES, fitClass } from './shipclass';
 import { NPC_CLASSES, npcMassKg } from './npcclass';
 import { stationPorts } from './docking';
@@ -21,7 +21,8 @@ import { stationGeo, type StationGeo } from './porttrack';
 import { MIDBAY } from './surface';
 import { systemSites, siteMarket } from './worldground';
 import { Traffic, solPorts, type NpcShip } from './traffic';
-import { LooseShips, RAM_DISABLE } from './npcloose';
+import { LooseShips, RAM_DISABLE, lookAlong } from './npcloose';
+import { NearField } from './nearfield';
 import { npcSegAt, npcStateIn } from './npcmeet';
 import { hullOf } from './damage';
 import { BARQUE, ringRate } from './barque';
@@ -358,5 +359,102 @@ describe('an NPC rammed', () => {
     expect(again.ship.parts).toBe(parts);
     expect(again.ship.burning(t + 61)).toBe(false);
     expect(loose.derelicts().map((d) => d.ship.id)).toEqual([s.id]);
+  });
+});
+
+describe('ramming a moored NPC near High Dock, end to end', () => {
+  let bases: ReturnType<typeof systemSites>;
+  let markets: ReturnType<typeof siteMarket>[];
+  beforeAll(() => {
+    bases = systemSites({ defs: SOL });
+    markets = bases.map((b) => siteMarket(b, SOL));
+  });
+  const T0 = 26 * 365.25 * 86400;
+  /** The near field round a Packet holding 5 km off High Dock; the nearest moored ship. */
+  function setup() {
+    const econ = createEconomy();
+    addSites(econ, markets);
+    const sys = new System(SOL);
+    let t = T0;
+    sys.update(t);
+    const traffic = new Traffic({ sys, ports: solPorts(sys, [MIDBAY, ...bases]), econ: () => econ, t });
+    const nf = new NearField(traffic);
+    const hd = sys.get('highdock'), P = hd.parent!;
+    const ship = new Ship(P, { ...hd.def.elements! }, t);
+    fitClass(ship, SHIP_CLASSES.packet);
+    ship.holdStation(hd, 5000);
+    const me = () => ({ pos: vec3(P.pos.x + ship.r.x, P.pos.y + ship.r.y, P.pos.z + ship.r.z), vel: vec3(P.vel.x + ship.v.x, P.vel.y + ship.v.y, P.vel.z + ship.v.z), parent: P, docked: null, landed: false });
+    for (let k = 0; k < 3; k++) { t += 1; sys.update(t); ship.advance(t); nf.update(t, 1, me(), null); }
+    const n = nf.ships().filter((x) => x.phase === 'moored').sort((a, b) => a.range - b.range)[0];
+    return { sys, nf, hd, P, ship, me, n, t };
+  }
+
+  it('the near field gives a ship\'s place and velocity at the same time as the bodies\' (none a frame old)', () => {
+    const { sys, nf, hd, ship, me, n, t } = setup();
+    const before = { ...n.pos }, st0 = { ...hd.pos }, off0 = vec3(n.pos.x - hd.pos.x, n.pos.y - hd.pos.y, n.pos.z - hd.pos.z);
+    sys.update(t + 1); ship.advance(t + 1); nf.update(t + 1, 1, me(), null);
+    const m = nf.ships().find((x) => x.id === n.id)!;
+    // Moved by her velocity in that second, and still at the same place against the station she is moored off.
+    for (const k of ['x', 'y', 'z'] as const) expect(m.pos[k] - before[k]).toBeCloseTo(0.5 * (n.vel[k] + m.vel[k]), 0);
+    expect(Math.hypot(m.pos.x - hd.pos.x - off0.x, m.pos.y - hd.pos.y - off0.y, m.pos.z - hd.pos.z - off0.z)).toBeLessThan(0.01);
+    expect(hd.pos.x).not.toBe(st0.x);
+  });
+
+  it('aimed straight at her from 300 m at 3 m/s she curves 10s of metres aside; aimed through Earth\'s pull, she meets her, at 1/60 s, 0.5 s and 1.7 s frames (x1 to x100)', () => {
+    const outcomes: number[] = [];
+    let straightMiss = 0;
+    for (const dt of [1 / 60, 0.5, 100 / 60]) { // free flight runs at x100 at most
+      const { sys, nf, hd, P, ship, me, n, t: tStart } = setup();
+      let t = tStart;
+      const tr = vec3(n.pos.x - P.pos.x, n.pos.y - P.pos.y, n.pos.z - P.pos.z), tv = vec3(n.vel.x - P.vel.x, n.vel.y - P.vel.y, n.vel.z - P.vel.z);
+      let d = vec3(ship.r.x - tr.x, ship.r.y - tr.y, ship.r.z - tr.z);
+      const L = Math.hypot(d.x, d.y, d.z);
+      d = vec3(d.x / L, d.y / L, d.z / L);
+      ship.setFree(true);
+      ship.r.x = tr.x + d.x * 300; ship.r.y = tr.y + d.y * 300; ship.r.z = tr.z + d.z * 300;
+      ship.q = lookAlong(vec3(-d.x, -d.y, -d.z));
+      const mu = P.def.mu, T = 100;
+      const target = (tt: number, out: Vec3) => {
+        stateAt(hd.def.elements!, hd.orbitMu, tt, out);
+        out.x += tr.x - hd.relPos.x; out.y += tr.y - hd.relPos.y; out.z += tr.z - hd.relPos.z;
+        return out;
+      };
+      const straight = vec3(tv.x - d.x * 3, tv.y - d.y * 3, tv.z - d.z * 3);
+      const coast = (v: Vec3) => { const p = vec3(); stateAt(elementsFromState(ship.r, v, mu, t), mu, t + T, p); return Math.hypot(...(['x', 'y', 'z'] as const).map((k) => p[k] - target(t + T, vec3())[k])); };
+      straightMiss = coast(straight);
+      const v = aimAt(mu, ship.r, straight, t, T, target);
+      expect(coast(v)).toBeLessThan(0.01);
+      Object.assign(ship.v, v);
+      // Frame by frame as main.ts does: the bodies, the near field, her step, then the sweep from last frame's places.
+      let prev: { pos: Vec3; vel: Vec3; Ppos: Vec3; Pvel: Vec3 } | null = null;
+      let hitAt = NaN;
+      for (let k = 0; k < 200 / dt && Number.isNaN(hitAt); k++) {
+        const t0 = t, r0 = { ...ship.r }, v0 = { ...ship.v };
+        t = tStart + (k + 1) * dt;
+        sys.update(t); nf.update(t, dt, me(), null); ship.advance(t);
+        const m = nf.ships().find((x) => x.id === n.id)!;
+        if (!m) throw new Error(`lost ${n.id} at dt ${dt} k ${k}: ${nf.ships().length} ships, range ${Math.hypot(ship.r.x, ship.r.y, ship.r.z)}`);
+        if (prev) {
+          const rel: RelMotion = {
+            t0, t1: t,
+            r0: vec3(prev.pos.x - prev.Ppos.x - r0.x, prev.pos.y - prev.Ppos.y - r0.y, prev.pos.z - prev.Ppos.z - r0.z),
+            v0: vec3(prev.vel.x - prev.Pvel.x - v0.x, prev.vel.y - prev.Pvel.y - v0.y, prev.vel.z - prev.Pvel.z - v0.z),
+            r1: vec3(m.pos.x - P.pos.x - ship.r.x, m.pos.y - P.pos.y - ship.r.y, m.pos.z - P.pos.z - ship.r.z),
+            v1: vec3(m.vel.x - P.vel.x - ship.v.x, m.vel.y - P.vel.y - ship.v.y, m.vel.z - P.vel.z - ship.v.z),
+          };
+          const c = sweepShips({ q: ship.q, hull: ship.hullSpheres!, mass: PACKET_KG }, { q: m.q, hull: hullFor(m.cls), mass: npcMassKg(m.cls) }, rel);
+          if (c && resolveShips({ mass: PACKET_KG }, { mass: npcMassKg(m.cls) }, c.n, c.w)) hitAt = c.t - tStart;
+        }
+        prev = { pos: { ...m.pos }, vel: { ...m.vel }, Ppos: { ...P.pos }, Pvel: { ...P.vel } };
+      }
+      outcomes.push(hitAt);
+    }
+    expect(straightMiss).toBeGreaterThan(15);
+    // She touches some seconds before her centre would reach the other's: the same moment at every frame length.
+    for (const h of outcomes) {
+      expect(h).toBeGreaterThan(80);
+      expect(h).toBeLessThan(100);
+      expect(h).toBeCloseTo(outcomes[0], 0);
+    }
   });
 });

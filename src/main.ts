@@ -3,7 +3,7 @@
 // sees a large coordinate.
 import { reachOf } from './sim/carrier';
 import * as THREE from 'three/webgpu';
-import { apoapsis, hyperbolaSpan, periapsis, periapsisTime, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
+import { apoapsis, elementsFromState, hyperbolaSpan, periapsis, periapsisTime, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
 import { AU, J2000_UNIX, SOL, type BodyDef, type BodyKind } from './sim/sol';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
@@ -138,7 +138,7 @@ import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, arrivalWhy, isNpcBody, npc
 import { C_LIGHT, DRONE, Fight, LASER, SLUG, TICK, presentedSize, type CombatTarget, type HeatPort, type StateFn } from './sim/combat';
 import { LooseShips, lookAlong, npcLayout, type LooseShip } from './sim/npcloose';
 import { HULK_MASS, HULK_PREFIX, hulkState, knockHulk, makeHulk, placeHulk, type Hulk } from './sim/hulk';
-import { resolveShips, sweepShips, type HullBody, type Lying, type RelMotion, type ShipBlow, type ShipContact } from './sim/shiphit';
+import { aimAt, resolveShips, sweepShips, type HullBody, type Lying, type RelMotion, type ShipBlow, type ShipContact } from './sim/shiphit';
 import { hullReach } from './sim/hulls';
 import { playerAtPort } from './sim/harbour';
 import { buildHulkModel, createCombatView, type CombatDraw } from './render/combat';
@@ -7678,17 +7678,42 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
     d = vec3(d.x / L, d.y / L, d.z / L);
     const side = Math.abs(d.z) < 0.9 ? vec3(-d.y, d.x, 0) : vec3(1, 0, 0);
     const sl = Math.hypot(side.x, side.y, side.z);
+    // Nothing else flies her: no burn, throttle, autopilot or keeping beside a ship (setFlight does nothing during a burn).
+    ship.burn = null;
+    ship.armed = false;
+    ship.nodes = [];
+    ship.controls.main = 0;
+    ship.aim = null;
+    npcHold = null;
+    npcChase = null;
+    bgo.target = null;
     setFlight(true);
     stopDocking();
     auto.target = null;
-    ship.nodes = [];
     ship.setFree(true);
-    ship.r.x = tr.x + d.x * m + (side.x / sl) * off; ship.r.y = tr.y + d.y * m + (side.y / sl) * off; ship.r.z = tr.z + d.z * m + (side.z / sl) * off;
-    ship.v.x = tv.x - d.x * speed; ship.v.y = tv.y - d.y * speed; ship.v.z = tv.z - d.z * speed;
+    const ab = vec3((side.x / sl) * off, (side.y / sl) * off, (side.z / sl) * off);
+    ship.r.x = tr.x + d.x * m + ab.x; ship.r.y = tr.y + d.y * m + ab.y; ship.r.z = tr.z + d.z * m + ab.z;
+    // Aimed through Earth's (her parent's) pull: where the other will be when she gets there, not along a straight line.
+    // A ship lying still near a station keeps her place against it; anything else coasts.
+    const T = m / Math.max(speed, 1e-3), mu = P.def.mu;
+    const st = (n?.still || fs?.ship.docked) ? stations.find((b) => b.parent === P && Math.hypot(b.relPos.x - tr.x, b.relPos.y - tr.y, b.relPos.z - tr.z) < 50e3) : undefined;
+    const el = elementsFromState(tr, tv, mu, state.t);
+    const target = (t: number, out: Vec3): Vec3 => {
+      if (st) {
+        stateAt(st.def.elements!, st.orbitMu, t, out);
+        out.x += tr.x - st.relPos.x + ab.x; out.y += tr.y - st.relPos.y + ab.y; out.z += tr.z - st.relPos.z + ab.z;
+      } else {
+        stateAt(el, mu, t, out);
+        out.x += ab.x; out.y += ab.y; out.z += ab.z;
+      }
+      return out;
+    };
+    const v = aimAt(mu, ship.r, vec3(tv.x - d.x * speed, tv.y - d.y * speed, tv.z - d.z * speed), state.t, T, target);
+    Object.assign(ship.v, v);
     ship.q = lookAlong(vec3(-d.x, -d.y, -d.z));
     ship.w.x = ship.w.y = ship.w.z = 0;
     state.warp = 0;
-    return `${m} m from ${name}, closing at ${speed} m/s${off ? `, ${off} m abeam` : ''}: contact in about ${Math.max(0, (m - 100) / Math.max(speed, 1e-3)).toFixed(0)} s`;
+    return `${m} m from ${name}, closing at ${speed} m/s${off ? `, aimed ${off} m abeam of her centre` : ''} (aimed through ${P.def.name}'s pull: a straight line would curve aside): contact within ${T.toFixed(0)} s`;
   },
   /** The last blow: who, when, and the figures. */
   last: () => lastShipHit,

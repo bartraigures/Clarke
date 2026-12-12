@@ -28,7 +28,7 @@
 // share of the masses) below SCRAPE harms nothing; above, (speed / WRECK)^2 of
 // her hull. A ship bolted down is struck as if free (by both real masses)
 // though she is not moved.
-import { vec3, type Vec3 } from './kepler';
+import { elementsFromState, stateAt, vec3, type Vec3 } from './kepler';
 import { qrotate, type Quat } from './quat';
 import { SCRAPE, WRECK } from './collision';
 import { hullReach, type HullSphere } from './hulls';
@@ -337,4 +337,25 @@ export function portClear(port: { pos: Vec3; axis: Vec3 }, hull: readonly HullSp
   const me: Lying = { origin: dockedOrigin(port.pos, q, shipPort), q, hull: rollSwept(hull) };
   for (const o of others) if (hullGap(me, o) < margin) return false;
   return true;
+}
+
+// ------------------------------------------------------------------ aiming at a ship (test scripts)
+
+/**
+ * Her velocity (relative to her parent, gravitational parameter mu) to leave
+ * r at t0 with, coasting, so as to reach target(t0 + T) at t0 + T. A straight
+ * aim misses: over a minute or two near another ship in low orbit the
+ * difference in the parent's pull (the tide, and the Coriolis turn of the
+ * relative motion) bends her path tens of metres aside. `guess`: the straight
+ * aim. Fixed-point on her Kepler coast: the miss over T, added as velocity.
+ */
+export function aimAt(mu: number, r: Vec3, guess: Vec3, t0: number, T: number, target: (t: number, out: Vec3) => Vec3): Vec3 {
+  const v = vec3(guess.x, guess.y, guess.z), goal = target(t0 + T, vec3()), p = vec3(), q = vec3();
+  for (let i = 0; i < 12; i++) {
+    stateAt(elementsFromState(r, v, mu, t0), mu, t0 + T, p, q);
+    const ex = goal.x - p.x, ey = goal.y - p.y, ez = goal.z - p.z;
+    if (Math.hypot(ex, ey, ez) < 1e-3) break;
+    v.x += ex / T; v.y += ey / T; v.z += ez / T;
+  }
+  return v;
 }
