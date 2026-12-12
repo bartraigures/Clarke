@@ -6,7 +6,7 @@ import * as THREE from 'three/webgpu';
 import { apoapsis, hyperbolaSpan, periapsis, periapsisTime, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
 import { AU, J2000_UNIX, SOL, type BodyDef, type BodyKind } from './sim/sol';
 import { System, type Body } from './sim/system';
-import { Ship, findEvent, predict, type Patch } from './sim/ship';
+import { NOSE_TIP, Ship, findEvent, predict, type Patch } from './sim/ship';
 import { parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
 import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_REACH, RAMA_TOP, fromBody, inShipAxes, isVisitor, makeRama, ramaDef, spinVector, toBody, visitorBasis, visitorClearance } from './sim/rama';
 import { FIRST_BAND_MID, buildRama, buildRamaInterior, spinRama } from './render/rama';
@@ -21,6 +21,7 @@ import { createDockingDisplay } from './ui/docking';
 import { SHIP_PORT, approach, contact, undock, type Approach } from './sim/docking';
 import { qFromAxes, qslerp } from './sim/quat';
 import { DockPilot, canDock } from './sim/dockpilot';
+import { HAB_WARP, axial, habReadout, hoverState, within } from './sim/spinhab';
 import { collide } from './sim/collision';
 import { buildRock, isRock } from './render/rocks';
 import { disposeSurface, paintSurface, surfaceFor, surfaceTextures, type SurfaceImages, type SurfaceSpec, type SurfaceTextures } from './render/planettex';
@@ -1735,6 +1736,7 @@ addEventListener('keydown', (e) => {
   if (key === 'r') return setFlight(!flight.on);
   if (key === 'g') {
     if (docking) return stopDocking(), setFlight(true), say('Docking cancelled: you have control');
+    if (ship.habitat) return say(`Inside ${ship.habitat.def.name}: fly out up the axis through the north passage first`);
     const ap = nearStation();
     if (!ap || ap.range > 20e3) return say('No station within 20 km');
     return startDocking(ap.station);
@@ -1793,6 +1795,7 @@ function warpLimit(): number {
   if (ship.burn) return BURN_MAX_WARP;
   const sw = surfaceWarpLimit(); // low over the ground, or the landing autopilot waiting
   if (sw !== null) return sw;
+  if (ship.free && ship.habitat) return WARPS.indexOf(HAB_WARP); // in Rama's air: x10 at most
   if (ship.free) return 2; // stepping real forces: x100 at most
   if (cross.ship) {
     // Anything goes between stars, easing down as an order nears its end.
@@ -2114,7 +2117,7 @@ function inertialLatLon(): { lat: number; lon: number } {
 /** The surface keys. Returns true if the key was one of them. */
 function surfaceKey(key: string, shift: boolean): boolean {
   if (key === 'y') {
-    if (ship.landed) return say('Standing on her legs: they stay down until she lifts off'), true;
+    if (ship.landed || ship.habLanded) return say('Standing on her legs: they stay down until she lifts off'), true;
     ship.gear = !ship.gear;
     return say(ship.gear ? 'Landing legs: down' : 'Landing legs: up'), true;
   }
@@ -2125,6 +2128,16 @@ function surfaceKey(key: string, shift: boolean): boolean {
     return true;
   }
   if (key === 'u' && ship.landed) return liftOffByHand(), true;
+  if (key === 'u' && ship.habLanded) {
+    if (ship.crashed) return say('Wrecked'), true;
+    setFlight(true);
+    ship.controls.main = 1;
+    ship.habLiftOff();
+    return say('Off the floor, drive full: the drive alone barely beats 1 g here, hold h (thrusters forward) as well. = - throttle, x cut', 8000), true;
+  }
+  if ((key === '1' || key === '2' || key === '3') && ship.habitat && !surface) {
+    return say(`No landing autopilot inside ${ship.habitat.def.name}: land by hand (= - z x throttle, WASD, y legs)`), true;
+  }
   if (key === '1' || key === '2' || key === '3') {
     if (surface) {
       // Any of them again: the autopilot lets go, and the pilot has her.
@@ -2513,6 +2526,20 @@ function drawLanding(showDock: boolean): boolean {
     warn: heritageWarning(h.lat, h.lon),
   });
   return true;
+}
+
+/** The ship-focus HUD's lines inside Rama: the instruments a pilot flies by in its turning air. */
+function ramaHud(lines: string[]): void {
+  const b = ship.habitat;
+  if (!b) return;
+  const c = b.relPos, cv = b.relVel;
+  const r = habReadout(b.def, { x: ship.r.x - c.x, y: ship.r.y - c.y, z: ship.r.z - c.z }, { x: ship.v.x - cv.x, y: ship.v.y - cv.y, z: ship.v.z - cv.z }, ship.q, ship.w, ship.gearNow, NOSE_TIP);
+  if (ship.habLanded) {
+    lines.push(`<b>${ship.crashed ? 'WRECKED' : 'LANDED'}</b> on the floor of ${b.def.name}, ${(r.along / 1e3).toFixed(1)} km ${r.along >= 0 ? 'north' : 'south'} of the middle   apparent g ${(r.g / 9.81).toFixed(2)}${ship.crashed ? '' : '   u: lift off'}`);
+    return;
+  }
+  lines.push(`<b>INSIDE ${b.def.name.toUpperCase()}</b>   height <b>${fmtDist(Math.max(0, r.height))}</b>   vertical ${fmtSpeed(r.vertical)}   across ${fmtSpeed(r.across)} (through its air)   tilt ${r.tilt.toFixed(1)}°`);
+  lines.push(`        apparent g <b>${(r.g / 9.81).toFixed(3)}</b> (${r.g.toFixed(2)} m/s², drive ${(ship.accel / 9.81).toFixed(2)} g)   ${(r.r / 1e3).toFixed(2)} km from the axis   air ${r.rho.toFixed(2)} kg/m³   drive ${(ship.controls.main * 100).toFixed(0)}%   legs ${ship.gear ? 'down' : '<b>up</b>'}`);
 }
 
 /** The ship-focus HUD's surface lines. */
@@ -3015,6 +3042,58 @@ const ramaApi = {
     state.dist = 400;
     return `${height} m over the passage mouth, on the axis, turning with it. g: dock; or fly in by hand`;
   },
+  /**
+   * Put the ship inside, hovering at rest in its turning air: feet `height` m over the floor, `along` m from
+   * the middle (+ toward the north cap), upright (nose toward the axis), legs down, under hand control with
+   * the drive set to hold her there. Hover by throttle (= - z x); u lifts off after landing.
+   */
+  toInside: (along = -5000, height = 300) => {
+    const b = ramaBody();
+    if (!b) return 'No Rama (space.rama.create())';
+    if (cross.ship) return 'In star flight';
+    if (here() !== SOLSYS) return 'Not in the home system';
+    stopSurface();
+    stopDocking();
+    auto.target = null;
+    held.clear();
+    if (ship.docked) undock(ship);
+    const lim = RAMA_HALF - 800;
+    along = Math.max(-lim, Math.min(lim, along));
+    height = Math.max(0.5, Math.min(RAMA_FLOOR - 200, height));
+    const h = hoverState(b.def, { r: b.relPos, v: b.relVel }, along, height, 58.5, state.t);
+    ship.place(b.parent!, h.r, h.v, state.t);
+    ship.q = h.q;
+    Object.assign(ship.w, inShipAxes(h.q, h.spin));
+    ship.gear = true;
+    attitudeSet = true;
+    trajectoryKey = '';
+    state.warp = 0;
+    setFlight(true);
+    ship.enterHabitat(b);
+    ship.matchSpin = h.spin;
+    ship.controls.hold = true;
+    const g = (RAMA_FLOOR - height - 58.5) * (2 * Math.PI / 200) ** 2;
+    ship.controls.main = Math.min(1, g / ship.accel);
+    flight.portView = false;
+    placeShip();
+    setFocus(shipTarget);
+    state.dist = 400;
+    return ramaApi.inside();
+  },
+  /** The inside instruments, as numbers. */
+  inside: () => {
+    const b = ramaBody();
+    if (!b) return 'No Rama (space.rama.create())';
+    if (!ship.habitat) return 'Not inside';
+    const c = b.relPos, cv = b.relVel;
+    const r = habReadout(b.def, { x: ship.r.x - c.x, y: ship.r.y - c.y, z: ship.r.z - c.z }, { x: ship.v.x - cv.x, y: ship.v.y - cv.y, z: ship.v.z - cv.z }, ship.q, ship.w, ship.gearNow, NOSE_TIP);
+    const fx = (x: number, n = 2) => +x.toFixed(n);
+    return {
+      landed: !!ship.habLanded, crashed: ship.crashed, height: fx(r.height), alongKm: fx(r.along / 1e3, 3), fromAxisKm: fx(r.r / 1e3, 3),
+      vertical: fx(r.vertical, 3), across: fx(r.across, 3), airSpeed: fx(r.airSpeed, 3), tiltDeg: fx(r.tilt), apparentG: fx(r.g, 3),
+      airDensity: fx(r.rho, 3), drive: ship.controls.main, hull: fx(ship.hull, 3), touchdown: ship.touchdown?.reason ?? null,
+    };
+  },
   /** Look from inside (visual only): `along` m from the middle toward the north cap, `height` m over the floor; null for the usual camera. */
   eyeInside: (along: number | null = -20000, height = 300) => {
     const b = ramaBody();
@@ -3307,7 +3386,7 @@ renderer.setAnimationLoop(() => {
     ship.advance(state.t);
   }
   // Structure is solid: check the ship against any station it shares an orbit with.
-  if (!ship.docked && !ship.crashed && !ship.landed && !docking) {
+  if (!ship.docked && !ship.crashed && !ship.landed && !ship.habLanded && !docking) {
     for (const st of visitors.length ? [...stations, ...visitors] : stations) {
       const hit = st.parent === ship.parent ? collide(ship, st) : null;
       if (!hit) continue;
@@ -3327,7 +3406,19 @@ renderer.setAnimationLoop(() => {
     if (hit === 'docked') say(dockedNote()); else if (hit === 'bumped') say(near.turnError > 0.5 ? 'HARD CONTACT: not turning with it (t: attitude hold matches its roll)' : 'HARD CONTACT');
   }
   // Attitude hold near a spinning body matches its roll (hold attitude in its turning frame), so the ports stay lined up.
-  if (!docking) ship.matchSpin = near && !ship.docked && isVisitor(near.station) && near.range < 20e3 ? spinVector(near.station.def) : null;
+  // Into Rama's air through the passage: from here she flies in its frame, with its air (sim/spinhab.ts).
+  const rama = ramaBody();
+  if (rama && ship.free && !ship.habitat && ship.parent === rama.parent && !ship.crashed) {
+    const c = rama.relPos;
+    if (within(rama.def, { x: ship.r.x - c.x, y: ship.r.y - c.y, z: ship.r.z - c.z })) {
+      ship.enterHabitat(rama);
+      say(`Inside ${rama.def.name}: its air turns with it. Down is away from the axis`, 7000);
+    }
+  }
+  if (!docking) {
+    const spinning = ship.habitat ?? (near && !ship.docked && isVisitor(near.station) && near.range < 20e3 ? near.station : null);
+    ship.matchSpin = spinning ? spinVector(spinning.def) : null;
+  }
   // The port view is for the approach: it goes off on latching, and, if it came on by itself, on drawing away from the station
   // or when the pilot is no longer flying her.
   if (flight.portView) {
@@ -3407,7 +3498,12 @@ renderer.setAnimationLoop(() => {
   } else {
     // Low over a surface, or standing on one, the horizon is kept level: "up" is away from the ground.
     const rl = Math.hypot(ship.r.x, ship.r.y, ship.r.z);
-    if (f === shipTarget && (sread || ship.landed) && rl > 0) camera.up.set(ship.r.x / rl, ship.r.y / rl, ship.r.z / rl);
+    const hab = ship.habitat;
+    if (f === shipTarget && hab) {
+      // Inside Rama "up" is toward its axis.
+      const a = axial(hab.def, { x: ship.r.x - hab.relPos.x, y: ship.r.y - hab.relPos.y, z: ship.r.z - hab.relPos.z });
+      camera.up.set(-a.out.x, -a.out.y, -a.out.z);
+    } else if (f === shipTarget && (sread || ship.landed) && rl > 0) camera.up.set(ship.r.x / rl, ship.r.y / rl, ship.r.z / rl);
     else camera.up.set(0, 0, 1);
     camera.lookAt(-ox, -oy, -oz);
   }
@@ -3430,13 +3526,19 @@ renderer.setAnimationLoop(() => {
       spinStation(v.object, b, state.t);
     } else if (b?.def.kind === 'visitor') {
       spinRama(v.object, b.def, state.t);
-      const inside = v.object.getObjectByName('interior');
-      if (inside) inside.visible = Math.hypot(b.pos.x - cx, b.pos.y - cy, b.pos.z - cz) < RAMA_REACH + 5000;
+      const close = Math.hypot(b.pos.x - cx, b.pos.y - cy, b.pos.z - cz) < RAMA_REACH + 5000;
+      // The inside is made when the eye (or the ship) first comes near enough to see into it.
+      const inside = close || ship.habitat === b ? buildRamaInterior(v.object, import.meta.env.BASE_URL) : v.object.getObjectByName('interior');
+      if (inside) inside.visible = close;
     }
   }
   placeWorld(cx, cy, cz);
   // Inside Rama the Sun is behind 100 m of hull: no globe or glare showing through it.
-  if (ramaEye.on && ramaBody()) viewOfBody.get(here().root)!.object.visible = false;
+  {
+    const rb = ramaBody();
+    const eyeIn = !!rb && (ramaEye.on || within(rb.def, { x: cx - rb.pos.x, y: cy - rb.pos.y, z: cz - rb.pos.z }, -50));
+    if (eyeIn) viewOfBody.get(here().root)!.object.visible = false;
+  }
   updateRocks(); // the rocks near the eye, on the patch just placed
   updateSkins((b) => viewOfBody.get(b)!.object);
   // The lamps stay in the scene and are dimmed to nothing when off; on, fx dims them as the lit station comes close.
@@ -3475,7 +3577,7 @@ renderer.setAnimationLoop(() => {
   plume.update(dt, ship.burn ? 1 : ship.free && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
   rcs.update(ship, performance.now() / 1000);
 
-  const showDock = !!near && (near.range < 20e3 || !!ship.docked);
+  const showDock = !!near && !ship.habitat && (near.range < 20e3 || !!ship.docked);
   dockDisplay.show(showDock);
   if (showDock) {
     dockDisplay.draw(near!, {
@@ -3574,6 +3676,7 @@ renderer.setAnimationLoop(() => {
     lines.push(`fuel    ${(ship.propellant * 100).toFixed(1)}%   Δv left ${fmtSpeed(ship.dvLeft)}`);
     if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
     surfaceHud(lines); // landed, or low over the ground
+    ramaHud(lines); // inside Rama
     const ss = cross.ship;
     if (ss) {
       const beta = ss.speed / C, gam = ss.gamma;
