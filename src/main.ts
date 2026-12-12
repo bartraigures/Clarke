@@ -817,7 +817,7 @@ function trafficBoard(id: string, limit = 10): string[] {
   return traffic.board(id, state.t, { limit }).map((l) => {
     const when = fmtDuration(Math.max(0, l.t - state.t));
     const what = l.kind === 'inbound' ? `from ${l.other.name}, due in ${when}` : l.kind === 'in port' ? `sails for ${l.other.name} in ${when}` : `sailed for ${l.other.name}, due there in ${when}`;
-    const cargo = l.cargo.slice(0, 2).map((c) => {
+    const cargo = l.cargo.slice(0, 3).map((c) => {
       const g = GOODS.find((x) => x.id === c.good)!;
       return `${Math.round(c.units * g.unitMass).toLocaleString('en-GB')} t ${g.name.toLowerCase()}`;
     });
