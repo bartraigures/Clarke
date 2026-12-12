@@ -15,7 +15,7 @@ Status 2026-12-12: **plan only; nothing built.** The owner asked (2026-12-12) to
 2. **Saturn's pole and shape:** as real as possible. Use the real pole direction and the oblate shape.
 3. **Other ringed planets:** yes. Build the system general; fill it for Saturn first, then Uranus, then generated giants.
 4. **The egg:** real. Use the real named propeller moonlets and the real small ring moons (Pan, Daphnis, Prometheus, Pandora and the others).
-5. **Real ring data:** yes, download it. On 2026-12-12 these were downloaded into `data-src/rings/` (untracked): the Voyager 2 PPS delta Sco profile at 10 km (`VG_2801`, `PS1P01`) and the Cassini UVIS 126 Tau 2005-139 profile at 10 km (`COUVIS_8001`). Still to fetch: the Cassini radio profile (`CORSS_8001`, `RSS_2005_123_X43_E_TAU_10KM`), 5.2 MB.
+5. **Real ring data:** yes, download it. On 2026-12-12 these were downloaded into `data-src/rings/` (untracked): the Voyager 2 PPS delta Sco profile at 10 km (`VG_2801`, `PS1P01`) and the Cassini UVIS 126 Tau 2005-139 profile at 10 km (`COUVIS_8001`). Also downloaded: the Cassini radio profile (`CORSS_8001`, `RSS_2005_123_X43_E_TAU_10KM`, 5.2 MB).
 
 ## What exists today
 
