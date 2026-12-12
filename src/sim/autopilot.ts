@@ -356,7 +356,9 @@ function planDirect(ship: Ship, G: Body): LegPlan {
   if (!best) return failed(`No transfer to ${G.def.name} found`);
 
   const t2 = best.t1 + best.tof;
-  const nodes = aimedTransfer(start, ship.accel, best.t1, best.dv, t2, G, best.vinf, coastTo(P, t2), 1e3);
+  // Aim within a kilometre; at something small with a near berth (one of your own ships), within a quarter of the berth's distance.
+  const tol = G.soi > 0 ? 1e3 : Math.min(1e3, 0.25 * (reachOf(G) + standoff));
+  const nodes = aimedTransfer(start, ship.accel, best.t1, best.dv, t2, G, best.vinf, coastTo(P, t2), tol);
   if (!nodes) return failed(`Could not converge on a transfer to ${G.def.name}`);
   return planned(
     `To ${G.def.name}: burn in ${fmtT(best.t1 - ship.t)}, ${fmtT(best.tof)} flight, ${fmtV(nodes.reduce((s, n) => s + nodeMagnitude(n), 0))}`,
