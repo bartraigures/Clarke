@@ -196,10 +196,15 @@ function check(s: any): void {
     obj(n, 'ship.nodes');
     for (const k of ['t', 'prograde', 'normal', 'radial']) num(n[k], 'ship.nodes');
     if (n.inertial !== undefined) vec(n.inertial, 'ship.nodes');
+    if (n.window !== undefined) num(n.window, 'ship.nodes');
+    if (n.aim !== undefined) str(n.aim, 'ship.nodes');
   }
   if (sh.burn !== null) {
     vec(obj(sh.burn, 'ship.burn').dir, 'ship.burn');
     num(sh.burn.remaining, 'ship.burn');
+    if (sh.burn.window !== undefined) num(sh.burn.window, 'ship.burn');
+    if (sh.burn.from !== undefined) num(sh.burn.from, 'ship.burn');
+    if (sh.burn.last !== undefined && typeof sh.burn.last !== 'boolean') fail('ship.burn');
   }
   if (sh.landed !== undefined && sh.landed !== null) {
     const L = obj(sh.landed, 'ship.landed');

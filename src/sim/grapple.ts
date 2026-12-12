@@ -43,19 +43,32 @@
 // drive's, is spent with it (pushRule's overhead). The thrusters' small push
 // sideways on the pair is not counted.
 //
-// Spin. Clamped away from a pole, her axis turns with the rock and the push is
-// swept round with it, averaging to its part along the spin axis. The drive is
-// allowed only within PUSH_AXIS of the spin axis (a pole); within that, the
-// flight follows her real, turning nose (ship.ts), so the small part across
-// the axis really is wasted. Despinning (tug.ts despin) is not done: the
-// game's bodies turn about a fixed axis set by their tilt, which cannot be
-// stopped or turned yet. Planned pushes are along the mean (the spin axis).
+// Spin: pulsed pushing. The game's bodies turn about a fixed axis (z tilted
+// about x by def.tilt); despinning is not done (tug.ts despin is ready when a
+// body's attitude can change). Clamped, her axis turns with the rock: her
+// nose sweeps a cone about the spin axis, of half-angle `cone` (0 at a pole,
+// 90 deg at the equator, where the cone is the equatorial plane). A push has a
+// fixed inertial target direction d, and the drive fires only while her nose,
+// seen along the spin axis, is within a window of +-theta of d's bearing (the
+// "phase" of the turn: at the equator that is the angle between her thrust and
+// d itself). Over a window the push along d while firing is
+//   efficiency = n_k d_k + sin(cone) d_p sin(theta) / theta
+// (n_k, d_k: her nose's and d's parts along the axis; d_p: d's part across
+// it), sin(theta)/theta = 0.955 at 30 deg in the plane, and the drive fires a
+// share theta / pi of the time (1/6 at 30 deg). The sideways part of each
+// pulse is really delivered: the flight integrates the actual thrust vector,
+// exactly over each step (gatedThrust: the integral of her turning nose over
+// the part of the step inside the window, in closed form), so the result does
+// not depend on the step or the time warp. Within PUSH_AXIS of the spin axis (a
+// pole), or for a d with no part across the axis, there is no window: the
+// drive fires all the time, as before, and the push averages to the axis.
+// Propellant is spent only while firing.
 import type { Elements, Vec3 } from './kepler';
-import { vec3 } from './kepler';
+import { vec3, wrapPi } from './kepler';
 import type { Body } from './system';
 import { sphereOfInfluence } from './system';
 import { ANCHOR, anchorsHold, sitesOn, surfaceGravity } from './landings';
-import { bodyFrame, groundNormal, landedState, noseOf, spinRate, type Ground, type Landed, type Touchdown } from './surface';
+import { bodyFrame, fixedDir, groundNormal, landedState, noseOf, spinRate, type Ground, type Landed, type Touchdown } from './surface';
 import { applyCargo, setLoaded, type Loadable } from './loading';
 import { PACKET_DRY_MASS, PACKET_TANK, fullPropellant, stationProfile, type Account, type Economy } from './trade';
 import { CLAMP } from './tug';
@@ -242,8 +255,15 @@ export function judgeClamp(c: NoseContact): Touchdown {
 
 // ------------------------------------------------------------------ pushing
 
-/** Greatest angle between her axis and the rock's spin axis for the drive to push, rad. */
+/** Within this angle of the spin axis she is at a pole: her nose barely turns, so the drive fires all the time (no window), rad. */
 export const PUSH_AXIS = 5 * D;
+/** The firing window's half-angle, rad: 30 deg unless set, between 10 and 60. */
+export const PUSH_WINDOW = { def: 30 * D, min: 10 * D, max: 60 * D };
+/** A push sending less than this share of her thrust along the way asked, while firing, is refused as useless. */
+export const PUSH_MIN_EFFICIENCY = 0.2;
+/** The window clamped to its range, rad. */
+export const pushWindow = (w: number | undefined): number =>
+  Math.min(PUSH_WINDOW.max, Math.max(PUSH_WINDOW.min, Number.isFinite(w) ? (w as number) : PUSH_WINDOW.def));
 
 export interface PushReport {
   ok: boolean;
@@ -253,17 +273,29 @@ export interface PushReport {
   miss: number;
   /** The most `miss` may be for her thrusters to hold the turn, m. */
   missMax: number;
-  /** Her axis against the rock's spin axis, rad (0 for a rock that does not turn). */
+  /**
+   * Her axis against the rock's spin axis, rad (0 for a rock that does not
+   * turn): the half-angle of the cone her nose sweeps as the rock turns, the
+   * directions she can reach. 0 at a pole, 90 deg at the equator.
+   */
   offAxis: number;
+  /** Within PUSH_AXIS of the spin axis: the drive fires all the time, the push averaging to the axis. */
+  polar: boolean;
   /** Thruster propellant spent holding the torque, as a share of the main drive's. */
   overhead: number;
-  /** Which way the pair goes on average, unit, system axes: along the spin axis, or her nose on a rock that does not turn. */
+  /** The spin axis, unit, system axes, the way her nose points along it (her nose itself on a rock that does not turn): where a push with no window goes on average. */
   axis: Vec3;
   /** Her nose now, unit, system axes. */
   nose: Vec3;
 }
 
-/** May the drive push the rock she is clamped to, at time t? (thrust: the push, N.) */
+/**
+ * May the drive push the rock she is clamped to, at time t? (thrust: the
+ * push, N.) Only clamped nose-first, nose into the rock, with her line of
+ * thrust near enough the centre for her thrusters to hold the torque. Where
+ * on the rock she is clamped decides only which ways she can push and how
+ * well (pushGate), not whether.
+ */
 export function pushRule(body: Body, landed: Landed, t: number, thrust = Math.min(PACKET_THRUST, grapplePush())): PushReport {
   const s = landedState(body, landed, t);
   const nose = noseOf(s.q);
@@ -274,20 +306,252 @@ export function pushRule(body: Body, landed: Landed, t: number, thrust = Math.mi
   const lever = Math.hypot(r.x, r.y, r.z) + PACKET_AXIS.tail;
   const missMax = (PACKET_RCS_FORCE * lever) / thrust;
   const f = bodyFrame(body, t);
-  const spins = Math.abs(spinRate(body, t)) > 1e-9;
+  const spins = Math.abs(spinRate(body, t)) > 1e-12;
   const along = nose.x * f.z.x + nose.y * f.z.y + nose.z * f.z.z;
   const offAxis = spins ? Math.acos(Math.min(1, Math.abs(along))) : 0;
-  const axis = spins ? vec3(f.z.x * Math.sign(along || 1), f.z.y * Math.sign(along || 1), f.z.z * Math.sign(along || 1)) : nose;
-  const report = { miss, missMax, offAxis, overhead: miss / lever, axis, nose };
+  const sg = Math.sign(along || 1);
+  const axis = spins ? vec3(f.z.x * sg, f.z.y * sg, f.z.z * sg) : nose;
+  const report = { miss, missMax, offAxis, polar: offAxis <= PUSH_AXIS, overhead: miss / lever, axis, nose };
   if (!landed.clamped) return { ...report, ok: false, reason: 'not clamped nose-first: a ship on her legs cannot push a rock (her drive would blast it)' };
   const inward = -(r.x * nose.x + r.y * nose.y + r.z * nose.z);
   if (inward <= 0) return { ...report, ok: false, reason: 'her nose points away from the rock' };
-  if (offAxis > PUSH_AXIS) {
-    const hours = (2 * Math.PI) / Math.abs(spinRate(body, t)) / 3600;
-    return { ...report, ok: false, reason: `${body.def.name} turns once in ${hours.toFixed(1)} h: a push ${(offAxis / D).toFixed(0)} deg off its spin axis would be swept round with it (clamp within ${(PUSH_AXIS / D).toFixed(0)} deg of a pole)` };
-  }
   if (miss > missMax) return { ...report, ok: false, reason: `her line of thrust passes ${miss.toFixed(0)} m from ${body.def.name}'s centre: her thrusters can hold the turn only within ${missMax.toFixed(0)} m` };
   return { ...report, ok: true, reason: '' };
+}
+
+// ------------------------------------------------------------------ pulsed pushing
+
+/** The ways a push may be asked for: along the pair's orbit, or along the spin axis. */
+export type PushDirName = 'prograde' | 'retrograde' | 'radial' | 'antiradial' | 'normal' | 'antinormal' | 'axis';
+export const PUSH_DIRS: readonly [PushDirName, string][] = [
+  ['prograde', 'Prograde'], ['retrograde', 'Retrograde'], ['radial', 'Radial out'], ['antiradial', 'Radial in'],
+  ['normal', 'Normal'], ['antinormal', 'Antinormal'], ['axis', 'Along the spin axis'],
+];
+export const isPushDirName = (x: unknown): x is PushDirName => typeof x === 'string' && PUSH_DIRS.some(([k]) => k === x);
+
+/**
+ * A named push direction, unit, system axes: from the pair's state (r, v)
+ * round the rock's parent, as ship.ts orbitFrame has prograde, normal and
+ * radial; 'axis' is the report's axis.
+ */
+export function pushDirection(name: PushDirName, r: Vec3, v: Vec3, axis: Vec3): Vec3 {
+  if (name === 'axis') return { ...axis };
+  const vm = Math.hypot(v.x, v.y, v.z);
+  const p = vec3(v.x / vm, v.y / vm, v.z / vm);
+  const nx = r.y * v.z - r.z * v.y, ny = r.z * v.x - r.x * v.z, nz = r.x * v.y - r.y * v.x, nm = Math.hypot(nx, ny, nz);
+  const n = vec3(nx / nm, ny / nm, nz / nm);
+  const o = vec3(p.y * n.z - p.z * n.y, p.z * n.x - p.x * n.z, p.x * n.y - p.y * n.x);
+  const pick = name === 'prograde' || name === 'retrograde' ? p : name === 'normal' || name === 'antinormal' ? n : o;
+  const sg = name === 'retrograde' || name === 'antinormal' || name === 'antiradial' ? -1 : 1;
+  return vec3(pick.x * sg, pick.y * sg, pick.z * sg);
+}
+
+/** How a push towards d goes from where she is clamped. */
+export interface PushGate {
+  ok: boolean;
+  /** Why it cannot, for the pilot; empty when ok. */
+  reason: string;
+  /** No window: the drive fires all the time (at a pole, on a rock that does not turn, or for a d along the axis). */
+  always: boolean;
+  /** The window's half-angle used, rad (pi when always). */
+  window: number;
+  /** Share of the time the drive fires: window / pi, or 1. */
+  duty: number;
+  /** Her thrust along d while firing, as a share of the thrust, averaged over the window. */
+  efficiency: number;
+  /** Her thrust across d while firing, the same way: really delivered, sideways. */
+  side: number;
+  /** duty x efficiency: the pair's Δv along d per Δv of thrust time (a burn takes Δv / (accel share)). */
+  share: number;
+  /** The half-angle of the cone her nose sweeps about the spin axis, rad (PushReport.offAxis). */
+  cone: number;
+}
+
+interface PushGeometry {
+  n: Vec3; k: Vec3; nk: number; rho: number;
+  /** In the spin plane: e1 towards d's bearing (or her nose's, with no window), e2 = k x e1. */
+  e1: Vec3; e2: Vec3;
+  /** Her nose's bearing from e1 about k, rad. */
+  psi0: number;
+  spins: boolean; always: boolean; cone: number;
+}
+
+function pushGeometry(body: Body, landed: Landed, t: number, d: Vec3): PushGeometry {
+  const n = noseOf(landedState(body, landed, t).q);
+  const f = bodyFrame(body, t), k = f.z;
+  const spins = Math.abs(spinRate(body, t)) > 1e-12;
+  const nk = n.x * k.x + n.y * k.y + n.z * k.z;
+  const np = vec3(n.x - nk * k.x, n.y - nk * k.y, n.z - nk * k.z), rho = Math.hypot(np.x, np.y, np.z);
+  const dk = d.x * k.x + d.y * k.y + d.z * k.z;
+  const dpv = vec3(d.x - dk * k.x, d.y - dk * k.y, d.z - dk * k.z), dp = Math.hypot(dpv.x, dpv.y, dpv.z);
+  const cone = spins ? Math.acos(Math.min(1, Math.abs(nk))) : 0;
+  const always = !spins || cone <= PUSH_AXIS || dp < Math.sin(PUSH_AXIS);
+  let e1: Vec3;
+  if (!always) e1 = vec3(dpv.x / dp, dpv.y / dp, dpv.z / dp);
+  else if (rho > 1e-12) e1 = vec3(np.x / rho, np.y / rho, np.z / rho);
+  else {
+    const a = Math.abs(k.x) < 0.9 ? vec3(1, 0, 0) : vec3(0, 1, 0);
+    const c = a.x * k.x + a.y * k.y + a.z * k.z, m = Math.hypot(a.x - c * k.x, a.y - c * k.y, a.z - c * k.z);
+    e1 = vec3((a.x - c * k.x) / m, (a.y - c * k.y) / m, (a.z - c * k.z) / m);
+  }
+  const e2 = vec3(k.y * e1.z - k.z * e1.y, k.z * e1.x - k.x * e1.z, k.x * e1.y - k.y * e1.x);
+  const psi0 = Math.atan2(np.x * e2.x + np.y * e2.y + np.z * e2.z, np.x * e1.x + np.y * e1.y + np.z * e1.z);
+  return { n, k, nk, rho, e1, e2, psi0, spins, always, cone };
+}
+
+/**
+ * How a push towards d (unit, system axes) with a firing window of +-window
+ * goes from where she is clamped, at time t: the share of the time she fires,
+ * the share of her thrust along d and across it while she does, and whether
+ * it is worth doing at all (at least PUSH_MIN_EFFICIENCY along d).
+ */
+export function pushGate(body: Body, landed: Landed, t: number, d: Vec3, window = PUSH_WINDOW.def): PushGate {
+  const g = pushGeometry(body, landed, t, d);
+  const th = g.always ? Math.PI : pushWindow(window);
+  // The mean of her thrust direction while firing.
+  let m: Vec3;
+  if (!g.spins) m = g.n;
+  else {
+    const sinc = g.always ? 0 : Math.sin(th) / th;
+    m = vec3(g.nk * g.k.x + g.rho * sinc * g.e1.x, g.nk * g.k.y + g.rho * sinc * g.e1.y, g.nk * g.k.z + g.rho * sinc * g.e1.z);
+  }
+  const efficiency = m.x * d.x + m.y * d.y + m.z * d.z;
+  const side = Math.hypot(m.x - efficiency * d.x, m.y - efficiency * d.y, m.z - efficiency * d.z);
+  const duty = g.always ? 1 : th / Math.PI;
+  const out = { always: g.always, window: th, duty, efficiency, side, share: duty * efficiency, cone: g.cone };
+  if (efficiency >= PUSH_MIN_EFFICIENCY) return { ...out, ok: true, reason: '' };
+  const name = body.def.name, deg = (g.cone / D).toFixed(0);
+  const reach = !g.spins
+    ? `${name} does not turn: she can push only the way her nose points`
+    : g.cone <= PUSH_AXIS
+      ? `clamped at a pole, her push goes along ${name}'s spin axis and nowhere else; clamp nearer the equator to push across it`
+      : g.cone >= 90 * D - PUSH_AXIS
+        ? `clamped at the equator, her nose sweeps ${name}'s equatorial plane as it turns, and cannot push along the spin axis; clamp at a pole for that`
+        : `clamped ${deg} deg from ${name}'s spin axis, her nose sweeps a cone of that half-angle as it turns, and that way lies outside it`;
+  return { ...out, ok: false, reason: `only ${Math.max(0, efficiency * 100).toFixed(0)}% of her thrust would go that way: ${reach}` };
+}
+
+/**
+ * Where her turning nose stands against a push's window at time t, for a
+ * planned push flown in whole windows (Ship.pushStep): whether the window is
+ * open now and, if so, how long until it closes (s), if not, how long until
+ * it opens (s); and `yield(th)`, the Δv
+ * along d one whole window of half-angle th delivers per m/s2 of push,
+ * (n_k d_k 2 th + sin(cone) d_p 2 sin th) / spin rate. `always`: no window
+ * (pole, a d along the axis, or a rock that does not turn).
+ */
+export function pushPhase(body: Body, landed: Landed, t: number, d: Vec3, window: number): { always: boolean; open: boolean; closes: number; opens: number; yield: (th: number) => number } {
+  const g = pushGeometry(body, landed, t, d);
+  const w = Math.abs(spinRate(body, t));
+  if (g.always) return { always: true, open: true, closes: Infinity, opens: 0, yield: () => Infinity };
+  const th = Math.min(Math.PI, Math.max(1e-6, window));
+  const psi = wrapPi(g.psi0), sg = Math.sign(spinRate(body, t));
+  const open = Math.abs(psi) < th;
+  // The bearing runs forwards for a rock turning the usual way, backwards for one turning the other.
+  const closes = open ? (sg >= 0 ? th - psi : th + psi) / w : 0;
+  const TAU = 2 * Math.PI, opens = open ? 0 : ((((sg >= 0 ? -th - psi : psi - th) % TAU) + TAU) % TAU) / w;
+  const dk = d.x * g.k.x + d.y * g.k.y + d.z * g.k.z, dp = Math.sqrt(Math.max(0, 1 - dk * dk));
+  return { always: false, open, closes, opens, yield: (a: number) => (g.nk * dk * 2 * a + g.rho * dp * 2 * Math.sin(a)) / w };
+}
+
+/** What a planned push of `dv` along d costs, flown in whole windows (Ship.pushStep, shapePush). */
+export interface PushBudget {
+  /** Δv of thrust fired, m/s (the main drive's; the thrusters' share for the torque comes on top). */
+  firing: number;
+  /** From the first window opening to the last one closing, s (it may first wait up to a turn for a window to open). */
+  span: number;
+  /** dv / firing: the share of the thrust fired that goes along d. */
+  efficiency: number;
+  /** Share of the span the drive fires. */
+  duty: number;
+  /** Windows fired, the last trimmed to what is left (0: no window, firing throughout). */
+  windows: number;
+  /** One turn of the rock, s (Infinity for one that does not turn). */
+  turn: number;
+}
+
+/**
+ * The budget of a planned push of `dv` m/s along d at `accel` (the pair's
+ * push, m/s2): whole windows, each giving accel x yield(window) along d,
+ * then the last trimmed about the same centre to give what is left. For a
+ * long push the efficiency tends to the window's sin(th)/th figure (pushGate)
+ * and the span to dv / (accel x efficiency x duty); a push smaller than one
+ * window fires in one narrow pulse, nearly all of it along d.
+ */
+export function pushBudget(body: Body, landed: Landed, t: number, d: Vec3, window: number, dv: number, accel: number): PushBudget {
+  const g = pushGate(body, landed, t, d, window);
+  const ph = pushPhase(body, landed, t, d, g.window);
+  const w = Math.abs(spinRate(body, t)), turn = w > 0 ? (2 * Math.PI) / w : Infinity;
+  if (ph.always || !(dv > 0)) {
+    const firing = g.efficiency > 0 ? dv / g.efficiency : Infinity;
+    return { firing, span: firing / accel, efficiency: g.efficiency, duty: 1, windows: 0, turn };
+  }
+  const th = g.window, per = accel * ph.yield(th);
+  let N = Math.floor(dv / per);
+  let rest = dv - N * per, firing: number, span: number;
+  if (rest <= 1e-9 * dv && N >= 1) {
+    firing = (N * accel * 2 * th) / w;
+    span = (N - 1) * turn + (2 * th) / w;
+    rest = 0;
+  } else {
+    let lo = 0, hi = th;
+    for (let i = 0; i < 60; i++) {
+      const mid = 0.5 * (lo + hi);
+      if (accel * ph.yield(mid) > rest) hi = mid;
+      else lo = mid;
+    }
+    firing = (accel * 2 * (N * th + hi)) / w;
+    span = N * turn + (N ? th + hi : 2 * hi) / w;
+    N += 1;
+  }
+  return { firing, span, efficiency: dv / firing, duty: firing / accel / span, windows: N, turn };
+}
+
+/**
+ * Her thrust and the firing window over the turning rock's phase, between
+ * bearings lo and hi (lo <= hi, rad from d's bearing): the measure of the part
+ * inside the windows (centred on 0 mod 2 pi, +-th; th >= pi: always), and the
+ * integrals of cos and sin over it. Whole turns in closed form, then the rest.
+ */
+function gateIntegral(lo: number, hi: number, th: number): { L: number; C: number; S: number } {
+  if (th >= Math.PI) return { L: hi - lo, C: Math.sin(hi) - Math.sin(lo), S: Math.cos(lo) - Math.cos(hi) };
+  const TAU = 2 * Math.PI, N = Math.floor((hi - lo) / TAU);
+  let L = N * 2 * th, C = N * 2 * Math.sin(th), S = 0;
+  const a0 = lo + N * TAU;
+  for (let m = Math.ceil((a0 - th) / TAU); m * TAU - th < hi; m++) {
+    const a = Math.max(a0, m * TAU - th), b = Math.min(hi, m * TAU + th);
+    if (b > a) { L += b - a; C += Math.sin(b) - Math.sin(a); S += Math.cos(a) - Math.cos(b); }
+  }
+  return { L, C, S };
+}
+
+/**
+ * The gated push over a step from t to t + dt, exactly: `out` is the mean over
+ * the step of her thrust direction while the drive fires (zero while it
+ * waits), so accel x out is the step's mean push and accel x out x dt its
+ * whole impulse, however long the step and however many turns it spans. The
+ * return is the share of the step the drive fires (propellant is spent only
+ * then). Her nose is taken to turn at the rock's spin rate at mid-step
+ * (constant for every rock but a tidally locked moon, whose rate follows its
+ * orbit).
+ */
+export function gatedThrust(body: Body, landed: Landed, t: number, dt: number, d: Vec3, window: number, out: Vec3): number {
+  const g = pushGeometry(body, landed, t, d);
+  // (Not held to PUSH_WINDOW's range here: a planned push trims its last window to what is left, pushPhase.)
+  const th = g.always ? Math.PI : Math.min(Math.PI, Math.max(1e-6, window));
+  const w = spinRate(body, t + dt / 2), span = Math.abs(w) * dt;
+  if (!g.spins || span < 1e-9) {
+    const on = th >= Math.PI || Math.abs(wrapPi(g.psi0)) <= th ? 1 : 0;
+    out.x = g.n.x * on; out.y = g.n.y * on; out.z = g.n.z * on;
+    return on;
+  }
+  const a = g.psi0, b = g.psi0 + w * dt;
+  const I = gateIntegral(Math.min(a, b), Math.max(a, b), th);
+  const ax = (g.nk * I.L) / span, c = (g.rho * I.C) / span, s = (g.rho * I.S) / span;
+  out.x = g.k.x * ax + g.e1.x * c + g.e2.x * s;
+  out.y = g.k.y * ax + g.e1.y * c + g.e2.y * s;
+  out.z = g.k.z * ax + g.e1.z * c + g.e2.z * s;
+  return I.L / span;
 }
 
 /**
@@ -355,6 +619,39 @@ export function polePoint(body: Body, ground: Ground, pole: 1 | -1, g: Grapple =
     if (best.angle <= POLE_FACE) return best;
   }
   return best;
+}
+
+/** A face this near square to the radial line is good enough to clamp on at the equator, rad. */
+const EQUATOR_FACE = 7.5 * D;
+
+/**
+ * Where to clamp on near the equator, for pushes across the spin axis
+ * (pulsed pushing): coming down the radial line, her thrust passes through
+ * the centre (miss 0), so what matters is a face square to that line. Of the
+ * points within 6 deg of the equator, every 3 deg of longitude, those whose
+ * face is within 7.5 deg of square to the radial line; of them the nearest to
+ * longitude `nearLon` (under her), favouring the equator itself; failing any,
+ * the squarest. `angle` is the face's tilt from the radial line, rad.
+ */
+export function equatorPoint(ground: Ground, nearLon = 0): { lat: number; lon: number; angle: number; miss: number } {
+  let best: { lat: number; lon: number; angle: number; miss: number; score: number } | null = null;
+  let squarest = { lat: 0, lon: nearLon, angle: Infinity, miss: 0 };
+  for (const lat of [0, 3, -3, 6, -6]) {
+    for (let k = 0; k < 120; k++) {
+      const lon = k * 3 - 180;
+      const n = groundNormal(ground, lat, lon), u = fixedDir(lat, lon);
+      const angle = Math.acos(Math.max(-1, Math.min(1, n.x * u.x + n.y * u.y + n.z * u.z)));
+      if (angle < squarest.angle) squarest = { lat, lon, angle, miss: 0 };
+      if (angle > EQUATOR_FACE) continue;
+      // Degrees of travel over the ground, the equator's latitude counting double.
+      const score = Math.abs(wrapPi((lon - nearLon) * D)) / D + 2 * Math.abs(lat);
+      if (!best || score < best.score) best = { lat, lon, angle, miss: 0, score };
+    }
+  }
+  if (!best) return squarest;
+  const { score: _s, ...at } = best;
+  void _s;
+  return at;
 }
 
 // ------------------------------------------------------------------ moved rocks

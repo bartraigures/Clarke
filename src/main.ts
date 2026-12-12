@@ -44,7 +44,10 @@ import { PACKET_DRY_MASS, addSites, carrierPassage, cargoMass, createEconomy, re
 import { MINING_GEAR, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
 import { createMiningPanel } from './ui/mining';
 import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
-import { GRAPPLE, applyPairLoad, clampRefusal, grappleById, movedRocks, pairFigures, polePoint, rockMass, setPairLoaded } from './sim/grapple';
+import {
+  GRAPPLE, applyPairLoad, clampRefusal, equatorPoint, grappleById, isPushDirName, movedRocks, pairFigures, polePoint, pushPhase, pushWindow, rockMass,
+  setPairLoaded, type PushDirName,
+} from './sim/grapple';
 import { buildGrapple } from './render/ships/grapple';
 import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
@@ -1268,7 +1271,7 @@ function refreshTrajectory() {
   const n = ship.node;
   // During a burn the path ahead is redrawn twice a second, not every frame.
   const tick = ship.burn ? Math.floor(performance.now() / 500) : 0;
-  const key = `${ship.version}|${tick}|${ship.nodes.length}|${n ? `${n.t},${n.prograde},${n.normal},${n.radial},${n.inertial ? Math.hypot(n.inertial.x, n.inertial.y, n.inertial.z) : ''}` : ''}`;
+  const key = `${ship.version}|${tick}|${ship.nodes.length}|${n ? `${n.t},${n.prograde},${n.normal},${n.radial},${n.inertial ? Math.hypot(n.inertial.x, n.inertial.y, n.inertial.z) : ''},${n.aim ?? ''},${n.window ?? ''}` : ''}`;
   if (key === trajectoryKey) return;
   trajectoryKey = key;
   for (const { line } of trajectory) {
@@ -1480,7 +1483,7 @@ const plan = createPlanPanel(ship, {
     const sites = landingSites(); // surface sites come after the bodies
     if (index >= destinations.length + sites.length) return orderCarrier(starOrders[index - destinations.length - sites.length].order, mode === 'fast' ? 1 : 0.5);
     if (index >= destinations.length) return goToSite(sites[index - destinations.length], mode);
-    if (ship.clampedTo) return say('Clamped to a rock: the pair can only be pushed along her axis. Plan pushes with New node (n); u lets go', 8000);
+    if (ship.clampedTo) return say('Clamped to a rock: the autopilot cannot fly the pair. Plan pushes with New node (n): the Push way menu has the ways her turning nose can reach; u lets go', 9000);
     if (ship.landed) return say('Standing on the ground: lift off first (3: climb to orbit)');
     if (away()) {
       // Aboard a carrier she goes where the carrier goes. Alone, the ship flies in to a parking orbit by the
@@ -1524,7 +1527,7 @@ const plan = createPlanPanel(ship, {
   landing: (what) => void (what === 'pad' ? landAtPad() : what === 'here' ? landHere() : climbToOrbit()),
   grapple: () => (ship.clampedTo ? 'release' : !cross.ship && !ship.docked && !ship.crashed && !!econ.account.grapple && !clampRefusal(ship.parent)
     && Math.hypot(ship.r.x, ship.r.y, ship.r.z) < 20 * ship.parent.def.radius + 5000 ? 'clamp' : null),
-  grappleAct: (what) => void (what === 'clamp' ? clampAtPole() : releaseRock()),
+  grappleAct: (what) => void (what === 'clamp' ? clampAtPole() : what === 'clampeq' ? clampAtEquator() : releaseRock()),
 });
 
 /** The parking orbit for a surface site, m over its body's mean radius: 50 km, or higher over tall peaks (sim/landings.ts descentFor). */
@@ -2248,7 +2251,7 @@ function updateSurface(dt: number): void {
       flight.on = false;
       auto.target = null;
     } else if (td.clamped) {
-      say(`CLAMPED to ${ship.parent.def.name}: ${td.reason}. n: plan a push along her axis   u: let go`, 9000);
+      say(`CLAMPED to ${ship.parent.def.name}: ${td.reason}. n: plan a push   u: let go`, 9000);
     } else {
       const lp = landedPad();
       say(`${td.kind === 'hard' ? 'HARD LANDING' : 'Touchdown'}: ${td.reason} (${td.down.toFixed(1)} m/s down, ${td.side.toFixed(1)} across)` +
@@ -2992,6 +2995,24 @@ function clampAtPole(pole?: 1 | -1): string {
   const at = polePoint(body, ground, p);
   return startSurface(() => SurfacePilot.clamp(ship, body, { lat: at.lat, lon: at.lon }, 'axis'));
 }
+/**
+ * Clamp on near the equator (the Rock row's "Clamp at equator"): the square
+ * face nearest under her (grapple.ts equatorPoint), down the radial line, so
+ * her thrust passes through the centre. From there the pair is pushed across
+ * the spin axis in pulses as the rock turns.
+ */
+function clampAtEquator(): string {
+  const body = ship.parent;
+  if (ship.clampedTo) return say(`Already clamped to ${body.def.name}: u lets go`), 'Clamped';
+  if (!ship.grapple) return say('No rock grapple fitted (b: station services at a yard)'), 'No grapple';
+  const no = clampRefusal(body);
+  if (no) return say(no, 7000), no;
+  const ground = groundFor(body);
+  if (!ground) return say(`No ground model for ${body.def.name}`), 'No ground';
+  const f = toFixedAxes(bodyFrame(body, ship.t), ship.r);
+  const at = equatorPoint(ground, Math.atan2(f.y, f.x) * 180 / Math.PI);
+  return startSurface(() => SurfacePilot.clamp(ship, body, { lat: at.lat, lon: at.lon }, 'radial'));
+}
 function clampAtPoint(lat: number, lon: number): string {
   if (!ship.grapple) return say('No rock grapple fitted (b: station services at a yard)'), 'No grapple';
   return startSurface(() => SurfacePilot.clamp(ship, ship.parent, { lat, lon }, 'radial'));
@@ -3017,9 +3038,21 @@ function grappleHud(lines: string[]): void {
   lines.push(`<b>CLAMPED</b> nose-first to ${rock.def.name}   ${fmtLatLon(L.lat, L.lon)}   u: let go`);
   lines.push(`pair    ${t(M)} rock + ${t(fig.mass - M)} ship = ${t(fig.mass)}   push ${(fig.push / 1e6).toFixed(1)} MN   accel ${ship.accel.toExponential(2)} m/s²   Δv left ${fmtSpeed(ship.dvLeft)}`);
   if (rep) {
-    const dir = rep.axis.z < 0 ? 'south' : 'north';
+    const deg = (x: number) => (x * 180 / Math.PI).toFixed(0);
+    const reach = rep.polar ? `at a pole: pushes along the spin axis (${rep.axis.z < 0 ? 'south' : 'north'}ward)` : `nose sweeps a cone of ${deg(rep.offAxis)}° round the spin axis`;
     lines.push(why ? `push    <b>refused</b>: ${why}`
-      : `push    along the spin axis (${dir}ward)   ${(rep.offAxis * 180 / Math.PI).toFixed(1)}° off it, line ${rep.miss.toFixed(0)} m from the centre (${rep.missMax.toFixed(0)} allowed)   n: plan a push${ship.burn ? '   <b>PUSHING</b>' : ''}`);
+      : `push    ${reach}   line ${rep.miss.toFixed(0)} m from the centre (${rep.missMax.toFixed(0)} allowed)   n: plan a push${ship.burn ? `   <b>PUSHING</b> ${ship.pushFiring ? 'firing' : 'waiting for the window'}` : ''}`);
+    // The hand throttle fires only in the window of its aim (the Push row's way): say which, and whether she is in it.
+    const h = why ? null : ship.handPush();
+    if (h && !ship.burn) {
+      const aim = typeof ship.pushAim.dir === 'string' ? ship.pushAim.dir : 'fixed';
+      if (!h.ok) lines.push(`hand    ${aim}: <b>out of reach</b>: ${h.reason}`);
+      else {
+        const ph = pushPhase(rock, L, ship.t, h.dir, pushWindow(ship.pushAim.window));
+        const cue = ph.always ? 'drive fires throughout' : ph.open ? `<b>IN WINDOW</b>, closes in ${fmtDuration(ph.closes)}` : `out of window, opens in ${fmtDuration(ph.opens)}`;
+        lines.push(`hand    ${aim}${h.always ? '' : ` ±${deg(h.window)}°`}: ${Math.round(h.efficiency * 100)}% along it for ${Math.round(h.duty * 100)}% of the turn   ${cue}${ship.controls.main > 0 ? (ship.pushFiring ? '   <b>FIRING</b>' : '   throttle open, waiting') : ''}`);
+      }
+    }
   }
 }
 /** window.space.grapple: for the console and test scripts. */
@@ -3029,8 +3062,20 @@ const grappleApi = {
     return {
       fitted: econ.account.grapple ?? null, clamped: ship.clampedTo?.def.id ?? null, landed: ship.landed ? { ...ship.landed } : null,
       rockMassT: clampedRockKg() / 1000, accel: ship.accel, dvLeft: ship.dvLeft, propellant: ship.propellant,
-      push: rep ? { ok: rep.ok, reason: rep.reason, missM: +rep.miss.toFixed(2), missMaxM: +rep.missMax.toFixed(1), offAxisDeg: +(rep.offAxis * 180 / Math.PI).toFixed(2), axis: rep.axis } : null,
-      burn: ship.burn ? { remaining: ship.burn.remaining } : null,
+      push: rep ? { ok: rep.ok, reason: rep.reason, missM: +rep.miss.toFixed(2), missMaxM: +rep.missMax.toFixed(1), offAxisDeg: +(rep.offAxis * 180 / Math.PI).toFixed(2), axis: rep.axis,
+        // reach: the half-angle of the cone her nose sweeps round the spin axis (90 at the equator, 0 at a pole)
+        reachDeg: +(rep.offAxis * 180 / Math.PI).toFixed(2), polar: rep.polar } : null,
+      hand: (() => {
+        const h = ship.clampedTo ? ship.handPush() : null;
+        return h ? { aim: ship.pushAim.dir, windowDeg: +(h.window * 180 / Math.PI).toFixed(1), ok: h.ok, reason: h.reason, efficiency: +h.efficiency.toFixed(4), duty: +h.duty.toFixed(4), always: h.always, firing: ship.pushFiring } : null;
+      })(),
+      plan: (() => {
+        const n = ship.node;
+        const g = n?.push ? ship.pushPlan(n) : null, c = g?.ok ? ship.pushCost(n!) : null;
+        return g ? { aim: n!.aim ?? null, windowDeg: +(g.window * 180 / Math.PI).toFixed(1), ok: g.ok, reason: g.reason, efficiency: +g.efficiency.toFixed(4), duty: +g.duty.toFixed(4),
+          windows: c?.windows ?? null, asFlownEfficiency: c ? +c.efficiency.toFixed(4) : null, burnH: c ? +(c.span / 3600).toFixed(2) : null, firingMs: c ? +c.firing.toFixed(4) : null } : null;
+      })(),
+      burn: ship.burn ? { remaining: ship.burn.remaining, windowDeg: ship.burn.window !== undefined ? +(ship.burn.window * 180 / Math.PI).toFixed(2) : null, firing: ship.pushFiring, waitingUntil: ship.burn.from ?? null } : null,
       rockOrbit: ship.clampedTo ? { ...ship.clampedTo.def.elements!, moved: !!ship.clampedTo.def.elements0 } : null,
       moved: movedRocks(sys.bodies).map((m) => m.id),
     };
@@ -3043,13 +3088,39 @@ const grappleApi = {
   /** The clamping autopilot: to the squarest face beside a pole (1 north, -1 south; default the nearer), down the spin axis. */
   clampHere: (pole?: 1 | -1) => clampAtPole(pole),
   release: () => releaseRock(),
-  /** Plan a push of `dvMs` m/s along her axis, `inSeconds` from now, armed. */
-  push: (dvMs: number, inSeconds = 60) => {
-    const rep = ship.pushReport();
-    if (!rep) return 'Not clamped';
-    ship.nodes = [{ t: state.t + inSeconds, prograde: 0, normal: 0, radial: 0, inertial: { x: rep.axis.x * dvMs, y: rep.axis.y * dvMs, z: rep.axis.z * dvMs }, push: true }];
+  /** The clamping autopilot: to a square face near the equator, down the radial line (pushes across the spin axis). */
+  clampEquator: () => clampAtEquator(),
+  /**
+   * Plan a push, armed: `dvMs` m/s given to the pair along `dir` ('prograde', 'retrograde', 'radial', 'antiradial',
+   * 'normal', 'antinormal', 'axis', or a vector in system axes; default: the axis at a pole, else prograde),
+   * `inSeconds` from now, in the window last set (window()).
+   */
+  push: (dvMs: number, inSeconds = 60, dir?: PushDirName | { x: number; y: number; z: number }) => {
+    if (!ship.clampedTo) return 'Not clamped';
+    const t = state.t + inSeconds;
+    const aim = dir === undefined ? (isPushDirName(ship.pushAim.dir) ? ship.pushAim.dir : ship.pushReport()!.polar ? 'axis' : 'prograde') : dir;
+    if (typeof aim === 'string' && !isPushDirName(aim)) return `Unknown direction ${aim}`;
+    const d = ship.pushTarget(aim, t);
+    if (!d) return 'No such direction';
+    ship.nodes = [{ t, prograde: 0, normal: 0, radial: 0, inertial: { x: d.x * dvMs, y: d.y * dvMs, z: d.z * dvMs }, push: true, window: pushWindow(ship.pushAim.window), ...(typeof aim === 'string' ? { aim } : {}) }];
     ship.armed = true;
-    return ship.pushRefusal() ?? `Push of ${dvMs} m/s armed, ${(dvMs / ship.accel / 3600).toFixed(1)} h of thrust`;
+    const why = ship.pushRefusal() ?? (() => { const g = ship.pushPlan(ship.node!); return g && !g.ok ? g.reason : null; })();
+    if (why) return why;
+    const c = ship.pushCost(ship.node!)!;
+    return `Push of ${dvMs} m/s ${typeof aim === 'string' ? aim : 'that way'} armed: ${c.windows ? `${c.windows} windows, ` : ''}${(c.efficiency * 100).toFixed(1)}% along it, firing ${(c.duty * 100).toFixed(1)}% of the time, ${(c.span / 3600).toFixed(1)} h of burn${c.windows ? ` after up to ${(c.turn / 3600).toFixed(1)} h for the first window` : ''}`;
+  },
+  /** The firing window, ±deg (10 to 60): for the hand throttle and for the next push planned (and the one planned now, if not yet lit). */
+  window: (deg: number) => {
+    const w = pushWindow(deg * Math.PI / 180);
+    ship.pushAim = { ...ship.pushAim, window: w };
+    if (ship.node?.push && !ship.burn) ship.node.window = w;
+    return `Window ±${(w * 180 / Math.PI).toFixed(0)}°`;
+  },
+  /** Which way the hand throttle pushes (and the next push planned): a direction name, 'auto', or a vector. */
+  aim: (dir: PushDirName | 'auto' | { x: number; y: number; z: number }) => {
+    if (typeof dir === 'string' && dir !== 'auto' && !isPushDirName(dir)) return `Unknown direction ${dir}`;
+    ship.pushAim = { ...ship.pushAim, dir: typeof dir === 'string' ? dir : { ...dir } };
+    return `Hand pushes ${typeof dir === 'string' ? dir : 'that way'}, window ±${(ship.pushAim.window * 180 / Math.PI).toFixed(0)}°`;
   },
 };
 
