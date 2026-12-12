@@ -64,7 +64,7 @@ import {
   G as GRAV, type PushDirName,
 } from './sim/grapple';
 import {
-  Captures, HAUL_ROCK_NAME, cappedStores, deliveryRefusal, dugKg, haulBuyer, haulBuyers, haulValue, isGone, massNow, newLedger, oreLeftT, recordTaken,
+  Captures, HAUL_ROCK_NAME, cappedStores, deliveryRefusal, dugKg, haulBuyer, haulBuyers, haulValue, isGone, massNow, newLedger, oreLeftT, recordTaken, wholeSaleRefusal,
   restoreLedger, rockGrade, rockSite, snapshotLedger, type Haul, type HaulRock,
 } from './sim/capture';
 import { buildGrapple } from './render/ships/grapple';
@@ -3741,7 +3741,7 @@ function grappleHud(lines: string[]): void {
   lines.push(`<b>CLAMPED</b> nose-first to ${rock.def.name}   ${fmtLatLon(L.lat, L.lon)}   u: let go`);
   lines.push(`pair    ${t(M)} rock + ${t(fig.mass - M)} ship = ${t(fig.mass)}   push ${(fig.push / 1e6).toFixed(1)} MN   accel ${ship.accel.toExponential(2)} m/s²   Δv left ${fmtSpeed(ship.dvLeft)}`);
   const rl = rockLine(rock);
-  if (rl) lines.push(rl);
+  lines.push(rl ?? `rock    ${wholeSaleRefusal(rock.def.name, M)}`);
   if (rep) {
     const deg = (x: number) => (x * 180 / Math.PI).toFixed(0);
     const reach = rep.polar ? `at a pole: pushes along the spin axis (${rep.axis.z < 0 ? 'south' : 'north'}ward)` : `nose sweeps a cone of ${deg(rep.offAxis)}° round the spin axis`;
@@ -5270,7 +5270,9 @@ function rockMeant(id?: string): Body | null {
 /** What a rock would fetch, where, and whether it can be handed over now. */
 function rockQuote(id?: string) {
   const rock = rockMeant(id), h = rock ? captures.haul(rock) : null;
-  if (!rock || !h) return id ? `No captured rock ${id} in the world` : 'Not clamped to a rock';
+  if (!rock) return id ? `No captured rock ${id} in the world` : 'Not clamped to a rock';
+  // Clamped (or named) but no capture source's rock: a named asteroid such as Bennu. Say why it is not for sale.
+  if (!h) return { id: rock.def.id, name: rock.def.name, clamped: ship.clampedTo === rock, tonnes: +(rockMass(rock) / 1000).toFixed(1), refusal: wholeSaleRefusal(rock.def.name, rockMass(rock)) };
   const at = stationBeside(rock);
   const buyers = haulBuyers(econ, stations.map((b) => b.def.id), h);
   return {
@@ -5285,7 +5287,7 @@ function deliverRock(id?: string): string {
   const no = (m: string) => (say(m, 8000), m);
   if (!rock) return no('Nothing to deliver: clamp on to a rock and bring it alongside a station, or dock beside one you have parked there');
   const h = captures.haul(rock);
-  if (!h) return no(`${rock.def.name} is not a rock a station buys whole`);
+  if (!h) return no(wholeSaleRefusal(rock.def.name, rockMass(rock)));
   if (ship.clampedTo === rock && (ship.burn || ship.controls.main > 0)) return no('Pushing: finish the push first');
   if (fleet.ships.some((fs) => fs !== fleet.current && fs.ship.parent === rock)) return no(`Another of your ships is on ${rock.def.name}: let her go first`);
   const at = stationBeside(rock);
