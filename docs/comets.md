@@ -27,12 +27,12 @@ Status 2026-12-12: **plan agreed with the owner (decisions below); C0 next.** Th
 
 ## The real comets (proposed starting set)
 
-Numbers below are from memory, for planning only. Stage C0 replaces every one with JPL Small-Body Database values (elements at an epoch near 2027, and physical data with sources), the way `minor.ts` was done. A dash means "look it up".
+Numbers below were first written from memory. **The real values are now in `src/sim/cometdata.ts`** (fetched 2026-12-12, built by `tools/comets/build.mjs` from `tools/comets/raw/`): yearly osculating elements 2020-2070 from JPL Horizons (planets and non-gravitational forces integrated in), physical data with references from the Small-Body Database. Checked next perihelia: Encke 2027-02-10, 67P 2028-04-09, Tempel 1 2028-02-09, Hartley 2 2030-04-05, Wild 2 2029-05-14, Tempel–Tuttle 2031-05-18, Halley 2061-07-28. Originally: C0 replaces every one with JPL Small-Body Database values (elements at an epoch near 2027, and physical data with sources), the way `minor.ts` was done. A dash means "look it up".
 
 | Comet | Period | q (AU) | e | i | Nucleus | Rotation | Perihelia | Why include |
 |---|---|---|---|---|---|---|---|---|
 | 2P/Encke | 3.30 yr | 0.34 | 0.85 | 12° | ~4.8 km | ~11 h | 2023-10 · **~2027-02** | Shortest period; at perihelion about two months after today's date. Taurid meteors. |
-| 9P/Tempel 1 | 5.6 yr | 1.54 | 0.51 | 10.5° | 7.6 × 4.9 km | 41 h | 2022-03 · ~2027-10 | Impact crater from 2005 (egg). |
+| 9P/Tempel 1 | 6.0 yr (was 5.6 before Jupiter moved it) | 1.77 (was 1.54) | — | 10.5° | 7.6 × 4.9 km | 41 h | 2022-03 · **2028-02-09** | Impact crater from 2005 (egg). |
 | 67P/Churyumov–Gerasimenko | 6.4 yr | 1.21 | 0.65 | 7° | two lobes, 4.1 and 2.6 km; 1.0×10¹³ kg; 0.53 g/cm³ | 12.4 h | 2021-11 · ~2028-04 | Best-measured comet; inbound now, waking up through 2027. Lander and orbiter resting on it (egg). |
 | 81P/Wild 2 | 6.4 yr | 1.6 | 0.54 | 3° | 5.5 × 4.0 × 3.3 km | — | 2022-12 · ~2029-05 | Sample-return target; deep flat-floored pits. |
 | 103P/Hartley 2 | 6.5 yr | 1.06 | 0.69 | 13.6° | 2.2 km peanut | 18 h | 2023-10 · ~2030 | Small and hyperactive (CO2-driven jets). |
@@ -45,7 +45,7 @@ Numbers below are from memory, for planning only. Stage C0 replaces every one wi
 
 2I/Borisov (interstellar comet) is already planned in `docs/eastereggs.md` (R0) and uses the same comet code for its activity.
 
-**Accuracy of the rails.** The game holds fixed Kepler elements. Jupiter-family comets are pushed around by Jupiter and by their own outgassing (non-gravitational forces, A1/A2/A3 in JPL's solutions), so fixed elements drift. Elements at an epoch near 2027 keep perihelion times right to about a day for the next decade. Tests check the period and the next perihelion date of each comet against JPL. The non-gravitational terms (Encke's perihelion shifts by hours per orbit) are applied too (owner): the comet's elements are corrected per orbit from JPL's A1/A2/A3, tested against JPL's perihelion dates.
+**Accuracy of the rails (as decided):** each comet flies Kepler arcs from the nearest yearly Horizons element set, blended across the change-over so its path has no jump. That carries Jupiter's pull and the outgassing forces with it. (The game otherwise holds fixed Kepler elements.) Jupiter-family comets are pushed around by Jupiter and by their own outgassing (non-gravitational forces, A1/A2/A3 in JPL's solutions), so fixed elements drift. Elements at an epoch near 2027 keep perihelion times right to about a day for the next decade. Tests check the period and the next perihelion date of each comet against JPL. The non-gravitational terms (Encke's perihelion shifts by hours per orbit) are applied too (owner): the comet's elements are corrected per orbit from JPL's A1/A2/A3, tested against JPL's perihelion dates.
 
 ## Physics of activity (sim/comet.ts, no rendering)
 
