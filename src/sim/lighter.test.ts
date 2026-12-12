@@ -36,16 +36,16 @@ describe('the lighter\'s figures', () => {
     for (const mode of ['torch', 'reaction'] as const) {
       const c = inMode(mode), fig = classFigures(c, c.holdTonnes);
       expect(fig.accel / gEarth).toBeGreaterThan(1.3);
-      // The same engines whatever the mode: 3.6 MN.
+      // The same engines whatever the mode: 3.8 MN.
       expect(fig.push).toBeCloseTo(LIGHTER.thrust, 0);
     }
-    expect(classFigures(inMode('reaction'), 20).mass).toBeCloseTo(245e3, -2);
+    expect(classFigures(inMode('reaction'), 20).mass).toBeCloseTo(256e3, -2);
     expect(classFigures(inMode('reaction'), 20).accel / gEarth).toBeCloseTo(1.5, 1);
   });
 
   it('in the reaction-mass mode her tanks take her from orbit to Earth\'s ground and back, laden', () => {
     const c = inMode('reaction');
-    expect(propellantOf(c)).toBeCloseTo(155, 6);
+    expect(propellantOf(c)).toBeCloseTo(160, 6);
     expect(c.tank.exhaustVelocity).toBe(1e4);
     // Down (0.3 km/s after the air) and up (9.4 km/s with losses), laden; a little to spare.
     expect(classFigures(c, 20).dvCapacity).toBeGreaterThan(9700);
@@ -56,20 +56,35 @@ describe('the lighter\'s figures', () => {
     expect(LIGHTER_DRIVE).toBe('reaction');
     expect(L.tank.exhaustVelocity).toBe(1e4);
     expect(L.fixedThrust).toBe(true);
-    expect(propellantOf(L)).toBeCloseTo(155, 6); // the same tanks in either mode
-    expect(L.dryTonnes).toBe(70);
+    expect(propellantOf(L)).toBeCloseTo(160, 6); // the same tanks in either mode
+    expect(L.dryTonnes).toBe(76);
     expect(L.holdTonnes).toBe(20);
-    expect(L.legs).toEqual({ foot: 22, span: 10 });
-    expect(L.noseTip).toBe(29.5);
-    expect(L.port.pos.x).toBe(29.5);
+    expect(L.legs).toEqual({ foot: 15.5, span: 11.5 });
+    expect(L.noseTip).toBe(28);
+    expect(L.port.pos.x).toBe(28);
     expect(L.fits).toEqual({ gear: false, grapple: false });
     expect(L.aero).toBe(LIGHTER_AERO);
-    expect(LIGHTER_AERO.length).toBe(50);
-    expect(LIGHTER_AERO.diameter).toBe(9);
-    expect(LIGHTER_AERO.broadside).toBeGreaterThan(380);
-    expect(LIGHTER_AERO.broadside).toBeLessThan(400);
-    expect(LIGHTER_AERO.shield).toBeGreaterThan(600);
-    expect(LIGHTER_AERO.aftFins).toBeGreaterThan(LIGHTER_AERO.foreFins);
+    // Base first: a 40 m cone on a 16 m shield, the face 201 m^2, a shallow dish.
+    const E = L.entry!;
+    expect(LIGHTER_AERO.length).toBe(40);
+    expect(LIGHTER_AERO.diameter).toBe(16);
+    expect(E.endOn).toBeCloseTo(201, 0);
+    expect(E.shieldNormal).toEqual({ x: -1, y: 0, z: 0 });
+    expect(E.noseRadius).toBeCloseTo(19.2, 6);
+    expect(E.shieldArea).toBeGreaterThan(700);
+    expect(E.flaps).toBe(4);
+    expect(E.flapArea).toBeCloseTo(6.72, 6);
+    expect(E.liftToDrag).toBe(0.3);
+    // In aero.ts's terms she enters tail first, on an ablative face, far draggier that way than nose first.
+    expect(LIGHTER_AERO.built).toEqual({ tail: 'ablator' });
+    expect(LIGHTER_AERO.tail).toBeGreaterThan(5 * LIGHTER_AERO.nose);
+    expect(LIGHTER_AERO.rn.tail).toBe(E.noseRadius);
+    // Coming down light (dry, laden, 10 t of hydrogen left), a blunt capsule's ballistic coefficient.
+    const beta = ((L.dryTonnes + 20 + 10) * 1000) / LIGHTER_AERO.tail;
+    expect(beta).toBeGreaterThan(300);
+    expect(beta).toBeLessThan(450);
+    // Her hydrogen fits inside her at 71 kg/m^3 with room for the cabin and the engine bay.
+    expect((propellantOf(L) * 1000) / 71).toBeLessThan(2780);
     // Dearer than a pinnace, far cheaper than a hoy; hired by the day.
     expect(L.price).toBeGreaterThan(SHIP_CLASSES.lander.price);
     expect(L.price).toBeLessThan(SHIP_CLASSES.hoy.price);
@@ -107,7 +122,7 @@ describe('the lighter at the yards', () => {
     // Fly her: her build and figures.
     expect(f.fleet.switchTo(q.index!)).toBeNull();
     expect(f.ship.legs).toEqual(L.legs);
-    expect(f.ship.noseTip).toBe(29.5);
+    expect(f.ship.noseTip).toBe(LIGHTER.port);
     expect(f.ship.accel).toBeCloseTo(L.accel, 12);
     expect(f.econ.e.account.holdCapacity).toBe(20);
     // A flown lighter never meets a cradle.
@@ -214,7 +229,7 @@ describe('the lighter, flown by the landing autopilot', () => {
     expect(td!.down).toBeLessThanOrEqual(TOUCHDOWN.down);
     expect(td!.side).toBeLessThanOrEqual(TOUCHDOWN.side);
     expect(ship.hull).toBe(1);
-    // On her own legs (deployed on the way down): her origin 22 m over the ground.
+    // On her own legs (deployed on the way down): her origin LIGHTER.foot over the ground.
     expect(ship.gear).toBe(true);
     expect(ship.landed?.height).toBeCloseTo(LIGHTER.foot, 0);
     const a = SurfacePilot.ascend(ship, moon);

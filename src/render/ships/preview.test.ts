@@ -9,7 +9,7 @@ import * as THREE from 'three/webgpu';
 import { buildPacket } from './packet';
 import { buildTug, setGrapple } from './tug';
 import { buildLander, buildLandingLegs, setLegDeploy } from './lander';
-import { buildAirLander, previewTiles, setFins, setLighterLegs } from './airlander';
+import { buildAirLander, previewTiles, setEngineCovers, setFlaps, setLighterLegs } from './airlander';
 import { inspect, summary } from './shipcheck';
 import { encodePNG, rasterise, type Shot } from './softraster';
 
@@ -74,16 +74,16 @@ describe.skipIf(!OUT)('ship previews', () => {
     previewTiles();
     const l = buildAirLander();
     setLighterLegs(l, Number(process.env.SHIP_PREVIEW_LEGS ?? 1));
-    setFins(l, Number(process.env.SHIP_PREVIEW_FINS ?? 0), Number(process.env.SHIP_PREVIEW_FINS ?? 0));
+    setFlaps(l, Number(process.env.SHIP_PREVIEW_FLAPS ?? 0));
+    setEngineCovers(l, process.env.SHIP_PREVIEW_COVERS === '1');
     shots('lighter', l, {
-      // Standing: x is up. The shield faces -Z, the lee (windows, doors) +Z, the fins stick out along Y.
-      front: shot([4, 0, -150], [4, 0, 0], 30, [1, 0, 0]),
-      side: shot([4, 150, 0], [4, 0, 0], 30, [1, 0, 0]),
-      quarter: shot([20, 95, -110], [3, 0, 0], 30, [1, 0, 0]),
-      lee: shot([25, -70, 110], [3, 0, 0], 30, [1, 0, 0]),
-      nose: shot([34, 12, 22], [25, 0, 1], 40, [1, 0, 0]),
-      base: shot([-38, 20, -24], [-19, 0, 0], 40, [1, 0, 0]),
-      tiles: shot([0, 6, -16], [0, 2, -4], 40, [1, 0, 0]),
+      // Standing: x is up. The labels and the crew windows face +Z.
+      front: shot([8, 0, 110], [6, 0, 0], 30, [1, 0, 0]),
+      quarter: shot([24, 70, 80], [6, 0, 0], 30, [1, 0, 0]),
+      low: shot([-8, 40, 60], [2, 0, 0], 34, [1, 0, 0]),
+      top: shot([38, 14, 22], [24, 0, 2], 40, [1, 0, 0]),
+      base: shot([-40, 16, 24], [-12, 0, 0], 40, [1, 0, 0]),
+      bay: shot([16, 6, 22], [13, 0, 4], 40, [1, 0, 0]),
     });
   });
 });

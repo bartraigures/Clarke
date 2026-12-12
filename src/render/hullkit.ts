@@ -406,6 +406,54 @@ export function shieldTile(seed = 51, size = 1024): Tile {
   return t;
 }
 
+/**
+ * Ablative heat shield, 4 m square: bonded blocks 0.8 m across (u) by 1 m
+ * along (v) in staggered rows, with dark filled seams 1 cm wide; each block a
+ * little proud or sunk and its own shade of char, mottled and streaked along v
+ * (the flow runs up the shield), with a few drilled repair plugs.
+ */
+export function ablatorTile(seed = 61, size = 512): Tile {
+  const M = 4, W = 0.8, H = 1, NX = 5, NY = 4;
+  const t = newTile(size, M);
+  const r = rng(seed);
+  const n = NX * NY;
+  const tone = new Float32Array(n), lift = new Float32Array(n), gloss = new Float32Array(n);
+  for (let k = 0; k < n; k++) { tone[k] = (r() - 0.5) * 0.16; lift[k] = (r() - 0.5) * 0.002; gloss[k] = (r() - 0.5) * 0.12; }
+  const plugs: [number, number][] = [];
+  for (let k = 0; k < 9; k++) plugs.push([r() * M, r() * M]);
+  const mott = fbm(16, 4, seed + 1);
+  const streak = fbm(4, 3, seed + 2, 10); // long along v
+  const grain = fbm(128, 2, seed + 3);
+  const px = M / size;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = (x + 0.5) * px, v = (y + 0.5) * px;
+      // Blocks set off a quarter block from the tile's edges, so no seam lies on the wrap.
+      const bv = v + H / 2, j = Math.floor(bv / H), off = (j & 1) * W * 0.5 + W / 4;
+      const uu = (((u - off) % M) + M) % M;
+      const i = Math.floor(uu / W);
+      const k = (j % NY) * NX + (i % NX);
+      const du = uu - i * W, dv = bv - j * H;
+      const d = Math.min(du, W - du, dv, H - dv);
+      const seam = 1 - sstep(0.004, 0.007, d);
+      let plug = 0;
+      for (const [pu, pv] of plugs) {
+        const qu = Math.abs(u - pu), qv = Math.abs(v - pv);
+        const pr = Math.hypot(Math.min(qu, M - qu), Math.min(qv, M - qv));
+        if (pr < 0.035) plug = pr < 0.028 ? 1 : 0.5;
+      }
+      const m = mott(u / M, v / M), st = streak(u / M, v / M), gr = grain(u / M, v / M);
+      const idx = y * size + x;
+      t.height[idx] = lift[k] + (m - 0.5) * 0.002 + (gr - 0.5) * 0.0005 - seam * 0.003 - plug * 0.0008;
+      t.mask[idx * 4] = 0.5 * (1 + tone[k] + (m - 0.5) * 0.35 + (st - 0.5) * 0.3 + (gr - 0.5) * 0.1 - seam * 0.5 + plug * 0.25);
+      t.mask[idx * 4 + 1] = sat(0.5 + gloss[k] + (st - 0.5) * 0.15 + seam * 0.1);
+      t.mask[idx * 4 + 2] = sat(1 - seam * 0.7);
+      t.mask[idx * 4 + 3] = sat((m > 0.72 ? (m - 0.72) * 3 : 0) * (0.5 + gr));
+    }
+  }
+  return t;
+}
+
 /** Tangent-space normal map (RGBA, +Y = +v) from a tile's height, wrapping at the edges. */
 export function heightToNormal(t: Tile, gain = 1): Uint8Array {
   const { size, height } = t;
@@ -447,7 +495,7 @@ export function dataTexture(data: Uint8Array, w: number, h: number, o: { srgb?: 
   return t;
 }
 
-export type DetailKind = 'plating' | 'machinery' | 'foil' | 'radiator' | 'tiles';
+export type DetailKind = 'plating' | 'machinery' | 'foil' | 'radiator' | 'tiles' | 'ablator';
 export interface Detail { mask: THREE.DataTexture; normal: THREE.DataTexture; metres: number }
 
 const details = new Map<DetailKind, Detail>();
@@ -455,7 +503,7 @@ const details = new Map<DetailKind, Detail>();
 export function detail(kind: DetailKind): Detail {
   let d = details.get(kind);
   if (d) return d;
-  const t = kind === 'plating' ? platingTile() : kind === 'machinery' ? machineryTile() : kind === 'foil' ? foilTile() : kind === 'tiles' ? shieldTile() : radiatorTile();
+  const t = kind === 'plating' ? platingTile() : kind === 'machinery' ? machineryTile() : kind === 'foil' ? foilTile() : kind === 'tiles' ? shieldTile() : kind === 'ablator' ? ablatorTile() : radiatorTile();
   const gain = kind === 'foil' ? 0.6 : kind === 'tiles' ? 0.7 : 1;
   d = {
     mask: dataTexture(maskBytes(t), t.size, t.size, { name: `${kind}-mask` }),
@@ -921,6 +969,16 @@ const GLYPHS: Record<string, number[][]> = {
   U: [[0, 6, 0, 0.4], [4, 6, 4, 0.4], [0.4, 0, 3.6, 0]],
   V: [[0, 6, 2, 0], [4, 6, 2, 0]],
   X: [[0, 6, 4, 0], [0, 0, 4, 6]],
+  G: [[4, 6, 0.4, 6], [0, 5.6, 0, 0.4], [0.4, 0, 4, 0], [4, 0.4, 4, 2.6], [4, 3, 2.2, 3]],
+  I: [[0.8, 6, 3.2, 6], [2, 5.6, 2, 0.4], [0.8, 0, 3.2, 0]],
+  J: [[1.2, 6, 4, 6], [4, 5.6, 4, 0.4], [3.6, 0, 0.4, 0], [0, 0.4, 0, 1.6]],
+  O: [[0, 0.4, 0, 5.6], [4, 0.4, 4, 5.6], [0.4, 6, 3.6, 6], [0.4, 0, 3.6, 0]],
+  Q: [[0, 0.4, 0, 5.6], [4, 1.2, 4, 5.6], [0.4, 6, 3.6, 6], [0.4, 0, 3, 0], [2.4, 1.6, 4, 0]],
+  W: [[0, 6, 0.8, 0], [0.8, 0, 2, 3.6], [2, 3.6, 3.2, 0], [3.2, 0, 4, 6]],
+  Y: [[0, 6, 2, 3], [4, 6, 2, 3], [2, 3, 2, 0]],
+  Z: [[0, 6, 4, 6], [4, 6, 0, 0], [0, 0, 4, 0]],
+  '(': [[2.8, 6, 1.6, 4.6], [1.6, 4.6, 1.6, 1.4], [1.6, 1.4, 2.8, 0]],
+  ')': [[1.2, 6, 2.4, 4.6], [2.4, 4.6, 2.4, 1.4], [2.4, 1.4, 1.2, 0]],
 };
 
 /** Stroke a string of stencil glyphs: (x, y) the top-left in pixels, h the cap height in pixels, sx a horizontal stretch. */
