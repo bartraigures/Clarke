@@ -1,0 +1,129 @@
+// The fleet panel (key 6): every ship owned or hired, where each one is, her
+// fuel, cargo and hull, with buttons to fly her, look at her, rename her, and
+// launch a lander off a cradle; and, docked at a yard, ships to buy, a lander
+// to hire, and ships there to sell or hand back. The figures come from
+// src/sim/fleet.ts through main.ts; fleetHtml makes the HTML with no DOM, so
+// it can be tested on its own.
+//
+// Element ids, for driving it from a script:
+//   #fleet (the panel), #fleet-close, #fleet-note (the last result)
+//   buttons carry data-act (fly, view, rename, launch, buy, hire, sell) and data-i or data-cls.
+import { fmtCr } from './tradeview';
+
+export interface FleetRow {
+  i: number;
+  name: string;
+  cls: string;
+  where: string;
+  /** Tanks, fraction by mass. */
+  fuel: number;
+  cargo: number;
+  hold: number;
+  hull: number;
+  active: boolean;
+  /** The host's id, when riding a cradle. */
+  carried: string | null;
+  hired: boolean;
+  /** A lander on the flown ship's cradle, launchable now. */
+  launch?: boolean;
+}
+
+export interface YardView {
+  station: string;
+  buy: { cls: string; name: string; price: number; blurb: string; ok: boolean; reason?: string }[];
+  hire: { rate: number; ok: boolean; reason?: string } | null;
+  sell: { i: number; name: string; credits: number; ok: boolean; reason?: string; hired: boolean }[];
+}
+
+export interface FleetHooks {
+  rows(): FleetRow[];
+  /** Docked at a yard: what it offers; else null. */
+  yard(): YardView | null;
+  act(act: string, i: number, cls: string): string;
+}
+
+const esc = (s: string) => s.replace(/[<&>"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]!);
+const t = (n: number) => (n >= 10 ? n.toFixed(0) : n.toFixed(1));
+
+/** The panel's HTML (no DOM). */
+export function fleetHtml(rows: FleetRow[], yard: YardView | null): string {
+  const out: string[] = [];
+  out.push('<table><thead><tr><th class="name">Ship</th><th>Class</th><th class="name">Where</th><th>Fuel</th><th>Cargo</th><th>Hull</th><th></th></tr></thead><tbody>');
+  for (const r of rows) {
+    const btn = (act: string, label: string, tip: string) => `<button data-act="${act}" data-i="${r.i}" title="${esc(tip)}">${label}</button>`;
+    const acts = [
+      r.active ? '<b>flown</b>' : r.carried ? '' : btn('fly', 'fly', 'Fly her: she gets the camera and the helm'),
+      btn('view', 'view', 'Put the camera on her'),
+      btn('rename', 'rename', 'Give her a new name'),
+      r.launch ? btn('launch', 'launch', 'Cast her off the cradle and fly her') : '',
+    ].filter(Boolean).join(' ');
+    out.push(`<tr${r.active ? ' class="on"' : ''}><td class="name">${esc(r.name)}${r.hired ? ' (hired)' : ''}</td><td>${esc(r.cls)}</td><td class="name">${esc(r.where)}</td>` +
+      `<td>${(r.fuel * 100).toFixed(0)}%</td><td>${t(r.cargo)}/${t(r.hold)} t</td><td>${(r.hull * 100).toFixed(0)}%</td><td>${acts}</td></tr>`);
+  }
+  out.push('</tbody></table>');
+  if (yard) {
+    out.push(`<div class="sub">SHIPYARD  ${esc(yard.station)}</div><table><tbody>`);
+    for (const b of yard.buy) {
+      out.push(`<tr><td class="name" title="${esc(b.blurb)}">${esc(b.name)}</td><td>${fmtCr(b.price)}</td><td><button data-act="buy" data-cls="${b.cls}"${b.ok ? '' : ` disabled title="${esc(b.reason ?? '')}"`}>buy</button></td><td class="name dim">${b.ok ? '' : esc(b.reason ?? '')}</td></tr>`);
+    }
+    if (yard.hire) {
+      const h = yard.hire;
+      out.push(`<tr><td class="name">Pinnace for hire</td><td>${fmtCr(h.rate)} a day</td><td><button data-act="hire"${h.ok ? '' : ' disabled'}>hire</button></td><td class="name dim">${h.ok ? 'settled when you hand her back at any yard' : esc(h.reason ?? '')}</td></tr>`);
+    }
+    for (const s of yard.sell) {
+      out.push(`<tr><td class="name">${esc(s.name)}</td><td>${s.hired ? `owes ${fmtCr(-s.credits)}` : fmtCr(s.credits)}</td><td><button data-act="sell" data-i="${s.i}"${s.ok ? '' : ' disabled'}>${s.hired ? 'hand back' : 'sell'}</button></td><td class="name dim">${s.ok ? '' : esc(s.reason ?? '')}</td></tr>`);
+    }
+    out.push('</tbody></table>');
+  }
+  return out.join('');
+}
+
+export function createFleetPanel(hooks: FleetHooks) {
+  const el = document.createElement('div');
+  el.id = 'fleet';
+  el.style.display = 'none';
+  el.innerHTML = '<div class="row"><span class="title">FLEET</span><span class="grow"></span><span class="dim">6: close</span><button class="close" id="fleet-close">×</button></div><div id="fleet-body"></div><div id="fleet-note"></div>';
+  document.body.append(el);
+  const body = el.querySelector('#fleet-body') as HTMLDivElement;
+  const note = el.querySelector('#fleet-note') as HTMLDivElement;
+  let shown = '', down = false, last = 0;
+  el.addEventListener('pointerdown', () => (down = true));
+  addEventListener('pointerup', () => (down = false));
+  el.querySelector('#fleet-close')!.addEventListener('click', () => setOpen(false));
+  body.addEventListener('click', (e) => {
+    const b = (e.target as HTMLElement).closest('button') as HTMLButtonElement | null;
+    if (!b || b.disabled) return;
+    note.textContent = hooks.act(b.dataset.act ?? '', Number(b.dataset.i ?? -1), b.dataset.cls ?? '');
+    refresh(true);
+  });
+  function refresh(force = false) {
+    const html = fleetHtml(hooks.rows(), hooks.yard());
+    if (html !== shown && (force || !down)) {
+      shown = html;
+      body.innerHTML = html;
+    }
+  }
+  function setOpen(on: boolean) {
+    el.style.display = on ? '' : 'none';
+    if (on) refresh(true);
+  }
+  return {
+    get open() {
+      return el.style.display !== 'none';
+    },
+    toggle() {
+      setOpen(!this.open);
+    },
+    setOpen,
+    say(text: string) {
+      note.textContent = text;
+    },
+    /** Each frame: redraw a few times a second while open. */
+    update() {
+      const now = performance.now();
+      if (!this.open || now - last < 250) return;
+      last = now;
+      refresh();
+    },
+  };
+}

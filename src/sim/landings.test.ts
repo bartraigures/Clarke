@@ -4,6 +4,7 @@
 // generated ground through a save.
 // @ts-expect-error Node's own module; the project does not otherwise need Node's type definitions.
 import { readFileSync } from 'node:fs';
+import { fleetOfOne } from './fleet';
 import { describe, expect, it } from 'vitest';
 import { apoapsis, elementsFromState, periapsis, vec3, type Vec3 } from './kepler';
 import { qFromAxes } from './quat';
@@ -262,7 +263,7 @@ describe('a ship standing on generated ground, through a save', () => {
     ship.land({ body: body.def.id, lat, lon, groundRadius: ground(lat, lon), height: PACKET_GEAR.foot, q: qFromAxes(vec3(0, 0, 1), vec3(1, 0, 0), vec3(0, 1, 0)) });
     const s = takeSnapshot({
       t: ship.t, clockLag: 0, systems: [star.index], ship: ship.snapshot(), carriers: placesOf(sys.bodies.filter((b) => b.def.design === 'truss' || b.def.design === 'needle')),
-      berths: [], cross: null, auto: null, docking: null, visitors: [], moved: [], view: { focus: null, dist: 190, yaw: 0, pitch: 0, orbits: true },
+      berths: [], cross: null, auto: null, docking: null, visitors: [], moved: [], fleet: fleetOfOne(), view: { focus: null, dist: 190, yaw: 0, pitch: 0, orbits: true },
     }, new SectionRegistry(), 1);
     const back = decode(encode(s));
     const sys2 = make();

@@ -34,7 +34,7 @@ import { qrotate, type Quat } from './quat';
 import { nodeFromDeltaV, type Ship } from './ship';
 import type { Body } from './system';
 import {
-  PACKET_GEAR, aimAt, aimAtPad, bodyFrame, deorbitTiming, guideAscent, guideDescent, inertialToFixed, latLon, minSafeOrbitHeight,
+  aimAt, aimAtPad, bodyFrame, deorbitTiming, guideAscent, guideDescent, inertialToFixed, latLon, minSafeOrbitHeight,
   noseOf, padLatLon, planAscent, pointFrame, rangeBearing, surfaceReadout, toLocal,
   type Aim, type AscentPhase, type AscentPlan, type DescentPhase, type DescentPlan, type Ground, type Pad, type SurfaceSite, type TerrainRange,
 } from './surface';
@@ -406,7 +406,7 @@ export class SurfacePilot {
     const aim = this.aim!;
     const opt = descentFor(this.body, aim.groundRadius, this.ship.accel);
     // The guidance measures the descent to the legs' feet: the legs go down on the way.
-    this.descent = { body: this.body, aim, accel: this.ship.accel, gear: PACKET_GEAR, periapsis: periapsis ?? opt.periapsis, share: opt.share };
+    this.descent = { body: this.body, aim, accel: this.ship.accel, gear: this.ship.legs ?? this.ship.belly, periapsis: periapsis ?? opt.periapsis, share: opt.share };
   }
 
   /**
@@ -527,7 +527,7 @@ export class SurfacePilot {
     if (!on || !this.aim) return;
     const fr = pointFrame(this.body, this.aim.lat, this.aim.lon, this.aim.groundRadius, ship.t);
     const { p, u } = toLocal(fr, ship.r, ship.v);
-    if (p.z - PACKET_GEAR.foot > 120) return;
+    if (p.z - (ship.legs ?? ship.belly).foot > 120) return;
     const off = Math.hypot(p.x, p.y), creep = Math.min(0.5, 0.1 * off) / Math.max(off, 1e-6);
     const ex = -p.x * creep - u.x, ey = -p.y * creep - u.y;
     const m = Math.hypot(ex, ey);
@@ -717,7 +717,7 @@ function hoverPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, climbing: b
   const top = body.def.radius + terrainOf(body).max;
   const safeRadius = top + 500;
   const hover = climbing ? Math.max(300, safeRadius - aim.groundRadius) : 200;
-  return { body, aim, ground, gear: PACKET_GEAR, rcs: ship.rcsAccel, hover, safeRadius };
+  return { body, aim, ground, gear: ship.legs ?? ship.belly, rcs: ship.rcsAccel, hover, safeRadius };
 }
 
 /**
@@ -726,7 +726,7 @@ function hoverPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, climbing: b
  */
 function clampPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, line: 'radial' | 'axis'): HoverPlan {
   const p = hoverPlan(ship, body, aim, ground, false);
-  return { ...p, gear: { foot: ship.noseReach, span: ship.grapple?.padRadius ?? PACKET_GEAR.span }, noseDown: true, line };
+  return { ...p, gear: { foot: ship.noseReach, span: ship.grapple?.padRadius ?? (ship.legs ?? ship.belly).span }, noseDown: true, line };
 }
 
 const fmtKm = (m: number) => (m >= 2000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);

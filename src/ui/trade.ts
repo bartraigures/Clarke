@@ -20,7 +20,7 @@ import {
   GOODS, PACKET_TANK, accountSummary, bestSells, bestTrades, buy, buyRepair, marketView, maxBuy, quoteBuy, quoteSell,
   repairQuote, sell, type Economy, type GoodId,
 } from '../sim/trade';
-import { shipFuel } from '../sim/loading';
+import { shipFuel, type HullTanks } from '../sim/loading';
 import { MINING_GEAR, fitGear, gearById, gearSoldAt, removeGear, shipLoad } from '../sim/mining';
 import { GRAPPLE, fitGrapple, grappleById, removeGrapple } from '../sim/grapple';
 import { fmtSpeed } from './format';
@@ -46,6 +46,10 @@ export interface TradeHooks {
   passage(): string | null;
   /** News for any port (an observatory's report, say): lines shown above the trade hints. */
   notices?(): string[];
+  /** The flown ship's hull: unladen tanks and dry mass, for fuel (src/sim/shipclass.ts); the Packet's if not given. */
+  hull?(): HullTanks;
+  /** What a yard may fit the flown ship with (her class); everything if not given. */
+  fits?(): { gear: boolean; grapple: boolean };
 }
 
 type Side = 'buy' | 'sell';
@@ -163,14 +167,24 @@ export function createTradeUi(hooks: TradeHooks) {
   const fuelTarget = (plus: boolean) => (plus ? Math.min(1, ship.propellant + 0.1) : 1);
   const hullTarget = (plus: boolean) => (plus ? Math.min(1, ship.hull + 0.1) : 1);
 
+  /** A fitting her class cannot take. */
+  function refusal(id: string): string | null {
+    const f = hooks.fits?.();
+    if (f && !f.gear && id === 'trade-gearfit') return 'Mining gear goes on a Packet: this hull cannot take it';
+    if (f && !f.grapple && id === 'trade-grapplefit') return 'This hull cannot take a rock grapple';
+    return null;
+  }
+
   function serviceQuote(id: string): Msg | null {
     const at = station();
     if (!at) return null;
     const econ = hooks.econ(), t = hooks.now();
     if (id === 'trade-fuel10' || id === 'trade-fuelfill') {
       const plus = id === 'trade-fuel10';
-      return fuelLine(shipFuel(econ, at.id, t, ship, fuelTarget(plus)), plus ? 'Fuel +10%' : 'Fill');
+      return fuelLine(shipFuel(econ, at.id, t, ship, fuelTarget(plus), false, hooks.hull?.()), plus ? 'Fuel +10%' : 'Fill');
     }
+    const no = refusal(id);
+    if (no) return { ok: false, text: no };
     if (id === 'trade-gearfit' || id === 'trade-gearoff') {
       const q = id === 'trade-gearfit' ? fitGear(econ, at.id, false) : removeGear(econ, at.id, false);
       return q.ok ? { ok: true, text: id === 'trade-gearfit' ? `Fit ${MINING_GEAR.name}: costs ${fmtCr(q.credits)}, ${MINING_GEAR.mass} t` : `Take the gear off: the yard pays ${fmtCr(q.credits)}` } : { ok: false, text: q.reason ?? 'Not possible' };
@@ -190,7 +204,9 @@ export function createTradeUi(hooks: TradeHooks) {
     const at = station();
     if (!at) return;
     const econ = hooks.econ(), t = hooks.now();
-    if (id === 'trade-gearfit' || id === 'trade-gearoff') {
+    const no = refusal(id);
+    if (no) last = { ok: false, text: no };
+    else if (id === 'trade-gearfit' || id === 'trade-gearoff') {
       const fit = id === 'trade-gearfit';
       const q = fit ? fitGear(econ, at.id) : removeGear(econ, at.id);
       if (q.ok) hooks.cargoChanged(); // the gear's mass
@@ -202,7 +218,7 @@ export function createTradeUi(hooks: TradeHooks) {
       last = q.ok ? { ok: true, text: fit ? `Fitted ${GRAPPLE.name} for ${fmtCr(q.credits)}; now ${fmtCr(q.balance)}` : `Grapple taken off; the yard paid ${fmtCr(q.credits)}; now ${fmtCr(q.balance)}` } : { ok: false, text: q.reason ?? 'Not possible' };
     } else if (id === 'trade-fuel10' || id === 'trade-fuelfill') {
       const plus = id === 'trade-fuel10';
-      const q = shipFuel(econ, at.id, t, ship, fuelTarget(plus), true);
+      const q = shipFuel(econ, at.id, t, ship, fuelTarget(plus), true, hooks.hull?.());
       const m = fuelLine(q, plus ? 'Bought fuel' : 'Filled');
       if (q.ok && q.caloricTonnes > 0) ship.dvSpent = q.dvSpent;
       last = m;
@@ -304,7 +320,7 @@ export function createTradeUi(hooks: TradeHooks) {
     }
 
     // Ship services.
-    const fill = shipFuel(econ, at.id, t, ship, 1);
+    const fill = shipFuel(econ, at.id, t, ship, 1, false, hooks.hull?.());
     fuelOut.innerHTML = `Fuel <b>${(ship.propellant * 100).toFixed(1)}%</b>   Δv left ${fmtSpeed(ship.dvLeft)}   ` +
       (fill.to - fill.from < 1e-6 ? 'tanks full' : fill.ok ? `fill ${fmtCr(fill.cost)}` : esc(fill.reason ?? ''));
     const rep = repairQuote(econ, at.id, t, ship.hull, 1);
@@ -312,16 +328,17 @@ export function createTradeUi(hooks: TradeHooks) {
     const fitted = gearById(econ.account.gear), yard = gearSoldAt(econ, at.id);
     gearOut.innerHTML = fitted ? `Mining gear: <b>${esc(fitted.name)}</b> fitted (${fitted.mass} t)` :
       `Mining gear: none${yard ? `   ${esc(MINING_GEAR.name)}, ${MINING_GEAR.mass} t, ${fmtCr(MINING_GEAR.price)}` : '   (no yard here fits it)'}`;
-    gearFit.style.display = !fitted && yard ? '' : 'none';
+    const fits = hooks.fits?.() ?? { gear: true, grapple: true };
+    gearFit.style.display = !fitted && yard && fits.gear ? '' : 'none';
     gearOff.style.display = fitted && yard ? '' : 'none';
     const grap = grappleById(econ.account.grapple);
     grapOut.innerHTML = grap ? `Rock grapple: <b>${esc(grap.name)}</b> fitted (${grap.mass} t)` :
       `Rock grapple: none${yard ? `   ${esc(GRAPPLE.name)}, ${GRAPPLE.mass} t, ${fmtCr(GRAPPLE.price)}` : '   (no yard here fits it)'}`;
-    grapFit.style.display = !grap && yard ? '' : 'none';
+    grapFit.style.display = !grap && yard && fits.grapple ? '' : 'none';
     grapOff.style.display = grap && yard ? '' : 'none';
     const cargo = shipLoad(econ.account);
     perfOut.textContent = `Laden with ${fmtTonnes(cargo)} t${fitted || grap ? ' (fittings included)' : ''}: drive ${(ship.accel / 9.80665).toFixed(3)} g, Δv ${fmtSpeed(ship.dvCapacity)} on full tanks` +
-      (cargo > 0 ? ` (empty hold: ${fmtSpeed(PACKET_TANK.dvCapacity)})` : '');
+      (cargo > 0 ? ` (empty hold: ${fmtSpeed((hooks.hull?.().tank ?? PACKET_TANK).dvCapacity)})` : '');
     if (v?.kind === 'carrier') {
       const kept = v.lines.filter((l) => l.traded).map((l) => l.name).join(', ');
       const pass = hooks.passage();

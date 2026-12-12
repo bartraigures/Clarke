@@ -15,6 +15,7 @@ import {
 } from './grapple';
 import { qFromAxes } from './quat';
 import { MIGRATIONS, decode, encode, migrate, SAVE_VERSION } from '../save';
+import { fleetOfOne } from './fleet';
 
 const D = Math.PI / 180;
 const crossV = (a: Vec3, b: Vec3) => vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
@@ -664,7 +665,7 @@ describe('pulsed pushing: clamped off the pole, the drive fires only in a window
       if (save) {
         const moved = movedRocks(sys.bodies);
         const snap = { version: SAVE_VERSION, savedAt: 0, t: ship.t, clockLag: 0, systems: [], ship: ship.snapshot(), carriers: [], berths: [], cross: null, auto: null, docking: null, surface: null,
-          view: { focus: null, dist: 1, yaw: 0, pitch: 0, orbits: true }, visitors: [], moved };
+          view: { focus: null, dist: 1, yaw: 0, pitch: 0, orbits: true }, visitors: [], moved, fleet: fleetOfOne() };
         const back = decode(encode(snap as never));
         const sys2 = world();
         restoreMovedRocks(sys2.bodies, back.moved, (id) => (sys2.has(id) ? sys2.get(id) : undefined));
@@ -706,7 +707,7 @@ describe('a moved rock in the save', () => {
     expect(el1).not.toEqual(el0);
     // Through the save's text.
     const snap = { version: SAVE_VERSION, savedAt: 0, t: ship.t, clockLag: 0, systems: [], ship: ship.snapshot(), carriers: [], berths: [], cross: null, auto: null, docking: null, surface: null,
-      view: { focus: null, dist: 1, yaw: 0, pitch: 0, orbits: true }, visitors: [], moved };
+      view: { focus: null, dist: 1, yaw: 0, pitch: 0, orbits: true }, visitors: [], moved, fleet: fleetOfOne() };
     const back = decode(encode(snap as never));
     expect(back.moved).toEqual(moved);
     // Into a fresh world, where Bennu is on its own orbit, and back again.

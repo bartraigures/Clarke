@@ -25,6 +25,9 @@ export const SHIP_PORT: Port = { pos: vec3(57.0, 0, -4.4), axis: vec3(1, 0, 0) }
 /** How far a port's collar stands proud of the hub's end, m. */
 export const COLLAR = 4;
 
+/** A ship's own port: her class's (sim/shipclass.ts), or the Packet's. */
+export const portOf = (ship: Ship): Port => ship.port ?? SHIP_PORT;
+
 const portCache = new WeakMap<Body, Port[]>();
 
 /**
@@ -163,11 +166,12 @@ function crossAxes(axis: Vec3): { x: Vec3; y: Vec3 } {
 export function approach(ship: Ship, station: Body, only?: Port): Approach {
   stateAt(station.def.elements!, station.orbitMu, ship.t, sr, sv);
   // Ship's port in system axes, relative to the station's centre, and its velocity (turning included).
-  qrotate(ship.q, SHIP_PORT.pos, a);
+  const SP = portOf(ship);
+  qrotate(ship.q, SP.pos, a);
   const px = ship.r.x - sr.x + a.x, py = ship.r.y - sr.y + a.y, pz = ship.r.z - sr.z + a.z;
-  qrotate(ship.q, vec3(ship.w.y * SHIP_PORT.pos.z - ship.w.z * SHIP_PORT.pos.y, ship.w.z * SHIP_PORT.pos.x - ship.w.x * SHIP_PORT.pos.z, ship.w.x * SHIP_PORT.pos.y - ship.w.y * SHIP_PORT.pos.x), b);
+  qrotate(ship.q, vec3(ship.w.y * SP.pos.z - ship.w.z * SP.pos.y, ship.w.z * SP.pos.x - ship.w.x * SP.pos.z, ship.w.x * SP.pos.y - ship.w.y * SP.pos.x), b);
   const vx0 = ship.v.x - sv.x + b.x, vy0 = ship.v.y - sv.y + b.y, vz0 = ship.v.z - sv.z + b.z;
-  qrotate(ship.q, SHIP_PORT.axis, c);
+  qrotate(ship.q, SP.axis, c);
 
   let best: Approach | null = null;
   const spinning = isVisitor(station);
@@ -232,7 +236,7 @@ export function contact(ship: Ship, station: Body, only?: Port): Contact {
     up.x /= um; up.y /= um; up.z /= um;
     const side = vec3(up.y * nose.z - up.z * nose.y, up.z * nose.x - up.x * nose.z, up.x * nose.y - up.y * nose.x);
     ship.q = qFromAxes(nose, side, up);
-    const tip = qrotate(ship.q, SHIP_PORT.pos, vec3());
+    const tip = qrotate(ship.q, portOf(ship).pos, vec3());
     ship.dock(station, vec3(now.pos.x - tip.x, now.pos.y - tip.y, now.pos.z - tip.z));
     return 'docked';
   }
@@ -256,6 +260,6 @@ export function contact(ship: Ship, station: Body, only?: Port): Contact {
 /** Release from the station with a gentle push straight out of the port. */
 export function undock(ship: Ship): void {
   if (!ship.docked) return;
-  const nose = qrotate(ship.q, SHIP_PORT.axis, vec3());
+  const nose = qrotate(ship.q, portOf(ship).axis, vec3());
   ship.undock(vec3(-0.2 * nose.x, -0.2 * nose.y, -0.2 * nose.z));
 }

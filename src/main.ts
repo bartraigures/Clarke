@@ -40,15 +40,19 @@ import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
-import { PACKET_DRY_MASS, addSites, carrierPassage, cargoMass, createEconomy, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
+import { addSites, carrierPassage, cargoMass, createEconomy, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { MINING_GEAR, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
 import { createMiningPanel } from './ui/mining';
 import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
 import {
-  GRAPPLE, applyPairLoad, clampRefusal, equatorPoint, grappleById, isPushDirName, movedRocks, pairFigures, polePoint, pushPhase, pushWindow, rockMass,
-  setPairLoaded, type PushDirName,
+  GRAPPLE, clampRefusal, equatorPoint, grappleById, isPushDirName, movedRocks, polePoint, pushPhase, pushWindow, rockMass,
+  type PushDirName,
 } from './sim/grapple';
 import { buildGrapple } from './render/ships/grapple';
+import { Fleet, cradleOrigin, type FleetShip } from './sim/fleet';
+import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
+import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
+import { createFleetPanel, type FleetRow, type YardView } from './ui/fleet';
 import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
 // Surface landing (see the "surface" groups below).
@@ -99,6 +103,8 @@ interface Target {
   radius: number;
   pos: Vec3;
   body: Body | null;
+  /** For a ship of the fleet not flown: the body she is near, for which star's family she belongs to. */
+  home?: Body;
 }
 const shipTarget: Target = { name: 'Packet', kind: 'ship', radius: 22.5 * PACKET_SCALE, pos: vec3(), body: null };
 const targets: Target[] = [
@@ -763,8 +769,9 @@ cross.frame = SOLSYS;
 // ---------- trade (src/sim/trade.ts; the panel is src/ui/trade.ts) ----------
 /** The economy: markets, credits and the hold. Replaced when a save is loaded. */
 let econ = createEconomy();
-/** The ship's drive with an empty hold; cargo scales it down (src/sim/loading.ts). */
-const BASE_ACCEL = ship.accel;
+/** The ships owned (src/sim/fleet.ts): `ship` is the one flown; her class sets her drive, tanks, legs and port (src/sim/shipclass.ts). */
+const fleet = new Fleet(ship, () => econ.account, (id) => sys.get(id));
+const flownClass = () => SHIP_CLASSES[fleet.current.cls];
 /** Market sites of each generated system made so far, to add again to an economy restored from a save. */
 const tradeSites: StationSite[][] = [];
 // Sol's generated surface bases (Mars, Ceres, Callisto; Midbay Hard is the Moon's own): known to the
@@ -888,7 +895,7 @@ function passageFare(order: StarOrder, cruise: number): { cost: number; carrier:
   const d = star ? star.pc! * PARSEC : 0;
   const from = shipFromSol(vec3());
   const dist = star ? Math.hypot(star.dir[0] * d - from.x, star.dir[1] * d - from.y, star.dir[2] * d - from.z) : Math.hypot(from.x, from.y, from.z);
-  const { cost } = carrierPassage(dist, cruise, cargoMass(econ.account), PACKET_DRY_MASS + fittedMass(econ.account)); // the gear rides as ship
+  const { cost } = carrierPassage(dist, cruise, cargoMass(econ.account), flownClass().dryTonnes + fittedMass(econ.account) + fleet.carriedMass(fleet.current)); // the gear and a carried lander ride as ship
   return { cost, carrier, to: star ? starLabel(star) : 'Sol', star: index };
 }
 
@@ -1160,7 +1167,8 @@ function placeWorld(cx: number, cy: number, cz: number, aboard = rides(state.foc
       const p = v.target.pos;
       v.object.position.set(p.x - cx, p.y - cy, p.z - cz);
       // Only this star's family is drawn; the others are light-years off.
-      v.object.visible = !v.target.body || sysOf(v.target.body) === H;
+      const hb = v.target.body ?? v.target.home;
+      v.object.visible = !hb || sysOf(hb) === H;
       if (v.orbit && !v.object.visible) v.orbit.visible = false;
       if (turned && v.target !== shipTarget) v.object.quaternion.copy(baseQ.get(v.object) ?? qNone);
       const parent = v.target.body?.parent;
@@ -1202,7 +1210,8 @@ function placeWorld(cx: number, cy: number, cz: number, aboard = rides(state.foc
     into.set(x + sx - n.x - o.x, y + sy - n.y - o.y, z + sz - n.z - o.z).applyQuaternion(qTurn).add(vB.set(tx, ty, tz));
   for (const v of views) {
     const p = v.target.pos, rider = rides(v.target);
-    const S = v.target.body ? sysOf(v.target.body).origin : F;
+    const hb = v.target.body ?? v.target.home;
+    const S = hb ? sysOf(hb).origin : F;
     sx = S.x - F.x; sy = S.y - F.y; sz = S.z - F.z;
     if (rider) {
       v.object.position.set(p.x - n.x + tx, p.y - n.y + ty, p.z - n.z + tz);
@@ -1794,6 +1803,7 @@ addEventListener('keydown', (e) => {
     return void (tradeUi.toggle() || say('Station services: dock at a station, or land on a pad, first'));
   }
   if (key === '4') return void toggleMining(); // mining, while landed
+  if (key === '6') return void fleetPanel.toggle(); // the fleet (k is taken: hand control's slide down)
   if (surfaceKey(key, e.shiftKey)) return e.preventDefault(); // landing: throttle, legs, lift-off, landing autopilot
   if (flight.on) {
     if (key === 't') return void (ship.controls.hold = !ship.controls.hold);
@@ -2586,7 +2596,7 @@ function ramaHud(lines: string[]): void {
   const b = ship.habitat;
   if (!b) return;
   const c = b.relPos, cv = b.relVel;
-  const r = habReadout(b.def, { x: ship.r.x - c.x, y: ship.r.y - c.y, z: ship.r.z - c.z }, { x: ship.v.x - cv.x, y: ship.v.y - cv.y, z: ship.v.z - cv.z }, ship.q, ship.w, ship.gearNow, NOSE_TIP);
+  const r = habReadout(b.def, { x: ship.r.x - c.x, y: ship.r.y - c.y, z: ship.r.z - c.z }, { x: ship.v.x - cv.x, y: ship.v.y - cv.y, z: ship.v.z - cv.z }, ship.q, ship.w, ship.gearNow, ship.noseTip);
   if (ship.habLanded) {
     lines.push(`<b>${ship.crashed ? 'WRECKED' : 'LANDED'}</b> on the floor of ${b.def.name}, ${(r.along / 1e3).toFixed(1)} km ${r.along >= 0 ? 'north' : 'south'} of the middle   apparent g ${(r.g / 9.81).toFixed(2)}${ship.crashed ? '' : '   u: lift off'}`);
     return;
@@ -2780,7 +2790,7 @@ const surfaceApi = {
 
 // ---------- station services ----------
 /** Cargo has come aboard or gone ashore: drive and tanks follow it, with the same propellant aboard. */
-const cargoChanged = () => applyPairLoad(ship, shipLoad(econ.account), clampedRockKg(), BASE_ACCEL); // (shipLoad: the hold and any fitted gear; and a rock she is clamped to)
+const cargoChanged = () => fleet.reload(fleet.current); // (src/sim/fleet.ts: the hold, any fitted gear, a lander on her cradle; and a rock she is clamped to)
 const tradeUi = createTradeUi({
   econ: () => econ,
   now: () => state.t,
@@ -2817,6 +2827,8 @@ const tradeUi = createTradeUi({
     return list;
   },
   cargoChanged,
+  hull: () => ({ tank: flownClass().tank, dryMass: flownClass().dryTonnes }),
+  fits: () => flownClass().fits,
   passage: () => {
     if (away()) return paidPassage ? `Passage paid${cross.dest ? ` to ${cross.dest.name}` : ''}.` : null;
     // An example fare: home to Sol, or from Sol to the nearest named star.
@@ -2842,7 +2854,7 @@ registerSaveSection('trade', {
       const p = d.paidPassage;
       paidPassage = p && typeof p.carrier === 'string' && (p.star === null || Number.isInteger(p.star)) ? { carrier: p.carrier, star: p.star } : null;
       // The ship's dvSpent was saved with this cargo aboard: set the capacity to match, converting nothing.
-      setPairLoaded(ship, shipLoad(econ.account), clampedRockKg(), BASE_ACCEL);
+      fleet.refit(fleet.current);
     } catch (e) {
       resetTrade();
       throw e;
@@ -3031,7 +3043,7 @@ function releaseRock(): string {
 /** The HUD's lines while clamped. */
 function grappleHud(lines: string[]): void {
   const L = ship.landed!, rock = ship.parent;
-  const M = rockMass(rock), fig = pairFigures(shipLoad(econ.account), M / 1000, BASE_ACCEL);
+  const M = rockMass(rock), fig = classFigures(flownClass(), shipLoad(econ.account) + fleet.carriedMass(fleet.current), M / 1000);
   const rep = ship.pushReport();
   const why = ship.pushRefusal();
   const t = (kg: number) => `${Math.round(kg / 1000).toLocaleString('en-GB')} t`;
@@ -3124,11 +3136,301 @@ const grappleApi = {
   },
 };
 
+// ---------- the fleet ----------
+// Several ships (src/sim/fleet.ts): one flown, `ship`; the others left where
+// they are, each moved by her own physics every frame (fleetTick), and drawn
+// with her class's model and a label. Key 6: the fleet panel (src/ui/fleet.ts):
+// fly another ship, look at one, rename, launch a pinnace off the Packet's
+// cradle; docked at a yard, buy, hire and sell. A flown pinnace whose port
+// meets a free cradle latches on (the docking capture rules), and her host is
+// flown again. Switching is refused while she is under power or an autopilot
+// has her (the simplest honest rule: nothing is flown unattended).
+interface FleetView { view: View; cls: ClassId }
+const fleetViews = new Map<string, FleetView>();
+const fleetPool: FleetView[] = []; // models no longer needed, kept for reuse
+const fleetPanel = createFleetPanel({ rows: () => fleetRows(), yard: () => yardView(), act: (a, i, cls) => fleetAct(a, i, cls) });
+shipView.object.add(buildCradle()); // the Packet's lander cradle, under her keel
+
+function fleetView(fs: FleetShip): FleetView {
+  const k = fleetPool.findIndex((v) => v.cls === fs.cls);
+  let fv: FleetView;
+  if (k >= 0) {
+    fv = fleetPool.splice(k, 1)[0];
+    fv.view.object.visible = true;
+  } else {
+    const target: Target = { name: fs.name, kind: 'ship', radius: SHIP_CLASSES[fs.cls].radius, pos: vec3(), body: null };
+    const object = buildShipModel(fs.cls);
+    scene.add(object);
+    const label = makeLabel(fs.name, 'ship');
+    label.addEventListener('click', () => setFocus(target));
+    fv = { view: { target, object, orbit: null, label, spin: null, screen: { x: 0, y: 0, visible: false } }, cls: fs.cls };
+  }
+  views.push(fv.view);
+  targets.push(fv.view.target);
+  return fv;
+}
+function dropView(fv: FleetView): void {
+  if (state.focus === fv.view.target) setFocus(shipTarget);
+  views.splice(views.indexOf(fv.view), 1);
+  targets.splice(targets.indexOf(fv.view.target), 1);
+  fv.view.object.visible = false;
+  fv.view.label.style.display = 'none';
+  fleetPool.push(fv);
+}
+/** Each frame: a view for each ship not flown, where she is now; the flown ship's name on her label. */
+function syncFleet(): void {
+  for (const [id, fv] of fleetViews) {
+    const fs = fleet.byId(id);
+    if (!fs || fs === fleet.current || fs.cls !== fv.cls) {
+      dropView(fv);
+      fleetViews.delete(id);
+    }
+  }
+  for (const fs of fleet.ships) {
+    if (fs === fleet.current) continue;
+    let fv = fleetViews.get(fs.id);
+    if (!fv) fleetViews.set(fs.id, (fv = fleetView(fs)));
+    const s = fs.ship, p = s.parent.pos, tg = fv.view.target;
+    tg.pos.x = p.x + s.r.x; tg.pos.y = p.y + s.r.y; tg.pos.z = p.z + s.r.z;
+    tg.home = s.parent;
+    if (tg.name !== fs.name) fv.view.label.textContent = tg.name = fs.name;
+    fv.view.object.quaternion.set(s.q[0], s.q[1], s.q[2], s.q[3]);
+  }
+  const me = fleet.current;
+  if (shipTarget.name !== me.name) shipView.label.textContent = shipTarget.name = me.name;
+  shipTarget.radius = SHIP_CLASSES[me.cls].radius;
+}
+/** The fleet has changed (bought, sold, switched, loaded): views and the flown ship's dress. */
+function fleetChanged(): void {
+  syncFleet();
+  dressActive(0);
+}
+
+// The flown ship's model: the Packet is shipView itself; another class is drawn by her own model inside it, the Packet's parts hidden.
+let packetParts: THREE.Object3D[] | null = null;
+const packetVis = new Map<THREE.Object3D, boolean>();
+const altModels = new Map<ClassId, { model: THREE.Group; plume: ReturnType<typeof attachExhaust> }>();
+let dressedAs: ClassId = 'packet';
+function dressActive(dt: number): void {
+  const cls = fleet.current.cls;
+  packetParts ??= [...shipView.object.children];
+  if (cls !== dressedAs) {
+    if (dressedAs === 'packet') for (const c of packetParts) packetVis.set(c, c.visible);
+    else altModels.get(dressedAs)!.model.visible = false;
+    if (cls === 'packet') for (const c of packetParts) c.visible = packetVis.get(c) ?? true;
+    else {
+      let a = altModels.get(cls);
+      if (!a) {
+        const model = buildShipModel(cls);
+        model.scale.setScalar(1); // inside shipView, already scaled to metres
+        shipView.object.add(model);
+        a = { model, plume: attachExhaust(model, cls === 'hoy' ? 'tug' : 'lander') };
+        altModels.set(cls, a);
+      }
+      a.model.visible = true;
+    }
+    dressedAs = cls;
+  }
+  // A pinnace on her cradle: placed again after the flown ship's attitude was settled this frame, so she does not lag it.
+  for (const fs of fleet.carried(fleet.current)) {
+    const fv = fleetViews.get(fs.id);
+    if (!fv) continue;
+    fleet.ride(fs);
+    const o = qrotate(ship.q, cradleOrigin(fs.cls), vec3()), p = shipView.object.position;
+    fv.view.object.position.set(p.x + o.x, p.y + o.y, p.z + o.z);
+    fv.view.object.quaternion.set(fs.ship.q[0], fs.ship.q[1], fs.ship.q[2], fs.ship.q[3]);
+  }
+  if (cls === 'packet') return;
+  for (const c of packetParts) c.visible = false; // (the rig, grapple and legs are shown by their own code each frame)
+  altModels.get(cls)!.plume.update(dt, ship.burn ? 1 : (ship.free || ship.clampedTo) && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
+}
+
+/** Each frame, after the flown ship has moved: the others move on, and a flown pinnace may meet a cradle. */
+function fleetTick(): void {
+  fleet.advance(state.t);
+  if (fleet.current.cls === 'lander' && ship.free && !docking && !surface && !ship.crashed) {
+    const me = fleet.current.name;
+    const hit = fleet.cradleContact();
+    if (hit === 'recovered') {
+      afterSwitch();
+      say(`${me} latched onto ${fleet.current.name}'s cradle: aboard ${fleet.current.name}`, 7000);
+    } else if (hit === 'bumped') say('HARD CONTACT with the cradle');
+  }
+}
+
+/** Why the flown ship cannot be left now (main.ts's part: the autopilots, star flight), or null. */
+function leaveRefusal(): string | null {
+  if (cross.ship) return 'Under way between the stars: wait until she is in orbit';
+  if (docking) return 'The docking autopilot has her: g cancels it';
+  if (surface) return 'The landing autopilot has her: let it finish, or take her by hand (r)';
+  return null;
+}
+/** Fly ship i. */
+function switchShip(i: number): string {
+  if (!fleet.ships[i]) return 'No such ship';
+  if (i === fleet.active) return `Already aboard ${fleet.current.name}`;
+  const no = leaveRefusal() ?? fleet.switchTo(i);
+  if (no) return say(no, 6000), no;
+  afterSwitch();
+  const m = `Aboard ${fleet.current.name}: ${fleet.where(fleet.current)}`;
+  say(m);
+  return m;
+}
+/** A different ship is flown: everything that followed the last one starts again from this one. */
+function afterSwitch(): void {
+  Object.assign(auto, { target: null, status: 'No destination set', legs: 0 });
+  stopMining(mining);
+  held.clear();
+  flight.on = ship.free && !ship.docked && !ship.crashed;
+  flight.portView = flight.portAuto = false;
+  lastClamp = ship.clampedTo?.def.id ?? '';
+  lastRockVersion = ship.rockVersion;
+  wasDocked = !!ship.docked;
+  wasLanded = !!ship.landed;
+  wasFlying = false;
+  attitudeSet = true;
+  trajectoryKey = '';
+  placeShip();
+  fleetChanged();
+  setFocus(shipTarget);
+}
+function viewShip(i: number): string {
+  const fs = fleet.ships[i];
+  if (!fs) return 'No such ship';
+  syncFleet();
+  setFocus(fs === fleet.current ? shipTarget : fleetViews.get(fs.id)!.view.target);
+  return `Camera on ${fs.name}`;
+}
+/** The yard where the flown ship is docked, or null. */
+function yardHere(): Body | null {
+  const st = ship.docked?.station;
+  return st && !isVisitor(st) && !away() && gearSoldAt(econ, st.def.id) ? st : null;
+}
+function buyShip(cls: string): string {
+  if (!isClassId(cls)) return `No such class (${Object.keys(SHIP_CLASSES).join(', ')})`;
+  const st = yardHere();
+  if (!st) return 'Dock at a station with a shipyard first';
+  const q = fleet.buy(cls, st, state.t, true);
+  if (!q.ok) return q.reason ?? 'Not possible';
+  const fs = fleet.ships[q.index!];
+  fleetChanged();
+  return `Bought ${fs.name} for ${fmtCr(q.credits)}: ${fleet.where(fs)}. Now ${fmtCr(econ.account.credits)}`;
+}
+function hireLander(): string {
+  const st = yardHere();
+  if (!st) return 'Dock at a station with a shipyard first';
+  const q = fleet.hire(st, state.t, true);
+  if (!q.ok) return q.reason ?? 'Not possible';
+  const fs = fleet.ships[q.index!];
+  fleetChanged();
+  return `Hired ${fs.name} at ${fmtCr(q.credits)} a day: ${fleet.where(fs)}. Hand her back at any yard`;
+}
+function sellShip(i: number): string {
+  const st = yardHere(), fs = fleet.ships[i];
+  if (!st) return 'Dock at a station with a shipyard first';
+  if (!fs) return 'No such ship';
+  const q = fleet.sell(i, st, state.t, true);
+  if (!q.ok) return q.reason ?? 'Not possible';
+  fleetChanged();
+  cargoChanged();
+  return fs.hire ? `Handed back ${fs.name}: ${fmtCr(-q.credits)} for the hire. Now ${fmtCr(econ.account.credits)}` : `Sold ${fs.name} for ${fmtCr(q.credits)}. Now ${fmtCr(econ.account.credits)}`;
+}
+function renameShip(i: number, name: string): string {
+  const no = fleet.rename(i, name);
+  if (no) return no;
+  syncFleet();
+  return `Renamed: ${fleet.ships[i].name}`;
+}
+/** Launch the pinnace on the flown ship's cradle (or ship i), and fly her off it by hand. */
+function launchLander(i?: number): string {
+  const k = i ?? fleet.ships.findIndex((s) => s.carriedBy === fleet.current.id);
+  if (k < 0) return 'Nothing on her cradle';
+  const no = leaveRefusal();
+  if (no) return no;
+  const r = fleet.launch(k);
+  if (typeof r === 'string') return say(r, 6000), r;
+  const m = switchShip(r);
+  setFlight(true);
+  return `Launched: ${m}. Hand control; drifting off at 0.3 m/s`;
+}
+
+function fleetRows(): FleetRow[] {
+  return fleet.list().map((r) => ({ ...r, launch: !!r.carried && r.carried === fleet.current.id }));
+}
+function yardView(): YardView | null {
+  const st = yardHere();
+  if (!st) return null;
+  const hire = fleet.hire(st, state.t, true, false);
+  return {
+    station: st.def.name,
+    buy: (Object.keys(SHIP_CLASSES) as ClassId[]).map((cls) => {
+      const c = SHIP_CLASSES[cls], q = fleet.buy(cls, st, state.t, true, false);
+      return { cls, name: c.name, price: c.price, blurb: c.blurb, ok: q.ok, reason: q.reason };
+    }),
+    hire: { rate: SHIP_CLASSES.lander.hirePerDay!, ok: hire.ok, reason: hire.reason },
+    sell: fleet.ships.flatMap((fs, i) => {
+      if (i === fleet.active || fleet.stationOf(fs) !== st) return [];
+      const q = fleet.sell(i, st, state.t, true, false);
+      return [{ i, name: fs.name, credits: q.ok ? q.credits : 0, ok: q.ok, reason: q.reason, hired: !!fs.hire }];
+    }),
+  };
+}
+function fleetAct(act: string, i: number, cls: string): string {
+  if (act === 'fly') return switchShip(i);
+  if (act === 'view') return viewShip(i);
+  if (act === 'launch') return launchLander(i);
+  if (act === 'buy') return buyShip(cls);
+  if (act === 'hire') return hireLander();
+  if (act === 'sell') return sellShip(i);
+  if (act === 'rename') {
+    const fs = fleet.ships[i];
+    const n = fs ? prompt(`A new name for ${fs.name}`, fs.name) : null;
+    return n === null ? '' : renameShip(i, n);
+  }
+  return '';
+}
+/** The HUD's lines: which ship, and a flown pinnace's approach to a cradle. */
+function fleetHud(lines: string[]): void {
+  if (fleet.ships.length > 1) lines.push(`aboard  <b>${fleet.current.name.replace(/[<&]/g, '')}</b>, ${SHIP_CLASSES[fleet.current.cls].name}   (6: fleet of ${fleet.ships.length})`);
+  const ap = fleet.cradleApproach(5000);
+  if (ap) lines.push(`cradle  ${ap.host.name.replace(/[<&]/g, '')}   ${ap.range < 100 ? `${ap.range.toFixed(1)} m` : fmtDist(ap.range)}   closing ${ap.closing.toFixed(2)} m/s   ${ap.angle.toFixed(1)}° off   (latch: ≤1.2 m, ≤0.4 m/s, ≤6°)`);
+}
+/** window.space.fleet: for the console and test scripts. */
+const fleetApi = {
+  list: () => fleet.list(),
+  switch: (i: number) => switchShip(i),
+  rename: (i: number, name: string) => renameShip(i, name),
+  buy: (cls: string) => buyShip(cls),
+  sell: (i: number) => sellShip(i),
+  hire: () => hireLander(),
+  launch: (i?: number) => launchLander(i),
+  view: (i: number) => viewShip(i),
+  /** The flown pinnace's port against the nearest free cradle. */
+  cradle: () => fleet.cradleApproach(),
+  panel: () => fleetPanel.toggle(),
+  /** Testing: dock the flown ship outright at a free port of a station in her system (default High Dock). */
+  dockAt: (id = 'highdock') => {
+    const st = findBody(id);
+    if (!st || st.def.kind !== 'station' || isVisitor(st) || isCarrier(st)) return `No station ${id}`;
+    const no = leaveRefusal();
+    if (no) return no;
+    const port = fleet.freePort(st);
+    if (!port) return `No free port at ${st.def.name}`;
+    setFlight(false);
+    Object.assign(auto, { target: null, status: 'No destination set', legs: 0 });
+    Fleet.dockAt(ship, st, port);
+    afterSwitch();
+    return dockedNote();
+  },
+  fleet,
+};
+
 function resetTrade() {
   econ = createEconomy();
   for (const s of tradeSites) addSites(econ, s);
   paidPassage = null;
-  setPairLoaded(ship, 0, clampedRockKg(), BASE_ACCEL);
+  econ.account.holdCapacity = flownClass().holdTonnes;
+  fleet.refit(fleet.current);
   mining = newMining();
 }
 
@@ -3382,7 +3684,7 @@ const ramaApi = {
     if (!b) return 'No Rama (space.rama.create())';
     if (!ship.habitat) return 'Not inside';
     const c = b.relPos, cv = b.relVel;
-    const r = habReadout(b.def, { x: ship.r.x - c.x, y: ship.r.y - c.y, z: ship.r.z - c.z }, { x: ship.v.x - cv.x, y: ship.v.y - cv.y, z: ship.v.z - cv.z }, ship.q, ship.w, ship.gearNow, NOSE_TIP);
+    const r = habReadout(b.def, { x: ship.r.x - c.x, y: ship.r.y - c.y, z: ship.r.z - c.z }, { x: ship.v.x - cv.x, y: ship.v.y - cv.y, z: ship.v.z - cv.z }, ship.q, ship.w, ship.gearNow, ship.noseTip);
     const fx = (x: number, n = 2) => +x.toFixed(n);
     return {
       landed: !!ship.habLanded, crashed: ship.crashed, height: fx(r.height), alongKm: fx(r.along / 1e3, 3), fromAxisKm: fx(r.r / 1e3, 3),
@@ -3432,6 +3734,7 @@ function snapshotGame(): Snapshot {
     surface: surface ? surface.snapshot() : null,
     visitors: sys.bodies.filter(isVisitor).map((b) => ({ id: b.def.id, name: b.def.name, el: { ...b.def.elements! }, axis: { ...b.def.spinAxis! } })),
     moved: movedRocks(sys.bodies),
+    fleet: fleet.snapshot(),
     view: { focus: state.focus === shipTarget ? null : state.focus.body?.def.id ?? null, dist: state.dist, yaw: state.yaw, pitch: state.pitch, orbits: state.orbits },
   });
 }
@@ -3463,6 +3766,8 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
   state.warp = 0;
   sys.update(state.t);
   for (const b of applyCore(s, sys, ship, get)) remakeOrbit(b); // (and rocks moved, or moved back)
+  fleet.restore(s.fleet, ship); // the other ships, each where she was (the flown one's figures again when the economy loads)
+  fleetChanged();
   lastClamp = ship.clampedTo?.def.id ?? '';
   lastRockVersion = ship.rockVersion;
   // Standing on generated ground: on the ground as it is made now (it is derived, not saved; the Moon's map may still be loading).
@@ -3691,6 +3996,7 @@ renderer.setAnimationLoop(() => {
     ship.advance(state.t);
   }
   grappleTick(); // a rock clamped or let go, or pushed: drive, tanks and the rock's orbit
+  fleetTick(); // the other ships move on; a pinnace may meet a cradle
   // Structure is solid: check the ship against any station it shares an orbit with.
   if (!ship.docked && !ship.crashed && !ship.landed && !ship.habLanded && !docking) {
     for (const st of visitors.length ? [...stations, ...visitors] : stations) {
@@ -3745,11 +4051,13 @@ renderer.setAnimationLoop(() => {
   }
   autopilotTick();
   tradeUi.update(); // opens on docking, closes on undocking
+  fleetPanel.update();
   // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
   const flying = ship.nodes.length > 0 || !!ship.burn || !!auto.target || !!surface;
   if (wasFlying && !flying) state.warp = 0;
   wasFlying = flying;
   placeShip();
+  syncFleet(); // the ships not flown, where they are now
   updateSurface(dt); // landing figures, touchdown news, legs
   miningTick(); // ore dug since last frame
   updatePatch(); // the close-up ground under a low ship
@@ -3775,7 +4083,8 @@ renderer.setAnimationLoop(() => {
   if (flight.portView) {
     // Eye just ahead of the docking collar, looking straight out along the port's axis.
     camera.quaternion.set(ship.q[0], ship.q[1], ship.q[2], ship.q[3]);
-    portEye.set(SHIP_PORT.pos.x + 0.6, SHIP_PORT.pos.y, SHIP_PORT.pos.z).applyQuaternion(camera.quaternion);
+    const SP = ship.port ?? SHIP_PORT;
+    portEye.set(SP.pos.x + 0.6, SP.pos.y, SP.pos.z).applyQuaternion(camera.quaternion);
     cx = shipTarget.pos.x + portEye.x; cy = shipTarget.pos.y + portEye.y; cz = shipTarget.pos.z + portEye.z;
     camera.quaternion.multiply(PORT_LOOK);
   } else if (ramaEye.on && ramaBody() && !cross.ship) {
@@ -3900,6 +4209,7 @@ renderer.setAnimationLoop(() => {
   const showLand = drawLanding(showDock); // the landing display, low over known ground
   drawMining(dt); // the mining panel, while landed
 
+  dressActive(dt); // the flown ship's model, if she is not a Packet
   if (starMap.open) {
     fx.plain();
     starMap.render(dt);
@@ -3989,6 +4299,7 @@ renderer.setAnimationLoop(() => {
     if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
     surfaceHud(lines); // landed, or low over the ground
     ramaHud(lines); // inside Rama
+    fleetHud(lines); // which ship; a pinnace's cradle
     const ss = cross.ship;
     if (ss) {
       const beta = ss.speed / C, gam = ss.gamma;
@@ -4024,5 +4335,5 @@ renderer.setAnimationLoop(() => {
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, fleet: fleetApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings

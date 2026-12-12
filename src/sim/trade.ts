@@ -818,10 +818,10 @@ export interface FuelQuote {
 }
 
 /** Fill the tanks to `fill` (fraction by mass, default full). Reaction mass is thrown in; the caloric is bought off the station's market. */
-export function fuelQuote(econ: Economy, stationId: string, t: number, tank: Tank, fill = 1): FuelQuote {
+export function fuelQuote(econ: Economy, stationId: string, t: number, tank: Tank, fill = 1, dryMass = PACKET_DRY_MASS): FuelQuote {
   const from = tankFraction(tank), to = Math.max(from, Math.min(1, fill));
   const dvSpent = Math.min(tank.dvSpent, dvSpentAt(tank, to));
-  const propellantTonnes = fullPropellant(tank) * (to - from);
+  const propellantTonnes = fullPropellant(tank, dryMass) * (to - from);
   const caloricTonnes = propellantTonnes * CALORIC_FRACTION;
   const base = { from, to, dvSpent, dvRestored: tank.dvSpent - dvSpent, propellantTonnes, caloricTonnes, cost: 0, perKms: 0 };
   const p = stationProfile(econ, stationId);
@@ -837,8 +837,8 @@ export function fuelQuote(econ: Economy, stationId: string, t: number, tank: Tan
   return { ...q, ok: true };
 }
 
-export function buyFuel(econ: Economy, stationId: string, t: number, tank: Tank, fill = 1): FuelQuote {
-  const q = fuelQuote(econ, stationId, t, tank, fill);
+export function buyFuel(econ: Economy, stationId: string, t: number, tank: Tank, fill = 1, dryMass = PACKET_DRY_MASS): FuelQuote {
+  const q = fuelQuote(econ, stationId, t, tank, fill, dryMass);
   if (!q.ok || q.caloricTonnes <= 0) return q;
   const p = stationProfile(econ, stationId)!;
   const st = touch(econ, p, t);
