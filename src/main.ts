@@ -80,6 +80,7 @@ import { paintedTypeOf, siteMarket, systemSites, type GeneratedSite } from './si
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, type TerrainPatch } from './render/worldrelief';
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
 import { DETAIL_PERIOD, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
+import { ShipShadows, airFill, shadowSwitch, sunAngle, type ShadowInput } from './render/shadows';
 import { RockLayer } from './render/rockfield';
 import { HAZARD_SIZE, rocksNear } from './sim/rockfield';
 import { LANDER, buildLander, buildLandingLegs, setLegDeploy } from './render/ships/lander';
@@ -184,6 +185,15 @@ scene.add(sky.mesh);
 
 const sunLight = new THREE.PointLight(0xffffff, 3.2, 0, 0); // decay 0: constant with distance
 scene.add(sunLight, new THREE.AmbientLight(0xffffff, 0.02));
+// The flown ship's shadow on the ground while she is low (render/shadows.ts): the Sun's light takes it as its own custom shadow
+// node, set before anything is compiled; only meshes marked receiveShadow (the ground, rocks, bases) sample it.
+const shadows = new ShipShadows();
+renderer.shadowMap.enabled = true;
+sunLight.castShadow = true;
+(sunLight.shadow as unknown as { shadowNode: THREE.Node }).shadowNode = shadows.node;
+shadows.prime(renderer);
+/** Mark every mesh under an object as receiving the ship's shadow. */
+const receiveShadows = (o: THREE.Object3D) => o.traverse((m) => { m.receiveShadow = true; });
 // ---------- fx (render/fx.ts): HDR pipeline, bloom, exposure, glare, glows; window.space.fx ----------
 const fx = createFx(renderer, scene, camera, sunLight);
 
@@ -2196,6 +2206,7 @@ const PATCH_ALT = 25e3;
 const PATCH_MS = 5;
 const patchMat = groundMaterial();
 const rockLayer = new RockLayer();
+receiveShadows(rockLayer.group);
 const closeUp = {
   body: null as Body | null,
   patch: null as TerrainPatch | null,
@@ -2281,6 +2292,7 @@ function updatePatch(): void {
     closeUp.patch = step.value;
     closeUp.body = b;
     step.value.mesh.frustumCulled = false; // placed afresh each frame, camera-relative
+    step.value.mesh.receiveShadow = true; // the ship's shadow (render/shadows.ts)
     step.value.mesh.add(rockLayer.group);
     scene.add(step.value.mesh);
     const g = step.value.mesh.geometry;
@@ -2332,6 +2344,43 @@ function updateRocks(): void {
   qInv.copy(p.mesh.quaternion).invert();
   eyeLocal.copy(p.mesh.position).negate().applyQuaternion(qInv);
   rockLayer.update(b.def, sitesOn(b.def.id), p.shape, [eyeLocal.x, eyeLocal.y, eyeLocal.z]);
+}
+
+/**
+ * Each frame, just before the main render: the flown ship's shadow map
+ * (render/shadows.ts), while she is within a few km of drawn ground (the
+ * terrain patch) with the Sun up; nothing otherwise. Casters: her model (legs,
+ * rig, grapple, cradle) and a pinnace riding her cradle.
+ */
+let shadowOn = false;
+const shadowCasters: THREE.Object3D[] = [];
+const shadowIn: ShadowInput = { anchor: shipView.object, casters: shadowCasters, sun: [0, 0, 1], up: [0, 0, 1], ground: [0, 0, 0], sunAngle: 0, fill: 0 };
+const fillOf = new Map<string, number>();
+function updateShadows(): void {
+  const b = ship.parent, p = closeUp.patch, sp = shipView.object.position, r = sread;
+  const drawn = shadows.enabled && !cross.ship && !!r && !!p && p.mesh.visible && closeUp.body === b && sunLight.intensity > 0 && shipView.object.visible;
+  let sx = sunLight.position.x - sp.x, sy = sunLight.position.y - sp.y, sz = sunLight.position.z - sp.z;
+  const sd = Math.hypot(sx, sy, sz) || 1;
+  sx /= sd; sy /= sd; sz /= sd;
+  const rl = Math.hypot(ship.r.x, ship.r.y, ship.r.z) || 1, ux = ship.r.x / rl, uy = ship.r.y / rl, uz = ship.r.z / rl;
+  shadowOn = shadowSwitch(shadowOn, { altitude: r ? r.altitude : Infinity, sunSin: sx * ux + sy * uy + sz * uz, eyeDist: sp.length(), ground: drawn });
+  if (!shadowOn || !r) return shadows.off();
+  const hO = r.altitudeMean - (r.ground - b.def.radius); // her origin over the ground below
+  const inp = shadowIn;
+  inp.sun[0] = sx; inp.sun[1] = sy; inp.sun[2] = sz;
+  inp.up[0] = ux; inp.up[1] = uy; inp.up[2] = uz;
+  inp.ground[0] = sp.x - ux * hO; inp.ground[1] = sp.y - uy * hO; inp.ground[2] = sp.z - uz * hO;
+  inp.sunAngle = sunAngle(here().root.def.radius, sd);
+  let fill = fillOf.get(b.def.id);
+  if (fill === undefined) fillOf.set(b.def.id, (fill = airFill(b.def)));
+  inp.fill = fill;
+  shadowCasters.length = 0;
+  shadowCasters.push(shipView.object);
+  for (const fs of fleet.carried(fleet.current)) {
+    const fv = fleetViews.get(fs.id);
+    if (fv) shadowCasters.push(fv.view.object);
+  }
+  shadows.update(renderer, shadowIn);
 }
 
 const fmtLatLon = (lat: number, lon: number) =>
@@ -2582,6 +2631,7 @@ function placeSurface(cx: number, cy: number, cz: number): void {
         l.position.set(pad.east, pad.north, LANDER.foot);
         base.add(l);
       }
+      receiveShadows(base); // pads, buildings and parked shuttles take the ship's shadow
       scene.add(base);
       bases.set(site.id, base);
     }
@@ -2647,7 +2697,10 @@ function placeApollo(cx: number, cy: number, cz: number): void {
       if (!s.done) continue;
       apollo.hw = s.value;
       apollo.hwJob = null;
-      for (const g of [apollo.hw.large, apollo.hw.small]) scene.add(g);
+      for (const g of [apollo.hw.large, apollo.hw.small]) {
+        receiveShadows(g);
+        scene.add(g);
+      }
       break;
     }
     if (!apollo.hw) return hide();
@@ -2675,6 +2728,7 @@ function placeApollo(cx: number, cy: number, cz: number): void {
       const s = apollo.job.next();
       if (s.done) {
         apollo.ground = s.value;
+        receiveShadows(apollo.ground.mesh);
         apollo.job = null;
         break;
       }
@@ -3031,7 +3085,7 @@ const surfaceApi = {
   /** Close-range detail on the ground on or off (off: the globe's colours and the patch's own shading). */
   detail: (on = true) => (patchMat.detail(on), on),
   /** Detail quality: 'low' | 'medium' (default) | 'high' (render/grounddetail.ts QUALITY; fetches per pixel in ground().detail). */
-  quality: (q: DetailQuality = 'medium') => (patchMat.quality(q), patchMat.info()),
+  quality: (q: DetailQuality = 'medium') => (patchMat.quality(q), shadows.setQuality(q), patchMat.info()),
   /** Grey ground: the detail's own shading and albedo without the globe's colours (to judge the detail). */
   grey: (on = true) => (patchMat.grey(on), on),
   /** Rocks on or off. */
@@ -5194,7 +5248,9 @@ renderer.setAnimationLoop(() => {
   } else {
     starUi.update();
     fx.update(dt, sunLight.intensity / 3.2); // exposure, glows, glare
+    updateShadows(); // the ship's shadow map, while she is low over drawn ground (render/shadows.ts)
     fx.render(); // render/fx.ts: through the HDR pipeline, or plain renderer.render if that is off or failed
+    shadows.renderDebug(renderer);
   }
   insetFrame.style.display = reticle.style.display = flight.portView ? '' : 'none';
   if (flight.portView && !starMap.open) {
@@ -5399,6 +5455,26 @@ function toRing(km: number, heightM: number, relMs: number, where: 'day' | 'shad
 Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 /** window.space.rings: Saturn's rings (sim/rings.ts, render/rings.ts). view('lit'|'unlit'|'shadow'|'ringshadow'|'edge', km) puts the camera there. */
+/** window.space.shadows: the flown ship's shadow on the ground (render/shadows.ts). */
+(window as unknown as { space: Record<string, unknown> }).space.shadows = {
+  /** On or off (on by default; drawn only while she is within a few km of drawn ground with the Sun up). */
+  on: (v = true) => {
+    shadows.enabled = v;
+    if (!v) shadows.off();
+    return shadows.info();
+  },
+  /** Frustum (half-width, far, reach, texel), map size, casters, fill, penumbra strength, CPU ms of the pass. */
+  info: () => ({ ...shadows.info(), switchedOn: shadowOn }),
+  /** Show the map in the lower left corner. */
+  debug: (v = true) => (shadows.debug(v), v),
+  /** Her own hull takes the map too (normal-offset bias; off by default; recompiles her materials once). */
+  self: (v = true) => {
+    const roots: THREE.Object3D[] = [shipView.object];
+    for (const fv of fleetViews.values()) roots.push(fv.view.object);
+    shadows.self(v, roots);
+    return v;
+  },
+};
 (window as unknown as { space: Record<string, unknown> }).space.rings = {
   info: () => {
     const b = sys.get('saturn'), z = bodyFrame(b, state.t).z, sun = sys.get('sun').pos;
