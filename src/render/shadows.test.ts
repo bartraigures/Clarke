@@ -12,6 +12,8 @@ import { groundMaterial } from './grounddetail';
 import { buildPacket } from './ships/packet';
 import { attachExhaust } from './plume';
 import { RockLayer } from './rockfield';
+import { TerrainShadows } from './terrainshadow';
+import { CasterShadows } from './castershadows';
 
 const D = Math.PI / 180;
 /** Sun at elevation e (deg), azimuth az (deg from east), with z up. */
@@ -271,6 +273,7 @@ describe('shaders', () => {
   function check(webgl: boolean) {
     const tag = webgl ? 'glsl' : 'wgsl';
     const shadows = new ShipShadows();
+    const terrain = new TerrainShadows(), casters = new CasterShadows();
     // As main.ts has it, and as it was before shadows (no shadow map, no castShadow).
     const make = (withShadows: boolean) => {
       const renderer: any = new THREE.WebGPURenderer({ forceWebGL: webgl, logarithmicDepthBuffer: true } as any);
@@ -280,7 +283,7 @@ describe('shaders', () => {
       const sun = new THREE.PointLight(0xffffff, 3.2, 0, 0);
       if (withShadows) {
         sun.castShadow = true;
-        (sun.shadow as unknown as { shadowNode: THREE.Node }).shadowNode = shadows.node;
+        (sun.shadow as unknown as { shadowNode: THREE.Node }).shadowNode = (shadows.node as THREE.Node<'float'>).mul(terrain.node as THREE.Node<'float'>).mul(casters.node as THREE.Node<'float'>);
       }
       const amb = new THREE.AmbientLight(0xffffff, 0.02);
       const scene = new THREE.Scene();
@@ -312,6 +315,9 @@ describe('shaders', () => {
       m.receiveShadow = true;
       const on = build(now.renderer, now.scene, camera, m, now.lights);
       expect(on, `${tag} ${name} on`).toMatch(/52\.98/); // the PCF disc's per-pixel turn
+      // The terrain's grids (four RG fetches a grid, two grids) and the casters' map (four) are in it too.
+      expect((on.match(/24\.0|24\.0f/g) ?? []).length, `${tag} ${name} terrain blend band`).toBeGreaterThan(0);
+      expect(on.length - off.length, `${tag} ${name} grown`).toBeGreaterThan(3000);
       m.receiveShadow = false;
       expect(build(now.renderer, now.scene, camera, m, now.lights), `${tag} ${name} off again`).toBe(was);
     }
@@ -320,6 +326,11 @@ describe('shaders', () => {
     shadows.debug(true);
     const quad = (shadows as any).debugScene.children[0] as THREE.Mesh;
     expect(build(now.renderer, now.scene, shadows.camera, proxy, []).length).toBeGreaterThan(100);
+    // The rocks' contact blobs (faded where the casters' map is).
+    const blob = rocks.group.children.find((c) => c.name === 'rock-shadows') as THREE.Mesh;
+    expect(build(now.renderer, now.scene, camera, blob, now.lights).length).toBeGreaterThan(100);
+    const cproxy = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), (casters as any).depthMaterial, 4);
+    expect(build(now.renderer, now.scene, casters.camera, cproxy, []).length).toBeGreaterThan(100);
     expect(build(now.renderer, now.scene, camera, quad, []).length).toBeGreaterThan(100);
   }
   it('builds for WebGPU (WGSL)', () => check(false));

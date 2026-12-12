@@ -310,6 +310,8 @@ export class ShipShadows {
     /** Debug: share taken off the light wherever the map is read (0 off). */
     tint: uniform(0),
     normalOffset: uniform(0),
+    selfOn: uniform(0),
+    isHull: uniform(0).onObjectUpdate((frame: { object?: THREE.Object3D | null }) => (frame.object?.userData.shipHull ? 1 : 0)),
     /** Overall darkness (1: as physics has it). */
     strength: uniform(1),
     span: uniform(1),
@@ -342,7 +344,9 @@ export class ShipShadows {
       // The fragment's world normal, made here, outside every branch, and not through three's shared `normalWorld`
       // variable (a named variable first assigned inside a branch would be left unset for the rest of the shader).
       const nW = normalize(vec4(normalView, 0).mul(cameraViewMatrix).xyz).toVar();
-      If(u.on.greaterThan(0.5), () => {
+      // Her own hull (userData.shipHull, set by receive) takes her map only with self-shadowing on; it may still receive
+      // the terrain's and the casters' shadows (render/terrainshadow.ts, render/castershadows.ts).
+      If(u.on.greaterThan(0.5).and(u.isHull.lessThan(0.5).or(u.selfOn.greaterThan(0.5))), () => {
         const rel = positionWorld.add(nW.mul(u.normalOffset)).sub(u.anchor.add(u.offset)).toVar();
         // Map uv: three.js samples a render target with v = 0 at its TOP row (NDC y = +1), on WebGPU and on WebGL alike.
         const sx = dot(rel, u.right).mul(u.invHalf).mul(0.5).add(0.5);
@@ -389,6 +393,7 @@ export class ShipShadows {
   /** Her own hull takes the map too (normal offset and a larger bias against acne). Off by default. */
   self(on: boolean): void {
     this.selfOn = on;
+    this.u.selfOn.value = on ? 1 : 0;
   }
 
   get selfShadowing(): boolean {
@@ -401,12 +406,14 @@ export class ShipShadows {
    * when the shadow switches or a root is new). Draw the receivers with it on
    * only while `active`: off, their shaders are exactly those without shadows.
    */
-  receive(roots: Iterable<THREE.Object3D | null | undefined>, on: boolean): void {
+  receive(roots: Iterable<THREE.Object3D | null | undefined>, on: boolean, hull = false): void {
     for (const r of roots) {
       if (!r || this.marked.get(r) === on) continue;
       this.marked.set(r, on);
       r.traverse((o) => {
-        if ((o as THREE.Mesh).isMesh) o.receiveShadow = on;
+        if (!(o as THREE.Mesh).isMesh) return;
+        o.receiveShadow = on;
+        if (hull) o.userData.shipHull = true;
       });
     }
   }

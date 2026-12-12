@@ -14,7 +14,7 @@
 // instance lists are rebuilt only when the eye has moved 8 m, the patch has
 // changed or new rocks have come in.
 import * as THREE from 'three/webgpu';
-import { attribute, float, fract, length, smoothstep, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { attribute, float, fract, length, positionWorld, smoothstep, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
 import { blankMap } from './grounddetail';
 import { rockField, rockReach, ROCK_CLASSES, ROCK_MIN, ROCK_SHAPES, type Rock, type RockField } from '../sim/rockfield';
 import type { BodyDef } from '../sim/sol';
@@ -144,6 +144,20 @@ export class RockLayer {
   /** The sun in the patch's axes (unit; x east, y north, z up), for the contact shadows. */
   sun: [number, number, number] = [0, 0, 1];
   private readonly blobs: THREE.InstancedMesh;
+  private readonly blobAt = uniform(new THREE.Vector3());
+  private readonly blobR = uniform(1);
+  private readonly blobOn = uniform(0);
+  /**
+   * Real shadows within `radius` m of `at` (scene, camera-relative) this frame:
+   * the contact blobs fade out there. Null: blobs everywhere.
+   */
+  blobFade(at: THREE.Vector3 | null, radius = 0): void {
+    this.blobOn.value = at ? 1 : 0;
+    if (at) {
+      this.blobAt.value.copy(at);
+      this.blobR.value = radius;
+    }
+  }
   private nBlobs = 0;
   readonly stats: RockLayerStats = { near: 0, far: 0, uploads: 0, rebuildsPerSecond: 0, uploadsPerSecond: 0, scanned: 0, cells: 0, pending: 0, rebuildMs: 0, worstMs: 0 };
 
@@ -158,7 +172,9 @@ export class RockLayer {
     // Soft contact shadows: a dark blur stretched away from the sun under each near rock, so it sits on the ground.
     const blobMat = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false });
     const r = length(uv().sub(0.5).mul(vec2(1, 1)));
-    blobMat.colorNode = vec4(vec3(0), float(1).sub(smoothstep(0.15, 0.5, r)).mul(0.55));
+    // Inside the casters' shadow map (render/castershadows.ts) real shadows replace the blobs: faded out there.
+    const inMap = float(1).sub(smoothstep(this.blobR.mul(0.75), this.blobR.mul(0.95), length(positionWorld.sub(this.blobAt))).mul(this.blobOn));
+    blobMat.colorNode = vec4(vec3(0), float(1).sub(smoothstep(0.15, 0.5, r)).mul(0.55).mul(inMap));
     this.blobs = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), blobMat, SHADOW_MAX_N);
     this.blobs.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.blobs.count = 0;

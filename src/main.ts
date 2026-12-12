@@ -87,6 +87,8 @@ import { PATCH, globeJob, globeMask, patchCentre, patchJob, type TerrainPatch } 
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
 import { DETAIL_PERIOD, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
 import { ShipShadows, airFill, shadowSwitch, sunAngle, type ShadowInput } from './render/shadows';
+import { TerrainShadows, type TerrainInput } from './render/terrainshadow';
+import { CasterShadows, type CasterInput } from './render/castershadows';
 import { RockLayer } from './render/rockfield';
 import { HAZARD_SIZE, rocksNear } from './sim/rockfield';
 import { LANDER, buildLander, buildLandingLegs, setLegDeploy } from './render/ships/lander';
@@ -210,11 +212,16 @@ scene.add(sunLight, new THREE.AmbientLight(0xffffff, 0.02));
 // The flown ship's shadow on the ground while she is low (render/shadows.ts): the Sun's light takes it as its custom shadow
 // node (set before anything is compiled). Only meshes with receiveShadow sample it, and updateShadows gives the ground,
 // rocks, bases and Tranquility Base's hardware receiveShadow only while the map is drawn: off, their shaders are as before.
+// Stage 2: the terrain shadowing itself (render/terrainshadow.ts) and rocks, bases and Tranquility Base's hardware casting
+// (render/castershadows.ts); the light's shadow is the product of the three.
 const shadows = new ShipShadows();
+const terrainShadows = new TerrainShadows();
+const casterShadows = new CasterShadows();
 renderer.shadowMap.enabled = true;
 sunLight.castShadow = true;
-(sunLight.shadow as unknown as { shadowNode: THREE.Node }).shadowNode = shadows.node;
+(sunLight.shadow as unknown as { shadowNode: THREE.Node }).shadowNode = (shadows.node as THREE.Node<'float'>).mul(terrainShadows.node as THREE.Node<'float'>).mul(casterShadows.node as THREE.Node<'float'>);
 shadows.prime(renderer);
+casterShadows.prime(renderer);
 // ---------- fx (render/fx.ts): HDR pipeline, bloom, exposure, glare, glows; window.space.fx ----------
 const fx = createFx(renderer, scene, camera, sunLight);
 
@@ -2390,7 +2397,10 @@ function updateShadows(): void {
   sx /= sd; sy /= sd; sz /= sd;
   const rl = Math.hypot(ship.r.x, ship.r.y, ship.r.z) || 1, ux = ship.r.x / rl, uy = ship.r.y / rl, uz = ship.r.z / rl;
   shadowOn = shadowSwitch(shadowOn, { altitude: r ? r.altitude : Infinity, sunSin: sx * ux + sy * uy + sz * uz, eyeDist: sp.length(), ground: drawn });
-  if (!shadowOn || !r) return shadowedGround(false);
+  if (!shadowOn || !r) {
+    shadows.off();
+    return groundShadows();
+  }
   const hO = r.altitudeMean - (r.ground - b.def.radius); // her origin over the ground below
   const inp = shadowIn;
   inp.sun[0] = sx; inp.sun[1] = sy; inp.sun[2] = sz;
@@ -2407,12 +2417,93 @@ function updateShadows(): void {
     if (fv) shadowCasters.push(fv.view.object);
   }
   shadows.update(renderer, shadowIn);
-  shadowedGround(shadows.active);
+  groundShadows();
 }
-/** The receivers take the ship's shadow (the map drawn this frame) or not (exactly their shaders without shadows). */
+
+/**
+ * Stage 2, each frame after the ship's map: the terrain's own shadows over
+ * the patch (grids made a few ms a frame for the present sun and eye) and the
+ * casters' map round a ground point ahead of the eye; then which meshes
+ * receive. Both need the terrain patch drawn and the Sun up.
+ */
+const tq = new THREE.Quaternion(), tv = new THREE.Vector3(), tw = new THREE.Vector3(), tPos = new THREE.Vector3();
+const terrainIn: TerrainInput = { patch: { id: '', positions: [], indices: [], lat: 0, lon: 0, r0: 0 }, sun: [0, 0, 1], eye: [0, 0, 0], sunAngle: 0, fill: 0 };
+const casterRoots: (THREE.Object3D | null | undefined)[] = [];
+const casterIn: CasterInput = { anchor: shipView.object, casters: casterRoots, centre: [0, 0, 0], sun: [0, 0, 1], up: [0, 0, 1], fill: 0 };
+let terrainBody: Body | null = null;
+function groundShadows(): void {
+  const p = closeUp.patch, b = closeUp.body;
+  if (cross.ship || !p || !b || !p.mesh.visible || sunLight.intensity <= 0) {
+    terrainShadows.off();
+    casterShadows.off();
+    rockLayer.blobFade(null);
+    return shadowedGround();
+  }
+  if (terrainBody !== b) {
+    terrainShadows.reset();
+    terrainBody = b;
+  }
+  // The sun and the eye in the patch's axes (the camera is at the origin).
+  tq.copy(p.mesh.quaternion).invert();
+  tv.copy(sunLight.position).sub(p.mesh.position);
+  const sunDist = tv.length();
+  tv.normalize().applyQuaternion(tq);
+  tw.copy(p.mesh.position).negate().applyQuaternion(tq);
+  const g = p.mesh.geometry;
+  const ti = terrainIn;
+  ti.patch.id = g.uuid;
+  ti.patch.positions = g.getAttribute('position').array;
+  ti.patch.indices = g.index ? g.index.array : [];
+  ti.patch.lat = p.lat; ti.patch.lon = p.lon; ti.patch.r0 = p.r0;
+  ti.sun[0] = tv.x; ti.sun[1] = tv.y; ti.sun[2] = tv.z;
+  ti.eye[0] = tw.x; ti.eye[1] = tw.y; ti.eye[2] = tw.z;
+  ti.sunAngle = sunAngle(here().root.def.radius, sunDist);
+  let fill = fillOf.get(b.def.id);
+  if (fill === undefined) fillOf.set(b.def.id, (fill = airFill(b.def)));
+  ti.fill = fill;
+  terrainShadows.update(ti, 2);
+  // Place the grids' frame: the patch's own, or the one they were made in (offset from the patch's, both in the body's frame).
+  const fr = terrainShadows.frame();
+  if (fr) {
+    if (fr.lat === p.lat && fr.lon === p.lon) terrainShadows.place(p.mesh.position, p.mesh.quaternion);
+    else {
+      const a = pointFrame(b, p.lat, p.lon, p.r0, state.t), c = pointFrame(b, fr.lat, fr.lon, fr.r0, state.t);
+      tPos.set(c.origin.x - a.origin.x, c.origin.y - a.origin.y, c.origin.z - a.origin.z).add(p.mesh.position);
+      terrainShadows.place(tPos, tq.set(c.q[0], c.q[1], c.q[2], c.q[3]));
+    }
+  }
+  // The casters' map: round the ground a little ahead of the eye (the patch's axes), at the ground's height there.
+  const half = casterShadows.half;
+  const look = camera.getWorldDirection(tv).applyQuaternion(tq.copy(p.mesh.quaternion).invert());
+  const lh = Math.hypot(look.x, look.y) || 1;
+  const cx = tw.x + (0.5 * half * look.x) / lh, cy = tw.y + (0.5 * half * look.y) / lh;
+  const hz = fr && fr.lat === p.lat && fr.lon === p.lon ? terrainShadows.heightAt(cx, cy) : null;
+  // Only with the eye low enough to see rocks (they are drawn within a few hundred metres).
+  if (half > 0 && hz !== null && tw.z - hz < 3000 && casterShadows.enabled) {
+    tPos.set(cx, cy, hz).applyQuaternion(p.mesh.quaternion).add(p.mesh.position);
+    const ci = casterIn;
+    ci.anchor = p.mesh;
+    ci.centre[0] = tPos.x; ci.centre[1] = tPos.y; ci.centre[2] = tPos.z;
+    tv.copy(sunLight.position).sub(tPos).normalize();
+    ci.sun[0] = tv.x; ci.sun[1] = tv.y; ci.sun[2] = tv.z;
+    tv.set(0, 0, 1).applyQuaternion(p.mesh.quaternion);
+    ci.up[0] = tv.x; ci.up[1] = tv.y; ci.up[2] = tv.z;
+    ci.fill = fill;
+    casterRoots.length = 0;
+    casterRoots.push(rockLayer.group, apollo.hw?.large, apollo.hw?.small);
+    for (const base of bases.values()) if (base.visible && base.position.lengthSq() < 30e3 * 30e3) casterRoots.push(base);
+    if (ti.sun[2] > 0) casterShadows.update(renderer, ci);
+    else casterShadows.off();
+  } else casterShadows.off();
+  rockLayer.blobFade(casterShadows.active ? tPos.set(casterIn.centre[0], casterIn.centre[1], casterIn.centre[2]) : null, half);
+  shadowedGround();
+}
+
+/** The receivers take the shadows while any is drawn, or not (exactly their shaders without shadows). */
 const shadowRoots: (THREE.Object3D | null | undefined)[] = [];
-function shadowedGround(on: boolean): void {
-  if (!on) shadows.off();
+function shadowedGround(): void {
+  const any = shadows.active || terrainShadows.active || casterShadows.active;
+  const on = any;
   shadowRoots.length = 0;
   shadowRoots.push(closeUp.patch?.mesh, rockLayer.group, apollo.ground?.mesh, apollo.hw?.large, apollo.hw?.small);
   for (const b of bases.values()) shadowRoots.push(b);
@@ -2421,7 +2512,8 @@ function shadowedGround(on: boolean): void {
   shadowRoots.length = 0;
   shadowRoots.push(shipView.object);
   for (const fv of fleetViews.values()) shadowRoots.push(fv.view.object);
-  shadows.receive(shadowRoots, on && shadows.selfShadowing);
+  // Her hull: the terrain's and the casters' shadows; her own map only with self-shadowing (render/shadows.ts isHull).
+  shadows.receive(shadowRoots, (shadows.active && shadows.selfShadowing) || terrainShadows.active || casterShadows.active, true);
 }
 
 const fmtLatLon = (lat: number, lon: number) =>
@@ -3121,7 +3213,7 @@ const surfaceApi = {
   /** Close-range detail on the ground on or off (off: the globe's colours and the patch's own shading). */
   detail: (on = true) => (patchMat.detail(on), on),
   /** Detail quality: 'low' | 'medium' (default) | 'high' (render/grounddetail.ts QUALITY; fetches per pixel in ground().detail). */
-  quality: (q: DetailQuality = 'medium') => (patchMat.quality(q), shadows.setQuality(q), patchMat.info()),
+  quality: (q: DetailQuality = 'medium') => (patchMat.quality(q), shadows.setQuality(q), terrainShadows.setQuality(q), casterShadows.setQuality(q), patchMat.info()),
   /** Grey ground: the detail's own shading and albedo without the globe's colours (to judge the detail). */
   grey: (on = true) => (patchMat.grey(on), on),
   /** Rocks on or off. */
@@ -5790,7 +5882,7 @@ function ringLoad(list: unknown): void {
 Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 /** window.space.rings: Saturn's rings (sim/rings.ts, render/rings.ts). view('lit'|'unlit'|'shadow'|'ringshadow'|'edge', km) puts the camera there. */
-/** window.space.shadows: the flown ship's shadow on the ground (render/shadows.ts). */
+/** window.space.shadows: the flown ship's shadow on the ground (render/shadows.ts); the terrain's own (terrain*) and rocks', bases' and Tranquility's (casters*) (stage 2). */
 (window as unknown as { space: Record<string, unknown> }).space.shadows = {
   /** On or off (on by default; drawn only while she is within a few km of drawn ground with the Sun up). */
   on: (v = true) => {
@@ -5807,6 +5899,30 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
   self: (v = true) => (shadows.self(v), v),
   /** Show the map in the lower left corner, and darken a little the ground where the map is read (its footprint). */
   debug: (v = true) => (shadows.debug(v), v),
+  /** The terrain shadowing itself (render/terrainshadow.ts): grids, sizes, build ms. */
+  terrain: (v?: boolean) => {
+    if (v !== undefined) {
+      terrainShadows.enabled = v;
+      if (!v) terrainShadows.off();
+    }
+    return terrainShadows.info();
+  },
+  /** Rocks, bases and Tranquility Base's hardware casting (render/castershadows.ts): map size, texel, reach, casters, CPU ms. */
+  casters: (v?: boolean) => {
+    if (v !== undefined) {
+      casterShadows.enabled = v;
+      if (!v) casterShadows.off();
+    }
+    return casterShadows.info();
+  },
+  /** Light share at the ground under the eye from the terrain's grids (the CPU mirror of the shader), and the ground height there. */
+  terrainAt: () => {
+    const p = closeUp.patch;
+    if (!p) return null;
+    const e = tw.copy(p.mesh.position).negate().applyQuaternion(tq.copy(p.mesh.quaternion).invert());
+    const h = terrainShadows.heightAt(e.x, e.y);
+    return h === null ? null : { ground: +h.toFixed(2), lit: +terrainShadows.litAt(e.x, e.y, h).toFixed(3), eyeHeight: +(e.z - h).toFixed(1) };
+  },
 };
 (window as unknown as { space: Record<string, unknown> }).space.rings = {
   info: () => {
