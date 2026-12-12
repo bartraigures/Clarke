@@ -7,7 +7,7 @@ import { apoapsis, hyperbolaSpan, periapsis, periapsisTime, period, samplePath, 
 import { AU, J2000_UNIX, SOL, type BodyDef, type BodyKind } from './sim/sol';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
-import { NOSE_TIP, Ship, findEvent, predict, type Patch } from './sim/ship';
+import { NOSE_TIP, Ship, airWarpRate, findEvent, predict, type Patch } from './sim/ship';
 import { AIR_RULES, HEAT_SHIELDS, MATERIALS, airOf, isAirWreck, shieldById, steadyLimit, type AirTrim } from './sim/aero';
 import { entryState } from './sim/airflight';
 import { berthBehind, parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
@@ -1880,7 +1880,9 @@ const burnDir = vec3(), nodePos = vec3();
 /** Highest warp that will not rush the ship into an armed burn. */
 function warpLimit(): number {
   // In air (sim/airflight.ts): steps of 1/32 to 8 s on a fixed grid, the same at any warp; capped only for the work per frame.
-  if (ship.airNow) return ship.free ? 2 : ship.airNow.q > 1 ? 3 : 4; // x100 by hand, x1,000 in the air, x10,000 high in it
+  const airRate = airWarpRate(ship, state.t);
+  const airMax = () => { let i = WARPS.length - 1; while (i > 0 && WARPS[i] > airRate) i--; return i; };
+  if (ship.airNow) return airMax();
   if (ship.burn || (ship.clampedTo && ship.controls.main > 0)) return BURN_MAX_WARP; // (or pushing a rock by hand)
   const sw = surfaceWarpLimit(); // low over the ground, or the landing autopilot waiting
   if (sw !== null) return sw;
@@ -1899,12 +1901,7 @@ function warpLimit(): number {
     const wait = ship.burnStart() - state.t;
     while (max > 0 && WARPS[max] * 0.5 > wait) max--;
   }
-  if (ship.nextEvent.kind === 'air' && !ship.docked && !ship.landed) {
-    // Easing down to x1,000 by the time she reaches the air.
-    const wait = ship.nextEvent.t - state.t;
-    while (max > 3 && WARPS[max] * 0.5 > wait) max--;
-  }
-  return max;
+  return Math.min(max, airMax()); // easing down to x1,000 by the time she reaches the air
 }
 
 function project(x: number, y: number, z: number, out: { x: number; y: number; visible: boolean }) {
@@ -3143,7 +3140,21 @@ function airHud(lines: string[]): void {
 }
 
 /** Each frame: fittings the air has torn off come off her account; the mining gear's place under her keel is known to the ship. */
+let airWas: { body: string; apo: number } | null = null;
 function airTick(): void {
+  // Out of the air again: time warp stops (as on docking), so one aerobraking pass is not followed by more unseen.
+  if (ship.airNow && !airWas) airWas = { body: ship.parent.def.name, apo: ship.el.e < 1 ? ship.el.a * (1 + ship.el.e) : Infinity };
+  else if (!ship.airNow && airWas) {
+    if (!ship.crashed && !ship.landed && ship.parent.def.name === airWas.body) {
+      state.warp = 0;
+      const apo = ship.el.e < 1 ? ship.el.a * (1 + ship.el.e) : Infinity;
+      const R = ship.parent.def.radius;
+      say(Number.isFinite(apo) && Number.isFinite(airWas.apo)
+        ? `Out of ${airWas.body}'s air: apoapsis ${fmtDist(apo - R)}, down ${fmtDist(airWas.apo - apo)}; peak ${(ship.airPeak.heat / 1e3).toFixed(1)} kW/m², ${ship.airPeak.g.toFixed(2)} g`
+        : `Out of ${airWas.body}'s air`, 10000);
+    }
+    airWas = null;
+  }
   for (const l of ship.airLosses.splice(0)) {
     if (l.what === 'gear' && econ.account.gear) {
       econ.account.gear = null;

@@ -2097,6 +2097,22 @@ function airLeg(parent: Body, r: Vec3, v: Vec3, t: number, a: AirPredict, planne
   return { patch: { parent, el, t0: t, t1: res.t, end: 'aero', next: null, planned, path: new Float32Array(pts) }, end: res.end };
 }
 
+/**
+ * The fastest time warp (game seconds per real second) the frame loop may
+ * use for her air, or Infinity if the air sets no limit: in it, x100 by
+ * hand, x1,000 where it presses (q over 1 Pa), x10,000 high in it; on the
+ * way in, eased so that a frame of up to 0.1 s cannot carry her more than
+ * a fifth of the way to the air top, but no lower than x1,000. The flight
+ * itself is the same at any warp (airflight.ts: a fixed step grid); this is
+ * the work per frame, and the player's chance to see a pass happen.
+ */
+export function airWarpRate(ship: Ship, now: number): number {
+  const a = ship.airNow;
+  if (a) return ship.free ? 100 : a.q > 1 ? 1e3 : 1e4;
+  if (ship.nextEvent.kind === 'air' && !ship.docked && !ship.landed) return Math.max(1e3, 2 * (ship.nextEvent.t - now));
+  return Infinity;
+}
+
 /** Her figures for predicting a flight through air. */
 export function airPredictOf(ship: Ship): AirPredict {
   const skin = {} as Record<Face, Material>;
