@@ -896,8 +896,8 @@ export function caloricCost(econ: Economy, stationId: string, t: number, caloric
 }
 
 /** An Indiaman's rates: credits per tonne per c of proper delta-v she must spend carrying it. */
-export const BERTH_RATE = 6;
-export const FREIGHT_RATE = 100;
+export const BERTH_RATE = 3; // halved at the owner's request (2026-12-12): a first crossing within a new game's purse
+export const FREIGHT_RATE = 50;
 
 /**
  * A berth on a carrier between stars, `distance` metres, at 1 g, cruising at
