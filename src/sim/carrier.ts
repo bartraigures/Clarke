@@ -6,6 +6,7 @@
 // Axes are the station's own: z runs along the carrier, bow at +z.
 import { vec3, type Vec3 } from './kepler';
 import type { Body } from './system';
+import { BARQUE_ENVELOPE } from './barque';
 
 export type Material = 'truss' | 'foil' | 'silver' | 'white' | 'shield' | 'radiator' | 'dark' | 'metal';
 
@@ -29,7 +30,12 @@ export interface Part {
   turns?: boolean;
 }
 
-export interface Bay { pos: Vec3; axis: Vec3 }
+export interface Bay {
+  pos: Vec3;
+  axis: Vec3;
+  /** A great berth: far enough out from the truss, and clear enough fore and aft, for a barque with her landers (sim/barque.ts BARQUE_ENVELOPE). */
+  great?: boolean;
+}
 
 export interface Carrier {
   parts: Part[];
@@ -44,6 +50,15 @@ export interface Carrier {
   spin: number;
 }
 
+/**
+ * How far out from the truss's face a great berth's port stands, m: a
+ * barque's reach from her own axis (her Lighter on the middle cradle) and
+ * a margin, so whichever way she lies rolled, nothing of hers or her
+ * landers' touches the truss. Four to a frame, the next berth round is
+ * (truss + GREAT_ROOM) * sqrt 2 away, more than two barques' reach.
+ */
+export const GREAT_ROOM = BARQUE_ENVELOPE + 12;
+
 export const isCarrier = (b: Body) => b.def.design === 'truss' || b.def.design === 'needle';
 
 const cache = new WeakMap<Body, Carrier>();
@@ -53,11 +68,11 @@ const cache = new WeakMap<Body, Carrier>();
  * port faces aft, so a ship comes up from astern and lies alongside the
  * truss, nose forward, in the shadow of the bow shield.
  */
-function berths(parts: Part[], truss: number, rho: number, zs: number[]): Bay[] {
+function berths(parts: Part[], truss: number, rho: number, zs: number[], great = false): Bay[] {
   const bays: Bay[] = [];
   for (const z of zs) {
     for (const [nx, ny] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
-      bays.push({ pos: vec3(nx * rho, ny * rho, z), axis: vec3(0, 0, -1) });
+      bays.push({ pos: vec3(nx * rho, ny * rho, z), axis: vec3(0, 0, -1), ...(great ? { great } : {}) });
       // The bracket that carries the port, just forward of it.
       const mid = (truss + rho + 8) / 2, reach = (rho + 8 - truss) / 2;
       parts.push({ shape: 'box', at: vec3(nx * mid, ny * mid, z + 10), half: vec3(nx ? reach : 5, ny ? reach : 5, 6), mat: 'metal' });
@@ -84,6 +99,9 @@ export function carrier(b: Body): Carrier {
     // The truss everything hangs on.
     parts.push({ shape: 'box', at: vec3(0, 0, 550), half: vec3(truss, truss, 3850), mat: 'truss' });
     bays = berths(parts, truss, 62, [2200, 2520, 2840, 3160, 3480, 3800]);
+    // Great berths, one frame of four, for barques: GREAT_ROOM out from the truss's face, the frame aft of
+    // the ordinary ones by more than a barque's length (her 180 m lie aft of her port) and clear of the tanks.
+    bays.push(...berths(parts, truss, truss + GREAT_ROOM, [2000], true));
     // Propellant.
     for (const z of [1300, 880, 460]) parts.push({ shape: 'ball', at: vec3(0, 0, z), r: 200, mat: z === 880 ? 'silver' : 'foil' });
     // Radiators, edge-on to the way the ship flies.
@@ -101,6 +119,7 @@ export function carrier(b: Body): Carrier {
     parts.push({ shape: 'cyl', at: vec3(0, 0, 3200), r: 80, len: 200, mat: 'white' });
     parts.push({ shape: 'box', at: vec3(0, 0, -200), half: vec3(truss, truss, 3200), mat: 'truss' });
     bays = berths(parts, truss, 52, [700, 1100, 1500, 1900, 2300, 2700]);
+    bays.push(...berths(parts, truss, truss + GREAT_ROOM, [520], true)); // (its brackets clear of the water astern of the first ordinary frame)
     // Propellant in four slim tanks round the truss.
     for (const [x, y] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
       parts.push({ shape: 'cyl', at: vec3(x * 40, y * 40, -400), r: 34, len: 400, mat: x * y > 0 ? 'foil' : 'silver' });

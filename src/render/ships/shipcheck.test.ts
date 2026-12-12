@@ -11,6 +11,8 @@ import { buildAirLander, FLAP_MAX, setEngineCovers, setFlap, setFlaps, setLighte
 import { LIGHTER, LIGHTER_AERO, SHIP_CLASSES } from '../../sim/shipclass';
 import { ablatorTile, shieldTile } from '../hullkit';
 import { inspect, inwardFraction, strays, type ShipReport } from './shipcheck';
+import { BARQUE_FAR, buildBarque, buildBarqueFar } from './barque';
+import { BARQUE } from '../../sim/barque';
 import { heightToNormal, machineryTile, platingTile, revolve, chamferBox } from '../hullkit';
 
 const metres = (o: THREE.Object3D) => new THREE.Group().add(o);
@@ -187,6 +189,58 @@ describe('lighter (air lander)', () => {
     setLighterLegs(a, 1);
     setLighterLegs(b, 0);
     expect(a.getObjectByName('legs')!.children[0].quaternion.equals(b.getObjectByName('legs')!.children[0].quaternion)).toBe(false);
+  });
+});
+
+describe('barque', () => {
+  const b = buildBarque({ lod: false });
+  const r = inspect(metres(b));
+
+  test('is whole, within her budgets, and keeps her size', () => {
+    sane(r, 40);
+    const s = r.box.getSize(new THREE.Vector3());
+    expect(s.x).toBeGreaterThan(179);
+    expect(s.x).toBeLessThan(182);
+    expect(r.box.max.x).toBeLessThan(BARQUE.bow + 0.1); // nothing ahead of her docking port's face
+    expect(r.box.min.x).toBeGreaterThan(BARQUE.stern - 0.5); // the bells' lips are her stern
+    expect(s.y).toBeLessThan(2 * BARQUE.radiators.y1 + 1); // the radiator wings are her widest
+    expect(s.z).toBeLessThan(2 * (BARQUE.ring.r + BARQUE.ring.tube) + 1); // the ring is her tallest (no landers aboard)
+    expect(r.triangles).toBeLessThan(150000);
+  });
+
+  test('keeps what main.ts looks up: a hidden plume at the bells, and the ring as its own turning group', () => {
+    const plume = b.getObjectByName('plume')!;
+    expect(plume).toBeTruthy();
+    expect(plume.visible).toBe(false);
+    const ring = b.getObjectByName('ring')!;
+    expect(ring).toBeTruthy();
+    expect(ring.position.x).toBe(BARQUE.ring.x);
+    // Turned about her axis, the ring stays where it is: it is round, on her spine.
+    const before = inspect(metres(buildBarque({ lod: false }).getObjectByName('ring')!.clone())).box;
+    const turned = buildBarque({ lod: false });
+    turned.getObjectByName('ring')!.rotation.x = 1.1;
+    const rr = inspect(metres(turned)).box;
+    expect(rr.min.z).toBeCloseTo(r.box.min.z, 0);
+    expect(before.getSize(new THREE.Vector3()).y).toBeCloseTo(2 * (BARQUE.ring.r + BARQUE.ring.tube), 0);
+  });
+
+  test('has a far model, cheap, of the same size, with its own turning ring', () => {
+    const lodded = buildBarque();
+    const lod = lodded.getObjectByName('barque-lod') as THREE.LOD;
+    expect(lod.levels.length).toBe(2);
+    expect(lod.levels[1].distance).toBe(BARQUE_FAR);
+    const far = buildBarqueFar();
+    const f = inspect(metres(far));
+    sane(f, 12);
+    expect(f.triangles).toBeLessThan(2500);
+    expect(far.getObjectByName('ring')).toBeTruthy();
+    expect(f.box.getSize(new THREE.Vector3()).x).toBeCloseTo(r.box.getSize(new THREE.Vector3()).x, -1);
+  });
+
+  test('every variant builds whole', () => {
+    for (const o of [{ tanks: 'eight' as const }, { radiators: 'cross' as const }, { spokes: 4 as const, survey: 'radar' as const }, { spokes: 8 as const, survey: 'optical' as const }]) {
+      sane(inspect(metres(buildBarque({ ...o, lod: false }))), 40);
+    }
   });
 });
 

@@ -33,7 +33,8 @@ export type NpcRole =
   /** Short hops: station to the ground below, field to field. */
   | 'tender';
 
-export type NpcClassId = ClassId | 'brig' | 'transport' | 'sloop' | 'cutter';
+// (No NPC barques yet: the player's exploration ship only.)
+export type NpcClassId = Exclude<ClassId, 'barque'> | 'brig' | 'transport' | 'sloop' | 'cutter';
 
 export interface NpcClass {
   id: NpcClassId;
@@ -61,7 +62,7 @@ export interface NpcClass {
 const torch = (dv: number): Tank => ({ dvCapacity: dv, dvSpent: 0, exhaustVelocity: 1e7 });
 
 /** From the player's table: the same figures, so an NPC Packet is a Packet. */
-function fromShipClass(id: ClassId, roles: NpcRole[], lands: number): NpcClass {
+function fromShipClass(id: Exclude<ClassId, 'barque'>, roles: NpcRole[], lands: number): NpcClass {
   const c = SHIP_CLASSES[id];
   return {
     id, name: c.name, blurb: c.blurb, length: c.length, dryTonnes: c.dryTonnes, holdTonnes: c.holdTonnes,

@@ -485,6 +485,10 @@ export class Ship {
    * the landing and lift-off autopilots refuse while it is set.
    */
   carrying: string | null = null;
+  /** Set for a ship never built to stand on a world (the barque; sim/shipclass.ts landRefusal): the landing autopilots refuse, and a touchdown wrecks her. */
+  noLanding: string | null = null;
+  /** Too big for a carrier's ordinary berths: she docks only at its great berths (sim/carrier.ts). */
+  greatBerth = false;
   /** What the ship was wrecked against, if it was a structure and not a planet. */
   wreckedOn: string | null = null;
   /** Hull integrity, 1 sound to 0 destroyed. Knocks against structures wear it down; a station yard repairs it, for a price (src/sim/trade.ts). */
@@ -1017,6 +1021,7 @@ export class Ship {
       td = { kind: 'crash', site: null, pad: null, damage: 1, impact: Math.hypot(Math.max(0, cs.down), 0.5 * cs.side), reason: 'came down nose first' };
     } else {
       td = this.judge(cs, this.parent, gear);
+      if (this.noLanding && td.kind !== 'crash') td = { ...td, kind: 'crash', damage: 1, reason: 'came down on a hull never built to stand on a world, and broke her spine' };
       if (!this.gear && td.kind !== 'crash') {
         const damage = Math.min(1, td.damage + 0.5);
         td = damage >= 1

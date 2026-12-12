@@ -1,5 +1,5 @@
-// The cradle docking autopilot: a pinnace back onto her host's lander cradle
-// (sim/fleet.ts CRADLE), flown on the same thrusters, at the same strength, as
+// The cradle docking autopilot: a pinnace (or a lighter) back onto a slot of
+// her host's cradles (sim/cradles.ts: the Packet's, a barque's), flown on the same thrusters, at the same strength, as
 // a pilot at the keys, the way the station docking autopilot (dockpilot.ts)
 // flies into a station's port:
 //
@@ -20,7 +20,7 @@ import { DOCK_TICK, GATE, thrustToward, turnToward } from './dockpilot';
 import { alongRings, collide, layout, stationClearance, toStation } from './collision';
 import { isCarrier } from './carrier';
 import { isVisitor } from './rama';
-import { CRADLE } from './fleet';
+import { CRADLE, packetShape, type CradleSlot, type HostShape } from './cradles';
 import type { Ship } from './ship';
 import type { Body } from './system';
 
@@ -54,12 +54,12 @@ const inv = (q: Quat): Quat => [-q[0], -q[1], -q[2], q[3]];
 const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
 
 /** Measure her port against the host's cradle. Both ships at the same time, the same parent. */
-export function cradleFix(pin: Ship, host: Ship): CradleFix {
+export function cradleFix(pin: Ship, host: Ship, slot: CradleSlot = CRADLE): CradleFix {
   const P = portOf(pin);
   const p = qrotate(pin.q, P.pos, vec3()), pa = qrotate(pin.q, P.axis, vec3());
   const pv = qrotate(pin.q, crossV(pin.w, P.pos), vec3());
-  const c = qrotate(host.q, CRADLE.pos, vec3()), n = qrotate(host.q, CRADLE.axis, vec3());
-  const cv = qrotate(host.q, crossV(host.w, CRADLE.pos), vec3());
+  const c = qrotate(host.q, slot.pos, vec3()), n = qrotate(host.q, slot.axis, vec3());
+  const cv = qrotate(host.q, crossV(host.w, slot.pos), vec3());
   const rel = vec3(pin.r.x + p.x - host.r.x - c.x, pin.r.y + p.y - host.r.y - c.y, pin.r.z + p.z - host.r.z - c.z);
   const relVel = vec3(pin.v.x + pv.x - host.v.x - cv.x, pin.v.y + pv.y - host.v.y - cv.y, pin.v.z + pv.z - host.v.z - cv.z);
   const along = dot(rel, n);
@@ -80,15 +80,15 @@ export function cradleFix(pin: Ship, host: Ship): CradleFix {
  * target cross and figures a pilot flies by, the cradle in place of a station's
  * port. `named` gives the name shown (the host's stand-in body, sim/rendezvous.ts).
  */
-export function cradleApproachView(pin: Ship, host: Ship, named: Body): Approach {
-  const fx = cradleFix(pin, host), n = fx.n;
+export function cradleApproachView(pin: Ship, host: Ship, named: Body, slot: CradleSlot = CRADLE): Approach {
+  const fx = cradleFix(pin, host, slot), n = fx.n;
   const ref = Math.abs(n.z) > 0.9 ? vec3(1, 0, 0) : vec3(0, 0, 1);
   const y = crossV(n, ref), ym = len(y);
   y.x /= ym; y.y /= ym; y.z /= ym;
   const x = crossV(y, n);
   const iq = inv(pin.q);
   return {
-    station: named, port: { pos: CRADLE.pos, axis: CRADLE.axis, name: 'cradle' },
+    station: named, port: { pos: slot.pos, axis: slot.axis, name: slot.name },
     range: fx.range, along: fx.along, offX: dot(fx.rel, x), offY: dot(fx.rel, y),
     closing: -dot(fx.relVel, n), driftX: dot(fx.relVel, x), driftY: dot(fx.relVel, y), speed: len(fx.relVel),
     angle: fx.angle, pitch: fx.pitch, yaw: fx.yaw,
@@ -118,15 +118,15 @@ export function cradleRefusal(pin: Ship, host: Ship, hostName: string): string |
   if (pin.docked || pin.landed || pin.habitat) return 'She must be flying free';
   if (pin.crashed) return 'Wrecked';
   if (host.crashed) return `${hostName} is a wreck`;
-  if (host.landed || host.habLanded) return `${hostName} is on the ground: the cradle is under her keel`;
+  if (host.landed || host.habLanded) return `${hostName} is on the ground: her cradles are for spaceflight`;
   if (pin.parent !== host.parent) return `${hostName} is not in the same orbit`;
   const st = host.docked?.station;
   if (st && isVisitor(st)) return `${hostName} is docked at ${st.def.name}, which turns: undock her first`;
   return null;
 }
 
-/** Keep-out margins, m: from the host's hull (her port is the point steered; the pinnace's 28 m lie behind it), and from a station. */
-const HULL_MARGIN = 30, STATION_MARGIN = 60;
+/** Keep-out margin from a station, m (the host's hull's are her shape's own: sim/cradles.ts). */
+const STATION_MARGIN = 60;
 /** The farthest out along the cradle's axis the approach starts, m. */
 const AXIS_MAX = 2000;
 
@@ -140,18 +140,26 @@ export class CradlePilot {
   /** How far out along the axis the way in is clear, m. */
   private axisClear = AXIS_MAX;
   private ticks = 0;
+  /** The host's keep-out shape (sim/cradles.ts). */
+  readonly shape: HostShape;
 
   /**
    * `ship` is the flown pinnace, `host` the ship with the cradle (not flown),
    * `contact` latches or bounces her at the cradle (Fleet.cradleContact: on
-   * latching it flies the host instead, so the pilot stops at once).
+   * latching it flies the host instead, so the pilot stops at once). `slot`
+   * is the cradle slot to dock on (`index` of the host's), `shape` the host's
+   * keep-out shape (default: the Packet's capsule).
    */
   constructor(
     readonly ship: Ship,
     readonly host: Ship,
     readonly hostName: string,
     private readonly contact: () => 'recovered' | 'bumped' | null,
+    readonly slot: CradleSlot = CRADLE,
+    readonly index = 0,
+    shape?: HostShape,
   ) {
+    this.shape = shape ?? packetShape(Math.max(Math.abs(host.noseTip), 58));
     const no = cradleRefusal(ship, host, hostName);
     if (no) throw new Error(no);
     host.advance(ship.t);
@@ -207,7 +215,7 @@ export class CradlePilot {
 
   /** The host's attitude undone, the cradle from her centre, and the station's centre from the cradle: fixed for one decision. */
   private frame(): { inv: Quat; c: Vec3; st: Vec3 | null } {
-    const h = this.host, c = qrotate(h.q, CRADLE.pos, vec3()), station = this.station;
+    const h = this.host, c = qrotate(h.q, this.slot.pos, vec3()), station = this.station;
     let st: Vec3 | null = null;
     if (station) {
       const s = vec3();
@@ -219,18 +227,12 @@ export class CradlePilot {
 
   /** How clear a point (from the cradle, system axes) is: >0 clear of the host's hull and any station by the margins. */
   clearance(p: Vec3, f = this.frame()): number {
-    // The host as a capsule along her axis (the Packet: 112 m long, her hull 10 m round, the cradle and blisters 12 m under it).
+    // The host's own keep-out shape, in her axes (sim/cradles.ts).
     const hp = qrotate(f.inv, add(p, f.c), vec3());
-    const half = this.hostHalf;
-    const ax = clamp(hp.x, -half, half);
-    let d = Math.hypot(hp.x - ax, hp.y, hp.z) - 14 - HULL_MARGIN;
+    let d = this.shape(hp, this.index);
     const station = this.station;
     if (station && f.st) d = Math.min(d, sweptClearance(station, add(p, f.st)) - STATION_MARGIN);
     return d;
-  }
-
-  private get hostHalf(): number {
-    return Math.max(Math.abs(this.host.noseTip), 58);
   }
 
   /** True if the straight line from a to b (from the cradle) keeps clear. */
@@ -243,7 +245,7 @@ export class CradlePilot {
 
   /** How far out along the cradle's axis the line is clear, from the gate out, m (less than GATE: not at all). */
   private clearAlongAxis(): number {
-    const f = this.frame(), n = qrotate(this.host.q, CRADLE.axis, vec3());
+    const f = this.frame(), n = qrotate(this.host.q, this.slot.axis, vec3());
     let h = GATE;
     if (this.clearance(mul(n, h), f) <= 0) return 0;
     while (h < AXIS_MAX && this.clearance(mul(n, h + 10), f) > 0) h += 10;
@@ -259,7 +261,7 @@ export class CradlePilot {
     const f = this.frame();
     if (this.segmentClear(from, to, f)) return [];
     const dirs: Vec3[] = [];
-    const n = qrotate(this.host.q, CRADLE.axis, vec3());
+    const n = qrotate(this.host.q, this.slot.axis, vec3());
     const hx = qrotate(this.host.q, vec3(1, 0, 0), vec3()), hy = qrotate(this.host.q, vec3(0, 1, 0), vec3());
     for (const d of [vec3(1, 0, 0), vec3(0, 1, 0), vec3(0, 0, 1), n, hx, hy]) dirs.push(d, mul(d, -1));
     const cands: Vec3[] = [];
@@ -296,7 +298,7 @@ export class CradlePilot {
 
   private decide(): void {
     const ship = this.ship;
-    const fx = cradleFix(ship, this.host);
+    const fx = cradleFix(ship, this.host, this.slot);
     turnToward(ship, fx.angle, fx.pitch, fx.yaw);
     const n = fx.n, along = fx.along, off = fx.off;
     const lat = sub(fx.rel, mul(n, along));

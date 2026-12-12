@@ -267,6 +267,7 @@ export class SurfacePilot {
     if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
     if (ship.landed) throw new Error('Already down: lift off first');
     if (ship.docked) throw new Error('Undock first');
+    if (ship.noLanding) throw new Error(ship.noLanding);
     if (ship.carrying) throw new Error(cradleRefusal(ship.carrying, 'a landing'));
     const refused = autopilotRefusal(body, ship.accel, ship.airRating);
     if (refused) throw new Error(refused);

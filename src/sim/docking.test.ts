@@ -436,10 +436,11 @@ describe('the spine station', () => {
 
 describe('interstellar carriers', () => {
   for (const id of ['meridian', 'halcyon']) {
-    it(`${id}: has 24 berths facing aft with clear water astern of each`, () => {
+    it(`${id}: has 24 berths and 4 great berths facing aft with clear water astern of each`, () => {
       const st = new System(SOL).get(id);
       const ports = stationPorts(st);
-      expect(ports.length).toBe(24);
+      expect(ports.length).toBe(28);
+      expect(ports.filter((p) => p.great).length).toBe(4);
       for (const port of ports) {
         expect(toStation(port.axis).z).toBeCloseTo(-1, 9);
         for (const out of [12, 30, 60, 120]) {

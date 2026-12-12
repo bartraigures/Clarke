@@ -118,8 +118,8 @@ export function shipsToMeet(fleet: Fleet, inSystem: (b: Body) => boolean): ShipT
     const g = shipGoal(fleet, fs);
     if (g.kind === 'none' || !inSystem(fs.ship.parent)) return;
     const host = g.ship;
-    const cradle = me.cls === 'lander' && g.kind !== 'ground' && g.kind !== 'body'
-      && SHIP_CLASSES[host.cls].cradles > fleet.carried(host).length;
+    const cradle = SHIP_CLASSES[me.cls].cradleRefusal === null && g.kind !== 'ground' && g.kind !== 'body'
+      && fleet.freeSlot(host, me.cls) !== null;
     out.push({ i, id: fs.id, name: fs.name, cls: SHIP_CLASSES[fs.cls].name, where: fleet.where(fs), cradle });
   });
   return out;

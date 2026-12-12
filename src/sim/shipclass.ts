@@ -23,8 +23,10 @@ import { TUG, TUG_LAYOUT, towShipParams } from './tug';
 import { grapplePush } from './grapple';
 import { aeroShapeOf, type AeroShape } from './aero';
 import type { AirRating } from './worldground';
+import { SLOTS, type CradleSlot } from './cradles';
+import { BARQUE, BARQUE_PORT } from './barque';
 
-export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter';
+export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque';
 
 export interface ShipClass {
   id: ClassId;
@@ -61,10 +63,16 @@ export interface ShipClass {
   port: { pos: Vec3; axis: Vec3 };
   /** What a yard may fit her with. */
   fits: { gear: boolean; grapple: boolean };
-  /** Cradles for carried landers. */
-  cradles: number;
-  /** Null if she can ride a cradle (on a host's keel); else why not, for the pilot. */
+  /** Cradle slots for carried landers, each with the classes it takes (sim/cradles.ts; none: she carries nothing). */
+  cradles: readonly CradleSlot[];
+  /** Null if she can ride a cradle (some host's slot that takes her class); else why not, for the pilot. */
   cradleRefusal: string | null;
+  /** Set for a ship never built to stand on a world: why the landing autopilots refuse her (and a touchdown wrecks her). */
+  landRefusal?: string;
+  /** Built only at yards of stations at least this big (their radius, m); unset: any yard. */
+  yardMinRadius?: number;
+  /** Too big for a carrier's ordinary berths: she takes a great berth (sim/carrier.ts). */
+  greatBerth?: boolean;
   /** Outer shape for drag, lift and heating (atmospheric flight), where it has been worked out. */
   aero?: AeroShape;
   /** The hardest air she is rated to come down through and climb back out of (worldground.ts AirRating). */
@@ -288,6 +296,31 @@ export const PINNACE = {
 } as const;
 const PINNACE_FULL = PINNACE.dryTonnes + PINNACE.propellantTonnes;
 
+// ------------------------------------------------------------ the barque
+//
+// The exploration mother ship (sim/barque.ts for her layout, docs/barque.md):
+// 180 m of open truss with a caloric torch at one end and a bow full of survey
+// kit at the other, a spinning habitat ring for a crew of about forty on
+// voyages of a year or more, and three cradles on her back for two pinnaces
+// and a lighter. She never lands (no legs, no streamlining: a truss with a
+// ring on it). Figures, against the Packet's (1,800 t dry, 8,000 km/s, 1 g):
+//  - Dry 2,600 t: spine and frames 500, the ring, hub and bearing with the
+//    crew's quarters 600, tanks 260, drive, shield and thrust frame 500,
+//    radiators 250, bow module and survey kit 300, cradles 90, systems 100.
+//  - Tanks: 7,000 km/s on the torch's 10,000 km/s exhaust, empty: 2,640 t of
+//    propellant. With both pinnaces and the lighter aboard, fuelled (400 t),
+//    and a full hold (150 t), about 6,100 km/s.
+//  - Drive: 0.5 g with full tanks and an empty hold, 26 MN: half the
+//    Packet's acceleration, on a ship built for long hauls, not fast mail.
+//  - Hold 150 t: stores, samples and spares; she is not a trader.
+export const BARQUE_FIGURES = {
+  dryTonnes: 2600,
+  holdTonnes: 150,
+  dvCapacity: 7e6,
+  accel: 0.5 * 9.81,
+  price: 2_400_000,
+} as const;
+
 /** Hoy figures from her tug spec: full tanks, nothing clamped. */
 const HOY = towShipParams(0);
 
@@ -305,7 +338,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     dryTonnes: PACKET_DRY_MASS, holdTonnes: PACKET_HOLD_TONNES, tank: { ...PACKET_TANK }, accel: 9.81, fixedThrust: false,
     rcsAccel: 0.25, rcsAngular: 0.06,
     legs: PACKET_GEAR, belly: BELLY_GEAR, noseTip: NOSE_TIP, port: SHIP_PORT,
-    fits: { gear: true, grapple: true }, cradles: 1,
+    fits: { gear: true, grapple: true }, cradles: SLOTS.packet!,
     // Titan's slow, deep air: she enters tail first on her bare hull (docs/atmospheres.md 2.5); never Earth (1 g in 1 g).
     airRating: 'mild',
     cradleRefusal: 'The Packet carries landers; she does not ride on a cradle',
@@ -321,7 +354,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     // No legs: set down she stands on her engine cluster (exits 20 m aft of her origin).
     legs: null, belly: { foot: -TUG_LAYOUT.engine.x, span: 3 }, noseTip: TUG_LAYOUT.port.pos.x,
     port: { pos: vec3(TUG_LAYOUT.port.pos.x, 0, 0), axis: vec3(1, 0, 0) },
-    fits: { gear: false, grapple: true }, cradles: 0, airRating: 'thin',
+    fits: { gear: false, grapple: true }, cradles: [], airRating: 'thin',
     cradleRefusal: 'A hoy is 41 m and 450 t fuelled: no cradle takes her',
     price: 180_000, hirePerDay: null,
   },
@@ -329,7 +362,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     // docs/atmospheres.md 4: 45 t dry, 20 t payload. Airless worlds only (the model is foil and bare legs).
     id: 'lander', name: 'Pinnace',
     blurb: 'Lander for airless worlds: 28 m tall on four legs, 45 t dry, 20 t of crew and cargo, 37 t of hydrogen at 10 km/s: 4.5 km/s laden, ' +
-      'a round trip to the Moon on a fill. Mars only where she can refuel to climb back. Rides the Packet\'s cradle.',
+      'a round trip to the Moon on a fill. Mars only where she can refuel to climb back. Rides the Packet\'s cradle, or either of a barque\'s pinnace cradles.',
     length: 28.4, radius: 16,
     dryTonnes: PINNACE.dryTonnes, holdTonnes: PINNACE.payloadTonnes,
     // See PINNACE above.
@@ -340,7 +373,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     legs: { foot: 11, span: 10.5 }, belly: { foot: 9.5, span: 3 }, noseTip: 17.4,
     port: { pos: vec3(17.4, 0, 0), axis: vec3(1, 0, 0) },
     // Foil, bare tanks and legs: thin air under power only.
-    fits: { gear: false, grapple: false }, cradles: 0, airRating: 'thin',
+    fits: { gear: false, grapple: false }, cradles: [], airRating: 'thin',
     cradleRefusal: null,
     price: 45_000, hirePerDay: 150,
   },
@@ -348,7 +381,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     // See LIGHTER above for the figures and the reasoning.
     id: 'lighter', name: 'Lighter',
     blurb: 'Air lander: a 40 m cone on a 16 m ablative shield, entering base first, with four trim flaps, for worlds with air (once entry is modelled) as well as airless ones. ' +
-      '76 t dry, 20 t of crew and cargo, 160 t of hydrogen at 10 km/s; eight engines lift her at 1.5 g even off Earth fully fuelled and laden. Station-based: too big for a cradle.',
+      '76 t dry, 20 t of crew and cargo, 160 t of hydrogen at 10 km/s; eight engines lift her at 1.5 g even off Earth fully fuelled and laden. Station-based, or carried on a barque\'s middle cradle: too big for the Packet\'s.',
     length: LIGHTER.foot + LIGHTER.port, radius: 26,
     dryTonnes: LIGHTER.dryTonnes, holdTonnes: LIGHTER.payloadTonnes,
     tank: LIGHTER_NOW.tank, accel: LIGHTER_NOW.accel, fixedThrust: true,
@@ -358,14 +391,33 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     legs: { foot: LIGHTER.foot, span: LIGHTER.span }, belly: { foot: LIGHTER.base, span: 6 }, noseTip: LIGHTER.port,
     port: { pos: vec3(LIGHTER.port, 0, 0), axis: vec3(1, 0, 0) },
     // Nothing to fit: her heat shield is her hull (a refit slot for a heavier one may come with entry heating).
-    fits: { gear: false, grapple: false }, cradles: 0,
+    fits: { gear: false, grapple: false }, cradles: [],
     // Built for it: an ablative shield, base first, lifting entry guidance (sim/entry.ts).
     airRating: 'thick',
-    cradleRefusal: `A lighter is ${LIGHTER.base + LIGHTER.port} m tall, ${2 * LIGHTER.radius} m across and ${LIGHTER.dryTonnes} t dry: the Packet's cradle takes a pinnace, not her. She is flown from a station`,
+    // Too big for the Packet's cradle (sim/cradles.ts CRADLE says so); a barque's middle frame takes her.
+    cradleRefusal: null,
     aero: LIGHTER_AERO, entry: LIGHTER_ENTRY,
     // Her ablative shield: 14 t over the 201 m^2 face, about 70 kg/m^2 when new; it wears, and a yard's full repair re-lines it.
     builtAblator: LIGHTER_ABLATOR_TONNES * 1000 / LIGHTER_ENTRY.endOn,
     price: 120_000, hirePerDay: 400,
+  },
+  barque: {
+    // See BARQUE_FIGURES above and sim/barque.ts.
+    id: 'barque', name: 'Barque',
+    blurb: 'Exploration mother ship: 180 m of open truss, a spinning habitat ring, survey radar, telescope and probe launchers at the bow, ' +
+      'and cradles on her back for two pinnaces and a lighter. 2,600 t dry, 7,000 km/s, 0.5 g; a 150 t hold. Never lands; rides an Indiaman\'s great berth between the stars.',
+    length: BARQUE.length, radius: 60,
+    dryTonnes: BARQUE_FIGURES.dryTonnes, holdTonnes: BARQUE_FIGURES.holdTonnes,
+    tank: { dvCapacity: BARQUE_FIGURES.dvCapacity, dvSpent: 0, exhaustVelocity: 1e7 }, accel: BARQUE_FIGURES.accel, fixedThrust: false,
+    // Thruster clusters at both ends of a long, heavy hull: slow to turn.
+    rcsAccel: 0.12, rcsAngular: 0.015,
+    // No legs; set down (by hand, against the rules) she would stand on her bells, and break.
+    legs: null, belly: { foot: -BARQUE.stern, span: 4 }, noseTip: BARQUE.bow, port: BARQUE_PORT,
+    fits: { gear: false, grapple: false }, cradles: SLOTS.barque!, airRating: 'thin',
+    cradleRefusal: 'A barque is 180 m and 5,000 t fuelled: she carries landers, and no cradle takes her',
+    landRefusal: 'A barque never lands: 180 m of open truss and a spinning ring, no legs. Launch a lander from her cradles',
+    yardMinRadius: 1500, greatBerth: true,
+    price: BARQUE_FIGURES.price, hirePerDay: null,
   },
 };
 
@@ -426,6 +478,8 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): voi
   s.noseTip = c.noseTip;
   s.port = c.port;
   s.rcsAccel = c.rcsAccel;
+  s.noLanding = c.landRefusal ?? null;
+  s.greatBerth = !!c.greatBerth;
   s.rcsAngular = c.rcsAngular;
   s.dryKg = c.dryTonnes * 1000;
   s.fixedThrust = c.fixedThrust;
