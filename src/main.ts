@@ -5366,6 +5366,9 @@ function toRing(km: number, heightM: number, relMs: number, where: 'day' | 'shad
   const s = { x: sun.x - sat.pos.x, y: sun.y - sat.pos.y, z: sun.z - sat.pos.z };
   const lamSun = Math.atan2(s.x * B.y.x + s.y * B.y.y + s.z * B.y.z, s.x * B.x.x + s.y * B.x.y + s.z * B.x.z);
   const lam = lamSun + ((where === 'day' ? 50 : where === 'shadow' ? 180 : where) * Math.PI) / 180;
+  // Positive heights are on the sunlit face (the Sun is south of the rings from 2025 to 2039).
+  const side = s.x * B.z.x + s.y * B.z.y + s.z * B.z.z >= 0 ? 1 : -1;
+  heightM *= side;
   const rho = km * 1e3, vc = Math.sqrt(sat.def.mu / rho) + relMs;
   const c = Math.cos(lam), sn = Math.sin(lam);
   const out = { x: c * B.x.x + sn * B.y.x, y: c * B.x.y + sn * B.y.y, z: c * B.x.z + sn * B.y.z };
@@ -5389,7 +5392,7 @@ function toRing(km: number, heightM: number, relMs: number, where: 'day' | 'shad
   state.dist = 300;
   const R = rings.get('saturn');
   const reg = R ? regionAt(R, rho)?.name ?? 'outside the rings' : 'no ring data';
-  return `In the ring plane at ${km.toLocaleString('en')} km (${reg}, tau ${R ? tauAt(R, rho).toFixed(2) : '?'}), ${heightM} m above it, ${relMs} m/s against the ring; ${(((lam - lamSun) * 180) / Math.PI).toFixed(0)}° round from the Sun`;
+  return `In the ring plane at ${km.toLocaleString('en')} km (${reg}, tau ${R ? tauAt(R, rho).toFixed(2) : '?'}), ${Math.abs(heightM)} m ${heightM * side >= 0 ? 'off the sunlit face' : 'off the unlit face'} (${heightM >= 0 ? 'north' : 'south'}), ${relMs} m/s against the ring; ${(((lam - lamSun) * 180) / Math.PI).toFixed(0)}° round from the Sun`;
 }
 
 // For poking at from the console.
@@ -5403,7 +5406,7 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
     return { sunElevationDeg: +(B * 180 / Math.PI).toFixed(3), litFace: B >= 0 ? 'north' : 'south', date: new Date((state.t + J2000_UNIX) * 1000).toISOString().slice(0, 10) };
   },
   tau: (km: number) => { const R = rings.get('saturn'); return R ? { tau: tauAt(R, km * 1e3), region: regionAt(R, km * 1e3)?.name ?? null } : null; },
-  /** Put the ship in the ring plane at `km` from Saturn's centre, `heightM` above it (north), moving `relMs` faster than the local ring along it; `where`: 'day', 'shadow' (in Saturn's shadow) or degrees round from the Sun. */
+  /** Put the ship in the ring plane at `km` from Saturn's centre, `heightM` off it (positive: the sunlit face; negative: the unlit face), moving `relMs` faster than the local ring along it; `where`: 'day', 'shadow' (in Saturn's shadow) or degrees round from the Sun. */
   enter: (km = 130000, heightM = 30, relMs = 0, where: 'day' | 'shadow' | number = 'day') => toRing(km, heightM, relMs, where),
   /** Ring pieces near the ship (sim/ringfield.ts): within `radiusM`, at least `minSize` m in radius, nearest first. */
   near: (radiusM = 100, minSize = 0.3, n = 20) => {
@@ -5427,6 +5430,8 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
   quality: (q: RingQuality) => { ringQuality = q; ringNear?.setQuality(q); return q; },
   /** Switch the near field off (R1's disc alone) or on. */
   on: (v = true) => { ringNearOn = v; return v; },
+  /** Switch the near field's layers one by one, to measure what costs: e.g. parts({ haze: false }). Returns the switches. */
+  parts: (p: Partial<{ haze: boolean; sprites: boolean; meshes: boolean }> = {}) => (ringNearFor() ? Object.assign(ringNear!.parts, p) : 'no rings'),
   view: (kind: RingView = 'lit', km = 450000) => {
     const t = targets.find((x) => x.body?.def.id === 'saturn');
     if (!t?.body) return 'no Saturn here';
