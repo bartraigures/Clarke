@@ -116,6 +116,8 @@ const ICY_PARENTS = new Set(['jupiter', 'saturn', 'uranus', 'neptune', 'pluto'])
 export function rockOf(def: BodyDef): RockType | null {
   if (def.rock) return def.rock;
   if (def.kind === 'star' || def.kind === 'station' || def.kind === 'ship' || def.kind === 'visitor') return null;
+  // Comets: ice, dust and organics, mined in their own way (docs/comets.md, stage C4); none yet.
+  if (def.kind === 'comet') return null;
   if (GIANTS.has(def.id)) return null;
   const s = def.surface?.kind;
   if (s !== undefined) {

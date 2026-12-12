@@ -1,4 +1,5 @@
-import { stateAt, vec3, type Vec3 } from './kepler';
+import { elementsFromState, stateAt, vec3, type Vec3 } from './kepler';
+import { COMET_REFRESH, cometState } from './comets';
 import type { BodyDef } from './sol';
 
 export interface Body {
@@ -104,7 +105,14 @@ export class System {
     for (const b of this.bodies) {
       const p = b.parent;
       if (!p || !b.def.elements) continue;
-      stateAt(b.def.elements, b.orbitMu, t, b.relPos, b.relVel);
+      // A comet follows its true (JPL-integrated) path, unless a ship has pushed it off it (elements0).
+      if (b.def.kind === 'comet' && !b.def.elements0 && cometState(b.def.id, t, b.relPos, b.relVel)) {
+        // Keep its elements an osculating set near now, for the code that propagates them (ship, autopilot).
+        if (Math.abs(t - b.def.elements.epoch) > COMET_REFRESH) {
+          b.def = { ...b.def, elements: elementsFromState(b.relPos, b.relVel, b.orbitMu, t) };
+          b.soi = sphereOfInfluence(b.def, p.def.mu);
+        }
+      } else stateAt(b.def.elements, b.orbitMu, t, b.relPos, b.relVel);
       b.pos.x = p.pos.x + b.relPos.x;
       b.pos.y = p.pos.y + b.relPos.y;
       b.pos.z = p.pos.z + b.relPos.z;

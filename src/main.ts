@@ -5,6 +5,7 @@ import { reachOf } from './sim/carrier';
 import * as THREE from 'three/webgpu';
 import { apoapsis, hyperbolaSpan, periapsis, periapsisTime, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
 import { AU, J2000_UNIX, SOL, type BodyDef, type BodyKind } from './sim/sol';
+import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
 import { NOSE_TIP, Ship, findEvent, predict, type Patch } from './sim/ship';
 import { parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
@@ -537,6 +538,9 @@ function orbitPoints(b: Body): Float32Array {
   return samplePath(el, b.orbitMu, 0, period(el.a, b.orbitMu), 2048);
 }
 
+/** Colour of a body's orbit line. */
+const orbitColour = (b: Body) => (b.def.kind === 'planet' ? 0x3f6fa8 : b.def.kind === 'visitor' ? 0x8a8f96 : b.def.kind === 'comet' ? 0x5f7a86 : 0x4d6b60);
+
 function makeView(target: Target): View {
   let spin: THREE.Object3D | null = null;
   let object: THREE.Object3D;
@@ -611,7 +615,7 @@ function makeView(target: Target): View {
     }
   }
   if (body?.parent) {
-    orbit = makeLine(orbitPoints(body), body.def.kind === 'planet' ? 0x3f6fa8 : body.def.kind === 'visitor' ? 0x8a8f96 : 0x4d6b60, 0.6);
+    orbit = makeLine(orbitPoints(body), orbitColour(body), 0.6);
     scene.add(orbit);
   }
   scene.add(object);
@@ -1125,6 +1129,8 @@ function stepCrossing(tBefore: number, dtHome: number) {
   }
 }
 
+/** When each comet's orbit line was last drawn (game time). */
+const cometLineAt = new Map<Body, number>();
 /** Redraw a body's orbit line after its orbit has changed. */
 function remakeOrbit(b: Body) {
   const v = viewOfBody.get(b);
@@ -1133,7 +1139,7 @@ function remakeOrbit(b: Body) {
     scene.remove(v.orbit);
     v.orbit.geometry.dispose();
   }
-  v.orbit = makeLine(orbitPoints(b), 0x4d6b60, 0.6);
+  v.orbit = makeLine(orbitPoints(b), orbitColour(b), 0.6);
   scene.add(v.orbit);
 }
 
@@ -1406,6 +1412,8 @@ function destinationList(): Destination[] {
   for (const s of sites) { const t = top(sys.get(s.body)); kids.set(t, (kids.get(t) ?? 0) + 1); }
   const where = top(ship.parent); // the ship's own neighbourhood comes first
   const far = (b: Body) => b.def.elements?.a ?? 0;
+  /** Listed under a shared heading (dwarf planets, asteroids, comets), by distance from the star. */
+  const smallWorld = (t: Body) => t.def.kind === 'dwarf' || t.def.kind === 'asteroid' || t.def.kind === 'comet';
   const heading = (t: Body): { group: string; rank: number } => {
     const k = t.def.kind;
     if (k === 'station' || k === 'ship') return { group: 'In orbit round the star', rank: 1 };
@@ -1413,17 +1421,18 @@ function destinationList(): Destination[] {
     if (t === where && t.def.kind !== 'star') return { group: `${t.def.name}: where you are`, rank: 0 };
     if (k === 'planet') return kids.get(t) ? { group: t.def.name, rank: 10 + far(t) / 1e14 } : { group: 'Planets on their own', rank: 5 };
     if (k === 'dwarf') return { group: 'Dwarf planets', rank: 20 };
+    if (k === 'comet') return { group: 'Comets', rank: 22 };
     return { group: 'Asteroids', rank: 21 };
   };
   const mark = (b: Body) => (isCarrier(b) ? '➤ ' : b.def.kind === 'station' ? '⌂ ' : b.def.kind === 'moon' ? '○ ' : '');
   // Within a heading: the world itself, then what is round it, nearest first; in the shared headings, by distance from the star.
   const place = (b: Body) => {
-    const t = top(b), shared = !kids.get(t) || t.def.kind === 'dwarf' || t.def.kind === 'asteroid';
+    const t = top(b), shared = !kids.get(t) || smallWorld(t);
     const base = shared ? far(t) / 1e9 : 0;
     return b === t ? base : base + 1e-3 + (b.parent === t ? far(b) : far(b.parent!) + 1) / 1e15;
   };
   const list: Destination[] = destinations.map((b) => {
-    const t = top(b), sub = b !== t && (t.def.kind === 'dwarf' || t.def.kind === 'asteroid');
+    const t = top(b), sub = b !== t && smallWorld(t);
     return {
       label: b.parent && b.parent.def.kind !== 'star' ? `${b.def.name} (${b.parent.def.name})` : b.def.name,
       station: !(b.soi > 0),
@@ -1438,7 +1447,7 @@ function destinationList(): Destination[] {
   });
   // Surface sites: fly to a low orbit over its body (high enough to clear its peaks), then land on a free pad.
   for (const site of sites) {
-    const b = sys.get(site.body), t = top(b), shared = t.def.kind === 'dwarf' || t.def.kind === 'asteroid';
+    const b = sys.get(site.body), t = top(b), shared = smallWorld(t);
     list.push({
       label: `${site.name} (${b.def.name})`, station: false, ports: false, defaultAltitudeKm: Math.round(siteOrbit(site) / 1e3), star: false, surface: true,
       ...heading(t), pos: place(b) + 1e-6,
@@ -3100,6 +3109,49 @@ function createRama(days = 120): string {
   return `Rama is ${(r / AU).toFixed(2)} AU from the Sun, closest to it (0.25 AU) in ${days} days`;
 }
 const ramaBody = () => findBody(RAMA_ID) ?? null;
+/** window.space.comet: the real comets (sim/comets.ts), for the console. */
+const cometDate = (t: number) => new Date((t + J2000_UNIX) * 1000).toISOString().slice(0, 16).replace('T', ' ');
+const cometApi = {
+  /** Every comet: distance from the Sun now and its next perihelion. */
+  list: () => sys.bodies.filter((b) => b.def.kind === 'comet').map((b) => {
+    const tp = nextPerihelion(b.def.id, state.t);
+    return {
+      id: b.def.id, name: b.def.name,
+      sunAU: +(Math.hypot(b.relPos.x, b.relPos.y, b.relPos.z) / AU).toFixed(3),
+      nextPerihelion: tp === null ? null : cometDate(tp),
+    };
+  }),
+  /** One comet in full: where it is, its orbit now, its nucleus. */
+  info: (id: string) => {
+    const b = findBody(id), d = cometData(id);
+    if (!b || !d) return `No comet ${id}: one of ${sys.bodies.filter((c) => c.def.kind === 'comet').map((c) => c.def.id).join(', ')}`;
+    const el = b.def.elements!, tp = nextPerihelion(id, state.t);
+    const p = shipTarget.pos, g = b.pos;
+    const sv = { x: ship.parent.vel.x + ship.v.x, y: ship.parent.vel.y + ship.v.y, z: ship.parent.vel.z + ship.v.z };
+    return {
+      name: d.designation, solution: d.jpl,
+      sunAU: +(Math.hypot(b.relPos.x, b.relPos.y, b.relPos.z) / AU).toFixed(4),
+      speedKms: +(Math.hypot(b.relVel.x, b.relVel.y, b.relVel.z) / 1e3).toFixed(3),
+      fromShipKm: +(Math.hypot(p.x - g.x, p.y - g.y, p.z - g.z) / 1e3).toFixed(1),
+      relativeSpeed: +Math.hypot(sv.x - b.vel.x, sv.y - b.vel.y, sv.z - b.vel.z).toFixed(2),
+      nextPerihelion: tp === null ? null : cometDate(tp),
+      perihelionInDays: tp === null ? null : +((tp - state.t) / 86400).toFixed(2),
+      orbitNow: {
+        qAU: +(periapsis(el) / AU).toFixed(4), e: +el.e.toFixed(5), iDeg: +((el.i * 180) / Math.PI).toFixed(3),
+        periodYears: el.e < 1 ? +(period(el.a, b.orbitMu) / (365.25 * 86400)).toFixed(3) : null,
+        aphelionAU: el.e < 1 ? +(apoapsis(el) / AU).toFixed(3) : null,
+      },
+      nucleus: {
+        axesKm: d.axesKm, smallLobeKm: d.smallLobeKm ?? null, meanRadiusKm: +(b.def.radius / 1e3).toFixed(3),
+        massKg: d.mass, density: d.density, densityMeasured: d.densityMeasured, albedo: d.albedo,
+        rotHours: d.rotHours ?? `${b.def.dayHours} (assumed: not known)`,
+        surfaceGravity: +(b.def.mu / b.def.radius ** 2).toExponential(3),
+      },
+      sphereOfInfluenceKm: +(b.soi / 1e3).toFixed(1),
+      note: d.note,
+    };
+  },
+};
 /** Debug: the eye inside Rama (space.rama.eyeInside): `along` m from its middle toward the north cap, `height` m over the floor. */
 const ramaEye = { on: false, along: -20000, height: 300 };
 const ramaApi = {
@@ -3660,6 +3712,11 @@ renderer.setAnimationLoop(() => {
         ? (((d.spin0 ?? 0) * Math.PI) / 180 + (state.t / (d.dayHours * 3600)) * 2 * Math.PI) % (2 * Math.PI)
         : b.parent ? Math.atan2(-b.relPos.y, -b.relPos.x) : 0;
     }
+    // A comet's orbit changes (Jupiter, its own outgassing; sim/comets.ts): redraw its line from its current elements now and then.
+    if (b?.def.kind === 'comet' && state.orbits && !(Math.abs(state.t - (cometLineAt.get(b) ?? -Infinity)) < 30 * 86400)) {
+      cometLineAt.set(b, state.t);
+      remakeOrbit(b);
+    }
     if (v.orbit) v.orbit.visible = state.orbits;
     if (b?.def.kind === 'station') {
       spinStation(v.object, b, state.t);
@@ -3851,5 +3908,5 @@ renderer.setAnimationLoop(() => {
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, apollo: apolloApi, rama: ramaApi } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings

@@ -5,9 +5,9 @@
 import * as THREE from 'three/webgpu';
 import { KNOWN, ROCK_SEGMENTS, rockShape } from '../sim/rockshape';
 
-/** Bodies that get a lumpy shape: asteroids, and small moons with no photographic map. */
+/** Bodies that get a lumpy shape: asteroids, comet nuclei, and small moons with no photographic map. */
 export function isRock(id: string, kind: string, radius: number): boolean {
-  return id in KNOWN || kind === 'asteroid' || (kind === 'moon' && radius < 220e3);
+  return id in KNOWN || kind === 'asteroid' || kind === 'comet' || (kind === 'moon' && radius < 220e3);
 }
 
 /**
