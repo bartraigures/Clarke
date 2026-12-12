@@ -19,6 +19,8 @@ import { ARM_PREFIX, setArms } from './raiderkit';
 import { LUGGER, PRIVATEER } from '../../sim/raiders';
 import { armForMount, hardpointsOf } from '../../sim/arms';
 import { modelNozzles } from './nozzles';
+import { buildPacketArms } from './packetarms';
+import { SHIP_PORT } from '../../sim/docking';
 import { heightToNormal, machineryTile, platingTile, revolve, chamferBox } from '../hullkit';
 
 const metres = (o: THREE.Object3D) => new THREE.Group().add(o);
@@ -322,6 +324,17 @@ describe('the armed ships (privateer, lugger)', () => {
       });
     });
   }
+  test("a Packet's optional arms: hidden until fitted, short of her port face, within her budget", () => {
+    const p = buildPacket({ numeral: '27', seed: 3 });
+    const before = inspect(metres(p)).drawCalls;
+    p.add(buildPacketArms());
+    expect(inspect(metres(p)).drawCalls).toBe(before);
+    setArms(p, { turret1: 'laser', clamp1: 'clamp' });
+    const r = inspect(metres(p));
+    sane(r, 46);
+    expect(r.drawCalls).toBeGreaterThan(before);
+    expect(r.box.max.x).toBeLessThan(SHIP_PORT.pos.x + 0.6);
+  });
   function buildShip(c: { build: (o: { lod: boolean }) => THREE.Group }) {
     return c.build({ lod: false });
   }

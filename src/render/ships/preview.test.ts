@@ -14,6 +14,7 @@ import { buildBarque } from './barque';
 import { buildPrivateer } from './privateer';
 import { buildLugger } from './lugger';
 import { setArms } from './raiderkit';
+import { buildPacketArms } from './packetarms';
 import { hardpointsOf, armForMount } from '../../sim/arms';
 import { BARQUE_CRADLES, slotOrigin } from '../../sim/cradles';
 import { SHIP_CLASSES } from '../../sim/shipclass';
@@ -144,6 +145,18 @@ describe.skipIf(!OUT)('ship previews', () => {
       hero: shot([26, -70, 22], [0, 0, 0], 40), // the render's view
       rear: shot([-95, -60, 40], [-3, 0, 0], 34),
       bow: shot([48, -22, 12], [24, 0, 0], 40),
+    });
+  });
+  test('packet-armed', () => {
+    mkdirSync(OUT!, { recursive: true });
+    const p = buildPacket({ numeral: '27' });
+    const a = buildPacketArms();
+    p.add(a);
+    setArms(p, { turret1: 'laser', clamp1: 'clamp' });
+    shots('packet-armed', p, {
+      side: shot([0, -260, 15], [0, 0, 0]),
+      front: shot([150, -150, 90], [0, 0, 0]),
+      nose: shot([85, -30, 10], [50, 0, -4], 40),
     });
   });
 });

@@ -18,6 +18,8 @@ import { fitGrapple } from './grapple';
 import { SHIP_PORT } from './docking';
 import { HULL } from './collision';
 import { PRIVATEER, LUGGER } from './raiders';
+import { DockPilot } from './dockpilot';
+import { collide } from './collision';
 import { decode, encode, migrate, placesOf, resolveSnapshot, takeSnapshot, SectionRegistry, SAVE_VERSION } from '../save';
 
 const T0 = 8.1e8;
@@ -117,6 +119,30 @@ describe('the armed classes', () => {
     expect(f.fleet.switchTo(0)).toBeNull();
     expect(f.ship.hullSpheres).toBeNull(); // the Packet's again
   });
+});
+
+describe('docking', () => {
+  for (const cls of ['privateer', 'lugger'] as const) {
+    it(`the docking autopilot brings a ${cls} in to High Dock without a bump, on her own hull spheres`, () => {
+      const sys = new System(SOL);
+      const dock = sys.get('highdock');
+      const ship = new Ship(dock.parent!, { ...dock.def.elements! }, T0);
+      const fleet = new Fleet(ship, () => createEconomy().account, (x) => sys.get(x), cls);
+      expect(fleet.current.cls).toBe(cls);
+      expect(ship.hullSpheres).toBe(SHIP_CLASSES[cls].hull);
+      ship.holdStation(dock, dock.def.radius + 1500);
+      ship.q = qFromAxes(vec3(0.6, 0.8, 0), vec3(-0.8, 0.6, 0), vec3(0, 0, 1));
+      const pilot = new DockPilot(ship, dock);
+      let done = false;
+      for (let k = 0; k < 900 && !done && !ship.crashed; k++) {
+        done = pilot.flyTo(ship.t + 5);
+        if (!done) expect(collide(ship, dock)).toBeNull();
+      }
+      expect(done).toBe(true);
+      expect(pilot.bumps).toBe(0);
+      expect(ship.docked?.station).toBe(dock);
+    });
+  }
 });
 
 describe('arms as fitted items', () => {

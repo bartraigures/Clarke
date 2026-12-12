@@ -58,6 +58,9 @@ import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
 import { GOODS, addSites, carrierPassage, cargoMass, createEconomy, goodById, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
+import { ARMS, armById, armsOf, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
+import { setArms } from './render/ships/raiderkit';
+import { buildPacketArms } from './render/ships/packetarms';
 import { MINING_GEAR, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
 import { createMiningPanel } from './ui/mining';
 import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
@@ -3502,6 +3505,8 @@ const tradeUi = createTradeUi({
   cargoChanged,
   hull: () => ({ tank: flownClass().tank, dryMass: flownClass().dryTonnes }),
   fits: () => flownClass().fits,
+  armsClass: () => fleet.current.cls,
+  crew: () => ({ crew: flownClass().crew, prizeCrew: flownClass().prizeCrew }),
   passage: () => {
     if (away()) return paidPassage ? `Passage paid${cross.dest ? ` to ${cross.dest.name}` : ''}.` : null;
     // An example fare: home to Sol, or from Sol to the nearest named star.
@@ -3536,6 +3541,46 @@ registerSaveSection('trade', {
   },
   reset: () => resetTrade(),
 });
+// ---------- arms ----------
+// Weapons and fighting gear as fitted items (src/sim/arms.ts, docs/privateer.md stage P0: nothing fires yet).
+// Fitted at a yard in the station panel's ship services; their mass rides like cargo (fittedMass). The flown
+// ship's are the account's, saved in this section; the other ships' travel in the fleet's stores (save version 6).
+registerSaveSection('arms', {
+  save: () => ({ fitted: { ...armsOf(econ.account) } }),
+  load: (d) => {
+    econ.account.arms = cleanArms(fleet.current.cls, (d as { fitted?: unknown } | null)?.fitted);
+    fleet.refit(fleet.current); // her dvSpent was saved with these aboard
+  },
+  reset: () => {
+    econ.account.arms = {};
+    fleet.refit(fleet.current);
+  },
+});
+/** window.space.arms: for the console and test scripts. Fitting goes by the yard's rules (docked at a yard, paid). */
+const armsApi = {
+  state: () => {
+    const fs = fleet.current, st = armsState(fs.cls, armsOf(econ.account)), c = SHIP_CLASSES[fs.cls];
+    return { ship: fs.name, cls: fs.cls, crew: c.crew, prizeCrew: c.prizeCrew ?? 0, ...st, load: shipLoad(econ.account), accelG: ship.accel / 9.80665, dvCapacity: ship.dvCapacity };
+  },
+  list: () => ARMS.map((a) => ({ id: a.id, name: a.name, mount: a.mount, mass: a.mass, price: a.price, powerMW: a.power / 1e6, figures: a.figures, slots: hardpointsOf(fleet.current.cls).filter((h) => h.kind === a.mount).map((h) => h.id) })),
+  fit: (item: string, slot?: string) => {
+    const st = ship.docked?.station;
+    if (!st) return 'Dock at a station with a yard first';
+    const q = fitArm(econ, st.def.id, fleet.current.cls, item, slot);
+    if (!q.ok) return q.reason ?? 'Not possible';
+    cargoChanged();
+    return `${armById(item)!.name} fitted in ${q.slot} for ${fmtCr(q.credits)}: drive ${(ship.accel / 9.80665).toFixed(3)} g. Now ${fmtCr(econ.account.credits)}`;
+  },
+  unfit: (slot: string) => {
+    const st = ship.docked?.station;
+    if (!st) return 'Dock at a station with a yard first';
+    const it = armById(armsOf(econ.account)[slot]);
+    const q = removeArm(econ, st.def.id, slot);
+    if (!q.ok) return q.reason ?? 'Not possible';
+    cargoChanged();
+    return `${it?.name ?? 'Fitting'} taken off ${slot}; the yard paid ${fmtCr(q.credits)}. Now ${fmtCr(econ.account.credits)}`;
+  },
+};
 // Other ships: only the seed and how far their events have run (sim/traffic.ts); the rest is derived.
 registerSaveSection('npcs', { save: () => traffic.snapshot(), load: (d) => traffic.load(d, state.t), reset: () => traffic.restart(state.t) });
 // ---------- mining ----------
@@ -3642,6 +3687,9 @@ const miningApi = {
 // (cargoChanged), and pushes are planned in the Manoeuvre plan (n).
 const grappleModel = buildGrapple();
 shipView.object.add(grappleModel);
+/** The Packet's optional arms (a turret, a clamp: sim/arms.ts), shown when fitted (dressActive). */
+const packetArms = buildPacketArms();
+shipView.object.add(packetArms);
 let lastClamp = '', lastRockVersion = 0, lastOrbitRedraw = 0;
 /** The mass of the rock she is clamped to, kg; 0 if none. */
 function clampedRockKg(): number {
@@ -4293,6 +4341,7 @@ function syncFleet(): void {
     fv.view.object.quaternion.set(s.q[0], s.q[1], s.q[2], s.q[3]);
     if (fs.cls === 'lighter') setLighterLegs(fv.view.object, s.gear || s.landed ? 1 : 0); // her legs fold and unfold on the model
     if (fs.cls === 'barque') spinBarqueRing(fv.view.object);
+    if (hardpointsOf(fs.cls).length) setArms(fv.view.object, fleet.storesOf(fs).arms); // her fitted arms on her model
   }
   const me = fleet.current;
   if (shipTarget.name !== me.name) shipView.label.textContent = shipTarget.name = me.name;
@@ -4316,6 +4365,7 @@ const altModels = new Map<ClassId, { model: THREE.Group; plume: ReturnType<typeo
 let dressedAs: ClassId = 'packet';
 function dressActive(dt: number): void {
   const cls = fleet.current.cls;
+  setArms(packetArms, cls === 'packet' ? econ.account.arms : null);
   packetParts ??= [...shipView.object.children];
   if (cls !== dressedAs) {
     if (dressedAs === 'packet') for (const c of packetParts) packetVis.set(c, c.visible);
@@ -4329,7 +4379,7 @@ function dressActive(dt: number): void {
         shipView.object.add(model);
         const puffs = buildRcs(modelNozzles(model)); // her thruster quads' puffs, from the nozzles her model marks
         model.add(puffs.group);
-        a = { model, plume: attachExhaust(model, cls === 'hoy' ? 'tug' : cls === 'barque' ? 'packet' : 'lander'), rcs: puffs };
+        a = { model, plume: attachExhaust(model, cls === 'hoy' ? 'tug' : cls === 'barque' || cls === 'privateer' || cls === 'lugger' ? 'packet' : 'lander'), rcs: puffs };
         altModels.set(cls, a);
       }
       a.model.visible = true;
@@ -4350,6 +4400,7 @@ function dressActive(dt: number): void {
   if (cls === 'packet') return;
   for (const c of packetParts) c.visible = false; // (the rig, grapple and legs are shown by their own code each frame)
   if (cls === 'barque') spinBarqueRing(altModels.get(cls)!.model); // only her habitat ring turns (sim/barque.ts)
+  if (hardpointsOf(cls).length) setArms(altModels.get(cls)!.model, econ.account.arms); // the arms fitted (render/ships/raiderkit.ts)
   if (cls === 'lighter') {
     const model = altModels.get(cls)!.model;
     setLighterLegs(model, legDeploy); // her own legs, swung as the Packet's are
@@ -4660,7 +4711,7 @@ function yardView(): YardView | null {
     station: st.def.name,
     buy: (Object.keys(SHIP_CLASSES) as ClassId[]).map((cls) => {
       const c = SHIP_CLASSES[cls], q = fleet.buy(cls, st, state.t, true, false);
-      return { cls, name: c.name, price: c.price, blurb: c.blurb, ok: q.ok, reason: q.reason };
+      return { cls, name: c.name, price: c.price, blurb: c.blurb, ok: q.ok, reason: q.reason, crew: c.crew, prizeCrew: c.prizeCrew };
     }),
     hire: (Object.keys(SHIP_CLASSES) as ClassId[]).filter((cls) => SHIP_CLASSES[cls].hirePerDay !== null).map((cls) => {
       const q = fleet.hire(st, state.t, true, false, cls);
@@ -6379,7 +6430,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 /** window.space.memory(): JS heap (Chrome), GPU objects, and the CPU copies let go after upload (render/release.ts), MB. */
 (window as unknown as { space: Record<string, unknown> }).space.memory = () => {

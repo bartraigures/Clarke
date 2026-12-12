@@ -38,7 +38,8 @@ export interface FleetRow {
 
 export interface YardView {
   station: string;
-  buy: { cls: string; name: string; price: number; blurb: string; ok: boolean; reason?: string }[];
+  /** Each class for sale: her crew as a number (and berths for prize crews) shown with her name. */
+  buy: { cls: string; name: string; price: number; blurb: string; ok: boolean; reason?: string; crew?: number; prizeCrew?: number }[];
   /** Landers for hire here, one row each (data-cls on the button). */
   hire: { cls: string; name: string; rate: number; ok: boolean; reason?: string }[];
   sell: { i: number; name: string; credits: number; ok: boolean; reason?: string; hired: boolean }[];
@@ -80,7 +81,8 @@ export function fleetHtml(rows: FleetRow[], yard: YardView | null): string {
   if (yard) {
     out.push(`<div class="sub">SHIPYARD  ${esc(yard.station)}</div><table><tbody>`);
     for (const b of yard.buy) {
-      out.push(`<tr><td class="name" title="${esc(b.blurb)}">${esc(b.name)}</td><td>${fmtCr(b.price)}</td><td><button data-act="buy" data-cls="${b.cls}"${b.ok ? '' : ` disabled title="${esc(b.reason ?? '')}"`}>buy</button></td><td class="name dim">${b.ok ? '' : esc(b.reason ?? '')}</td></tr>`);
+      const crew = b.crew ? ` <span class="dim">crew ${b.crew}${b.prizeCrew ? ` + ${b.prizeCrew} prize` : ''}</span>` : '';
+      out.push(`<tr><td class="name" title="${esc(b.blurb)}">${esc(b.name)}${crew}</td><td>${fmtCr(b.price)}</td><td><button data-act="buy" data-cls="${b.cls}"${b.ok ? '' : ` disabled title="${esc(b.reason ?? '')}"`}>buy</button></td><td class="name dim">${b.ok ? '' : esc(b.reason ?? '')}</td></tr>`);
     }
     for (const h of yard.hire) {
       out.push(`<tr><td class="name">${esc(h.name)} for hire</td><td>${fmtCr(h.rate)} a day</td><td><button data-act="hire" data-cls="${h.cls}"${h.ok ? '' : ' disabled'}>hire</button></td><td class="name dim">${h.ok ? 'settled when you hand her back at any yard' : esc(h.reason ?? '')}</td></tr>`);

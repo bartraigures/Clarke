@@ -12,6 +12,7 @@ import { buildAirLander } from './airlander';
 import { buildBarque } from './barque';
 import { buildPrivateer } from './privateer';
 import { buildLugger } from './lugger';
+import { buildPacketArms } from './packetarms';
 
 let cradleMat: THREE.Material | null = null;
 
@@ -41,7 +42,7 @@ export function buildCradle(): THREE.Group {
   return g;
 }
 
-/** A ship of this class, in metres. The Packet comes with her cradle. */
+/** A ship of this class, in metres. The Packet comes with her cradle and her optional arms (hidden until fitted). */
 export function buildShipModel(cls: ClassId): THREE.Group {
   if (cls === 'hoy') return buildTug();
   if (cls === 'lander') return buildLander();
@@ -51,5 +52,6 @@ export function buildShipModel(cls: ClassId): THREE.Group {
   if (cls === 'lugger') return buildLugger();
   const p = buildPacket();
   p.add(buildCradle());
+  p.add(buildPacketArms()); // a turret and a clamp, shown when fitted (setArms)
   return p;
 }
