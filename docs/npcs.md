@@ -14,6 +14,15 @@ Status 2026-12-12: **plan only; nothing built.** The owner asked (2026-12-12) to
   - **Multiplayer in one universe** is a far idea; nothing here should rule it out.
   - **Performance:** the game holds about 120 fps with ground detail and rocks; NPCs must not cost that.
 
+
+### Owner's answers (2026-12-12)
+
+1. **How busy:** about 400 ships in Sol is fine.
+2. **Talking to NPCs:** fixed menus for now.
+3. **NPCs and prices:** keep it simple for now. NPC trades move stock on top of today's model, and do not set prices.
+4. **Carriers:** yes. Indiamen sail on timetables carrying NPC ships, and NPCs travel between stars.
+5. **Danger:** piracy will be added later. Space is peaceful until then.
+
 ## What exists to build on
 
 | Piece | Where | What NPCs get from it |
