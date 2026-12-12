@@ -7,21 +7,26 @@
 //    tenders on their hops, any ship at the start and end of a coast): a
 //    point of light of fixed size on screen, hidden behind worlds by the
 //    depth test.
-//  - her model (render/ships/npcmodels.ts: her class, and a variant from her
-//    id) for the one ship marked (gone to, held beside or looked at) while
-//    under way within a few hundred km of the camera: nose along her path, or
-//    along her thrust while her drive burns (forward over the first half of
-//    the voyage, braking over the second), the exhaust lit while it burns,
-//    and the cheap far model beyond a few km.
+//  - models (render/ships/npcmodels.ts: her class, and a variant from her
+//    id; pooled, render/npcpool.ts) for every ship the near field flies
+//    (sim/nearfield.ts: where it puts her, her attitude, drive and throttle),
+//    and for the one ship marked (gone to, held beside or looked at) when she
+//    is not among them, while under way within a few hundred km of the
+//    camera: nose along her path, or along her thrust while her drive burns
+//    (forward over the first half of the voyage, braking over the second).
+//    Exhausts of the shared look, without lights; the far model beyond a few
+//    km.
 // Positions come from the voyage records (src/sim/traffic.ts): a rough pass
 // over the whole fleet a few frames at a time picks who is near or burning,
 // and those are placed exactly every frame.
 import * as THREE from 'three/webgpu';
 import { abs, exp, float, length, smoothstep, uv, vec3 as tvec3, vec4 } from 'three/tsl';
 import type { Vec3 } from '../sim/kepler';
-import { burnsCaloric, NPC_CLASSES } from '../sim/npcclass';
+import { burnsCaloric, NPC_CLASSES, type NpcClassId } from '../sim/npcclass';
 import { createExhaust, EXHAUST, exhausts, findAnchor, type Exhaust } from './plume';
-import { npcModel, seedOf, setNpcLod } from './ships/npcmodels';
+import { npcModel, npcVariantKey, seedOf, setNpcLod } from './ships/npcmodels';
+import { ModelPool, placeModel, type PoolItem } from './npcpool';
+import type { NearShip } from '../sim/nearfield';
 import type { NpcShip, NpcWhere, Traffic } from '../sim/traffic';
 
 export const MAX_LABELS = 24;
@@ -39,6 +44,8 @@ export interface TrafficViewHooks {
   layer: HTMLElement;
   /** A label was clicked. */
   pick(s: NpcShip): void;
+  /** The ships the near field flies now (sim/nearfield.ts ships()): each is drawn with her model. */
+  near?: () => NearShip[];
 }
 
 /** Shown name: her class in lower case and her name ("brig Mary Tregarthen"). */
@@ -76,27 +83,42 @@ export function createTrafficView(h: TrafficViewHooks) {
     scene.add(s);
     glints.push(s);
   }
-  // The marked ship's model (built or cloned when she is first marked), and her exhaust.
-  let drawn: { id: string; model: THREE.Group; exhaust: Exhaust } | null = null;
-  const bp = { x: 0, y: 0, z: 0 }, xAxis = new THREE.Vector3(1, 0, 0), dir = new THREE.Vector3();
-  const wa: NpcWhere = { ...w, r: { x: 0, y: 0, z: 0 } }, wb: NpcWhere = { ...w, r: { x: 0, y: 0, z: 0 } };
-  let lastFrame = 0;
-  function modelFor(s: NpcShip) {
-    if (drawn?.id === s.id) return drawn;
-    if (drawn) {
-      drawn.model.removeFromParent();
-      exhausts.delete(drawn.exhaust);
-    }
-    const model = npcModel(s.cls, seedOf(s.id));
-    model.name = `npc-${s.id}`;
+  // Models: every promoted ship (h.near), and the marked ship when she is not among them; pooled by variant.
+  interface Item extends PoolItem { exhaust: Exhaust; cls: NpcClassId }
+  let pending: { cls: NpcClassId; seed: number } = { cls: 'packet', seed: 0 };
+  const pool = new ModelPool<Item>((key) => {
+    const { cls, seed } = pending;
+    const model = npcModel(cls, seed);
+    model.name = `npc-model ${key}`;
+    model.visible = false;
     scene.add(model);
-    const c = NPC_CLASSES[s.cls];
+    const c = NPC_CLASSES[cls];
     const kind = c.model === 'hoy' ? 'tug' : burnsCaloric(c) && c.model !== 'lander' && c.model !== 'lighter' ? 'packet' : 'lander';
     // No exhaust light: a light on her model would join the scene's light list while she is drawn, so every
     // lit material in the scene would shade it, and all of them recompile each time she appears or goes.
-    const exhaust = npcExhaust(model, { ...EXHAUST[kind], light: 0 });
-    return (drawn = { id: s.id, model, exhaust });
+    return { key, model, cls, exhaust: npcExhaust(model, { ...EXHAUST[kind], light: 0 }) };
+  }, (item) => {
+    item.model.removeFromParent();
+    exhausts.delete(item.exhaust);
+  });
+  const keep = new Set<string>();
+  function itemFor(s: NpcShip): Item {
+    const seed = seedOf(s.id);
+    pending = { cls: s.cls, seed };
+    return pool.take(s.id, npcVariantKey(s.cls, seed));
   }
+  /** Show a lent model placed for a camera `d` m away: near or far detail, or nothing when below a pixel or so. */
+  function show(it: Item, d: number, throttle: number, dt: number, camera: THREE.PerspectiveCamera) {
+    const L = NPC_CLASSES[it.cls].length;
+    it.model.visible = d < 1500 * L;
+    if (!it.model.visible) return;
+    setNpcLod(it.model, d);
+    it.model.updateMatrixWorld(true);
+    it.exhaust.update(dt, throttle, camera);
+  }
+  const bp = { x: 0, y: 0, z: 0 }, xAxis = new THREE.Vector3(1, 0, 0), dir = new THREE.Vector3();
+  const wa: NpcWhere = { ...w, r: { x: 0, y: 0, z: 0 } }, wb: NpcWhere = { ...w, r: { x: 0, y: 0, z: 0 } };
+  let lastFrame = 0;
   function npcExhaust(model: THREE.Object3D, look: (typeof EXHAUST)['packet']): Exhaust {
     const a = findAnchor(model, 'plume');
     const anchor = a ?? { host: model, pos: new THREE.Vector3(-NPC_CLASSES.packet.length / 2, 0, 0), dir: new THREE.Vector3(-1, 0, 0), radius: 3 };
@@ -173,29 +195,36 @@ export function createTrafficView(h: TrafficViewHooks) {
      * position (the scene is drawn relative to it), `focus` the point it looks
      * at and `dist` its distance from it.
      */
-    update(t: number, cam: Vec3, focus: Vec3, dist: number, show: boolean, camera: THREE.PerspectiveCamera) {
+    update(t: number, cam: Vec3, focus: Vec3, dist: number, showAll: boolean, camera: THREE.PerspectiveCamera) {
       for (const g of glints) g.visible = false;
       shown = 0;
-      if (drawn) drawn.model.visible = false;
       const now = performance.now() / 1000, dt = Math.min(0.1, lastFrame ? now - lastFrame : 0);
       lastFrame = now;
-      if (!show || !this.on) return;
+      keep.clear();
+      if (!showAll || !this.on) { pool.keepOnly(keep); return; }
+      // Promoted ships: where the near field flies them, her attitude, her drive.
+      for (const n of h.near?.() ?? []) {
+        const it = itemFor(n.ship);
+        keep.add(n.id);
+        const d = placeModel(it.model, n.pos, n.q, cam);
+        show(it, d, n.drive ? Math.max(0.05, n.throttle) : 0, dt, camera);
+      }
+      // The marked ship, if not promoted: under way within 300 km, nose along her path or her thrust.
       const m = this.marked;
-      if (m) {
+      if (m && !keep.has(m.id)) {
         const ww = place(m, t, bp);
         const x = bp.x - cam.x, y = bp.y - cam.y, z = bp.z - cam.z, d = Math.hypot(x, y, z);
-        // Under way only: in port she is at her berth (not drawn yet: stage N2's berths).
+        // Under way only: in port she is placed by the near field when it is on there, else at the station's centre.
         if (d < 300e3 && ww.state === 'under way') {
           const burning = ww.burning;
-          const v = modelFor(m);
-          v.model.position.set(x, y, z);
-          if (heading(m, t, burning)) v.model.quaternion.setFromUnitVectors(xAxis, dir);
-          setNpcLod(v.model, d);
-          v.model.visible = true;
-          v.model.updateMatrixWorld(true);
-          v.exhaust.update(dt, burning ? 1 : 0, camera);
+          const it = itemFor(m);
+          keep.add(m.id);
+          it.model.position.set(x, y, z);
+          if (heading(m, t, burning)) it.model.quaternion.setFromUnitVectors(xAxis, dir);
+          show(it, d, burning ? 1 : 0, dt, camera);
         }
       }
+      pool.keepOnly(keep);
       if (!seeded) { roughPass(t, N); seeded = true; } else roughPass(t, SWEEP);
       const wide = this.wide;
       const reach = wide ? wide.range : Math.max(6 * dist, 2e7);
@@ -258,7 +287,10 @@ export function createTrafficView(h: TrafficViewHooks) {
       for (let i = 0; i < N; i++) { if (flags[i] & 1) way++; if (flags[i] & 2) burn++; }
       return {
         ships: N, underWay: way, burning: burn, labelled: shown, glints: glints.filter((x) => x.visible).length,
-        model: drawn?.model.visible ? { id: drawn.id, variant: drawn.model.userData.npc?.variant, far: drawn.model.getObjectByName('npc-far')?.visible ?? false, throttle: drawn.exhaust.level } : null,
+        models: [...pool.lent].filter(([, it]) => it.model.visible).map(([id, it]) => ({
+          id, variant: it.model.userData.npc?.variant, far: it.model.getObjectByName('npc-far')?.visible ?? false, km: +(it.model.position.length() / 1000).toFixed(2), throttle: +it.exhaust.level.toFixed(2),
+        })),
+        pool: { lent: pool.lent.size, free: pool.freeCount(), made: pool.made, dropped: pool.dropped },
       };
     },
   };

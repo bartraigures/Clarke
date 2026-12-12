@@ -1,7 +1,7 @@
 // Cutter: the revenue service's patrol ship (sim/npcclass.ts: 58 m, 380 t
 // dry, a small hold, 2 g on deep tanks). After art/concepts/cutter-ortho.png,
 // without its livery. Her long pointed bow is not streamlining (she never
-// flies in air) but a layered debris shield: she closes on other ships at
+// flies in air) but a layered debris shield, with her docking port at its tip: she closes on other ships at
 // speed, so her crew sit behind a faceted cone of spaced plates. Behind it a
 // faceted crew hull with a raised bridge, sensor masts, a searchlight and a
 // boarding hatch either side; deep foil tanks round the drive section; radiator
@@ -13,7 +13,7 @@
 import * as THREE from 'three/webgpu';
 import { rng } from '../hullkit';
 import {
-  Portholes, V, add, block, box, dish, drive, facets, far, finish, handrail, npcKit, pick, quad, radiatorWing, rod,
+  Portholes, V, add, block, box, dish, dockingPort, drive, facets, far, finish, handrail, npcKit, pick, quad, radiatorWing, rod,
   runningLights, tank, whip,
 } from './npckit';
 
@@ -50,7 +50,7 @@ export function buildCutter(opts: CutterOptions = {}): THREE.Group {
 
   // ---- debris shield: a faceted cone of spaced plates, darker bare metal at the tip
   facets(g, k.white, [[12, 0], [12, rc * 1.02], [26.5, rc * 0.2], [26.5, 0]], 8);
-  facets(g, k.grey, [[26.4, rc * 0.21], [29, 0.25], [29, 0]], 8);
+  dockingPort(g, k, 29, 0.76, 2.5); // her port at the cone's tip (sim/npcclass.ts nose: 29 m)
   for (const x of [16, 20.5]) {
     const rr = rc * 1.02 * (1 - ((x - 12) / 14.5) * 0.8);
     facets(g, k.metal, [[x - 0.15, rr + 0.02], [x + 0.15, rr * 0.985 + 0.02]], 8); // standoff frames between the plates
@@ -123,7 +123,7 @@ export function buildCutter(opts: CutterOptions = {}): THREE.Group {
   ports.build(g, k);
 
   // ---- far LOD
-  far.prism(f, true, 12, rc, 29, 0.25, 8);
+  far.prism(f, true, 12, rc, 29, 0.9, 8);
   far.prism(f, true, -6, rc, 12, rc, 8);
   far.box(f, true, 9, 5.2, 2.4, 6.5, 0, R + 0.9);
   far.box(f, false, TL, 2 * (tR + tr) * 0.85, 2 * (tR + tr) * 0.85, TX);
