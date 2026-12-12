@@ -11,6 +11,7 @@ import { SOL } from '../sim/sol';
 import { groundMaterial } from './grounddetail';
 import { buildPacket } from './ships/packet';
 import { attachExhaust } from './plume';
+import { RockLayer } from './rockfield';
 
 const D = Math.PI / 180;
 /** Sun at elevation e (deg), azimuth az (deg from east), with z up. */
@@ -109,20 +110,33 @@ describe('light in the shadow', () => {
   });
 });
 
+const stubRenderer = (calls: string[] = []) => ({
+  getRenderTarget: () => null, getClearAlpha: () => 1, getClearColor: (c: THREE.Color) => c.set(0), setClearColor: () => {}, autoClear: true,
+  setRenderTarget: () => {}, render: (sc: THREE.Scene) => calls.push(`render ${sc.children.filter((c) => c.visible).length}`),
+} as unknown as THREE.WebGPURenderer);
+
+/** A Packet standing on her tail with her feet on the ground z = 0, and the pass drawn for a sun `e` deg up. */
+function landedPacket(e: number, calls: string[] = []) {
+  const shadows = new ShipShadows('low');
+  const ship = buildPacket();
+  attachExhaust(ship, 'packet'); // a transparent plume: never a caster
+  ship.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -Math.PI / 2); // her +x up
+  ship.updateMatrixWorld(true);
+  const box = new THREE.Box3();
+  ship.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh && !(m.material as THREE.Material).transparent) box.expandByObject(m);
+  });
+  ship.position.set(30, -20, -box.min.z); // feet on z = 0
+  const sun = sunAt(e);
+  shadows.update(stubRenderer(calls), { anchor: ship, casters: [ship], sun: [...sun], up: [0, 0, 1], ground: [30, -20, 0], sunAngle: 0.0093, fill: AIRLESS_FILL });
+  return { shadows, ship, sun, height: box.max.z - box.min.z };
+}
+
 describe('the pass', () => {
   it('gathers her opaque meshes (not the plume), fits round her and switches off', () => {
     const calls: string[] = [];
-    const renderer = {
-      getRenderTarget: () => null, getClearAlpha: () => 1, getClearColor: (c: THREE.Color) => c.set(0), setClearColor: () => {}, autoClear: true,
-      setRenderTarget: () => {}, render: (sc: THREE.Scene) => calls.push(`render ${sc.children.filter((c) => c.visible).length}`),
-    } as unknown as THREE.WebGPURenderer;
-    const shadows = new ShipShadows('low');
-    const ship = buildPacket();
-    attachExhaust(ship, 'packet'); // a transparent plume: never a caster
-    ship.position.set(30, -20, 60);
-    ship.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -Math.PI / 2); // standing on her tail: her +x up
-    const sun = sunAt(10);
-    shadows.update(renderer, { anchor: ship, casters: [ship], sun: [...sun], up: [0, 0, 1], ground: [30, -20, 0], sunAngle: 0.0093, fill: AIRLESS_FILL });
+    const { shadows } = landedPacket(10, calls);
     const info = shadows.info();
     expect(info.active).toBe(true);
     expect(info.size).toBe(1024);
@@ -137,53 +151,95 @@ describe('the pass', () => {
   });
 });
 
+describe('the shadow factor (the receiving node, on the CPU from the same uniforms)', () => {
+  // A map wholly covered by her at mid depth: whatever is behind her along the light is in shadow.
+  const full = (shadows: ShipShadows) => () => shadows.frustum.half + 1;
+  for (const e of [5, 15, 60]) {
+    it(`is 1 off the frustum and when off, dark only behind her, at a ${e} deg sun`, () => {
+      const { shadows, sun, height } = landedPacket(e);
+      const map = full(shadows);
+      // Ground far off to either side, and towards the Sun: lit.
+      expect(shadows.litAt([30 + 500, -20 + 500 * -1, 0], map)).toBe(1);
+      expect(shadows.litAt([30 - 400, -20 + 400, 0], map)).toBe(1);
+      expect(shadows.litAt([30 + sun[0] * 300, -20 + sun[1] * 300, 0], map)).toBe(1);
+      // The ground down-light from her middle: in her shadow, near black (fill 0.04).
+      const t = (height / 2) / sun[2];
+      const behind: V3 = [30 - sun[0] * t, -20 - sun[1] * t, 0];
+      expect(shadows.litAt(behind, map)).toBeLessThan(0.2);
+      // An empty map: nothing is shadowed anywhere.
+      expect(shadows.litAt(behind, () => 0)).toBe(1);
+      // Off: 1 everywhere.
+      shadows.off();
+      expect(shadows.litAt(behind, map)).toBe(1);
+    });
+  }
+});
+
 describe('shaders', () => {
+  const build = (renderer: any, scene: THREE.Scene, camera: THREE.Camera, o: THREE.Mesh, lights: THREE.Light[]) => {
+    const b: any = renderer.backend.createNodeBuilder(o, renderer);
+    b.scene = scene;
+    b.camera = camera;
+    b.material = o.material;
+    b.lightsNode = renderer.lighting.getNode(scene, camera);
+    b.lightsNode.setLights(lights); // the render list's lights, as a frame would give them
+    b.build();
+    return b.fragmentShader as string;
+  };
   function check(webgl: boolean) {
-    const renderer: any = new THREE.WebGPURenderer({ forceWebGL: webgl } as any);
+    const renderer: any = new THREE.WebGPURenderer({ forceWebGL: webgl, logarithmicDepthBuffer: true } as any);
     renderer._bindings = undefined;
     renderer.hasFeature = () => false;
-    renderer.shadowMap.enabled = true;
     const shadows = new ShipShadows();
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(50, 1.5, 0.5, 1e6);
-    camera.position.set(0, -80, 10);
+    const camera = new THREE.PerspectiveCamera(50, 1.5, 0.5, 1e14);
     const sun = new THREE.PointLight(0xffffff, 3.2, 0, 0);
-    sun.castShadow = true;
-    (sun.shadow as unknown as { shadowNode: THREE.Node }).shadowNode = shadows.node;
-    sun.position.set(1e9, 2e9, 5e8);
-    scene.add(sun, new THREE.AmbientLight(0xffffff, 0.02));
-    const ground = new THREE.Mesh(new THREE.PlaneGeometry(100, 100), new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0 }));
-    ground.receiveShadow = true;
-    // The terrain patch's own material (render/grounddetail.ts), as the patch carries it.
+    const amb = new THREE.AmbientLight(0xffffff, 0.02);
+    scene.add(sun, amb);
     const pg = new THREE.PlaneGeometry(100, 100);
     pg.setAttribute('ground', new THREE.BufferAttribute(new Float32Array(4 * pg.attributes.position.count), 4));
     pg.setAttribute('detail', new THREE.BufferAttribute(new Float32Array(2 * pg.attributes.position.count), 2));
-    const patch = new THREE.Mesh(pg, groundMaterial('medium').material);
-    patch.receiveShadow = true;
-    const plain = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    const tag = webgl ? 'glsl' : 'wgsl';
+    const out: Record<string, string> = {};
+    // The terrain patch's materials (render/grounddetail.ts), plain (as before shadows), and with the node off and on.
+    for (const q of ['medium', 'off'] as const) {
+      const plainMat = groundMaterial('medium');
+      const withNode = groundMaterial('medium', shadows.node);
+      if (q === 'off') {
+        plainMat.detail(false);
+        withNode.detail(false);
+      }
+      const mesh = (m: THREE.Material) => new THREE.Mesh(pg, m);
+      out[`plain-${q}`] = build(renderer, scene, camera, mesh(plainMat.material), [sun, amb]);
+      out[`off-${q}`] = build(renderer, scene, camera, mesh(withNode.material), [sun, amb]);
+      withNode.shadowed(true);
+      out[`on-${q}`] = build(renderer, scene, camera, mesh(withNode.material), [sun, amb]);
+      withNode.shadowed(false);
+      out[`off2-${q}`] = build(renderer, scene, camera, mesh(withNode.material), [sun, amb]);
+    }
+    // The rocks: their own material, and the shadowed one.
+    const rocks = new RockLayer(shadows.node);
+    const rock = rocks.group.children.find((c) => (c as THREE.InstancedMesh).isInstancedMesh && c.name.startsWith('rocks-')) as THREE.InstancedMesh;
+    const rockPlain = build(renderer, scene, camera, rock, [sun, amb]);
+    rocks.shadowed(true);
+    const rockOn = build(renderer, scene, camera, rock, [sun, amb]);
+    rocks.shadowed(false);
+    expect(build(renderer, scene, camera, rock, [sun, amb]), `${tag} rocks off`).toBe(rockPlain);
+    expect(rockPlain).not.toMatch(/52\.98/);
+    expect(rockOn).toMatch(/52\.98/); // the PCF disc's per-pixel turn
+    // The caster pass and the debug view.
     const proxy = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), (shadows as any).depthMaterial);
     shadows.debug(true);
     const quad = (shadows as any).debugScene.children[0] as THREE.Mesh;
-    scene.add(ground, patch, plain, proxy, quad);
-    const shaders: Record<string, string> = {};
-    for (const [name, o] of [['ground', ground], ['patch', patch], ['plain', plain], ['depth', proxy], ['debug', quad]] as const) {
-      const b: any = renderer.backend.createNodeBuilder(o, renderer);
-      b.scene = scene;
-      b.camera = name === 'depth' ? shadows.camera : camera;
-      b.material = o.material;
-      b.lightsNode = renderer.lighting.getNode(scene, camera);
-      b.lightsNode.setLights([sun]); // the render list's lights, as a frame would give them
-      b.build();
-      expect(b.fragmentShader?.length, `${webgl ? 'glsl' : 'wgsl'} ${name}`).toBeGreaterThan(100);
-      shaders[name] = b.fragmentShader;
+    expect(build(renderer, scene, shadows.camera, proxy, []).length).toBeGreaterThan(100);
+    expect(build(renderer, scene, camera, quad, []).length).toBeGreaterThan(100);
+    for (const q of ['medium', 'off']) {
+      // Off: the very shader the ground had before shadows (bit for bit), and back again after.
+      expect(out[`off-${q}`], `${tag} ${q} off`).toBe(out[`plain-${q}`]);
+      expect(out[`off2-${q}`], `${tag} ${q} off again`).toBe(out[`plain-${q}`]);
+      expect(out[`plain-${q}`]).not.toMatch(/52\.98/);
+      expect(out[`on-${q}`], `${tag} ${q} on`).toMatch(/52\.98/);
     }
-    // The receiver samples the ship's map; a mesh that does not receive does not.
-    const n = (s: string) => (s.match(/ship-shadow|nodeUniform|textureLoad|texelFetch|texture\(/g) ?? []).length;
-    expect(shaders.ground.length).toBeGreaterThan(shaders.plain.length);
-    expect(n(shaders.ground)).toBeGreaterThan(n(shaders.plain));
-    expect(shaders.ground).toMatch(/52\.98/); // the PCF disc's per-pixel turn
-    expect(shaders.plain).not.toMatch(/52\.98/);
-    expect(shaders.patch).toMatch(/52\.98/);
   }
   it('builds for WebGPU (WGSL)', () => check(false));
   it('builds for the WebGL2 fallback (GLSL)', () => check(true));
