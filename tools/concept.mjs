@@ -13,7 +13,12 @@ if (!name || !prompt) {
   process.exit(2);
 }
 
-const keyFile = process.env.OPENAI_KEY_FILE ?? '';
+// The key comes from OPENAI_API_KEY, or from the file named by OPENAI_KEY_FILE (kept out of the repository).
+const keyFile = process.env.OPENAI_KEY_FILE;
+if (!process.env.OPENAI_API_KEY && !keyFile) {
+  console.error('set OPENAI_KEY_FILE to the file holding the OpenAI key (or OPENAI_API_KEY)');
+  process.exit(2);
+}
 const key = (process.env.OPENAI_API_KEY ?? readFileSync(keyFile, 'utf8')).trim();
 const model = process.env.OPENAI_IMAGE_MODEL ?? 'gpt-image-2.6-sunburst';
 
