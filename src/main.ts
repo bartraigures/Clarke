@@ -188,7 +188,9 @@ placeShip();
 // ---------- renderer ----------
 // Ask the graphics card for 16k textures where it can do them (the default limit is 8k).
 const adapter = await (navigator as any).gpu?.requestAdapter().catch(() => null);
-const MAX_TEXTURE: number = adapter ? Math.min(16384, adapter.limits.maxTextureDimension2D) : 8192;
+// Phones and tablets stay at 8k: iOS closes a page that holds too much graphics memory, and Earth's 16k map alone is about 700 MB on the GPU.
+const SMALL_DEVICE = detectTouch(navigator.userAgent, navigator.platform, navigator.maxTouchPoints ?? 0, '') || /Android/i.test(navigator.userAgent);
+const MAX_TEXTURE: number = adapter && !SMALL_DEVICE ? Math.min(16384, adapter.limits.maxTextureDimension2D) : 8192;
 const renderer = new THREE.WebGPURenderer({
   antialias: true,
   logarithmicDepthBuffer: true,
