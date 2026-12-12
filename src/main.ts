@@ -6,7 +6,7 @@ import * as THREE from 'three/webgpu';
 import { apoapsis, periapsis, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
 import { AU, J2000_UNIX, SOL, type BodyKind } from './sim/sol';
 import { System, type Body } from './sim/system';
-import { Ship, predict, type Patch } from './sim/ship';
+import { Ship, findEvent, predict, type Patch } from './sim/ship';
 import { parkingRadius, planLeg, type PlanMode } from './sim/autopilot';
 import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
 import { buildRcs } from './render/ships/rcs';
@@ -1144,6 +1144,8 @@ function placeWorld(cx: number, cy: number, cz: number, aboard = rides(state.foc
       line.position.set(parent.pos.x - cx, parent.pos.y - cy, parent.pos.z - cz);
       line.visible = true;
     }
+    liveLine.visible = !!liveParent;
+    if (liveParent) liveLine.position.set(liveParent.pos.x - cx, liveParent.pos.y - cy, liveParent.pos.z - cz);
     if (turned) sky.setTurn(qNone);
     turned = false;
     sunLight.position.copy(viewOfBody.get(H.root)!.object.position);
@@ -1190,6 +1192,7 @@ function placeWorld(cx: number, cy: number, cz: number, aboard = rides(state.foc
     }
   }
   for (const { line } of trajectory) line.visible = false;
+  liveLine.visible = false;
   // Light comes from whichever star is brighter here; between stars there is next to none.
   sunLight.intensity = 0;
   destStar.visible = false;
@@ -1210,7 +1213,29 @@ let patches: Patch[] = [];
 let trajectory: { line: THREE.Line; parent: Body }[] = [];
 let trajectoryKey = '';
 
+// During a burn: the orbit she would coast on if the engine stopped this instant, redrawn every frame so the
+// path (apoapsis, periapsis, an encounter) can be watched growing as the burn goes on. Orange, like any coast.
+const LIVE_N = 512;
+const liveLine = makeLine(new Float32Array(LIVE_N * 3), 0xffa040, 0.9);
+liveLine.visible = false;
+scene.add(liveLine);
+let liveParent: Body | null = null;
+
+function refreshLivePath() {
+  liveParent = ship.burn && !ship.landed && !ship.crashed && !ship.docked ? ship.parent : null;
+  if (!liveParent) return;
+  const mu = liveParent.def.mu;
+  // To the end of one lap, or where she would leave this body's sphere or meet the ground or a moon.
+  const tEnd = Math.min(findEvent(liveParent, ship.el, ship.t).t, ship.el.e < 1 ? ship.t + period(ship.el.a, mu) : Infinity);
+  if (!(tEnd > ship.t)) { liveParent = null; return; }
+  const pts = samplePath(ship.el, mu, ship.t, tEnd, LIVE_N);
+  const attr = liveLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+  (attr.array as Float32Array).set(pts.subarray(0, LIVE_N * 3));
+  attr.needsUpdate = true;
+}
+
 function refreshTrajectory() {
+  refreshLivePath();
   const n = ship.node;
   // During a burn the path ahead is redrawn twice a second, not every frame.
   const tick = ship.burn ? Math.floor(performance.now() / 500) : 0;
