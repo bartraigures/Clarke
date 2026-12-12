@@ -91,6 +91,10 @@ export interface PlanPanelHooks {
   grapple?: () => 'clamp' | 'release' | null;
   /** Clamp on at the nearer pole or near the equator (the clamping autopilot), or let go. */
   grappleAct?: (what: 'clamp' | 'clampeq' | 'release') => void;
+  /** Near a boulder field (src/sim/boulderfield.ts): the nearest boulders, as id and menu text; null or empty for none. */
+  boulders?: () => { id: string; text: string }[] | null;
+  /** Fly to that boulder and hold station beside it. */
+  boulderGo?: (id: string) => void;
 }
 
 export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
@@ -133,6 +137,10 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       <button data-act="landpad" id="plan-land-pad" title="Land on the nearest free pad of a base on this body (1)">Land at pad</button>
       <button data-act="landhere" id="plan-land-here" title="Land on the ground track ahead, or below if hovering (2)">Land here</button>
       <button data-act="climb" id="plan-climb" title="Lift off and climb to a round orbit above the peaks (3)">Climb to orbit</button>
+    </div>
+    <div class="row" data-for="boulders"><label>Boulders</label>
+      <select id="plan-boulder" title="The nearest loose boulders: type (C carbon-rich, S stony, M metal), mass and distance"></select>
+      <button data-act="bgo" id="plan-bgo" title="Hop over to it and hold station a few hundred metres behind it on its orbit; then clamp on with the grapple (Rock row, or 5)">Go</button>
     </div>
     <div class="row" data-for="grapple"><label>Rock</label>
       <button data-act="clampgo" id="plan-clamp" title="Come down nose first beside the nearer pole and clamp on with the grapple, to push the rock along its spin axis (5)">Clamp at pole</button>
@@ -320,6 +328,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     const b = (e.target as HTMLElement).closest('button');
     if (!b || ship.burn) return;
     const d = b.dataset;
+    if (d.act === 'bgo') return void (boulderSel.value && hooks.boulderGo?.(boulderSel.value));
     if (d.act === 'clampgo' || d.act === 'clampeq' || d.act === 'clamprel') return hooks.grappleAct?.(d.act === 'clampgo' ? 'clamp' : d.act === 'clampeq' ? 'clampeq' : 'release');
     if (d.act === 'landpad' || d.act === 'landhere' || d.act === 'climb') {
       return hooks.landing?.(d.act === 'landpad' ? 'pad' : d.act === 'landhere' ? 'here' : 'climb');
@@ -367,6 +376,20 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
   // Typing in the panel must not trigger the game's keyboard shortcuts.
   el.addEventListener('keydown', (e) => e.stopPropagation());
 
+  const boulderSel = el.querySelector('#plan-boulder') as HTMLSelectElement;
+  let boulderKey = '';
+  /** The boulders row: shown near a field, its list kept as it is while open. */
+  const syncBoulders = () => {
+    const list = hooks.boulders?.() ?? null;
+    show('boulders', !!list?.length);
+    if (!list?.length || document.activeElement === boulderSel) return;
+    const key = list.map((b) => b.text).join('|');
+    if (key === boulderKey) return;
+    boulderKey = key;
+    const was = boulderSel.value;
+    boulderSel.innerHTML = list.map((b) => `<option value="${esc(b.id)}">${esc(b.text)}</option>`).join('');
+    if (list.some((b) => b.id === was)) boulderSel.value = was;
+  };
   let lastResult = 0;
   return {
     newNode,
@@ -384,6 +407,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     refresh(patches: Patch[]) {
       statusOut.textContent = hooks.status();
       syncStar();
+      syncBoulders();
       const g = hooks.grapple?.() ?? null;
       show('landing', !!hooks.nearSurface?.() && g !== 'release');
       show('grapple', !!g);
