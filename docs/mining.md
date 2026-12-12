@@ -35,6 +35,15 @@ Consequence: today only spheres are landable (`landability()` in `worldground.ts
 - **1d** pushing a rock: anchored ship + body fly as one mass; the body leaves its Kepler rails and becomes a flown object (saved); despin first; then deliver whole rocks (with stage 2's boulders) to a buyer or park them in orbit.
 - **1c** ship ownership (several ships, switch, save) and the dredger: model, buying one, unattended mining over time, transferring ore to the Packet.
 
+## Physics rules for every mining stage (owner: "always keep in mind the physics must be real")
+
+The only fiction is caloric fuel. Everything else is real:
+- **Mass is conserved:** ore, containers, gear and pushed rocks all add their real mass; acceleration and Δv follow from the rocket equation.
+- **Rates come from physics:** extraction from excavation power and the specific energy of each rock type; the derivation is written in the code.
+- **Milligravity is real:** on small rocks a ship weighs almost nothing, escape speed is walking pace, and an unanchored ship drifts off; spinning rocks have real centrifugal and Coriolis effects at the surface.
+- **Pushing rocks:** thrust off the combined centre of mass turns the pair; spin has to be removed with real torque and propellant.
+- **No instant actions:** loading, transfers and despinning take the time the physics implies; time warp gives the same result as real time.
+
 ## What already exists
 
 | Piece | Where | State |
