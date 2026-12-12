@@ -78,12 +78,13 @@ import {
   RELIEF_SEGMENTS, bodyFrame, enu, heightMapRadius, levelled, levelledFor, noseOf, offsetLatLon, padAt, padLatLon, pointFrame, siteFrame,
   UPRIGHT, smoothGround, surfaceReadout, toFixedAxes,
   type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
+  inertialToFixed, latLon,
 } from './sim/surface';
-import { PARKED, SurfacePilot, autopilotRefusal, choosePad, cradleRefusal, landHereTarget, parkedAt } from './sim/surfacepilot';
+import { PARKED, SurfacePilot, autopilotRefusal, choosePad, cradleRefusal, landHereTarget, parkedAt, type SurfaceTarget } from './sim/surfacepilot';
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
 import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, usesHeightMap } from './sim/landings';
-import { paintedTypeOf, siteMarket, systemSites, type GeneratedSite } from './sim/worldground';
+import { paintedTypeOf, seaAt, seaColour, siteMarket, systemSites, type GeneratedSite } from './sim/worldground';
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, type TerrainPatch } from './render/worldrelief';
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
 import { DETAIL_PERIOD, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
@@ -2513,15 +2514,48 @@ function noGround(): string | null {
   const m = autopilotRefusal(ship.parent, ship.accel, ship.airRating) ?? `No known ground on ${ship.parent.def.name}`;
   return say(m, 7000), m;
 }
+/** A globe's small map as pixels (for reading the photograph: open sea on Earth), once loaded; null until then. */
+const mapPixels = new Map<string, ImageData | null>();
+function pixelsOf(b: Body): ImageData | null {
+  if (mapPixels.has(b.def.id)) return mapPixels.get(b.def.id)!;
+  const k = skins.find((x) => x.body === b && x.slot === 'map');
+  const img = k?.lo?.image as (CanvasImageSource & { width: number; height: number }) | undefined;
+  if (!img || !img.width) return null;
+  const c = document.createElement('canvas');
+  c.width = img.width; c.height = img.height;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  if (!g) return null;
+  g.drawImage(img, 0, 0);
+  const data = g.getImageData(0, 0, c.width, c.height);
+  mapPixels.set(b.def.id, data);
+  return data;
+}
+/** Is (lat, lon) open sea: from the ground model (painted worlds), or the photograph's colour (sim/worldground.ts seaAt, seaColour). */
+function isSea(b: Body, lat: number, lon: number): boolean {
+  const known = seaAt(b.def, lat, lon);
+  if (known !== null) return known;
+  const px = pixelsOf(b);
+  if (!px) return false;
+  const x = Math.floor((((lon + 180) / 360) % 1 + 1) % 1 * px.width), y = Math.min(px.height - 1, Math.max(0, Math.floor(((90 - lat) / 180) * px.height)));
+  const i = 4 * (y * px.width + x);
+  return seaColour(px.data[i] / 255, px.data[i + 1] / 255, px.data[i + 2] / 255);
+}
+/** The sea is not modelled (no floating, no splashdown): the landing autopilot will not come down on it. */
+function seaRefusal(b: Body, t: SurfaceTarget): string | null {
+  if (t.kind !== 'point' || !isSea(b, t.lat, t.lon)) return null;
+  const m = `That is open sea (${fmtLatLon(t.lat, t.lon)}): she cannot come down on water. Choose land, or a base`;
+  return say(m, 7000), m;
+}
 function landHere(): string {
   const no = noGround();
   if (no) return no;
-  return startSurface(() => SurfacePilot.land(ship, ship.parent, landHereTarget(ship, ship.parent)));
+  const target = landHereTarget(ship, ship.parent);
+  return seaRefusal(ship.parent, target) ?? startSurface(() => SurfacePilot.land(ship, ship.parent, target));
 }
 function landAt(lat: number, lon: number): string {
   const no = noGround();
   if (no) return no;
-  return startSurface(() => SurfacePilot.land(ship, ship.parent, { kind: 'point', lat, lon }));
+  return seaRefusal(ship.parent, { kind: 'point', lat, lon }) ?? startSurface(() => SurfacePilot.land(ship, ship.parent, { kind: 'point', lat, lon }));
 }
 function climbToOrbit(heightKm?: number): string {
   if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
@@ -5451,7 +5485,21 @@ renderer.setAnimationLoop(() => {
       camera.up.set(-a.out.x, -a.out.y, -a.out.z);
     } else if (f === shipTarget && (sread || ship.landed) && rl > 0) camera.up.set(ship.r.x / rl, ship.r.y / rl, ship.r.z / rl);
     else camera.up.set(0, 0, 1);
-    camera.lookAt(-ox, -oy, -oz);
+    // Near the ground (landed or low), the eye is kept at least 2 m over it: never under the drawn ground.
+    if (f === shipTarget && (sread || ship.landed) && !hab) {
+      const b = ship.parent;
+      const rx = cx - b.pos.x, ry = cy - b.pos.y, rz = cz - b.pos.z, rc = Math.hypot(rx, ry, rz);
+      if (rc < b.def.radius + 50e3) {
+        const q = latLon(inertialToFixed(b, state.t, vec3(rx, ry, rz)).r);
+        const drawn = closeUp.patch && closeUp.body === b ? closeUp.patch.shape.radiusAt(q.lat, q.lon) : NaN;
+        const gr = Number.isFinite(drawn) ? drawn : groundFor(b)?.(q.lat, q.lon) ?? b.def.radius;
+        if (rc < gr + 2) {
+          const k = (gr + 2) / rc;
+          cx = b.pos.x + rx * k; cy = b.pos.y + ry * k; cz = b.pos.z + rz * k;
+        }
+      }
+    }
+    camera.lookAt(f.pos.x - cx, f.pos.y - cy, f.pos.z - cz);
   }
   camera.updateMatrixWorld();
 
@@ -5484,7 +5532,7 @@ renderer.setAnimationLoop(() => {
     }
   }
   placeWorld(cx, cy, cz);
-  airSky.update({ x: cx, y: cy, z: cz }, cross.ship ? null : airAround(cx, cy, cz), sunLight.position, sunLight.intensity / 3.2);
+  airSky.update({ x: cx, y: cy, z: cz }, cross.ship ? null : airAround(cx, cy, cz), sunLight.position, sunLight.intensity / 3.2, here().star ? starTemperature(here().star!) ?? 5772 : 5772);
   trafficView.update(state.t, { x: cx, y: cy, z: cz }, f.pos, state.dist, inSol() && !starMap.open, camera); // other ships: glints, and who is labelled
   // Inside Rama the Sun is behind 100 m of hull: no globe or glare showing through it.
   {

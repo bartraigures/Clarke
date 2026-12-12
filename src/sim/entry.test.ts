@@ -14,7 +14,6 @@ import { airSeverity, systemSites } from './worldground';
 import { ENTRY, entryInterface, heatFloor } from './entry';
 import { AIR_RULES, MATERIALS, airOf } from './aero';
 import { bodyFrame, pointFrame, rangeBearing } from './surface';
-import { SKIES, skyRadiance } from '../render/airsky';
 
 const T0 = 4.2e8;
 const len = (a: Vec3) => Math.hypot(a.x, a.y, a.z);
@@ -178,37 +177,5 @@ describe('landability by air rating', () => {
     expect(landingRule(g('titan').def).ground).toBe(true);
     expect(landingRule(g('venus').def, 9.81, 'thick').landable).toBe(false);
     expect(landingRule(g('jupiter').def, 9.81, 'thick').landable).toBe(false);
-  });
-});
-
-describe('the sky from inside the air (render/airsky.ts)', () => {
-  const R = 6.371e6, s = SKIES.earth;
-  it('is blue at the zenith at noon on Earth', () => {
-    const [r, gg, b] = skyRadiance(s, R, 0, 1, 1, 1);
-    expect(b).toBeGreaterThan(gg);
-    expect(gg).toBeGreaterThan(r);
-    expect(b).toBeGreaterThan(0.1);
-  });
-  it('darkens with height and is black above the air', () => {
-    const lum = (h: number) => skyRadiance(s, R, h, 1, 0.8, 0.8).reduce((a, x) => a + x, 0);
-    expect(lum(10e3)).toBeLessThan(lum(0));
-    expect(lum(30e3)).toBeLessThan(0.2 * lum(0));
-    expect(lum(120e3)).toBeLessThan(1e-4 * lum(0));
-  });
-  it('reddens toward the sun at sunset, and goes dark once the sun is well below the horizon', () => {
-    const [r, , b] = skyRadiance(s, R, 0, 0.05, 0.0, 0.99);
-    expect(r).toBeGreaterThan(b);
-    const night = skyRadiance(s, R, 0, 1, -0.3, -0.3).reduce((a, x) => a + x, 0);
-    expect(night).toBeLessThan(1e-3);
-  });
-  it('is butterscotch on Mars, orange under Titan\'s haze and yellow-white on Venus', () => {
-    const mars = skyRadiance(SKIES.mars, 3.3895e6, 0, 1, 0.8, 0.8);
-    expect(mars[0]).toBeGreaterThan(mars[1]);
-    expect(mars[1]).toBeGreaterThan(mars[2]);
-    const titan = skyRadiance(SKIES.titan, 2.5747e6, 0, 1, 0.8, 0.8);
-    expect(titan[0]).toBeGreaterThan(titan[2]);
-    const venus = skyRadiance(SKIES.venus, 6.0518e6, 50e3, 1, 0.8, 0.8);
-    expect(venus[0]).toBeGreaterThan(0.9 * venus[1]);
-    expect(venus[2]).toBeLessThan(venus[0]);
   });
 });

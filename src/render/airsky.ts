@@ -12,7 +12,8 @@
 // the same air mass toward the sun: the reddening at sunset, and the dark
 // once the sun is below the horizon (the planet's shadow).
 //
-// Cost: one sphere round the camera, drawn first with no depth test, a
+// Every world's sky comes from its air record (skyOf): no world is drawn by
+// hand. Cost: one sphere round the camera, drawn first (opaque) with no depth test, a
 // dozen exp per pixel; hidden (nothing drawn) when the eye is out of the air
 // or the sky is switched off. The stars are dimmed by the zenith's
 // brightness (render/sky.ts material opacity).
@@ -21,10 +22,17 @@
 // browser: the overall gain against the auto exposure (airSky.gain).
 import * as THREE from 'three/webgpu';
 import { clamp as clampN, dot, exp, float, max, min, mix, normalize, positionWorld, pow, select, uniform, vec3, vec4 } from 'three/tsl';
-import { airOf, density, type Air } from '../sim/aero';
+import { airOf, density, pressure, type Air, type Gas } from '../sim/aero';
+import { worldOf } from '../sim/worldground';
+import { temperatureColour } from '../sim/stars';
 import type { BodyDef } from '../sim/sol';
 
-/** A world's sky: Rayleigh and haze scattering coefficients at the ground, /m (r, g, b), their scale heights, the haze's albedo and forward lobe. */
+/**
+ * A world's sky: Rayleigh and haze extinction at the ground, /m (r, g, b),
+ * their scale heights, the haze's albedo and forward lobe, an ozone-like
+ * absorber's vertical depth (r, g, b; the Chappuis band, which keeps a dusk
+ * sky blue overhead) and the starlight's colour (linear, luminance 1).
+ */
 export interface SkyGas {
   rayleigh: [number, number, number];
   hR: number;
@@ -32,34 +40,89 @@ export interface SkyGas {
   hM: number;
   albedo: [number, number, number];
   g: number;
+  ozone: [number, number, number];
+  sun: [number, number, number];
+  /** What the haze is ('dust', 'organic', 'cloud', 'aerosol'), for readouts and tests. */
+  kind: HazeKind;
 }
 
 /** Earth's Rayleigh coefficients at sea level, /m (680, 550, 440 nm). */
 const EARTH_RAYLEIGH: [number, number, number] = [5.8e-6, 13.5e-6, 33.1e-6];
+/** Number density of Earth's air at sea level over Avogadro's number (rho / M), mol/m^3. */
+const EARTH_MOLES = 1.225 / 0.0289644;
+/** Rayleigh strength per molecule against air's ((n - 1) squared, from the gases' refractivities). */
+const GAS_RAYLEIGH: Record<Gas, number> = { air: 1, co2: 2.35, n2: 1.06, h2he: 0.2 };
+/** Earth's ozone (about 300 Dobson units, Chappuis band), vertical absorption depth. */
+const OZONE: [number, number, number] = [0.0098, 0.028, 0.0013];
 
-/** Known skies. Mars: dust, vertical optical depth about 0.5, absorbing blue. Titan: haze, depth about 4, orange. Venus: cloud deck, depth about 30, yellow-white. */
-export const SKIES: Record<string, SkyGas> = {
-  earth: { rayleigh: EARTH_RAYLEIGH, hR: 8000, haze: [2.1e-5, 2.1e-5, 2.1e-5], hM: 1200, albedo: [0.9, 0.9, 0.9], g: 0.76 },
-  mars: { rayleigh: [1.3e-7, 3e-7, 7.4e-7], hR: 11100, haze: [4.0e-5, 4.4e-5, 5.0e-5], hM: 11100, albedo: [0.95, 0.72, 0.48], g: 0.65 },
-  titan: { rayleigh: [2.6e-5, 6e-5, 1.5e-4], hR: 20000, haze: [6e-5, 9e-5, 1.5e-4], hM: 45000, albedo: [0.95, 0.72, 0.4], g: 0.7 },
-  venus: { rayleigh: [2.7e-4, 6.3e-4, 1.5e-3], hR: 15900, haze: [1.4e-3, 1.45e-3, 1.55e-3], hM: 20000, albedo: [0.99, 0.96, 0.82], g: 0.8 },
+export type HazeKind = 'dust' | 'organic' | 'cloud' | 'aerosol';
+/** Per kind of haze: vertical optical depth at full strength, scale height over the gas's, colour of its extinction (g = 1) and albedo, forward lobe. */
+const HAZES: Record<HazeKind, { tau: number; h: number; ext: [number, number, number]; albedo: [number, number, number]; g: number }> = {
+  dust: { tau: 0.5, h: 1, ext: [0.9, 1, 1.12], albedo: [0.95, 0.72, 0.48], g: 0.65 },
+  organic: { tau: 4, h: 2.2, ext: [0.67, 1, 1.67], albedo: [0.95, 0.72, 0.4], g: 0.7 },
+  cloud: { tau: 30, h: 1.25, ext: [0.97, 1, 1.07], albedo: [0.99, 0.96, 0.82], g: 0.8 },
+  aerosol: { tau: 0.1, h: 0.15, ext: [1, 1, 1], albedo: [0.9, 0.9, 0.9], g: 0.76 },
 };
 
-/** The sky of a world with air: a known one, or Rayleigh scaled from Earth's by the ground's density, with a thin grey haze. Null for none (or air too thin to see). */
-export function skyOf(def: BodyDef): SkyGas | null {
-  if (SKIES[def.id]) return SKIES[def.id];
+/**
+ * What hangs in a world's air, from what the game knows of it: hot and
+ * crushing (over 500 K and 10 bar): sulphuric cloud; cold nitrogen (under
+ * 150 K, some air): photochemical organic haze; a desert world: dust;
+ * otherwise a light aerosol. Its strength scales with the air's weight.
+ */
+export function hazeOf(def: BodyDef, air: Air): { kind: HazeKind; tau: number } {
+  const p = pressure(air, 0), w = worldOf(def), T = w?.temp ?? 250;
+  if (T > 500 && p > 1e6) return { kind: 'cloud', tau: HAZES.cloud.tau * Math.min(1, Math.sqrt(p / 9e6)) };
+  if (air.gas === 'n2' && T < 150 && p > 1e4) return { kind: 'organic', tau: HAZES.organic.tau * Math.min(1, p / 1.5e5) };
+  if (w?.type === 'desert') return { kind: 'dust', tau: HAZES.dust.tau };
+  return { kind: 'aerosol', tau: HAZES.aerosol.tau * Math.min(1, p / 1e5) };
+}
+
+/** Starlight's colour at a star's temperature (K), linear, scaled to luminance 1 (white for the Sun). */
+export function starTint(T: number): [number, number, number] {
+  const lin = (c: number) => { const x = c / 255; return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
+  const a = temperatureColour(T).map(lin), sun = temperatureColour(5772).map(lin);
+  const c = [a[0] / sun[0], a[1] / sun[1], a[2] / sun[2]];
+  const L = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  return [c[0] / L, c[1] / L, c[2] / L];
+}
+
+/**
+ * The sky of any world with air, from its air record alone: Rayleigh from
+ * the ground's number density and the gas, the haze (hazeOf), ozone where
+ * the gas is breathable air, starlight of the star's temperature. Null for
+ * none (or air too thin to see).
+ */
+const SKY_CACHE = new Map<string, { def: BodyDef; k: number; sky: SkyGas | null }>();
+export function skyOf(def: BodyDef, starK = 5772): SkyGas | null {
+  const hit = SKY_CACHE.get(def.id);
+  if (hit && hit.def === def && hit.k === starK) return hit.sky;
+  const sky = makeSky(def, starK);
+  SKY_CACHE.set(def.id, { def, k: starK, sky });
+  return sky;
+}
+function makeSky(def: BodyDef, starK: number): SkyGas | null {
   const air = airOf(def);
   if (!air) return null;
-  const k = density(air, 0) / 1.225;
+  const k = density(air, 0) / air.M / EARTH_MOLES;
   if (!(k > 1e-3)) return null;
   const H = scaleHeight(air);
-  return { rayleigh: EARTH_RAYLEIGH.map((b) => b * k) as [number, number, number], hR: H, haze: [5e-6 * k, 5e-6 * k, 5e-6 * k], hM: H / 4, albedo: [0.9, 0.88, 0.85], g: 0.7 };
+  const ray = EARTH_RAYLEIGH.map((b) => b * k * GAS_RAYLEIGH[air.gas]) as [number, number, number];
+  const hz = hazeOf(def, air), K = HAZES[hz.kind];
+  const hM = K.h * H;
+  return {
+    rayleigh: ray, hR: H, haze: K.ext.map((e) => (e * hz.tau) / hM) as [number, number, number], hM, albedo: K.albedo, g: K.g,
+    ozone: air.gas === 'air' ? OZONE : [0, 0, 0], sun: starTint(starK), kind: hz.kind,
+  };
 }
 
 const scaleHeight = (air: Air): number => {
   const a = density(air, 0), b = density(air, 5000);
   return b > 0 && a > b ? 5000 / Math.log(a / b) : 8000;
 };
+
+/** Air mass of a thin absorbing layer 25 km up (the ozone), seen at mu = cos(zenith). */
+export const layerMass = (mu: number, R: number): number => 1 / Math.sqrt(Math.max(0, mu) ** 2 + (2 * 25e3) / R);
 
 /** Air mass along a ray from height h (scale height H, planet radius R) at mu = cos(zenith): Chapman-style above the horizon, the tangent path below it. */
 export function airMass(mu: number, h: number, H: number, R: number): number {
@@ -70,6 +133,26 @@ export function airMass(mu: number, h: number, H: number, R: number): number {
   return (2 * Math.exp(-ht / H)) / c0 - Math.exp(-h / H) / (-mu + c0);
 }
 
+/** Where along the view path the sunlight is met: SAMPLES scale heights up (vertically), weighted by the air there. */
+export const SUN_SAMPLES: readonly [number, number][] = (() => {
+  const xs = [0.5, 1.5, 3, 5];
+  const w = xs.map((x) => Math.exp(-x)), t = w.reduce((a, b) => a + b, 0);
+  return xs.map((x, i) => [x, w[i] / t] as [number, number]);
+})();
+/** Ozone's air mass for sunlight from the sun's cos(zenith): the layer's slant, and past the horizon its grazing path (about 30 air masses). */
+export const ozoneSunMass = (muSun: number, R: number): number => (muSun >= 0 ? layerMass(muSun, R) : Math.min(30, layerMass(0, R) * (1 + 60 * -muSun)));
+/** Sunlight's transmission (channel c) to the air the view path scatters in, averaged over SUN_SAMPLES heights. */
+function sunlit(s: SkyGas, c: number, R: number, h: number, mu: number, muSun: number): number {
+  let t = 0;
+  for (const [x, w] of SUN_SAMPLES) {
+    const hs = h + x * s.hR * Math.max(mu, 0.05);
+    const sR = airMass(muSun, hs, s.hR, R), sM = airMass(muSun, hs, s.hM, R);
+    if (!Number.isFinite(sR) || !Number.isFinite(sM)) continue;
+    t += w * Math.exp(-(s.rayleigh[c] * s.hR * sR + s.haze[c] * s.hM * sM));
+  }
+  return t * Math.exp(-s.ozone[c] * ozoneSunMass(muSun, R));
+}
+
 /**
  * Sky radiance (linear, per unit sunlight) seen from height h looking at
  * cos(zenith) `mu`, with the sun at cos(zenith) `muSun` and `cosTheta` the
@@ -78,7 +161,6 @@ export function airMass(mu: number, h: number, H: number, R: number): number {
 export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: number, cosTheta: number): [number, number, number] {
   const mv = Math.max(mu, -0.999);
   const mR = airMass(mv, h, s.hR, R), mM = airMass(mv, h, s.hM, R);
-  const sR = airMass(muSun, h, s.hR, R), sM = airMass(muSun, h, s.hM, R);
   const pR = 0.75 * (1 + cosTheta * cosTheta);
   const pM = (1 - s.g * s.g) / Math.pow(1 + s.g * s.g - 2 * s.g * cosTheta, 1.5);
   const out: [number, number, number] = [0, 0, 0];
@@ -86,12 +168,11 @@ export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: 
     const tR = s.rayleigh[c] * s.hR * (Number.isFinite(mR) ? mR : 0);
     const tM = s.haze[c] * s.hM * (Number.isFinite(mM) ? mM : 0);
     const tv = tR + tM;
-    const ts = Number.isFinite(sR) && Number.isFinite(sM) ? s.rayleigh[c] * s.hR * sR + s.haze[c] * s.hM * sM : Infinity;
-    const sun = Math.exp(-ts);
+    const sun = s.sun[c] * sunlit(s, c, R, h, mu, muSun) * Math.exp(-s.ozone[c] * layerMass(mu, R));
     const single = tv > 1e-9 ? ((tR * pR + tM * pM * s.albedo[c]) / tv) * (1 - Math.exp(-tv)) : 0;
-    // Light scattered more than once: a soft floor in thick air while the sun is up.
+    // Light scattered more than once: a soft floor in thick air while the sun is up, lasting into twilight (the blue hour).
     const col = s.rayleigh[c] * s.hR * Math.exp(-h / s.hR) + s.haze[c] * s.hM * Math.exp(-h / s.hM);
-    const multi = 0.25 * s.albedo[c] * Math.sqrt(Math.max(0, muSun)) * (1 - Math.exp(-col)) * Math.exp(-0.15 * col);
+    const multi = 0.25 * s.sun[c] * s.albedo[c] * Math.sqrt(Math.max(0, muSun + 0.1) / 1.1) * (1 - Math.exp(-col)) * Math.exp(-0.15 * col);
     out[c] = sun * single + multi * (1 - Math.exp(-tv));
   }
   return out;
@@ -101,41 +182,55 @@ export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: 
 export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   const uUp = uniform(new THREE.Vector3(0, 0, 1));
   const uSun = uniform(new THREE.Vector3(0, 0, 1));
-  const uH = uniform(0), uR = uniform(6.371e6), uGain = uniform(2.5);
+  const uH = uniform(0), uR = uniform(6.371e6), uGain = uniform(1.2);
   const uRay = uniform(new THREE.Vector3()), uHaze = uniform(new THREE.Vector3()), uAlb = uniform(new THREE.Vector3());
   const uHR = uniform(8000), uHM = uniform(1200), uG = uniform(0.76);
+  const uOzone = uniform(new THREE.Vector3()), uTint = uniform(new THREE.Vector3(1, 1, 1));
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   type N = any;
-  const mass = (mu: N, H: N): N => {
-    const c0 = pow(float(2).mul(H).div(float(Math.PI).mul(uR.add(uH))), 0.5);
-    const above = exp(uH.negate().div(H)).div(max(mu, 0).add(c0));
-    const ht = uR.add(uH).mul(pow(max(float(1).sub(mu.mul(mu)), 0), 0.5)).sub(uR);
-    const below = float(2).mul(exp(max(ht, 0).negate().div(H))).div(c0).sub(exp(uH.negate().div(H)).div(mu.negate().add(c0)));
+  const mass = (mu: N, H: N, h: N = uH): N => {
+    const c0 = pow(float(2).mul(H).div(float(Math.PI).mul(uR.add(h))), 0.5);
+    const above = exp(h.negate().div(H)).div(max(mu, 0).add(c0));
+    const ht = uR.add(h).mul(pow(max(float(1).sub(mu.mul(mu)), 0), 0.5)).sub(uR);
+    const below = float(2).mul(exp(max(ht, 0).negate().div(H))).div(c0).sub(exp(h.negate().div(H)).div(mu.negate().add(c0)));
     return select(mu.greaterThanEqual(0), above, below);
   };
-  const mat = new THREE.MeshBasicNodeMaterial({ side: THREE.BackSide, depthTest: false, depthWrite: false, transparent: true, blending: THREE.AdditiveBlending, fog: false });
+  // Opaque, first in the opaque list, no depth test or write: everything drawn after it covers it (a transparent one
+  // would be drawn after the opaque scene and over it).
+  const mat = new THREE.MeshBasicNodeMaterial({ side: THREE.BackSide, depthTest: false, depthWrite: false, transparent: false, fog: false });
   const dir = normalize(positionWorld);
   const up = normalize(vec3(uUp)), sunDir = normalize(vec3(uSun));
   const mu = clampN(dot(dir, up), -0.999, 1);
   const muS = dot(sunDir, up);
   const c = dot(dir, sunDir);
   const mR = mass(mu, uHR), mM = mass(mu, uHM);
-  const sR = mass(muS, uHR), sM = mass(muS, uHM);
-  // The sun below the horizon by more than the air's depth: in the planet's shadow.
-  const htSun = uR.add(uH).mul(pow(max(float(1).sub(muS.mul(muS)), 0), 0.5)).sub(uR);
-  const lit = select(muS.greaterThanEqual(0), float(1), smoothShadow(htSun));
   const ray = vec3(uRay), haze = vec3(uHaze), alb = vec3(uAlb);
   const tR = ray.mul(uHR).mul(mR), tM = haze.mul(uHM).mul(mM);
   const tv = tR.add(tM);
-  const ts = ray.mul(uHR).mul(sR).add(haze.mul(uHM).mul(sM));
+  // Sunlight met along the view path at a few heights (render as sunlit in the CPU sum), each in or out of the planet's shadow.
+  let sunT: N = vec3(0);
+  for (const [x, w] of SUN_SAMPLES) {
+    const hs = uH.add(uHR.mul(x).mul(max(mu, 0.05)));
+    const sR = mass(muS, uHR, hs), sM = mass(muS, uHM, hs);
+    const ht = uR.add(hs).mul(pow(max(float(1).sub(muS.mul(muS)), 0), 0.5)).sub(uR);
+    const lit = select(muS.greaterThanEqual(0), float(1), smoothShadow(ht));
+    sunT = sunT.add(exp(ray.mul(uHR).mul(sR).add(haze.mul(uHM).mul(sM)).negate()).mul(lit).mul(w));
+  }
   const pR = float(0.75).mul(c.mul(c).add(1));
   const g2 = uG.mul(uG);
   const pM = float(1).sub(g2).div(pow(float(1).add(g2).sub(uG.mul(2).mul(c)), 1.5));
   const single = tR.mul(pR).add(tM.mul(pM).mul(alb)).div(max(tv, 1e-9)).mul(float(1).sub(exp(tv.negate())));
   const col = ray.mul(uHR).mul(exp(uH.negate().div(uHR))).add(haze.mul(uHM).mul(exp(uH.negate().div(uHM))));
-  const multi = alb.mul(0.25).mul(pow(max(muS, 0), 0.5)).mul(float(1).sub(exp(col.negate()))).mul(exp(col.mul(-0.15)));
-  const L = exp(ts.negate()).mul(single).mul(lit).add(multi.mul(float(1).sub(exp(tv.negate()))));
+  const multi = alb.mul(0.25).mul(pow(max(muS.add(0.1), 0).div(1.1), 0.5)).mul(float(1).sub(exp(col.negate()))).mul(exp(col.mul(-0.15)));
+  const lm = (m: N): N => float(1).div(pow(max(m, 0).mul(max(m, 0)).add(float(5e4).div(uR)), 0.5));
+  const ozoneSun = select(muS.greaterThanEqual(0), lm(muS), min(float(30), lm(float(0)).mul(float(1).sub(muS.mul(60)))));
+  const ozone = exp(vec3(uOzone).mul(ozoneSun.add(lm(mu))).negate());
+  const tint = vec3(uTint);
+  // Below the horizon's dip the eye looks at the ground (drawn over this): kept dark, never a white floor.
+  const htView = uR.add(uH).mul(pow(max(float(1).sub(mu.mul(mu)), 0), 0.5)).sub(uR);
+  const sky = select(mu.greaterThanEqual(0), float(1), clampN(htView.div(500).add(1), 0.05, 1));
+  const L = sunT.mul(ozone).mul(tint).mul(single).add(multi.mul(tint).mul(float(1).sub(exp(tv.negate())))).mul(sky);
   mat.colorNode = vec4(min(L.mul(uGain), vec3(20)), 1);
   function smoothShadow(ht: N): N {
     return mix(float(0), float(1), clampN(ht.div(2000), 0, 1));
@@ -152,15 +247,15 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   const state = {
     enabled: true,
     /** Brightness of the sky against the sunlight (CHECK in a browser against the auto exposure). */
-    gain: 2.5,
+    gain: 1.2,
     last: { body: null as string | null, heightKm: 0, zenith: [0, 0, 0] as [number, number, number], stars: 1, drawn: false },
     /**
      * Each frame: the eye at `eye` (m, system axes, double precision), the
      * world nearest it with air, `sunDir` (unit, from the eye), `sunLevel`
      * the sunlight's strength (0 at night or in star flight).
      */
-    update(eye: { x: number; y: number; z: number }, body: { def: BodyDef; pos: { x: number; y: number; z: number } } | null, sunDir: THREE.Vector3, sunLevel: number) {
-      const s = body && state.enabled ? skyOf(body.def) : null;
+    update(eye: { x: number; y: number; z: number }, body: { def: BodyDef; pos: { x: number; y: number; z: number } } | null, sunDir: THREE.Vector3, sunLevel: number, starK = 5772) {
+      const s = body && state.enabled ? skyOf(body.def, starK) : null;
       const air = body ? airOf(body.def) : null;
       let drawn = false;
       if (s && air && body) {
@@ -175,6 +270,7 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
           uR.value = R;
           uRay.value.set(...s.rayleigh); uHaze.value.set(...s.haze); uAlb.value.set(...s.albedo);
           uHR.value = s.hR; uHM.value = s.hM; uG.value = s.g;
+          uOzone.value.set(...s.ozone); uTint.value.set(...s.sun);
           uGain.value = state.gain * sunLevel;
           const muS = uSun.value.dot(uUp.value as unknown as THREE.Vector3);
           const z = skyRadiance(s, R, Math.max(0, h), 1, muS, muS);

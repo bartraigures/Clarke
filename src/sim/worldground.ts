@@ -500,9 +500,11 @@ function evaluator(type: GroundType, seed: number, T: number, width: number, R: 
     const craterD = type === 'airless' ? 0.6 : type === 'ice' ? 0.3 : type === 'desert' ? 0.35 : 0;
     const fine = fineDetail(seed, R, g, H, type, startScale, craterD, type === 'ice' ? 0.6 : 0.8, true);
     const material: Material = type === 'ice' ? 'ice' : type === 'generic' ? 'rock' : 'regolith';
+    // Worlds with water and air (temperate, ocean): soil, and snow where the latitude makes it cold, as the painted ones.
+    const wet = type === 'temperate' || type === 'ocean';
     return (x, y, z, f, acc, info) => {
       acc.paint = 0;
-      if (info) Object.assign(info, { material, craterFloor: 0, plain: 0, volcano: 0, canyon: 0, shore: 1 });
+      if (info) Object.assign(info, { material: wet ? (T + 42 - 52 * Math.pow(Math.abs(y), 1.5) < 253 ? 'snow' : 'soil') : material, craterFloor: 0, plain: 0, volcano: 0, canyon: 0, shore: 1 });
       return f ? fine(x, y, z, acc) : 0;
     };
   }
@@ -909,6 +911,24 @@ export function surfaceAt(def: BodyDef, sites: readonly SurfaceSite[] = []): (la
 }
 
 /** Highest and lowest ground relative to the mean radius, m (for surface.ts minSafeOrbitHeight). Conservative: sampled plus a margin. */
+/**
+ * Is (lat, lon) open sea? True or false where the ground model knows (a
+ * painted world's sea, shore below zero); null where only the photograph can
+ * tell (a photographed world with seas: Earth), for main.ts to read from it.
+ */
+export function seaAt(def: BodyDef, lat: number, lon: number): boolean | null {
+  const w = worldOf(def);
+  if (!w || !w.sea) return false;
+  if (w.photo) return null;
+  const info = { material: 'rock' as Material, craterFloor: 0, plain: 0, volcano: 0, canyon: 0, shore: 1 };
+  const cl = Math.cos(lat * D);
+  w.at(cl * Math.cos(lon * D), Math.sin(lat * D), -cl * Math.sin(lon * D), false, info);
+  return info.shore < 0;
+}
+
+/** Does a photograph's colour (0-1) show open water: blue over red and green, and not bright (ice, cloud)? */
+export const seaColour = (r: number, g: number, b: number): boolean => b > r + 0.1 && b >= g && Math.max(r, g, b) < 0.7;
+
 export function terrainRangeOf(def: BodyDef): TerrainRange {
   const w = worldOf(def);
   if (!w) return { min: 0, max: 0 };

@@ -73,7 +73,7 @@ import {
 } from 'three/tsl';
 import type { BodyDef } from '../sim/sol';
 import { rangeBearing } from '../sim/surface';
-import { worldOf, type Material } from '../sim/worldground';
+import { airClassOf, worldOf, type Material } from '../sim/worldground';
 import { rng } from '../sim/paintcore';
 
 /** Texels a side of each detail texture. */
@@ -513,7 +513,7 @@ export function cpuDetail(
 // What the ground is made of: the families and a body's two
 // =====================================================================
 
-export type GroundFamily = 'regolith' | 'rock' | 'ice' | 'basalt' | 'dust' | 'snow' | 'soil';
+export type GroundFamily = 'regolith' | 'rock' | 'ice' | 'basalt' | 'dust' | 'snow' | 'soil' | 'sand' | 'scrub';
 
 /** Per family: [crater, pebble, ripple, crack] and [ropes, albedo contrast, ice blue, spare]. */
 export const GROUND_FAMILIES: Record<GroundFamily, [[number, number, number, number], [number, number, number, number]]> = {
@@ -524,6 +524,10 @@ export const GROUND_FAMILIES: Record<GroundFamily, [[number, number, number, num
   dust: [[0.25, 0.2, 1.0, 0], [0, 0.1, 0, 0]],
   snow: [[0.05, 0.1, 0.5, 0], [0, 0.04, 0.7, 0]],
   soil: [[0.15, 0.6, 0.1, 0.1], [0, 0.14, 0, 0]],
+  // Wind-worked sand under thick air: ripples, little else.
+  sand: [[0.05, 0.15, 1.0, 0], [0, 0.08, 0, 0]],
+  // Grass and scrub on a world with water and air: clumpy, patchy (strong albedo contrast), few stones.
+  scrub: [[0.05, 0.9, 0.15, 0.05], [0, 0.28, 0, 0]],
 };
 
 /** A body's ground: its first family, its second, and the material (worldground.ts) that marks the second. */
@@ -537,11 +541,13 @@ export function groundStyle(def: BodyDef): GroundStyle {
   const w = worldOf(def);
   const type = w?.type ?? 'airless';
   if (def.id === 'io') return { primary: 'basalt', secondary: 'rock', secondaryMaterial: null };
+  // From what is known of any world (its type, temperature and air), not world by world.
+  const air = airClassOf(def);
   switch (type) {
-    case 'desert': return { primary: 'dust', secondary: 'ice', secondaryMaterial: 'ice' };
+    case 'desert': return { primary: air === 'thick' ? 'sand' : 'dust', secondary: 'ice', secondaryMaterial: 'ice' };
     case 'ice': return { primary: 'ice', secondary: 'snow', secondaryMaterial: null };
     case 'lava': return { primary: 'basalt', secondary: 'basalt', secondaryMaterial: null };
-    case 'temperate': case 'ocean': return { primary: 'soil', secondary: 'snow', secondaryMaterial: 'snow' };
+    case 'temperate': case 'ocean': return { primary: air === 'thick' && (w?.temp ?? 0) >= 255 && (w?.temp ?? 0) <= 320 ? 'scrub' : 'soil', secondary: 'snow', secondaryMaterial: 'snow' };
     case 'generic': return { primary: 'rock', secondary: 'regolith', secondaryMaterial: null };
     default: return { primary: 'regolith', secondary: 'rock', secondaryMaterial: null };
   }
