@@ -48,7 +48,7 @@ describe('N0: classes for other ships', () => {
       expect(c.tank.exhaustVelocity).toBeGreaterThan(0);
       expect(c.accel).toBeGreaterThan(0);
       expect(npcPropellant(c)).toBeGreaterThan(0);
-      expect(c.model in SHIP_CLASSES).toBe(true);
+      expect(c.model in NPC_CLASSES).toBe(true);
     }
     // The NPC Packet is the player's Packet: one table.
     expect(NPC_CLASSES.packet.dryTonnes).toBe(SHIP_CLASSES.packet.dryTonnes);
