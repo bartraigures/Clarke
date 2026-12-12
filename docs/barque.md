@@ -61,11 +61,16 @@ She never lands: `landRefusal` (Ship `noLanding`) makes the landing autopilot re
 
 The ordinary berths stand 32 m (Meridian) and 30 m (Halcyon) out from the truss: a barque reaches 48 m from her own axis with the Lighter aboard (`BARQUE_ENVELOPE`), so she does not fit. Each Indiaman now has one frame of four **great berths**, `GREAT_ROOM` (60 m) out from the truss's face: Meridian at z 2,000 m (below the ordinary frames by more than a barque's length, above the tanks), Halcyon at z 520 m. Ports carry `great`; a ship with `greatBerth` (the barque) is offered only great berths at a carrier (`docking.ts approach`, `Fleet.freePort(st, true)`); other ships may use either. Fares are as for any ship, by mass: hers, her fittings and her landers (`main.ts passageFare` counts `carriedMass`), which ride along on their cradles.
 
+## Thrusters and radiators
+
+Thruster puffs (`ships/rcs.ts`) work for any ship: a model marks each bell's mouth with `markNozzle` (`ships/nozzles.ts`); `modelNozzles` reads them back and `nozzleCoeffs` works out which command channel fires which nozzle (fore/aft bells translate along her length, outboard bells translate across and pitch or yaw, tangential bells roll; channels no bell serves by those rules fall back to the bells that push or turn hardest that way). Barque, Hoy, pinnace and Lighter all puff; the Packet keeps her own table and is unchanged. One instanced mesh per ship. NPC ships do not puff yet.
+
+Radiators (all ships) are dark grey coated panels; only their coolant tubes glow, faintly, after hard driving (`hullkit.ts radiatorHeat`, set in `main.ts` from the flown ship's drive: up over about a minute, down over five). Before, every radiator material had a constant red-orange emissive over the whole panel and the Barque's and Hoy's base colour was red-brown, which read as maroon slabs in sunlight.
+
 ## Known gaps
 
 - Station collisions still use the Packet's hull spheres for every class (`collision.ts HULL`): a barque's ring and radiators pass through structure the Packet's hull would not reach.
 - At a station (not a carrier) she docks at any port, and her 180 m hull may overlap ships at neighbouring ports (nothing checks ship against ship when docked).
-- Thruster puffs (`ships/rcs.ts`) are the Packet's only; her quads are modelled but do not puff.
 - Not yet seen in a browser.
 
 ## Ideas for the survey kit (visual only for now)

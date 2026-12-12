@@ -20,6 +20,7 @@
 // by the Packet's landing legs below); each lander is the same few merged
 // meshes, built once and cloned.
 import * as THREE from 'three/webgpu';
+import { markNozzle } from './nozzles';
 import { releaseGeometryAfterUpload } from '../release';
 import { bake, bellMaterial, chamferBox, glass, glow, hazardMaterial, revolve, rodMesh, surface } from '../hullkit';
 
@@ -130,6 +131,7 @@ function quad(g: THREE.Object3D, k: Kit, at: THREE.Vector3, out: THREE.Vector3) 
     add(n, outer, k.bellOut, 0, 0, 0, true);
     add(n, inner, k.bellIn, 0, 0, 0, true);
     add(n, lip, k.grey);
+    markNozzle(n, 0.2, 0.6);
     q.add(n);
   }
   g.add(q);

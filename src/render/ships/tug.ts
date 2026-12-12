@@ -19,6 +19,7 @@
 // arms (two pieces each, one mesh per material per piece) and the plume stay
 // separate.
 import * as THREE from 'three/webgpu';
+import { markNozzle } from './nozzles';
 import { releaseGeometryAfterUpload } from '../release';
 import { TUG_LAYOUT } from '../../sim/tug';
 import { bake, bellMaterial, chamferBox, glass, glow, hazardMaterial, revolve, rodMesh, surface } from '../hullkit';
@@ -74,7 +75,7 @@ function materials(): Kit {
     bellOut: bellMaterial(false),
     bellIn: bellMaterial(true),
     shield: surface({ name: 'tug-shield', color: 0x6d6f72, detail: 'machinery', roughness: 0.85, metalness: 0.35, wear: 0.2, grime: 0.6 }),
-    radiator: surface({ name: 'tug-radiator', color: 0x3c2a26, detail: 'radiator', roughness: 0.75, metalness: 0.3, grime: 0.2, emissive: [0xff4020, 0.12], side: THREE.DoubleSide }),
+    radiator: surface({ name: 'tug-radiator', color: 0x2c2e31, detail: 'radiator', roughness: 0.65, metalness: 0.35, grime: 0.15, emissive: [0xff5a28, 0.25], side: THREE.DoubleSide }),
     glass: glass('tug-glass'),
     lit: glow(0xd9b47a, 'tug-window-lit'),
     lamp: glow(0xfff4dd, 'tug-floodlight'),
@@ -156,6 +157,7 @@ function quad(g: THREE.Object3D, k: Kit, x: number, y: number, z: number, outY: 
     add(n, inner, k.bellIn, 0, 0, 0, true);
     add(n, lip, k.metal);
     box(n, k.metal, 0.12, 0.14, 0.14, -0.24, 0, 0, 0.02); // valve
+    markNozzle(n, 0.18, 0.6);
     q.add(n);
   }
   g.add(q);

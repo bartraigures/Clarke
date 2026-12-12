@@ -15,6 +15,8 @@ import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_OMEGA, RAMA_REACH, RAMA
 import { FIRST_BAND_MID, buildRama, buildRamaInterior, spinRama } from './render/rama';
 import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
 import { buildRcs } from './render/ships/rcs';
+import { modelNozzles } from './render/ships/nozzles';
+import { radiatorHeat } from './render/hullkit';
 import { createFx } from './render/fx';
 import { createAirSky } from './render/airsky';
 import { attachExhaust, carrierDrive } from './render/plume';
@@ -4310,7 +4312,7 @@ function fleetChanged(): void {
 // The flown ship's model: the Packet is shipView itself; another class is drawn by her own model inside it, the Packet's parts hidden.
 let packetParts: THREE.Object3D[] | null = null;
 const packetVis = new Map<THREE.Object3D, boolean>();
-const altModels = new Map<ClassId, { model: THREE.Group; plume: ReturnType<typeof attachExhaust> }>();
+const altModels = new Map<ClassId, { model: THREE.Group; plume: ReturnType<typeof attachExhaust>; rcs: ReturnType<typeof buildRcs> }>();
 let dressedAs: ClassId = 'packet';
 function dressActive(dt: number): void {
   const cls = fleet.current.cls;
@@ -4325,7 +4327,9 @@ function dressActive(dt: number): void {
         const model = buildShipModel(cls);
         model.scale.setScalar(1); // inside shipView, already scaled to metres
         shipView.object.add(model);
-        a = { model, plume: attachExhaust(model, cls === 'hoy' ? 'tug' : cls === 'barque' ? 'packet' : 'lander') };
+        const puffs = buildRcs(modelNozzles(model)); // her thruster quads' puffs, from the nozzles her model marks
+        model.add(puffs.group);
+        a = { model, plume: attachExhaust(model, cls === 'hoy' ? 'tug' : cls === 'barque' ? 'packet' : 'lander'), rcs: puffs };
         altModels.set(cls, a);
       }
       a.model.visible = true;
@@ -6058,7 +6062,13 @@ renderer.setAnimationLoop(() => {
     plume.setGround(plumeUp, plumeGround);
   } else plume.setGround(null);
   plume.update(dt, ship.burn ? 1 : (ship.free || ship.clampedTo) && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
-  rcs.update(ship, performance.now() / 1000);
+  (dressedAs === 'packet' ? rcs : altModels.get(dressedAs)!.rcs).update(ship, performance.now() / 1000);
+  // Radiators warm up over a minute or so of hard driving and cool over a few: their tubes glow faintly when hot.
+  {
+    const want = ship.burn ? 1 : (ship.free || ship.clampedTo) && ship.dvLeft > 0 ? ship.controls.main : 0;
+    const h = radiatorHeat.value, step = Math.max(0, state.t - tBefore);
+    radiatorHeat.value = h + (want - h) * (1 - Math.exp(-step / (want > h ? 60 : 300)));
+  }
 
   // A flown pinnace near a free cradle: the docking display shows the cradle, if it is nearer than any station's port.
   const crAp = ridesCradle() && ship.free && !ship.habitat ? fleet.cradleApproach(CRADLE_REACH) : null;

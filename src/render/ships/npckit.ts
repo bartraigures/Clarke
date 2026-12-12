@@ -60,7 +60,7 @@ export function npcKit(): NpcKit {
     dark: surface({ name: 'npc-dark', color: 0x45474b, detail: 'machinery', roughness: 0.65, metalness: 0.2, wear: 0.35, grime: 0.3 }),
     gold: surface({ name: 'npc-foil-gold', color: 0xd2a640, detail: 'foil', roughness: 0.28, metalness: 1, grime: 0.15 }),
     silver: surface({ name: 'npc-foil-silver', color: 0xd4d7db, detail: 'foil', roughness: 0.24, metalness: 1, grime: 0.15 }),
-    radiator: surface({ name: 'npc-radiator', color: 0x2c2d30, detail: 'radiator', roughness: 0.7, metalness: 0.35, grime: 0.15, emissive: [0x6a1806, 0.2], side: THREE.DoubleSide }),
+    radiator: surface({ name: 'npc-radiator', color: 0x2c2d30, detail: 'radiator', roughness: 0.7, metalness: 0.35, grime: 0.15, side: THREE.DoubleSide }), // no glow: radiatorHeat follows the flown ship's drive
     shield: surface({ name: 'npc-shield', color: 0x85878a, detail: 'machinery', roughness: 0.85, metalness: 0.2, wear: 0.2, grime: 0.6 }),
     bellOut: bellMaterial(false),
     bellIn: bellMaterial(true),

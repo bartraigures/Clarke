@@ -1,4 +1,5 @@
-// Builds every node material made by fx.ts, plume.ts and ships/rcs.ts into WGSL (WebGPU) and
+// Builds every node material made by fx.ts, plume.ts and ships/rcs.ts (and, for GLSL, the hull
+// kit's radiator surface, whose tubes glow with radiatorHeat) into WGSL (WebGPU) and
 // GLSL (the WebGL2 fallback) without a GPU, so a mistake in a shader graph fails here rather
 // than as a black screen. (It cannot run the shaders; it does catch graph and type errors.)
 import { expect, it } from 'vitest';
@@ -10,6 +11,7 @@ import * as THREE from 'three/webgpu';
 import { attachExhaust } from './plume';
 import { buildRcs } from './ships/rcs';
 import { createFx } from './fx';
+import { surface } from './hullkit';
 
 function check(webgl: boolean) {
   const renderer: any = new THREE.WebGPURenderer({ forceWebGL: webgl } as any);
@@ -28,6 +30,10 @@ function check(webgl: boolean) {
   const ex = attachExhaust(model, 'packet');
   const rcs = buildRcs();
   scene.add(rcs.group);
+  const radiator = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 0.1), surface({ name: 'radiator', color: 0x2c2e31, detail: 'radiator', roughness: 0.65, metalness: 0.35, emissive: [0xff5a28, 0.25] }));
+  radiator.name = 'radiator';
+  // GLSL only: sampling a texture in WGSL asks the (uninitialised) backend for its features.
+  if (webgl) scene.add(radiator);
   const fx = createFx(renderer, scene, camera, sun);
   const star = new THREE.Group().add(new THREE.Mesh(new THREE.SphereGeometry(1), new THREE.MeshBasicMaterial()));
   scene.add(star);
