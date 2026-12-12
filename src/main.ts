@@ -8,7 +8,7 @@ import { AU, J2000_UNIX, SOL, type BodyDef, type BodyKind } from './sim/sol';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
 import { NOSE_TIP, Ship, findEvent, predict, type Patch } from './sim/ship';
-import { parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
+import { berthBehind, parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
 import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_OMEGA, RAMA_REACH, RAMA_TOP, fromBody, inShipAxes, isVisitor, makeRama, ramaDef, spinVector, toBody, visitorBasis, visitorClearance } from './sim/rama';
 import { FIRST_BAND_MID, buildRama, buildRamaInterior, spinRama } from './render/rama';
 import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
@@ -1308,7 +1308,9 @@ function autopilotTick() {
     // A station, or a body too small to orbit: share its orbit from here on,
     // this far from its surface.
     const off = standoffFor(auto.target, auto.arrival.standoff);
-    ship.holdStation(auto.target, reachOf(auto.target) + off, !!auto.arrival.circle);
+    // Behind it on its orbit, or ahead if that is the side the autopilot came in on (sim/autopilot.ts berthBehind).
+    const gap = reachOf(auto.target) + off;
+    ship.holdStation(auto.target, auto.arrival.circle ? gap : berthBehind(auto.target, gap), !!auto.arrival.circle);
     auto.status = `${auto.arrival.circle ? 'Circling' : 'Holding station'} ${(off / 1e3).toFixed(1)} km from ${auto.target.def.name}`;
     if (isVisitor(auto.target)) {
       // Behind it on its path: the gap is wider than asked while it moves faster than it will far out.

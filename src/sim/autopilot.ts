@@ -68,8 +68,51 @@ export const standoffFor = (b: Body, asked = 2000) => Math.max(isVisitor(b) ? VI
 function berth(G: Body, t: number): { r: Vec3; v: Vec3 } {
   const e = G.def.elements!;
   const r = vec3(), v = vec3();
-  stateAt({ ...e, M0: e.M0 - (reachOf(G) + standoff) / (e.e >= 1 ? Math.abs(e.a) : e.a) }, G.orbitMu, t, r, v);
+  stateAt({ ...e, M0: e.M0 - (berthSide * (reachOf(G) + standoff)) / (e.e >= 1 ? Math.abs(e.a) : e.a) }, G.orbitMu, t, r, v);
   return { r, v };
+}
+
+/**
+ * Which side of a station the berth is on: 1 behind it on its orbit, -1 ahead.
+ * Both are points on its own orbit, where a ship stays put beside it. The
+ * planner picks, per station, the side whose approach keeps clear of the
+ * structure: a ship coming in from ahead would otherwise fly through the
+ * station to reach a berth behind it (seen at High Dock).
+ */
+let berthSide = 1;
+const berthSides = new Map<Body, number>();
+/** The signed distance to give Ship.holdStation for the berth the autopilot chose at `G` (negative: ahead of it). */
+export function berthBehind(G: Body, gap: number): number {
+  return (berthSides.get(G) ?? 1) * gap;
+}
+
+/** Closest the planned path comes to G's centre, m (sampling coasts and the traced burns). */
+function clearanceOf(ship: Ship, G: Body, nodes: ManeuverNode[]): number {
+  let best = Infinity;
+  const g = vec3(), gv = vec3(), r = vec3(), v = vec3();
+  const tEnd = (nodes.length ? Math.max(...nodes.map((n) => n.t)) : ship.t) + 6 * 3600;
+  for (const p of predictFrom({ parent: ship.parent, el: ship.el, t: ship.t }, nodes, ship.accel)) {
+    if (p.parent !== G.parent || p.t0 > tEnd) continue;
+    const t1 = Math.min(p.t1, tEnd);
+    if (p.path) {
+      const n = p.path.length / 3;
+      for (let i = 0; i < n; i++) {
+        const t = p.t0 + ((p.t1 - p.t0) * i) / Math.max(1, n - 1);
+        stateAt(G.def.elements!, G.orbitMu, t, g, gv);
+        best = Math.min(best, Math.hypot(p.path[3 * i] - g.x, p.path[3 * i + 1] - g.y, p.path[3 * i + 2] - g.z));
+      }
+    } else {
+      // Fine enough steps that a pass at orbital speed cannot hide between them (~1 s near the station).
+      const steps = Math.min(20000, Math.max(200, Math.ceil(t1 - p.t0)));
+      for (let i = 0; i <= steps; i++) {
+        const t = p.t0 + ((t1 - p.t0) * i) / steps;
+        stateAt(p.el, p.parent.def.mu, t, r, v);
+        stateAt(G.def.elements!, G.orbitMu, t, g, gv);
+        best = Math.min(best, Math.hypot(r.x - g.x, r.y - g.y, r.z - g.z));
+      }
+    }
+  }
+  return best;
 }
 
 /** The orbit asked for at the final destination, while a leg is being planned. */
@@ -755,9 +798,27 @@ export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arriva
     wanted = { body: target, rp, ra };
   }
   try {
-    return planLegInner(ship, target, mode);
+    if (target.soi > 0 || isUnbound(target)) return planLegInner(ship, target, mode);
+    // A station: plan to the berth on the side it has used so far, and if that path passes
+    // too near the structure, try the other side and keep whichever stays clearer.
+    const safe = reachOf(target) + 0.5 * standoff;
+    const first = berthSides.get(target) ?? 1;
+    berthSide = first;
+    const a = planLegInner(ship, target, mode);
+    if (a.status !== 'planned') return a;
+    const ca = clearanceOf(ship, target, a.nodes);
+    if (ca >= safe) return a;
+    berthSide = -first;
+    const b = planLegInner(ship, target, mode);
+    const cb = b.status === 'planned' ? clearanceOf(ship, target, b.nodes) : -1;
+    if (cb > ca) {
+      berthSides.set(target, -first);
+      return b;
+    }
+    return a;
   } finally {
     wanted = null;
+    berthSide = 1;
   }
 }
 
@@ -810,9 +871,19 @@ function planLegInner(ship: Ship, target: Body, mode: PlanMode): LegPlan {
   if (k > 0) {
     const G = chain[k - 1];
     if (G === target && !(G.soi > 0)) {
-      const g = berth(G, ship.t);
-      const gap = len(sub(ship.r, g.r)), closing = len(sub(ship.v, g.v));
+      // Waiting at either berth, behind it or ahead, is arrived (whichever side she came in on).
+      const at = (side: number) => {
+        const keep = berthSide;
+        berthSide = side;
+        const g = berth(G, ship.t);
+        berthSide = keep;
+        return { gap: len(sub(ship.r, g.r)), closing: len(sub(ship.v, g.v)) };
+      };
+      const here = at(berthSide), there = at(-berthSide);
+      const side = there.gap < here.gap ? -berthSide : berthSide;
+      const { gap, closing } = side === berthSide ? here : there;
       if (gap < HOLD_GAP && closing < HOLD_SPEED) {
+        berthSides.set(G, side);
         return { status: 'arrived', message: `Holding station ${((len(sub(ship.r, bodyState(G, ship.t).r)) - G.def.radius) / 1e3).toFixed(1)} km from ${G.def.name}`, nodes: [] };
       }
       if (gap < 500e3 && closing < 100) {
