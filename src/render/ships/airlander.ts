@@ -18,6 +18,7 @@
 // 'legs' (setLighterLegs), 'covers' (setEngineCovers), and the hidden 'plume'
 // under the engines. Everything else is merged per material.
 import * as THREE from 'three/webgpu';
+import { markNozzle } from './nozzles';
 import { releaseGeometryAfterUpload } from '../release';
 import { Raster, ablatorTile, bake, bellMaterial, chamferBox, dataTexture, glass, glow, revolve, rodMesh, stencilText, surface } from '../hullkit';
 import { LIGHTER } from '../../sim/shipclass';
@@ -253,6 +254,7 @@ function quad(g: THREE.Object3D, k: Kit) {
     n.quaternion.setFromUnitVectors(V(1, 0, 0), d);
     add(n, outer, k.bellOut, 0, 0, 0, true);
     add(n, inner, k.bellIn, 0, 0, 0, true);
+    markNozzle(n, 0.2, 0.6);
     g.add(n);
   }
 }

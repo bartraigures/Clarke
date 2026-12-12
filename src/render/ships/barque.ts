@@ -24,6 +24,7 @@
 import * as THREE from 'three/webgpu';
 import { BARQUE } from '../../sim/barque';
 import { bake, bellMaterial, chamferBox, glass, glow, hazardMaterial, revolve, rodMesh, surface } from '../hullkit';
+import { markNozzle } from './nozzles';
 
 /** Metres per design unit (the same as the Packet's, so main.ts scales all ships alike). */
 export const SCALE = 2.5;
@@ -77,7 +78,7 @@ function materials(): Kit {
     bellOut: bellMaterial(false),
     bellIn: bellMaterial(true),
     shield: surface({ name: 'barque-shield', color: 0x6d6f72, detail: 'machinery', roughness: 0.85, metalness: 0.35, wear: 0.2, grime: 0.6 }),
-    radiator: surface({ name: 'barque-radiator', color: 0x3c2a26, detail: 'radiator', roughness: 0.75, metalness: 0.3, grime: 0.2, emissive: [0xff4020, 0.12], side: THREE.DoubleSide }),
+    radiator: surface({ name: 'barque-radiator', color: 0x2c2e31, detail: 'radiator', roughness: 0.65, metalness: 0.35, grime: 0.15, emissive: [0xff5a28, 0.25], side: THREE.DoubleSide }),
     glass: glass('barque-glass'),
     lit: glow(0xd9b47a, 'barque-window-lit'),
     lamp: glow(0xfff4dd, 'barque-floodlight'),
@@ -148,6 +149,7 @@ function quad(g: THREE.Object3D, k: Kit, x: number, y: number, z: number, outY: 
     n.quaternion.setFromUnitVectors(X, V(dx, dy, dz));
     add(n, outer, k.bellOut, 0, 0, 0, true);
     add(n, inner, k.bellIn, 0, 0, 0, true);
+    markNozzle(n, 0.18, 1); // her puffs as big as the Packet's: bigger bells, a heavier ship
     q.add(n);
   }
   g.add(q);
@@ -342,7 +344,7 @@ function buildNear(opts: BarqueOptions): THREE.Group {
     rod(hull, k.dark, V(T.x0 - 1, ty * 0.5, tz * 0.5), V(-66, ty * 0.3, tz * 0.3), 0.22, 8); // feed to the drive
   }
 
-  // ---- radiators: lattice booms out between the tanks to a root spar, and dull-red panels with coolant headers.
+  // ---- radiators: lattice booms out between the tanks to a root spar, and dark grey panels with coolant headers.
   const R = B.radiators;
   const wings: [number, number][] = opts.radiators === 'cross' ? [[1, 0], [-1, 0], [0, 1], [0, -1]] : [[1, 0], [-1, 0]];
   const reach = opts.radiators === 'cross' ? R.y0 + 0.6 * (R.y1 - R.y0) : R.y1;

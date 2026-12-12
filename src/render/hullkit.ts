@@ -19,7 +19,7 @@
 // be checked without a canvas; the DataTexture wrappers are thin.
 import * as THREE from 'three/webgpu';
 import { releaseTextureAfterUpload } from './release';
-import { clamp, float, mix, normalMap, smoothstep, texture, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { clamp, float, mix, normalMap, smoothstep, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
 
 /** A colour as a constant shader vec3 (linear). */
 const col = (c: THREE.ColorRepresentation) => {
@@ -318,7 +318,11 @@ export function foilTile(seed = 31, size = 512): Tile {
   return t;
 }
 
-/** Radiator: 2 m square of fin with coolant tubes along u every 12.5 cm and a header seam at v = 0. */
+/**
+ * Radiator: 2 m square of fin with coolant tubes along u every 12.5 cm and a header seam at v = 0.
+ * Its A channel is the tube runs (0.3 on a tube's crest), not edge wear: surface() lights the
+ * tubes alone from it when the drive is hot (radiatorHeat).
+ */
 export function radiatorTile(seed = 41, size = 256): Tile {
   const M = 2;
   const t = newTile(size, M);
@@ -332,7 +336,8 @@ export function radiatorTile(seed = 41, size = 256): Tile {
       const header = 1 - sstep(0.01, 0.02, Math.min(u, 1 - u) * M);
       const i = y * size + x;
       t.height[i] = tube * 0.008 + header * 0.006 + (blot(u, v) - 0.5) * 0.0006;
-      t.mask[i * 4] = 0.5 * (1 + tube * 0.12 + header * 0.1 + (blot(v, u) - 0.5) * 0.15);
+      // Tube crests catch a little more light; the header seam is a dark line between panels.
+      t.mask[i * 4] = 0.5 * (1 + tube * 0.3 - header * 0.35 + (blot(v, u) - 0.5) * 0.15);
       t.mask[i * 4 + 1] = sat(0.5 - tube * 0.15 + (blot(u, v) - 0.5) * 0.2);
       t.mask[i * 4 + 2] = sat(1 - (dt > 0.012 && dt < 0.02 ? 0.35 : 0));
       t.mask[i * 4 + 3] = tube * 0.3;
@@ -549,9 +554,19 @@ export interface SurfaceSpec {
   /** Colour metal shows through where worn. */
   bare?: THREE.ColorRepresentation;
   side?: THREE.Side;
-  /** Self-light (sRGB colour, intensity), as for a warm lens or glowing panel. */
+  /**
+   * Self-light (sRGB colour, intensity), as for a warm lens or glowing panel. On a 'radiator'
+   * surface it is the glow of the coolant tubes alone at full heat, scaled by radiatorHeat:
+   * cold (and in previews) the panels are plain dark grey.
+   */
   emissive?: [THREE.ColorRepresentation, number];
 }
+
+/**
+ * How hot the flown ship's radiators run, 0 (cold) .. 1 (drive at full for a while): main.ts
+ * sets it from the main drive's recent use. One value for every radiator surface.
+ */
+export const radiatorHeat = uniform(0);
 
 /** A two-layer surface material (see the file comment). userData.tile is its detail tile size in metres, for bake(). */
 export function surface(s: SurfaceSpec): THREE.MeshStandardNodeMaterial {
@@ -573,7 +588,12 @@ export function surface(s: SurfaceSpec): THREE.MeshStandardNodeMaterial {
   m.metalnessNode = mix(float(s.metalness), float(0.9), wear);
   m.normalNode = normalMap(texture(d.normal, tuv), vec2(s.normalScale ?? 1, s.normalScale ?? 1));
   m.aoNode = mix(float(1), mask.b, 0.8);
-  if (s.emissive) {
+  if (s.emissive && s.detail === 'radiator') {
+    // Only the tubes glow, and only while hot: a uniform panel-wide glow read as a red slab in sunlight.
+    const tubes = clamp(mask.a.mul(1 / 0.3), 0, 1);
+    m.emissiveNode = col(s.emissive[0]).mul(s.emissive[1]).mul(tubes).mul(radiatorHeat);
+    m.userData.hotGlow = s.emissive;
+  } else if (s.emissive) {
     m.emissive = new THREE.Color(s.emissive[0]);
     m.emissiveIntensity = s.emissive[1];
   }
