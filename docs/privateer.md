@@ -13,6 +13,17 @@ Companion plans: `docs/npcs.md` (the traffic, factions, the revenue cutters, sta
 
 ---
 
+## Owner's answers (2026-12-12)
+
+1. **Lethality:** disable mostly. Ships are usually crippled and taken, rarely destroyed. The player's own ship can be lost for good, but only by fighting on past surrender.
+2. **Piracy:** yes, with consequences. Raiding without a letter brings outlaw status, bounties, Revenue cutters hunting you, and black markets only.
+3. **Fights:** real time. Warp drops to x1 in a fight; the player picks a subsystem (drive, radiators, sensors) and the guns aim themselves.
+4. **Weapons:** all four: lasers, coilgun slugs, drones on hydrogen (no caloric torch), and point defence.
+5. **Crew:** numbers for now. Named officers maybe later.
+6. **Letters of marque:** issued by today's companies and station authorities, from seeded quarrels in Sol.
+7. **Danger:** rare. Raids are rare events and trading stays mostly peaceful.
+8. **Captured NPC-only classes** (brig, transport, sloop, cutter) become flyable, each with a class entry and a model.
+
 ## 2. What a privateer is, and how it maps to the game
 
 ### 2.1 History in brief
