@@ -136,7 +136,7 @@ export function buildBrig(opts: BrigOptions = {}): THREE.Group {
         const xc = 22.5 - bay * 15;
         for (let col = 0; col < 2; col++) for (let row = 0; row < 3; row++) {
           if (rnd() < 0.15) continue;
-          const mats = [k.cream, k.grey, k.oxide, k.white, k.silver];
+          const mats = [k.cream, k.grey, k.oxide, k.white, k.cream];
           box(g, mats[Math.floor(rnd() * mats.length)], 12.2, 2.44, 2.6, xc, s * (SPINE / 2 + 1.6 + col * 2.6 + 1.22), -2.8 + row * 2.8, 0.08);
         }
       }

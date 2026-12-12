@@ -20,7 +20,7 @@ import * as THREE from 'three/webgpu';
 import { abs, exp, float, length, smoothstep, uv, vec3 as tvec3, vec4 } from 'three/tsl';
 import type { Vec3 } from '../sim/kepler';
 import { burnsCaloric, NPC_CLASSES } from '../sim/npcclass';
-import { attachExhaust, exhausts, type Exhaust } from './plume';
+import { createExhaust, EXHAUST, exhausts, findAnchor, type Exhaust } from './plume';
 import { npcModel, seedOf, setNpcLod } from './ships/npcmodels';
 import type { NpcShip, NpcWhere, Traffic } from '../sim/traffic';
 
@@ -91,8 +91,19 @@ export function createTrafficView(h: TrafficViewHooks) {
     model.name = `npc-${s.id}`;
     scene.add(model);
     const c = NPC_CLASSES[s.cls];
-    const exhaust = attachExhaust(model, c.model === 'hoy' ? 'tug' : burnsCaloric(c) && c.model !== 'lander' && c.model !== 'lighter' ? 'packet' : 'lander');
+    const kind = c.model === 'hoy' ? 'tug' : burnsCaloric(c) && c.model !== 'lander' && c.model !== 'lighter' ? 'packet' : 'lander';
+    // No exhaust light: a light on her model would join the scene's light list while she is drawn, so every
+    // lit material in the scene would shade it, and all of them recompile each time she appears or goes.
+    const exhaust = npcExhaust(model, { ...EXHAUST[kind], light: 0 });
     return (drawn = { id: s.id, model, exhaust });
+  }
+  function npcExhaust(model: THREE.Object3D, look: (typeof EXHAUST)['packet']): Exhaust {
+    const a = findAnchor(model, 'plume');
+    const anchor = a ?? { host: model, pos: new THREE.Vector3(-NPC_CLASSES.packet.length / 2, 0, 0), dir: new THREE.Vector3(-1, 0, 0), radius: 3 };
+    if (a) { a.old.visible = false; a.old.layers.disableAll(); }
+    const ex = createExhaust(anchor, look);
+    exhausts.add(ex);
+    return ex;
   }
   /** Her heading: along her path (relative to the body whose sphere she is in), or along her thrust while burning. */
   function heading(s: NpcShip, t: number, burning: boolean): boolean {
