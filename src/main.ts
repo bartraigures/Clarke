@@ -1800,7 +1800,6 @@ const bases = new Map<string, THREE.Group>();
 const PATCH_ALT = 25e3;
 const PATCH_MS = 5;
 const patchMat = groundMaterial();
-patchMat.detail(false); // off until the detail shading has passed a look in the browser (space.surface.detail(true) to try it)
 const rockLayer = new RockLayer();
 const closeUp = {
   body: null as Body | null,
