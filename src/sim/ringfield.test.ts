@@ -10,7 +10,7 @@ import { stateAt, type Elements, type Vec3 } from './kepler';
 import { ringsFromFile, type RingFile } from './rings';
 import { SOL } from './sol';
 import {
-  CLASSES, DISPERSION, FADE_IN, LANE, MESH_CLASS, QUALITY_K, S0, SLOTS, RingField, classBounds, pcg, rowLength, sigmaMax, unit, windowOf,
+  BLOCK, CLASSES, DISPERSION, FADE_IN, LANE, MESH_CLASS, QUALITY_K, S0, SLOTS, RingField, classBounds, pcg, rowLength, sigmaMax, unit, windowOf,
   type RingPiece,
 } from './ringfield';
 
@@ -268,3 +268,34 @@ function smooth(e0: number, e1: number, x: number): number {
   const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0)));
   return t * t * (3 - 2 * t);
 }
+
+describe('the GPU windows (render/ringfield.ts sprites, mirrored here in float32)', () => {
+  it('hold every piece within kRes x its radius of the eye, under the same (class, lane, row, slot)', () => {
+    const kRes = QUALITY_K.low, sm = sigmaMax(R, saturn.mu);
+    const rho = 129876.5e3, lam = 2.1, t = T + 1234.5, zEye = 2;
+    const Le = Math.floor(rho / LANE), L0 = Le - 2048;
+    const lanes = new Float32Array(4096 * 4);
+    F.eyeLanes(t, lam, L0, 4096, lanes);
+    for (const k of [0, 2, 4, 6]) {
+      const w = windowOf(k, kRes, sm), len = rowLength(k);
+      const made = new Set<string>();
+      for (let col = 0; col < w.cols; col++) {
+        const idx = Le - L0 - Math.floor(w.cols / 2) + col, L = L0 + idx;
+        const hi = lanes[4 * idx], lo = lanes[4 * idx + 1];
+        const fl = Math.floor(Math.fround(lo / len));
+        for (let row = 0; row < w.rows; row++) {
+          const R32 = (Math.imul(hi, BLOCK / len) + fl + row - Math.floor(w.rows / 2)) >>> 0;
+          const R64 = Math.floor((hi * BLOCK + lo) / len) + row - Math.floor(w.rows / 2);
+          expect(R32).toBe(R64 >>> 0);
+          for (const pc of F.cell(k, L, R64)) made.add(key(pc));
+        }
+      }
+      // Every piece of the class the eye resolves (within kRes s) is among them.
+      const eye = { x: rho * Math.cos(lam), y: rho * Math.sin(lam), z: zEye };
+      const reach = kRes * 2 * S0 * 2 ** k;
+      const near = F.piecesNear(t, eye, reach, S0 * 2 ** k).filter((x) => x.piece.k === k && x.d < kRes * x.piece.s);
+      expect(near.length, `class ${k}`).toBeGreaterThan(10);
+      for (const x of near) expect(made.has(key(x.piece)), `class ${k} piece ${key(x.piece)} at ${x.d.toFixed(1)} m`).toBe(true);
+    }
+  });
+});

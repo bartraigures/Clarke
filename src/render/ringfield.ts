@@ -443,7 +443,7 @@ export class RingNear {
       const pp = U.pe.add(pl.rel);
       const lit = this.sunlit(pp);
       const sunT = this.selfShadow(pr.tau, pl.z, sz).mul(lit);
-      const shade = float(0.85).add(RingNear.unit(h7).mul(0.3));
+      const shade = float(0.85).add(RingNear.unit(RingNear.pcg(h7)).mul(0.3)); // as the CPU's (the meshes' o3.x)
       const alb = pr.col.mul(shade);
       const back = pl.rel.negate().div(max(d, 1e-3));
       const toCam = (v: N) => vec3(dot(v, U.camR), dot(v, U.camU), dot(v, back));
