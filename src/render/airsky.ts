@@ -263,7 +263,7 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
     gain: 1.2,
     /** The light the sky sheds on the ground (zenith radiance times pi, per unit sunlight), for the scene's sky light. */
     skylight: [0, 0, 0] as [number, number, number],
-    last: { body: null as string | null, heightKm: 0, zenith: [0, 0, 0] as [number, number, number], stars: 1, drawn: false, lutMs: 0 },
+    last: { body: null as string | null, heightKm: 0, zenith: [0, 0, 0] as [number, number, number], stars: 1, drawn: false, lutMs: 0, muSun: 0, gain: 0 },
     /**
      * Each frame: the eye at `eye` (m, system axes, double precision), the
      * world nearest it with air, `sunDir` (unit, from the eye), `sunLevel`
@@ -312,13 +312,13 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
           const lum = 0.2126 * z[0] + 0.7152 * z[1] + 0.0722 * z[2];
           const starsLeft = Math.max(0, Math.min(1, 1 - lum * sunLevel * 40));
           stars.opacity = starOpacity * starsLeft;
-          state.last = { body: body.def.id, heightKm: h / 1e3, zenith: z, stars: starsLeft, drawn, lutMs: state.last.lutMs };
+          state.last = { body: body.def.id, heightKm: h / 1e3, zenith: z, stars: starsLeft, drawn, lutMs: state.last.lutMs, muSun: muS, gain: uGain.value };
         }
       }
       if (!drawn) {
         stars.opacity = starOpacity;
         state.skylight = [0, 0, 0];
-        state.last = { body: body?.def.id ?? null, heightKm: 0, zenith: [0, 0, 0], stars: 1, drawn, lutMs: state.last.lutMs };
+        state.last = { body: body?.def.id ?? null, heightKm: 0, zenith: [0, 0, 0], stars: 1, drawn, lutMs: state.last.lutMs, muSun: 0, gain: 0 };
       }
       mesh.visible = drawn;
     },

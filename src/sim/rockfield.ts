@@ -19,7 +19,8 @@
 //   0.004), times the place: near a fresh
 //   crater's rim up to x3.5 (ejecta blocks, worldground.ts PointInfo.rim),
 //   on slopes up to x3.5 (blocks shed down them), on a level plain (a mare)
-//   down to x0.4; inside a site's levelled ground x0.3 (cleared), and none
+//   down to x0.4; under a ground cover (sim/groundcover.ts GroundCover.rocks:
+//   vegetated ground x0.35, easing back to x1 on slopes); inside a site's levelled ground x0.3 (cleared), and none
 //   within a site's apron and 150 m beyond it (pads, works, tracks).
 //   Drawn in size classes of a factor of two, 0.3-0.6 m up: Poisson counts,
 //   sizes from the truncated power law within each.
@@ -44,6 +45,7 @@ import { hash4, remix, smooth } from './paintcore';
 import { BASE_KEEPOUT } from './baseworks';
 import { inSiteDisc } from './apollo11';
 import { groundFor, worldOf, type Material, type PointInfo } from './worldground';
+import { groundCover } from './groundcover';
 
 const D = Math.PI / 180;
 
@@ -135,6 +137,8 @@ export class RockField {
   private readonly R: number;
   private readonly basalt: boolean;
   private readonly dust: boolean;
+  /** Under a ground cover (sim/groundcover.ts: vegetation, sand sheets, snow fields): fewer stones show, except on slopes. */
+  private readonly coverRocks: number;
   private readonly info: PointInfo = { material: 'rock', craterFloor: 0, plain: 0, volcano: 0, canyon: 0, shore: 1 };
 
   constructor(def: BodyDef, sites: readonly SurfaceSite[] = []) {
@@ -151,6 +155,7 @@ export class RockField {
     this.R = w.R;
     this.basalt = w.type === 'lava' || def.id === 'io';
     this.dust = w.type === 'desert';
+    this.coverRocks = groundCover(def)?.rocks ?? 1;
   }
 
   /** Columns in a cell of row band J. */
@@ -227,6 +232,7 @@ export class RockField {
     const rim = this.info.rim ?? 0, plain = this.info.plain;
     let A = this.dust && material === 'regolith' ? DUST : this.basalt && material === 'rock' ? BASALT : DENSITY[material];
     A *= (0.5 + 2 * Math.min(1, rim)) * (1 + 2.5 * smooth(8, 30, slope)) * (1 - 0.4 * Math.min(1, plain));
+    if (this.coverRocks !== 1 && material !== 'rock') A *= this.coverRocks + (1 - this.coverRocks) * smooth(8, 30, slope);
     // Levelled round a site: cleared (the apron itself is kept empty rock by rock).
     for (const site of this.sites) {
       const d = rangeBearing(site.lat, site.lon, lat, lon, this.R).range;
