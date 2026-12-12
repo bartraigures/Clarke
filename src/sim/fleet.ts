@@ -25,10 +25,11 @@ import { qFromAxes, qmul, qrotate, type Quat } from './quat';
 import { Ship, type ShipSnapshot } from './ship';
 import type { Body } from './system';
 import { CAPTURE, portOf, stationPorts } from './docking';
-import { cargoMass, goodById, type Account, type CargoLot, type GoodId } from './trade';
+import { REACTION_MAX, caloricFraction, cargoMass, dvSpentAt, goodById, type Account, type CargoLot, type GoodId } from './trade';
+import { offsetLatLon, type Landed } from './surface';
 import { fittedMass, gearById } from './mining';
 import { grappleById, rockMass } from './grapple';
-import { SHIP_CLASSES, applyClassLoad, fitClass, isClassId, massNow, resaleOf, type ClassId } from './shipclass';
+import { SHIP_CLASSES, applyClassLoad, fitClass, isClassId, massNow, propellantOf, resaleOf, type ClassId } from './shipclass';
 
 /** A ship's hold and fittings. */
 export interface Stores {
@@ -128,6 +129,24 @@ interface Build {
 
 export interface Deal { ok: boolean; reason?: string; credits: number; index?: number }
 
+/** Refuelling a carried lander from her host's hold. */
+export interface HoldRefuel {
+  ok: boolean;
+  reason?: string;
+  /** Water out of the host's hold into her tanks, tonnes. */
+  tonnes: number;
+  /** Caloric drawn from the host's own tanks, tonnes. */
+  caloricTonnes: number;
+  /** Her tanks before and after, fraction by mass. */
+  from: number;
+  to: number;
+}
+
+/** How far from a landed host's axis a ship torn off (or set down off) her cradle comes to rest, m. */
+export const SET_DOWN_OFF = 30;
+/** Hull lost by a host landed by hand with a ship on her cradle: the pylon torn out of the keel, and the strike. */
+export const CRADLE_TEAR_DAMAGE = 0.1;
+
 export class Fleet {
   ships: FleetShip[];
   active = 0;
@@ -204,6 +223,7 @@ export class Fleet {
 
   /** Her load has changed (cargo, fittings, a ship on or off her cradle): new figures, the same propellant. */
   reload(fs: FleetShip): void {
+    this.markCradles();
     const st = this.storesOf(fs);
     fs.ship.grapple = SHIP_CLASSES[fs.cls].fits.grapple ? grappleById(st.grapple) : null;
     applyClassLoad(fs.ship, SHIP_CLASSES[fs.cls], this.loadOf(fs), Fleet.rockKg(fs.ship));
@@ -218,10 +238,33 @@ export class Fleet {
 
   // ------------------------------------------------------------ time
 
-  /** Move every ship not flown on to time t (the flown one is main.ts's to move). Carried ships last, with their hosts. */
-  advance(t: number): void {
+  /**
+   * Move every ship not flown on to time t (the flown one is main.ts's to
+   * move). Carried ships last, with their hosts. A host that has come down on
+   * her legs with a ship on her cradle (by hand: the autopilots refuse) tears
+   * it off (tearOff); returns the news of that, if any.
+   */
+  advance(t: number): string[] {
     for (const fs of this.ships) if (fs !== this.current && !fs.carriedBy) fs.ship.advance(t);
-    for (const fs of this.ships) if (fs.carriedBy) this.ride(fs);
+    const news: string[] = [];
+    for (const fs of this.ships) {
+      if (!fs.carriedBy) continue;
+      const host = this.byId(fs.carriedBy);
+      if (host && Fleet.standing(host.ship)) news.push(this.tearOff(fs, host));
+      else this.ride(fs);
+    }
+    this.markCradles();
+    return news;
+  }
+
+  /** Each ship's `carrying`: the name of a ship on her cradle, or null (the surface autopilots refuse while set). */
+  markCradles(): void {
+    for (const fs of this.ships) fs.ship.carrying = this.carried(fs)[0]?.name ?? null;
+  }
+
+  /** Standing on her legs on a world's ground (not clamped nose-first to a rock, not docked). */
+  static standing(s: Ship): boolean {
+    return !!s.landed && !s.landed.clamped;
   }
 
   /** Put a carried ship where her host's cradle has her now. */
@@ -299,6 +342,7 @@ export class Fleet {
     acc.grapple = st.grapple;
     this.active = i;
     if (from.carriedBy) this.ride(from);
+    this.markCradles();
     return null;
   }
 
@@ -535,7 +579,8 @@ export class Fleet {
     let best: CradleApproach | null = null;
     for (const host of this.ships) {
       const h = host.ship;
-      if (host === me || h.parent !== s.parent || SHIP_CLASSES[host.cls].cradles <= this.carried(host).length) continue;
+      // A host standing on the ground offers no cradle: it is for spaceflight (the keel is upright, 46 m up).
+      if (host === me || h.parent !== s.parent || SHIP_CLASSES[host.cls].cradles <= this.carried(host).length || h.landed || h.habLanded) continue;
       const c = qrotate(h.q, CRADLE.pos, vec3()), ca = qrotate(h.q, CRADLE.axis, vec3());
       const cv = qrotate(h.q, cross(h.w, CRADLE.pos), vec3());
       const dx = s.r.x + p.x - h.r.x - c.x, dy = s.r.y + p.y - h.r.y - c.y, dz = s.r.z + p.z - h.r.z - c.z;
@@ -577,6 +622,143 @@ export class Fleet {
       s.v.x += k * ca.x; s.v.y += k * ca.y; s.v.z += k * ca.z;
     }
     return 'bumped';
+  }
+
+  /**
+   * Stow the lander riding on a docked host's cradle at a free port of the
+   * same station (the yard's crane does it): she is left docked there, and
+   * the host's mass drops by hers. Returns why not, or null.
+   */
+  stow(i: number): string | null {
+    const fs = this.ships[i];
+    if (!fs?.carriedBy) return 'She is not on a cradle';
+    const host = this.byId(fs.carriedBy)!;
+    const station = host.ship.docked?.station;
+    if (!station) return `${host.name} is not docked: stow her at a station, or launch her in open space`;
+    const port = this.freePort(station);
+    if (!port) return `No free berth at ${station.def.name}`;
+    this.ride(fs);
+    fs.carriedBy = null;
+    Fleet.dockAt(fs.ship, station, port);
+    this.reload(host);
+    return null;
+  }
+
+  // ------------------------------------------------------------ the cradle on the ground
+
+  /**
+   * Put a carried ship down on the ground beside her landed host, off her
+   * cradle: SET_DOWN_OFF m out on the side the cradle faces. Upright on her
+   * legs (a save found in that state), or wrecked, lying on her side (torn
+   * off at a touchdown). The host's mass drops by hers.
+   */
+  private setDown(fs: FleetShip, host: FleetShip, wrecked: boolean): void {
+    const h = host.ship, L = h.landed!, s = fs.ship;
+    const body = h.parent;
+    // The cradle's facing, in the host's local level (x east, y north): out from her keel.
+    const out = qrotate(L.q, CRADLE.axis, vec3());
+    let ex = out.x, ny = out.y;
+    const m = Math.hypot(ex, ny);
+    if (m < 1e-6) { ex = 1; ny = 0; } else { ex /= m; ny /= m; }
+    const ll = offsetLatLon(L.lat, L.lon, ex * SET_DOWN_OFF, ny * SET_DOWN_OFF, L.groundRadius);
+    const g = s.groundOf?.(body)?.(ll.lat, ll.lon);
+    const groundRadius = Number.isFinite(g) ? g! : L.groundRadius;
+    const c = SHIP_CLASSES[fs.cls];
+    // Local axes x east, y north, z up. Upright: nose up, roof (z) facing away from the host.
+    // Wrecked: lying on her side, nose along the line out from the host, roof level.
+    const up = vec3(0, 0, 1), away = vec3(ex, ny, 0);
+    const q = wrecked ? qFromAxes(away, cross(vec3(-ny, ex, 0), away), vec3(-ny, ex, 0)) : qFromAxes(up, cross(away, up), away);
+    const at: Landed = {
+      body: body.def.id, lat: ll.lat, lon: ll.lon, groundRadius,
+      height: wrecked ? c.belly.span + 1 : (c.legs ?? c.belly).foot, q,
+    };
+    fs.carriedBy = null;
+    s.parent = body;
+    s.t = h.t;
+    s.gear = !wrecked && !!c.legs;
+    s.land(at);
+    if (wrecked) {
+      s.crashed = true;
+      s.wreckedOn = null;
+      s.hull = 0;
+    }
+    this.reload(host);
+  }
+
+  /**
+   * A host has come down on her legs with a ship on her cradle (by hand: the
+   * autopilots refuse). The cradle holds a pinnace for spaceflight, not
+   * through a tail-first landing: the touchdown jolt tears the pylon out of
+   * the keel, and the pinnace, hanging sideways some 40 m up the upright hull,
+   * falls and is wrecked beside her. The host loses CRADLE_TEAR_DAMAGE of her
+   * hull. Returns the news.
+   */
+  tearOff(fs: FleetShip, host: FleetShip): string {
+    const fall = Math.max(0, (SHIP_CLASSES[host.cls].legs?.foot ?? 0) + CRADLE.pos.x);
+    this.setDown(fs, host, true);
+    host.ship.hull = Math.max(0, host.ship.hull - CRADLE_TEAR_DAMAGE);
+    return `${host.name} came down with ${fs.name} on her cradle: the touchdown tore the cradle's pylon out of her keel and ` +
+      `${fs.name} fell ${fall.toFixed(0)} m to the ground beside her, wrecked. ${host.name}'s hull ${(host.ship.hull * 100).toFixed(0)}%`;
+  }
+
+  // ------------------------------------------------------------ refuelling from the hold
+
+  /** Water (Water & Volatiles) in a ship's hold, tonnes. */
+  waterAboard(fs: FleetShip): number {
+    let w = 0;
+    for (const l of this.storesOf(fs).hold) if (l.good === 'water') w += l.units * (goodById('water')?.unitMass ?? 1);
+    return w;
+  }
+
+  /**
+   * Refuel a lander on a host's cradle from the water in the host's hold
+   * (commit false: just quote). Her drive heats water or the hydrogen cracked
+   * from it, so the hold's Water & Volatiles go into her tanks tonne for tonne,
+   * up to `tonnes` (default: as much as she takes), her tanks' room, or the
+   * water aboard, whichever is least. The drive's small caloric share
+   * (trade.ts caloricFraction: a few grams a fill at 10 km/s) comes out of
+   * the host's own tanks; nothing is bought, so nothing is paid. Mass moves
+   * from the host's hold to the carried ship, so the host's total is the same
+   * but for that caloric.
+   */
+  refuelFromHost(i: number, tonnes = Infinity, commit = true): HoldRefuel {
+    const fs = this.ships[i];
+    const none = { tonnes: 0, caloricTonnes: 0, from: fs?.ship.propellant ?? 0, to: fs?.ship.propellant ?? 0 };
+    const no = (reason: string): HoldRefuel => ({ ok: false, reason, ...none });
+    if (!fs) return no('No such ship');
+    if (!fs.carriedBy) return no(`${fs.name} is not on a cradle: refuel her from a host's hold only while she rides on it`);
+    const host = this.byId(fs.carriedBy);
+    if (!host) return no('Her host is gone');
+    const c = SHIP_CLASSES[fs.cls], s = fs.ship;
+    if (c.tank.exhaustVelocity > REACTION_MAX) return no(`${fs.name}'s drive does not run on water`);
+    const P = propellantOf(c), from = s.propellant;
+    const room = Math.max(0, P * (1 - from));
+    const water = this.waterAboard(host);
+    if (room < 1e-6) return no(`${fs.name}'s tanks are full`);
+    if (water <= 0) return no(`No water in ${host.name}'s hold (Water & Volatiles)`);
+    const take = Math.min(room, water, Math.max(0, tonnes));
+    if (!(take > 0)) return no('Nothing to move');
+    const caloricTonnes = take * caloricFraction(c.tank.exhaustVelocity);
+    const hc = SHIP_CLASSES[host.cls], hP = propellantOf(hc), hf = host.ship.propellant;
+    if (caloricTonnes > hP * hf) return no(`${host.name}'s tanks are dry: no caloric to heat it with`);
+    const to = Math.min(1, from + take / P);
+    if (!commit) return { ok: true, tonnes: take, caloricTonnes, from, to };
+    // Out of the hold, lot by lot (the average price paid goes with the units).
+    const hold = this.storesOf(host).hold;
+    let left = take;
+    for (let k = 0; k < hold.length && left > 0; k++) {
+      const l = hold[k];
+      if (l.good !== 'water') continue;
+      const u = Math.min(l.units, left);
+      l.paid -= (l.paid * u) / l.units;
+      l.units -= u;
+      left -= u;
+      if (l.units <= 1e-9) hold.splice(k--, 1);
+    }
+    s.dvSpent = to >= 1 - 1e-12 ? 0 : dvSpentAt(s, to);
+    host.ship.dvSpent = dvSpentAt(host.ship, hf - caloricTonnes / hP);
+    this.reload(host);
+    return { ok: true, tonnes: take, caloricTonnes, from, to: s.propellant };
   }
 
   // ------------------------------------------------------------ describing
@@ -648,7 +830,13 @@ export class Fleet {
     this.active = snap.active;
     this.seq = snap.seq;
     for (const fs of this.ships) if (fs.carriedBy) this.ride(fs);
+    // An older save may have a host standing on the ground with a ship on her cradle: set that ship down beside her, upright and sound.
+    for (const fs of this.ships) {
+      const host = fs.carriedBy ? this.byId(fs.carriedBy) : undefined;
+      if (host && Fleet.standing(host.ship)) this.setDown(fs, host, false);
+    }
     for (const fs of this.ships) this.refit(fs);
+    this.markCradles();
   }
 
   /** A fleet of one: the flown ship, of this class (a new game, or an old save). */

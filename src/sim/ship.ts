@@ -478,6 +478,11 @@ export class Ship {
    */
   burn: PushBurn | null = null;
   crashed = false;
+  /**
+   * The name of a ship riding her cradle, or null (src/sim/fleet.ts keeps it):
+   * the landing and lift-off autopilots refuse while it is set.
+   */
+  carrying: string | null = null;
   /** What the ship was wrecked against, if it was a structure and not a planet. */
   wreckedOn: string | null = null;
   /** Hull integrity, 1 sound to 0 destroyed. Knocks against structures wear it down; a station yard repairs it, for a price (src/sim/trade.ts). */

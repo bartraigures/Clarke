@@ -18,6 +18,11 @@ describe('the fleet panel', () => {
     expect(html).toContain('data-act="launch" data-i="2"');
     expect(html).toContain('(hired)');
     expect(html).not.toContain('SHIPYARD');
+    expect(html).not.toContain('data-act="refuel"');
+    // With water in her host's hold, and her host docked: refuel and stow.
+    const more = fleetHtml([row({ i: 2, name: 'Pinnace 1', active: false, carried: 's1', launch: true, refuel: true, stow: true })], null);
+    expect(more).toContain('data-act="refuel" data-i="2"');
+    expect(more).toContain('data-act="stow" data-i="2"');
   });
   it('shows a yard\'s ships for sale, hire and what can be sold there', () => {
     const html = fleetHtml([row({})], {

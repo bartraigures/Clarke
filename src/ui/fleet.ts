@@ -7,7 +7,7 @@
 //
 // Element ids, for driving it from a script:
 //   #fleet (the panel), #fleet-close, #fleet-note (the last result)
-//   buttons carry data-act (fly, view, rename, launch, buy, hire, sell) and data-i or data-cls (buy and hire).
+//   buttons carry data-act (fly, view, rename, launch, refuel, stow, buy, hire, sell) and data-i or data-cls (buy and hire).
 import { fmtCr } from './tradeview';
 
 export interface FleetRow {
@@ -26,6 +26,10 @@ export interface FleetRow {
   hired: boolean;
   /** A lander on a cradle: offer "launch" (refused with a reason if her host is docked or landed). */
   launch?: boolean;
+  /** A lander on a cradle whose host has water in her hold: offer "refuel" from it. */
+  refuel?: boolean;
+  /** A lander on a docked host's cradle: offer "stow" at a free port there. */
+  stow?: boolean;
 }
 
 export interface YardView {
@@ -57,6 +61,8 @@ export function fleetHtml(rows: FleetRow[], yard: YardView | null): string {
       btn('view', 'view', 'Put the camera on her'),
       btn('rename', 'rename', 'Give her a new name'),
       r.launch ? btn('launch', 'launch', 'Cast her off the cradle and fly her (her host must be in open space, not docked or landed)') : '',
+      r.refuel ? btn('refuel', 'refuel', 'Fill her tanks from the water (Water & Volatiles) in her host\'s hold') : '',
+      r.stow ? btn('stow', 'stow', 'Berth her at a free port of this station, off the cradle') : '',
     ].filter(Boolean).join(' ');
     out.push(`<tr${r.active ? ' class="on"' : ''}><td class="name">${esc(r.name)}${r.hired ? ' (hired)' : ''}</td><td>${esc(r.cls)}</td><td class="name">${esc(r.where)}</td>` +
       `<td>${(r.fuel * 100).toFixed(0)}%</td><td>${t(r.cargo)}/${t(r.hold)} t</td><td>${(r.hull * 100).toFixed(0)}%</td><td>${acts}</td></tr>`);

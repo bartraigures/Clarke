@@ -70,7 +70,7 @@ import {
   UPRIGHT, smoothGround, surfaceReadout, toFixedAxes,
   type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
 } from './sim/surface';
-import { PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, parkedAt } from './sim/surfacepilot';
+import { PARKED, SurfacePilot, autopilotRefusal, choosePad, cradleRefusal, landHereTarget, parkedAt } from './sim/surfacepilot';
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
 import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, usesHeightMap } from './sim/landings';
@@ -1668,6 +1668,7 @@ function goToSite(site: SurfaceSite, mode: PlanMode) {
     return comeInTo(body, mode, arrival);
   }
   if (ship.burn) return;
+  if (ship.carrying && !ship.landed) return void say(cradleRefusal(ship.carrying, 'a landing'), 7000);
   if (ship.landed) {
     return void say(landedPad()?.site.id === site.id ? `Already down at ${site.name}` : 'Standing on the ground: lift off first (3: climb to orbit)');
   }
@@ -3581,7 +3582,12 @@ function dressActive(dt: number): void {
 
 /** Each frame, after the flown ship has moved: the others move on, and a flown pinnace may meet a cradle. */
 function fleetTick(): void {
-  fleet.advance(state.t);
+  const torn = fleet.advance(state.t); // a host down by hand with a ship on her cradle tears it off (sim/fleet.ts tearOff)
+  if (torn.length) {
+    if (ship.touchdown) lastTouchdown = ship.touchdown.t; // this news instead of the touchdown's
+    state.warp = 0;
+    say(torn.join('. '), 15000);
+  }
   if (fleet.current.cls === 'lander' && ship.free && !docking && !surface && !ship.crashed) {
     const me = fleet.current.name;
     const hit = fleet.cradleContact();
@@ -3790,7 +3796,29 @@ function goToShip(i: number, mode: PlanMode = 'now', arrival: ArrivalChoice = {}
 
 function fleetRows(): FleetRow[] {
   // Any ship on a cradle offers "launch"; if her host is docked or landed, the button says why not (fleet.launch).
-  return fleet.list().map((r) => ({ ...r, launch: !!r.carried }));
+  // On a cradle: "refuel" while her host has water in the hold; "stow" while her host is docked.
+  return fleet.list().map((r) => {
+    const host = r.carried ? fleet.byId(r.carried) : undefined;
+    return { ...r, launch: !!r.carried, refuel: !!host && fleet.waterAboard(host) > 0, stow: !!host?.ship.docked };
+  });
+}
+/** Refuel the pinnace on the flown ship's cradle (or ship i) from the water in her host's hold, up to `tonnes`. */
+function refuelFromHost(i?: number, tonnes?: number): string {
+  const k = i ?? fleet.ships.findIndex((s) => s.carriedBy === fleet.current.id);
+  if (k < 0) return say('Nothing on her cradle'), 'Nothing on her cradle';
+  const fs = fleet.ships[k], r = fleet.refuelFromHost(k, tonnes ?? Infinity);
+  if (!r.ok) return say(r.reason!, 6000), r.reason!;
+  const m = `${fs.name} took ${r.tonnes.toFixed(1)} t of water from ${fleet.byId(fs.carriedBy!)?.name ?? 'her host'}'s hold: tanks ${(r.to * 100).toFixed(0)}%, ${(fs.ship.dvLeft / 1e3).toFixed(2)} km/s`;
+  return say(m, 6000), m;
+}
+/** Stow the pinnace on the flown ship's cradle (or ship i) at a free port of the station her host is docked at. */
+function stowLander(i?: number): string {
+  const k = i ?? fleet.ships.findIndex((s) => s.carriedBy === fleet.current.id);
+  if (k < 0) return 'Nothing on her cradle';
+  const no = fleet.stow(k);
+  if (no) return say(no, 6000), no;
+  const m = `${fleet.ships[k].name} stowed: ${fleet.where(fleet.ships[k])}`;
+  return say(m, 6000), m;
 }
 function yardView(): YardView | null {
   const st = yardHere();
@@ -3816,6 +3844,8 @@ function fleetAct(act: string, i: number, cls: string): string {
   if (act === 'fly') return switchShip(i);
   if (act === 'view') return viewShip(i);
   if (act === 'launch') return launchLander(i);
+  if (act === 'refuel') return refuelFromHost(i);
+  if (act === 'stow') return stowLander(i);
   if (act === 'buy') return buyShip(cls);
   if (act === 'hire') return hireLander(cls || 'lander');
   if (act === 'sell') return sellShip(i);
@@ -3880,6 +3910,10 @@ const fleetApi = {
   /** Hire a lander: 'lander' (a pinnace, the default) or 'lighter'. */
   hire: (cls?: string) => hireLander(cls),
   launch: (i?: number) => launchLander(i),
+  /** Refuel the pinnace on a cradle (default: the flown ship's) from the water in her host's hold, up to `tonnes` (default: full). */
+  refuelFromHost: (i?: number, tonnes?: number) => refuelFromHost(i, tonnes),
+  /** Stow the pinnace on a docked host's cradle at a free port of that station. */
+  stow: (i?: number) => stowLander(i),
   view: (i: number) => viewShip(i),
   /** The flown pinnace's port against the nearest free cradle. */
   cradle: () => fleet.cradleApproach(),

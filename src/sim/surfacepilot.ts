@@ -64,6 +64,14 @@ export function autopilotRefusal(body: Body, accel: number): string | null {
 }
 
 /**
+ * Why the landing or climbing autopilot will not fly a ship with another on
+ * her cradle (Ship.carrying): the cradle holds a pinnace for spaceflight, not
+ * through a tail-first landing with her hanging sideways off the keel.
+ */
+export const cradleRefusal = (carried: string, what: 'a landing' | 'a lift-off'): string =>
+  `Launch ${carried} first (or stow her at a station): the cradle can't carry her through ${what}`;
+
+/**
  * Delta-v the autopilot wants in hand before it starts down from an orbit of
  * radius r (the orbit's speed, gravity and steering losses, the last hover:
  * about 8% and 150 m/s), and before it lifts off for an orbit `height` up
@@ -226,6 +234,7 @@ export class SurfacePilot {
     if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
     if (ship.landed) throw new Error('Already down: lift off first');
     if (ship.docked) throw new Error('Undock first');
+    if (ship.carrying) throw new Error(cradleRefusal(ship.carrying, 'a landing'));
     const refused = autopilotRefusal(body, ship.accel);
     if (refused) throw new Error(refused);
     const ground = ship.groundOf(body);
@@ -314,6 +323,7 @@ export class SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
     if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
     if (ship.docked) throw new Error('Undock first');
+    if (ship.carrying) throw new Error(cradleRefusal(ship.carrying, 'a lift-off'));
     const refused = autopilotRefusal(body, ship.accel);
     if (refused) throw new Error(refused.replace('fly her down by hand', 'fly her up by hand'));
     if (anchorsHold(body.def)) {
