@@ -610,6 +610,14 @@ export interface Tranquility {
 
 /** Build the site's hardware on its ground (sim/apollo11.ts siteFrameOn's groundZ). */
 export function buildTranquility(groundZ: (x: number, y: number) => number): Tranquility {
+  const job = tranquilityJob(groundZ);
+  let s = job.next();
+  while (!s.done) s = job.next();
+  return s.value;
+}
+
+/** buildTranquility as a generator, a piece at a time (some 70 ms in all): spread it over frames. */
+export function* tranquilityJob(groundZ: (x: number, y: number) => number): Generator<void, Tranquility, void> {
   const large = new THREE.Group(), small = new THREE.Group();
   large.name = 'tranquility-base';
   small.name = 'tranquility-small';
@@ -622,6 +630,7 @@ export function buildTranquility(groundZ: (x: number, y: number) => number): Tra
     pose(m, p);
     (obj.small ? small : large).add(m);
     if (obj.kind === 'descent-stage') lmPose = p;
+    yield;
   }
   // The cable, from the foot of the MESA table (own frame of the stage) to the TV tripod.
   if (lmPose) {
@@ -633,7 +642,9 @@ export function buildTranquility(groundZ: (x: number, y: number) => number): Tra
     const tv = OBJECTS.find((o) => o.kind === 'tv')!;
     large.add(buildCable(groundZ, from, { x: tv.x - 0.15 * Math.sin(tv.heading * D), y: tv.y - 0.15 * Math.cos(tv.heading * D) }));
   }
+  yield;
   bake(large, 1);
+  yield;
   bake(small, 1);
   return { large, small, poses };
 }
@@ -662,7 +673,7 @@ export const DISC_STEP = 1;
  * asked for some 35,000 points: a few rows a frame). `ground` is the physics'
  * ground (with the craters).
  */
-export function* siteGroundJob(ground: Ground, material: THREE.Material, rowsPerYield = 12): Generator<void, SiteGround, void> {
+export function* siteGroundJob(ground: Ground, material: THREE.Material, rowsPerYield = 3): Generator<void, SiteGround, void> {
   const c = siteLatLon(DISC_CENTRE.x, DISC_CENTRE.y);
   const frame: LocalFrame = { lat: c.lat, lon: c.lon, r: ground(c.lat, c.lon) };
   const n = Math.ceil((SITE_DISC + 1.5) / DISC_STEP), W = 2 * n + 1;
@@ -684,6 +695,7 @@ export function* siteGroundJob(ground: Ground, material: THREE.Material, rowsPer
     if (j % rowsPerYield === rowsPerYield - 1) yield;
   }
   const count = lat.length;
+  yield;
   const idx: number[] = [];
   for (let j = 0; j + 1 < W; j++) for (let i = 0; i + 1 < W; i++) {
     const a = index[j * W + i], b = index[j * W + i + 1], cc = index[(j + 1) * W + i], d = index[(j + 1) * W + i + 1];
@@ -713,7 +725,7 @@ export function* siteGroundJob(ground: Ground, material: THREE.Material, rowsPer
     gnd[4 * v + 1] = 0;
     gnd[4 * v + 2] = b.smooth;
     gnd[4 * v + 3] = 2;
-    if (v % 4000 === 3999) yield;
+    if (v % 1500 === 1499) yield;
   }
   const uvs = new Float32Array(count * 2);
   for (let v = 0; v < count; v++) {
@@ -726,6 +738,7 @@ export function* siteGroundJob(ground: Ground, material: THREE.Material, rowsPer
   geo.setAttribute('ground', new THREE.BufferAttribute(gnd, 4));
   geo.setAttribute('detail', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
   geo.setIndex(new THREE.BufferAttribute(new Uint32Array(idx), 1));
+  yield;
   geo.computeVertexNormals();
   geo.computeBoundingSphere();
   const mesh = new THREE.Mesh(geo, material);
@@ -737,7 +750,7 @@ export function* siteGroundJob(ground: Ground, material: THREE.Material, rowsPer
   const pp: number[] = [], pn: number[] = [], pu: number[] = [], pg: number[] = [], pll: number[] = [], pidx: number[] = [];
   const L = PRINT_TEX.length, Wd = PRINT_TEX.width;
   for (let i = 0; i < prints.length; i++) {
-    if (i % 300 === 299) yield;
+    if (i % 100 === 99) yield;
     const p = prints[i];
     const h = p.heading * D, ax = Math.sin(h), ay = Math.cos(h), lx = -Math.cos(h), ly = Math.sin(h);
     const lift = 0.012 + 0.0007 * (i % 12);

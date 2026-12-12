@@ -65,7 +65,7 @@ import {
   DISC_CENTRE, EAGLE, KEEP_OUT, LITTLE_WEST, OBJECTS, SITE_DISC, SITE_NAME, footpads, fromEagle, heritageNear, heritageObstacle, inSiteDisc,
   siteFrameOn, siteLatLon, siteXY, type LocalFrame,
 } from './sim/apollo11';
-import { buildTranquility, siteGroundJob, siteTable, type SiteGround, type Tranquility } from './render/apollo11';
+import { siteGroundJob, siteTable, tranquilityJob, type SiteGround, type Tranquility } from './render/apollo11';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
 const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
@@ -2194,6 +2194,7 @@ const apollo = {
   groundZ: null as ((x: number, y: number) => number) | null,
   ground: null as SiteGround | null,
   job: null as Generator<void, SiteGround, void> | null,
+  hwJob: null as Generator<void, Tranquility, void> | null,
   /** The patch (and detail anchor) the disc was last fitted to. */
   fitted: '',
 };
@@ -2221,11 +2222,18 @@ function placeApollo(cx: number, cy: number, cz: number): void {
   const dist = Math.hypot(px, py, pz);
   if (dist > 30e3 && !apollo.hw) return hide();
   if (!apollo.hw) {
-    apollo.hw = buildTranquility(apollo.groundZ!);
-    for (const g of [apollo.hw.large, apollo.hw.small]) {
-      g.frustumCulled = false;
-      scene.add(g);
+    // Built a few milliseconds a frame (tranquilityJob), from 30 km out.
+    apollo.hwJob ??= tranquilityJob(apollo.groundZ!);
+    const end = performance.now() + 4;
+    while (performance.now() < end) {
+      const s = apollo.hwJob.next();
+      if (!s.done) continue;
+      apollo.hw = s.value;
+      apollo.hwJob = null;
+      for (const g of [apollo.hw.large, apollo.hw.small]) scene.add(g);
+      break;
     }
+    if (!apollo.hw) return hide();
   }
   for (const g of [apollo.hw.large, apollo.hw.small]) {
     g.position.set(px, py, pz);
