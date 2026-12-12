@@ -13,7 +13,10 @@ import {
   type Contact, type Gear, type Ground, type Landed, type Touchdown,
 } from './surface';
 import { judgeLanding } from './landings';
-import { clampRefusal, judgeClamp, moveRock, pushRule, rockMass, type Grapple, type PushReport } from './grapple';
+import {
+  PUSH_WINDOW, clampRefusal, gatedThrust, judgeClamp, pushPhase, moveRock, pushDirection, pushGate, pushRule, pushWindow, rockMass,
+  pushBudget, type Grapple, type PushBudget, type PushDirName, type PushGate, type PushReport,
+} from './grapple';
 import { RAMA_FLOOR, attitudeInBody, carriedBy, inShipAxes, isVisitor, spinVector, toBody, visitorBasis } from './rama';
 import { PACKET_DRY_KG, PACKET_PROP_KG, HAB_STEP, HAB_STEP_LOW, apparentG, axial, floorContact, habStep, within, type FloorContact } from './spinhab';
 import { classifyTouchdown } from './surface';
@@ -35,11 +38,25 @@ export interface ManeuverNode {
    */
   inertial?: Vec3;
   /**
-   * A push on a clamped rock (src/sim/grapple.ts): `inertial` is then along
-   * the push axis, and only its size and time are the pilot's to set.
+   * A push on a clamped rock (src/sim/grapple.ts, pulsed pushing): `inertial`
+   * is then the fixed direction d times the Δv to deliver to the pair along
+   * d. The drive fires only while her turning nose is within `window` of d
+   * (grapple.ts pushGate); ignites at t like any fixed-direction burn.
    */
   push?: boolean;
+  /** A push's firing window, half-angle, rad (grapple.ts PUSH_WINDOW; default 30 deg). */
+  window?: number;
+  /** A push's direction by name, for the plan panel (d is resolved from it on the pair's orbit at t). */
+  aim?: PushDirName;
 }
+
+/**
+ * A burn in progress: fixed inertial direction and delta-v still to deliver.
+ * A push on a clamped rock adds its window (rad), when its drive may first
+ * fire (`from`: whole windows only), and whether its last window has been
+ * trimmed to what is left (`last`); see shapePush.
+ */
+export interface PushBurn { dir: Vec3; remaining: number; window?: number; from?: number; last?: boolean }
 
 type EventKind = 'orbit' | 'exit' | 'enter' | 'impact';
 interface Event {
@@ -257,7 +274,8 @@ export interface ShipSnapshot {
   docked: { station: string; offset: Vec3; q?: Quat } | null;
   nodes: ManeuverNode[];
   armed: boolean;
-  burn: { dir: Vec3; remaining: number } | null;
+  /** A push on a clamped rock carries its window (rad); remaining is then the Δv still to deliver along dir. */
+  burn: PushBurn | null;
   hold: boolean;
   fine: boolean;
   /** Standing on the ground (save version 2; absent in older saves). */
@@ -397,8 +415,12 @@ export class Ship {
   nodes: ManeuverNode[] = [];
   /** When armed, planned burns are flown automatically, one after another. */
   armed = false;
-  /** Set while the drive is firing: fixed inertial direction and delta-v still to deliver. */
-  burn: { dir: Vec3; remaining: number } | null = null;
+  /**
+   * Set while the drive is firing: fixed inertial direction and delta-v still
+   * to deliver. A push on a clamped rock has a window (rad): it fires only
+   * inside it, and `remaining` counts the Δv delivered along dir.
+   */
+  burn: PushBurn | null = null;
   crashed = false;
   /** What the ship was wrecked against, if it was a structure and not a planet. */
   wreckedOn: string | null = null;
@@ -468,6 +490,15 @@ export class Ship {
    * rock whose mass is not the one counted.
    */
   clampMass = 0;
+  /**
+   * Which way the hand throttle pushes a clamped rock, and its firing window
+   * (rad): the drive fires only while her nose is in the window (pulsed
+   * pushing, grapple.ts pushGate). 'auto': along the spin axis at a pole,
+   * otherwise prograde. The plan panel's Push row sets it.
+   */
+  pushAim: { dir: PushDirName | 'auto' | Vec3; window: number } = { dir: 'auto', window: PUSH_WINDOW.def };
+  /** While pushing by hand: whether the drive fired in the last step (the HUD's cue). */
+  pushFiring = false;
   /** Why the drive last refused to push a clamped rock (for the HUD), and when. */
   pushNote: { t: number; reason: string } | null = null;
   /** Bumps whenever a pushed rock's orbit is rewritten, so views know to redraw its orbit line. */
@@ -584,7 +615,14 @@ export class Ship {
   }
 
   burnDuration(): number {
-    return this.node ? nodeMagnitude(this.node) / this.accel : 0;
+    const node = this.node;
+    if (!node) return 0;
+    // A push on a rock fires only in its window, and only part of the thrust goes along it.
+    if (node.push && this.clampedTo && node.inertial) {
+      const b = this.pushCost(node);
+      return b ? b.span : Infinity;
+    }
+    return nodeMagnitude(node) / this.accel;
   }
 
   /** When the next planned burn ignites. */
@@ -1158,18 +1196,21 @@ export class Ship {
       return;
     }
     if (this.clampedTo) {
-      // Clamped: the pair can only be pushed along its push axis (grapple.ts pushRule).
-      const why = this.pushRefusal();
-      const rep = why ? null : this.pushReport();
-      const off = rep ? Math.acos(Math.max(-1, Math.min(1, dir.x * rep.axis.x + dir.y * rep.axis.y + dir.z * rep.axis.z))) : 0;
-      if (why || off > 2 * Math.PI / 180) {
-        this.pushNote = { t: this.t, reason: why ?? `that burn is ${(off * 180 / Math.PI).toFixed(0)} deg off the only way she can push the rock` };
+      // Clamped: a pulsed push towards the node's fixed direction, fired only in its window (grapple.ts pushGate).
+      const node = this.node!;
+      const window = pushWindow(node.window);
+      const why = this.pushRefusal() ?? (() => {
+        const g = pushGate(this.parent, this.landed!, this.t, dir, window);
+        return g.ok ? null : g.reason;
+      })();
+      if (why) {
+        this.pushNote = { t: this.t, reason: why };
         this.nodes = [];
         this.armed = false;
         this.version++;
         return;
       }
-      this.burn = { dir: rep!.axis, remaining: nodeMagnitude(this.node!) };
+      this.burn = { dir, remaining: nodeMagnitude(node), window };
       return;
     }
     this.burn = { dir, remaining: nodeMagnitude(this.node!) };
@@ -1222,17 +1263,73 @@ export class Ship {
   }
 
   /**
+   * A push direction, unit, system axes, at time t (default now): a name
+   * resolved on the pair's orbit round the rock's parent (as it would coast
+   * to t), or a fixed vector. 'auto': along the spin axis at a pole, else
+   * prograde. Null when not clamped.
+   */
+  pushTarget(dir: PushDirName | 'auto' | Vec3, t = this.t): Vec3 | null {
+    const rep = this.pushReport();
+    if (!rep) return null;
+    if (typeof dir !== 'string') {
+      const m = Math.hypot(dir.x, dir.y, dir.z);
+      return m > 0 ? vec3(dir.x / m, dir.y / m, dir.z / m) : null;
+    }
+    const name = dir === 'auto' ? (rep.polar ? 'axis' : 'prograde') : dir;
+    if (!this.clampedTo?.parent || !this.clampedTo.def.elements) return name === 'axis' ? { ...rep.axis } : null;
+    let r: Vec3, v: Vec3;
+    if (t === this.t) ({ r, v } = this.pairNow());
+    else {
+      const o = this.flightOrbit();
+      r = vec3(); v = vec3();
+      stateAt(o.el, o.parent.def.mu, t, r, v);
+    }
+    return pushDirection(name, r, v, rep.axis);
+  }
+
+  /** How a planned push goes from where she is clamped (grapple.ts pushGate): its direction is its own, or its aim's. */
+  pushPlan(node: ManeuverNode): PushGate | null {
+    if (!this.clampedTo || !node.push) return null;
+    const m = node.inertial ? nodeMagnitude(node) : 0;
+    const d = m > 0 ? vec3(node.inertial!.x / m, node.inertial!.y / m, node.inertial!.z / m) : node.aim ? this.pushTarget(node.aim, node.t) : null;
+    return d ? pushGate(this.parent, this.landed!, this.t, d, pushWindow(node.window)) : null;
+  }
+
+  /** What a planned push costs, flown in whole windows (grapple.ts pushBudget); null if it cannot be flown. */
+  pushCost(node: ManeuverNode): PushBudget | null {
+    const g = this.pushPlan(node);
+    if (!g?.ok || !node.inertial) return null;
+    const m = nodeMagnitude(node);
+    const d = m > 0 ? vec3(node.inertial.x / m, node.inertial.y / m, node.inertial.z / m) : this.pushTarget(node.aim ?? 'auto', node.t);
+    return d ? pushBudget(this.parent, this.landed!, this.t, d, pushWindow(node.window), m, this.accel) : null;
+  }
+
+  /** How the hand throttle's push goes now (its aim, pushAim); null when not clamped. */
+  handPush(): (PushGate & { dir: Vec3 }) | null {
+    const d = this.clampedTo ? this.pushTarget(this.pushAim.dir) : null;
+    return d ? { ...pushGate(this.parent, this.landed!, this.t, d, pushWindow(this.pushAim.window)), dir: d } : null;
+  }
+
+  /**
    * Clamped: she rides the rock. A planned push or the hand throttle drives
    * the pair: the rock leaves its rails, its state round its parent is
-   * integrated under gravity and the push (her real nose, turning with the
-   * rock), and its orbit is written back (grapple.ts moveRock) at the end of
-   * the step and when the push stops. She stays clamped throughout.
+   * integrated under gravity and the gated push (her real nose, turning with
+   * the rock, fired only in the window), and its orbit is written back
+   * (grapple.ts moveRock) at the end of the step and when the push stops.
+   * She stays clamped throughout.
    */
   private advanceClamped(tTarget: number): void {
+    this.pushFiring = false;
     for (let guard = 0; this.t < tTarget && !this.crashed && guard < 20000; guard++) {
       const hand = Math.min(1, Math.max(0, this.controls.main));
       if (this.burn || hand > 0) {
-        const why = this.pushRefusal();
+        let why = this.pushRefusal();
+        let handDir: Vec3 | null = null;
+        if (!why && !this.burn) {
+          const g = this.handPush();
+          if (g && !g.ok) why = g.reason;
+          handDir = g?.dir ?? null;
+        }
         if (why) {
           this.pushNote = { t: this.t, reason: why };
           this.burn = null;
@@ -1242,7 +1339,8 @@ export class Ship {
           this.version++;
           continue;
         }
-        this.pushStep(tTarget - this.t, this.burn ? 1 : hand);
+        if (this.burn) this.pushStep(tTarget - this.t, 1, this.burn.dir, this.burn.window ?? PUSH_WINDOW.def);
+        else this.pushStep(tTarget - this.t, hand, handDir!, pushWindow(this.pushAim.window));
         continue;
       }
       const tBurn = this.armed && this.node ? Math.max(this.burnStart(), this.t) : Infinity;
@@ -1257,26 +1355,61 @@ export class Ship {
     this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
   }
 
-  /** One step of pushing the pair, no longer than dtMax, at `level` of the push. */
-  private pushStep(dtMax: number, level: number): void {
-    const rock = this.parent;
+  /**
+   * One step of pushing the pair towards d, no longer than dtMax, at `level`
+   * of the push, the drive firing only while her nose is within `window` of
+   * d (grapple.ts gatedThrust: the step's impulse in closed form, so the
+   * result does not hang on the step). A planned push ends exactly when the
+   * Δv along d is delivered; propellant is spent only while firing, with the
+   * thrusters' share for holding the torque.
+   */
+  private pushStep(dtMax: number, level: number, d: Vec3, window: number): void {
+    // (For a planned push, d and window are the burn's; shapePush may trim its last window.)
+    const rock = this.parent, L = this.landed!;
     const s = (this.pair ??= this.pairNow());
     const a = this.accel * level;
-    const left = this.burn ? Math.min(this.burn.remaining, this.dvLeft) : this.dvLeft;
     const spin = Math.abs(spinRate(rock, this.t));
-    const dt = Math.min(thrustDt(rock.parent!.def.mu, Math.hypot(s.r.x, s.r.y, s.r.z)), dtMax, left / a, spin > 0 ? 0.01 * (2 * Math.PI / spin) : Infinity);
-    // The push along her nose as it is mid-step: it turns with the rock.
-    const mid = landedState(rock, this.landed!, this.t + dt / 2);
-    const rep = pushRule(rock, this.landed!, this.t + dt / 2);
-    thrustStep(rock.orbitMu, s.r, s.v, noseOf(mid.q), a, dt);
+    let dt = Math.min(thrustDt(rock.parent!.def.mu, Math.hypot(s.r.x, s.r.y, s.r.z)), dtMax, spin > 0 ? 0.01 * (2 * Math.PI / spin) : Infinity);
+    const burn = this.burn, mean = vec3();
+    if (burn) {
+      // A planned push waits for the start of a whole window (shapePush), coasting under gravity alone.
+      const wait = shapePush(rock, L, this.t, burn, a);
+      if (wait > this.t) {
+        dt = Math.min(dt, wait - this.t);
+        thrustStep(rock.orbitMu, s.r, s.v, mean, 0, dt);
+        s.t += dt;
+        this.t = s.t;
+        this.pushFiring = false;
+        return;
+      }
+      window = burn.window!;
+    }
+    const k = 1 + pushRule(rock, L, this.t + dt / 2).overhead;
+    const step = (h: number) => {
+      const on = gatedThrust(rock, L, this.t, h, d, window, mean);
+      return { on, along: a * h * (mean.x * d.x + mean.y * d.y + mean.z * d.z), spent: a * h * on * k };
+    };
+    const over = (f: { along: number; spent: number }) => (burn !== null && f.along > burn.remaining) || f.spent > this.dvLeft;
+    let f = step(dt);
+    if (over(f)) {
+      // The push ends (or the tanks run dry) within this step: find where.
+      let lo = 0, hi = dt;
+      for (let i = 0; i < 60; i++) {
+        const mid = 0.5 * (lo + hi);
+        if (over(step(mid))) hi = mid;
+        else lo = mid;
+      }
+      dt = hi;
+      f = step(dt);
+    }
+    thrustStep(rock.orbitMu, s.r, s.v, mean, a, dt);
     s.t += dt;
     this.t = s.t;
-    const dv = a * dt;
-    // The thrusters holding the torque of a line of thrust off the centre spend their share too.
-    this.dvSpent += dv * (1 + rep.overhead);
-    if (this.burn) this.burn.remaining -= dv;
+    this.pushFiring = f.on > 0;
+    this.dvSpent += f.spent;
+    if (burn) burn.remaining -= f.along;
     const dry = this.dvLeft <= 1e-9;
-    if (this.burn && (this.burn.remaining <= 1e-9 || dry)) {
+    if (burn && (burn.remaining <= 1e-9 || dry)) {
       this.burn = null;
       if (dry) this.nodes = [];
       else this.nodes.shift();
@@ -1354,7 +1487,7 @@ export class Ship {
       docked: this.docked ? { station: this.docked.station.def.id, offset: c(this.docked.offset), ...(this.docked.q ? { q: [...this.docked.q] as Quat } : {}) } : null,
       nodes: this.nodes.map((n) => ({ ...n, ...(n.inertial ? { inertial: c(n.inertial) } : {}) })),
       armed: this.armed,
-      burn: this.burn ? { dir: c(this.burn.dir), remaining: this.burn.remaining } : null,
+      burn: this.burn ? { ...this.burn, dir: c(this.burn.dir) } : null,
       hold: this.controls.hold, fine: this.controls.fine,
       landed: this.landed ? { ...this.landed, q: [...this.landed.q] as Quat } : null,
       gear: this.gear,
@@ -1386,7 +1519,9 @@ export class Ship {
     if (this.docked) this.carry();
     this.nodes = s.nodes.map((n) => ({ ...n, ...(n.inertial ? { inertial: { ...n.inertial } } : {}) }));
     this.armed = s.armed;
-    this.burn = s.burn ? { dir: { ...s.burn.dir }, remaining: s.burn.remaining } : null;
+    // A push in progress goes on from the rock's saved orbit (the pair's state is taken from it afresh).
+    this.pair = null;
+    this.burn = s.burn ? { ...s.burn, dir: { ...s.burn.dir } } : null;
     const k = this.controls;
     k.thrust.x = k.thrust.y = k.thrust.z = k.torque.x = k.torque.y = k.torque.z = 0;
     k.main = 0;
@@ -1490,39 +1625,103 @@ export function predictFrom(
 }
 
 /**
+ * A planned push is flown in whole windows, each centred on its direction, so
+ * the sideways parts of the pulses cancel: lit mid-window, the drive waits for
+ * the next one; and once what is left is no more than a whole window gives,
+ * the last window is trimmed, about the same centre, to give just that. This
+ * is piloting, not a change to the physics: every pulse is still flown as it
+ * is. (A push with no window, at a pole, fires at once and throughout.)
+ * Returns the time before which the drive waits (t: it may fire now).
+ */
+function shapePush(rock: Body, L: Landed, t: number, b: PushBurn, accel: number): number {
+  const w = (b.window ??= PUSH_WINDOW.def);
+  const ph = pushPhase(rock, L, t, b.dir, w);
+  if (ph.always) return t;
+  if (b.from === undefined) b.from = ph.open ? t + ph.closes : t;
+  if (t < b.from) return b.from;
+  if (!b.last && !ph.open && b.remaining <= accel * ph.yield(w)) {
+    let lo = 0, hi = w;
+    for (let i = 0; i < 60; i++) {
+      const mid = 0.5 * (lo + hi);
+      if (accel * ph.yield(mid) > b.remaining) hi = mid;
+      else lo = mid;
+    }
+    b.window = hi;
+    b.last = true;
+  }
+  return t;
+}
+
+/**
  * The path of a ship clamped to a rock: the pair's, round the rock's parent,
- * through its planned pushes (each a fixed-direction push along the axis at
- * the pair's acceleration) to a whole orbit after the last. It never changes
- * frame: the rock rides its parent's rails, as every body does.
+ * through its planned pushes to a whole orbit after the last. Each push is
+ * flown as Ship.pushStep flies it: towards its fixed direction, fired only in
+ * its window (grapple.ts gatedThrust, exact over each step), to the Δv along
+ * that direction or until the tanks are dry. Steps are no shorter than a
+ * 2,000th of the push, so a weeks-long push is drawn quickly: within a step
+ * the window's pulses are spread evenly (the step's impulse is exact, only
+ * its timing inside the step is smoothed; metres over a few hours, not
+ * visible at an orbit's scale). It never changes frame: the rock rides its
+ * parent's rails, as every body does.
  */
 export function predictPair(ship: Ship, maxPatches = 12): Patch[] {
-  const rock = ship.parent, home = rock.parent!;
+  const rock = ship.parent, home = rock.parent!, L = ship.landed!;
   const mu = home.def.mu, accel = ship.accel;
   const o = ship.flightOrbit();
-  let el = o.el, t = ship.t, planned = false;
+  let el = o.el, t = ship.t, planned = false, fuel = ship.dvLeft;
+  const k = 1 + pushRule(rock, L, ship.t).overhead;
   const patches: Patch[] = [];
   const nodes: ManeuverNode[] = [];
   if (ship.burn) {
     const b = ship.burn;
-    nodes.push({ t, prograde: 0, normal: 0, radial: 0, inertial: vec3(b.dir.x * b.remaining, b.dir.y * b.remaining, b.dir.z * b.remaining) });
+    nodes.push({ t, prograde: 0, normal: 0, radial: 0, inertial: vec3(b.dir.x * b.remaining, b.dir.y * b.remaining, b.dir.z * b.remaining), push: true, window: b.window });
     nodes.push(...ship.nodes.slice(1));
   } else nodes.push(...ship.nodes);
-  const r = vec3(), v = vec3(), dir = vec3();
+  // The push in progress goes on as it stands: its first window and any trimming already settled.
+  const going = ship.burn ? { ...ship.burn, dir: { ...ship.burn.dir } } : null;
+  const r = vec3(), v = vec3(), dir = vec3(), mean = vec3();
   for (const node of nodes) {
     const dv = nodeMagnitude(node);
-    if (!(dv > 0) || patches.length >= maxPatches - 2) continue;
+    if (!(dv > 0) || fuel <= 1e-9 || patches.length >= maxPatches - 2) continue;
     const t0 = Math.max(ignitionTime(node, accel), t);
+    nodeDirection(home, el, node, t0, dir);
+    const b: PushBurn = going && node === nodes[0] ? going : { dir: { ...dir }, remaining: dv, window: pushWindow(node.window) };
+    const gate = pushGate(rock, L, t0, dir, b.window);
+    if (!gate.ok) continue;
     if (t0 > t) patches.push({ parent: home, el, t0: t, t1: t0, end: 'node', next: null, planned });
     stateAt(el, mu, t0, r, v);
-    nodeDirection(home, el, node, t0, dir);
-    const total = dv / accel, every = total / 240, pts = [r.x, r.y, r.z];
+    const total = Math.min(dv / gate.share, fuel / (gate.duty * k)) / accel, every = total / 240, pts = [r.x, r.y, r.z];
     let tt = t0, mark = t0;
-    for (let left = dv; left > 1e-9; ) {
-      const dt = Math.min(thrustDt(mu, Math.hypot(r.x, r.y, r.z)), left / accel);
-      thrustStep(mu, r, v, dir, accel, dt);
-      tt += dt;
-      left -= accel * dt;
-      if (tt - mark >= every || left <= 1e-9) (pts.push(r.x, r.y, r.z), (mark = tt));
+    for (let guard = 0; b.remaining > 1e-9 && fuel > 1e-9 && guard < 100000; guard++) {
+      let h = Math.max(thrustDt(mu, Math.hypot(r.x, r.y, r.z)), total / 2000);
+      const wait = shapePush(rock, L, tt, b, accel);
+      if (wait > tt) {
+        h = Math.min(h, wait - tt);
+        thrustStep(mu, r, v, mean, 0, h);
+        tt += h;
+        continue;
+      }
+      const step = (x: number) => {
+        const on = gatedThrust(rock, L, tt, x, dir, b.window!, mean);
+        return { along: accel * x * (mean.x * dir.x + mean.y * dir.y + mean.z * dir.z), spent: accel * x * on * k };
+      };
+      const over = (f: { along: number; spent: number }) => f.along > b.remaining || f.spent > fuel;
+      let f = step(h);
+      if (over(f)) {
+        let lo = 0, hi = h;
+        for (let i = 0; i < 50; i++) {
+          const mid = 0.5 * (lo + hi);
+          if (over(step(mid))) hi = mid;
+          else lo = mid;
+        }
+        h = hi;
+        f = step(h);
+      }
+      thrustStep(mu, r, v, mean, accel, h);
+      tt += h;
+      b.remaining -= f.along;
+      fuel -= f.spent;
+      if (tt - mark >= every || b.remaining <= 1e-9 || fuel <= 1e-9) (pts.push(r.x, r.y, r.z), (mark = tt));
     }
     el = elementsFromState(r, v, mu, tt);
     patches.push({ parent: home, el, t0, t1: tt, end: 'burn', next: null, planned: true, path: new Float32Array(pts) });

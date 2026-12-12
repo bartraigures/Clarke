@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { elementsFromState, stateAt, vec3, type Vec3 } from './kepler';
 import { generatedGround } from './landings';
@@ -10,8 +11,8 @@ import { bodyFrame, fixedDir, fromFixedAxes } from './surface';
 import { SurfacePilot } from './surfacepilot';
 import { PACKET_DRY_MASS, PACKET_TANK, createEconomy, fullPropellant, restore as restoreEconomy, snapshot as snapshotEconomy } from './trade';
 import {
-  GRAPPLE, GRIP, PACKET_AXIS, PACKET_THRUST, PUSH_AXIS, applyPairLoad, clampRefusal, fitGrapple, grapplePush, judgeClamp, movedRocks, pairFigures,
-  polePoint, pushRule, removeGrapple, restoreMovedRocks, rockMass, type NoseContact,
+  GRAPPLE, GRIP, PACKET_AXIS, PACKET_THRUST, PUSH_AXIS, PUSH_WINDOW, applyPairLoad, clampRefusal, equatorPoint, fitGrapple, gatedThrust, grapplePush,
+  judgeClamp, movedRocks, pairFigures, polePoint, pushGate, pushRule, removeGrapple, restoreMovedRocks, rockMass, setPairLoaded, type NoseContact,
 } from './grapple';
 import { qFromAxes } from './quat';
 import { MIGRATIONS, decode, encode, migrate, SAVE_VERSION } from '../save';
@@ -62,6 +63,19 @@ function clampAtPole(sys: System, id: string, pole: 1 | -1 = 1): { ship: Ship; b
   return { ship, body };
 }
 const body0Radius = (sys: System, id: string) => sys.get(id).def.radius;
+
+/** Clamp on near the equator (equatorPoint, down the radial line) by the autopilot, and count the rock in. */
+function clampAtEquator(sys: System, id: string): { ship: Ship; body: Body } {
+  // (Well inside its sphere of influence: Apophis's reaches only about 2 km.)
+  const { ship, body } = packetNear(sys, id, Math.min(body0Radius(sys, id) * 3 + 1500, 0.5 * sys.get(id).soi), 0, 20);
+  const at = equatorPoint(ship.groundOf(body)!, 20);
+  const p = SurfacePilot.clamp(ship, body, { lat: at.lat, lon: at.lon }, 'radial');
+  fly(p, ship, 24);
+  expect(p.failed).toBe('');
+  expect(ship.landed?.clamped).toBe(true);
+  applyPairLoad(ship, GRAPPLE.mass, rockMass(body));
+  return { ship, body };
+}
 
 /** Independently: a body on `el` pushed at `a` along `dir` from tStart for `dur`, then coasting to tEnd (RK4, 30 s steps). */
 function refPush(el: import('./kepler').Elements, mu: number, tStart: number, dur: number, a: number, dir: Vec3, tEnd: number): { r: Vec3; v: Vec3 } {
@@ -391,20 +405,36 @@ describe('pushes the physics refuses', () => {
     expect(ship.landed).toBeNull(); // she lifted off instead
   }, 60000);
 
-  it('clamped off the pole of a turning rock: the drive refuses, the spin would sweep the push round', () => {
+  it('clamped at a pole, a push across the axis is refused; at the equator, one along it', () => {
     const sys = world();
-    const { ship, body } = packetNear(sys, 'bennu', 1500, 0, 30);
-    const p = SurfacePilot.clamp(ship, body, { lat: 0, lon: 40 });
-    fly(p, ship, 12);
-    expect(ship.landed?.clamped).toBe(true);
-    applyPairLoad(ship, GRAPPLE.mass, rockMass(body));
-    expect(ship.pushRefusal()).toMatch(/spin axis/);
+    const { ship, body } = clampAtPole(sys, 'bennu');
+    const pro = pushGate(body, ship.landed!, ship.t, ship.pushTarget('prograde')!);
+    expect(pro.ok).toBe(false);
+    expect(pro.reason).toMatch(/at a pole/);
+    expect(pro.reason).toMatch(/nearer the equator/);
+    // By hand, aimed prograde: the drive refuses and the rock stays on its rails.
+    ship.pushAim = { dir: 'prograde', window: PUSH_WINDOW.def };
     const el = { ...body.def.elements! };
     ship.controls.main = 1;
     ship.advance(ship.t + 60);
     expect(body.def.elements).toEqual(el);
     expect(ship.controls.main).toBe(0);
-    expect(ship.pushNote?.reason).toMatch(/spin axis/);
+    expect(ship.pushNote?.reason).toMatch(/at a pole/);
+    // An armed push the same way is refused at ignition.
+    const d = ship.pushTarget('prograde')!;
+    ship.nodes = [{ t: ship.t + 60, prograde: 0, normal: 0, radial: 0, inertial: d, push: true }];
+    ship.armed = true;
+    ship.advance(ship.t + 120);
+    expect(ship.burn).toBeNull();
+    expect(ship.nodes).toEqual([]);
+    expect(body.def.elements).toEqual(el);
+
+    const sys2 = world();
+    const eq = clampAtEquator(sys2, 'bennu');
+    const ax = pushGate(eq.body, eq.ship.landed!, eq.ship.t, eq.ship.pushTarget('axis')!);
+    expect(ax.ok).toBe(false);
+    expect(ax.reason).toMatch(/equator/);
+    expect(ax.reason).toMatch(/clamp at a pole/);
   }, 60000);
 
   it('with the rock\'s mass not counted, the drive refuses rather than push it at the ship\'s own acceleration', () => {
@@ -414,6 +444,239 @@ describe('pushes the physics refuses', () => {
     expect(ship.pushRefusal()).toMatch(/mass/);
     void body;
   }, 60000);
+});
+
+describe('pulsed pushing: clamped off the pole, the drive fires only in a window of the turn', () => {
+  it('equatorPoint finds a square face near the equator; clamped there she sweeps the equatorial plane', () => {
+    for (const id of ['bennu', 'apophis']) {
+      const sys = world();
+      const { ship, body } = clampAtEquator(sys, id);
+      const rep = pushRule(body, ship.landed!, ship.t);
+      expect(rep.ok).toBe(true);
+      expect(rep.polar).toBe(false);
+      // Within the 6 deg band searched, plus how far off square she met the face.
+      expect(rep.offAxis / D).toBeGreaterThan(75);
+      expect(rep.miss).toBeLessThan(0.5 * rep.missMax);
+    }
+  }, 60000);
+
+  it('efficiency sin(θ)/θ and duty θ/π at the equator, for a direction in the plane', () => {
+    const sys = world();
+    const { ship, body } = clampAtEquator(sys, 'bennu');
+    const f = bodyFrame(body, ship.t);
+    const d = unitV(crossV(f.z, vec3(1, 0, 0))); // in the equatorial plane
+    for (const deg of [10, 30, 60]) {
+      const th = deg * D;
+      const g = pushGate(body, ship.landed!, ship.t, d, th);
+      expect(g.ok).toBe(true);
+      expect(g.always).toBe(false);
+      expect(g.duty).toBeCloseTo(th / Math.PI, 12);
+      // Her nose sweeps a cone of half-angle `cone`: in the plane, sin(cone) of her thrust.
+      expect(g.efficiency / Math.sin(g.cone)).toBeCloseTo(Math.sin(th) / th, 9);
+      expect(g.share).toBeCloseTo(g.duty * g.efficiency, 12);
+    }
+    const g30 = pushGate(body, ship.landed!, ship.t, d);
+    expect(g30.window).toBeCloseTo(30 * D, 12);
+    expect(g30.duty).toBeCloseTo(1 / 6, 12);
+    expect(g30.efficiency).toBeGreaterThan(0.95 * Math.sin(g30.cone));
+    expect(g30.efficiency).toBeLessThan(0.955);
+    // The window is held to its range.
+    expect(pushGate(body, ship.landed!, ship.t, d, 1 * D).window).toBeCloseTo(PUSH_WINDOW.min, 12);
+    expect(pushGate(body, ship.landed!, ship.t, d, 90 * D).window).toBeCloseTo(PUSH_WINDOW.max, 12);
+  }, 60000);
+
+  it('the gated impulse over one long step is the sum of many short ones', () => {
+    const sys = world();
+    const { ship, body } = clampAtEquator(sys, 'bennu');
+    const d = ship.pushTarget('prograde')!;
+    const turn = (2 * Math.PI) / (2 * Math.PI / (body.def.dayHours! * 3600));
+    const span = 2.7 * turn, n = 2000, h = span / n;
+    const big = vec3();
+    const onBig = gatedThrust(body, ship.landed!, ship.t, span, d, 30 * D, big);
+    const sum = vec3(), one = vec3();
+    let on = 0;
+    for (let i = 0; i < n; i++) {
+      on += gatedThrust(body, ship.landed!, ship.t + i * h, h, d, 30 * D, one) / n;
+      sum.x += one.x / n; sum.y += one.y / n; sum.z += one.z / n;
+    }
+    expect(onBig).toBeCloseTo(on, 9);
+    expect(Math.hypot(big.x - sum.x, big.y - sum.y, big.z - sum.z)).toBeLessThan(1e-9);
+    // Over whole turns: a sixth of the time, and sin(30)/(pi/6) of the thrust along d while firing.
+    const whole = vec3();
+    const onWhole = gatedThrust(body, ship.landed!, ship.t, 5 * turn, d, 30 * D, whole);
+    const g = pushGate(body, ship.landed!, ship.t, d);
+    expect(onWhole).toBeCloseTo(1 / 6, 9);
+    expect((whole.x * d.x + whole.y * d.y + whole.z * d.z) / onWhole).toBeCloseTo(g.efficiency, 9);
+  }, 60000);
+
+  for (const id of ['bennu', 'apophis']) {
+    it(`${id}: a planned 1 m/s prograde push from the equator gives the pair 1 m/s prograde, for the propellant the rocket equation says`, () => {
+      const sys = world();
+      const { ship, body } = clampAtEquator(sys, id);
+      const t1 = ship.t + 600;
+      const d = ship.pushTarget('prograde', t1)!;
+      const g = pushGate(body, ship.landed!, ship.t, d);
+      expect(g.ok).toBe(true);
+      const rep = pushRule(body, ship.landed!, ship.t);
+      ship.nodes = [{ t: t1, prograde: 0, normal: 0, radial: 0, inertial: d, push: true, window: 30 * D, aim: 'prograde' }];
+      ship.armed = true;
+      const planned = ship.burnDuration();
+      const cost = ship.pushCost(ship.node!)!;
+      expect(planned).toBe(cost.span);
+      // The stretched figure dv / (accel efficiency duty), for whole windows; a short push is flown in fewer, the last trimmed.
+      const stretched = 1 / (ship.accel * g.share);
+      const M = rockMass(body), m0 = ship.propellant;
+      const old = { ...body.def.elements! };
+      const turn = body.def.dayHours! * 3600;
+      // Flown in 5-minute frames until done.
+      let t = ship.t, tEnd = Infinity;
+      while ((ship.burn || ship.nodes.length) && t < t1 + planned + 2 * turn) {
+        ship.advance((t += 300));
+        if (!ship.burn && !ship.nodes.length) tEnd = ship.t;
+      }
+      expect(ship.burn).toBeNull();
+      expect(ship.landed?.clamped).toBe(true);
+      // The burn takes its span, after waiting up to a turn for the first whole window (and up to a 5-minute frame to notice the end).
+      expect(tEnd - t1).toBeGreaterThan(planned - 1);
+      expect(tEnd - t1).toBeLessThan(planned + turn + 300);
+      const tc = ship.t + 60;
+      ship.advance(tc);
+      const a = vec3(), b = vec3(), va = vec3(), vb = vec3();
+      stateAt(old, body.orbitMu, tc, a, va);
+      stateAt(body.def.elements!, body.orbitMu, tc, b, vb);
+      const dv = vec3(vb.x - va.x, vb.y - va.y, vb.z - va.z);
+      const along = dv.x * d.x + dv.y * d.y + dv.z * d.z;
+      const across = Math.hypot(dv.x - along * d.x, dv.y - along * d.y, dv.z - along * d.z);
+      expect(along).toBeGreaterThan(0.98);
+      expect(along).toBeLessThan(1.02);
+      // The sideways part of the pulses is real. In the spin plane it nearly cancels, each window being centred on d. Out of it:
+      // prograde leans out of the rock's equatorial plane by up to the orbit's tilt to it (Bennu 6 deg, Apophis 3), and from the
+      // equator she pushes only in that plane, so the push misses d by that much, as pushGate's `side` says.
+      const k = bodyFrame(body, tc).z, kd = unitV(crossV(k, d));
+      expect(Math.abs(dv.x * kd.x + dv.y * kd.y + dv.z * kd.z)).toBeLessThan(0.02);
+      expect(across).toBeLessThan(along * (g.side / g.efficiency) + 0.02);
+      // Propellant: the rocket equation on the whole pair for the thrust actually fired, which is the 1 m/s over the efficiency
+      // (and the thrusters' share for the torque). Duty costs time, not propellant.
+      const used = (m0 - ship.propellant) * P_FULL; // t
+      const fired = cost.firing * (1 + rep.overhead);
+      expect(cost.efficiency).toBeGreaterThanOrEqual(g.efficiency * 0.999);
+      const want = (M / 1000 + PACKET_DRY_MASS + GRAPPLE.mass + P_FULL * m0) * -Math.expm1(-fired / VE);
+      expect(used / want).toBeGreaterThan(0.98);
+      expect(used / want).toBeLessThan(1.02);
+      (globalThis as Record<string, unknown>).pushFigures = `${(globalThis as Record<string, unknown>).pushFigures ?? ''}${id}: 1 m/s prograde from (${ship.landed!.lat.toFixed(1)}, ${ship.landed!.lon.toFixed(1)}): cone ${(g.cone / D).toFixed(1)} deg, window efficiency ${g.efficiency.toFixed(4)}, duty ${g.duty.toFixed(4)}, stretched ${(stretched / 3600).toFixed(2)} h; as flown ${cost.windows} windows, efficiency ${cost.efficiency.toFixed(4)}, duty ${cost.duty.toFixed(4)}, span ${(planned / 3600).toFixed(2)} h, flown ${((tEnd - t1) / 3600).toFixed(2)} h, delivered ${along.toFixed(4)} m/s along, ${across.toFixed(4)} across, propellant ${used.toFixed(2)} t (rocket equation ${want.toFixed(2)} t)\n`;
+      if (process.env.PUSH_FIGURES) (globalThis as Record<string, unknown>).fs = writeFileSync(process.env.PUSH_FIGURES, String((globalThis as Record<string, unknown>).pushFigures));
+    }, 120000);
+  }
+
+  it('the same push gives the same result at small steps and at big warp steps', () => {
+    const run = (frame: number) => {
+      const sys = world();
+      const { ship, body } = clampAtEquator(sys, 'bennu');
+      // The same start for both: clamping takes the same path either way, so align the push to a fixed time.
+      const t1 = Math.ceil(ship.t / 3600) * 3600 + 3600;
+      const d = ship.pushTarget('prograde', t1)!;
+      ship.nodes = [{ t: t1, prograde: 0, normal: 0, radial: 0, inertial: d, push: true, window: 30 * D }];
+      ship.armed = true;
+      const tEnd = t1 + 2 * 86400;
+      for (let t = ship.t; t < tEnd; ) ship.advance((t = Math.min(tEnd, t + frame)));
+      const r = vec3(), v = vec3();
+      stateAt(body.def.elements!, body.orbitMu, tEnd, r, v);
+      return { r, v, prop: ship.propellant, done: !ship.burn && !ship.nodes.length };
+    };
+    const fine = run(20), warp = run(86400);
+    expect(fine.done && warp.done).toBe(true);
+    expect(Math.hypot(fine.r.x - warp.r.x, fine.r.y - warp.r.y, fine.r.z - warp.r.z)).toBeLessThan(1);
+    expect(Math.hypot(fine.v.x - warp.v.x, fine.v.y - warp.v.y, fine.v.z - warp.v.z)).toBeLessThan(1e-5);
+    expect(Math.abs(fine.prop - warp.prop)).toBeLessThan(1e-9);
+  }, 120000);
+
+  it('the hand throttle fires only in the window of its aim, and says so', () => {
+    const sys = world();
+    const { ship, body } = clampAtEquator(sys, 'bennu');
+    ship.pushAim = { dir: 'prograde', window: 30 * D };
+    const turn = body.def.dayHours! * 3600;
+    const m0 = ship.dvSpent;
+    let fired = 0, steps = 0;
+    ship.controls.main = 1;
+    for (let i = 0; i < 360; i++) {
+      ship.advance(ship.t + turn / 360);
+      steps++;
+      if (ship.pushFiring) fired++;
+    }
+    ship.controls.main = 0;
+    ship.advance(ship.t + 1);
+    // A sixth of a turn spent firing (a step on each edge counts as firing).
+    expect(fired / steps).toBeGreaterThan(1 / 6 - 0.01);
+    expect(fired / steps).toBeLessThan(1 / 6 + 0.02);
+    const k = 1 + pushRule(body, ship.landed!, ship.t).overhead;
+    expect((ship.dvSpent - m0) / (ship.accel * turn * k)).toBeCloseTo(1 / 6, 3);
+    expect(body.def.elements0).toBeDefined();
+  }, 60000);
+
+  it('plans draw the gated push where the flight goes', async () => {
+    const { predict } = await import('./ship');
+    const sys = world();
+    const { ship, body } = clampAtEquator(sys, 'bennu');
+    const t1 = ship.t + 3600;
+    const d = ship.pushTarget('prograde', t1)!;
+    ship.nodes = [{ t: t1, prograde: 0, normal: 0, radial: 0, inertial: vec3(d.x * 0.5, d.y * 0.5, d.z * 0.5), push: true, window: 30 * D }];
+    const patches = predict(ship);
+    expect(patches.map((p) => p.end)).toEqual(['node', 'burn', 'orbit']);
+    // The planned burn takes the stretched time, give or take a turn.
+    // From ignition: up to a turn's wait for the first whole window, then the span.
+    const burnT = patches[1].t1 - patches[1].t0;
+    expect(burnT).toBeGreaterThan(ship.burnDuration() - 1);
+    expect(burnT).toBeLessThan(ship.burnDuration() + body.def.dayHours! * 3600);
+    ship.armed = true;
+    const tEnd = patches[2].t0 + 600;
+    for (let t = ship.t; t < tEnd; ) ship.advance((t = Math.min(tEnd, t + 600)));
+    expect(ship.burn).toBeNull();
+    const a = vec3(), b = vec3();
+    stateAt(patches[2].el, sys.get('sun').def.mu, tEnd, a);
+    stateAt(body.def.elements!, body.orbitMu, tEnd, b);
+    expect(Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)).toBeLessThan(50);
+  }, 60000);
+
+  it('a push in progress goes on after save and load as if never stopped', () => {
+    const go = (save: boolean) => {
+      const sys = world();
+      const { ship, body } = clampAtEquator(sys, 'bennu');
+      const t1 = Math.ceil(ship.t / 3600) * 3600 + 600;
+      const d = ship.pushTarget('prograde', t1)!;
+      ship.nodes = [{ t: t1, prograde: 0, normal: 0, radial: 0, inertial: d, push: true, window: 30 * D, aim: 'prograde' }];
+      ship.armed = true;
+      const tMid = t1 + 5 * 3600, tEnd = t1 + 2 * 86400;
+      for (let t = ship.t; t < tMid; ) ship.advance((t = Math.min(tMid, t + 300)));
+      expect(ship.burn).not.toBeNull();
+      expect(ship.burn!.window).toBeCloseTo(30 * D, 12);
+      let s = ship, rock = body;
+      if (save) {
+        const moved = movedRocks(sys.bodies);
+        const snap = { version: SAVE_VERSION, savedAt: 0, t: ship.t, clockLag: 0, systems: [], ship: ship.snapshot(), carriers: [], berths: [], cross: null, auto: null, docking: null, surface: null,
+          view: { focus: null, dist: 1, yaw: 0, pitch: 0, orbits: true }, visitors: [], moved };
+        const back = decode(encode(snap as never));
+        const sys2 = world();
+        restoreMovedRocks(sys2.bodies, back.moved, (id) => (sys2.has(id) ? sys2.get(id) : undefined));
+        rock = sys2.get('bennu');
+        s = new Ship(rock, { ...back.ship.el }, back.ship.t);
+        s.restore(back.ship, (id) => sys2.get(id));
+        s.grapple = GRAPPLE;
+        setPairLoaded(s, GRAPPLE.mass, rockMass(rock));
+        expect(s.burn).not.toBeNull();
+        expect(s.burn!.window).toBeCloseTo(30 * D, 12);
+        expect(s.dvLeft).toBeCloseTo(ship.dvLeft, 9);
+      }
+      for (let t = s.t; t < tEnd; ) s.advance((t = Math.min(tEnd, t + 300)));
+      const r = vec3(), v = vec3();
+      stateAt(rock.def.elements!, rock.orbitMu, tEnd, r, v);
+      return { r, v, prop: s.propellant, done: !s.burn };
+    };
+    const a = go(false), b = go(true);
+    expect(a.done && b.done).toBe(true);
+    expect(Math.hypot(a.r.x - b.r.x, a.r.y - b.r.y, a.r.z - b.r.z)).toBeLessThan(1);
+    expect(Math.hypot(a.v.x - b.v.x, a.v.y - b.v.y, a.v.z - b.v.z)).toBeLessThan(1e-5);
+    expect(Math.abs(a.prop - b.prop)).toBeLessThan(1e-9);
+  }, 120000);
 });
 
 describe('a moved rock in the save', () => {
