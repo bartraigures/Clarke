@@ -42,7 +42,7 @@ import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
-import { addSites, carrierPassage, cargoMass, createEconomy, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
+import { GOODS, addSites, carrierPassage, cargoMass, createEconomy, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { MINING_GEAR, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
 import { createMiningPanel } from './ui/mining';
 import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
@@ -82,6 +82,10 @@ import {
   siteFrameOn, siteLatLon, siteXY, type LocalFrame,
 } from './sim/apollo11';
 import { siteGroundJob, siteTable, tranquilityJob, type SiteGround, type Tranquility } from './render/apollo11';
+// Other ships: Sol's traffic as voyage records that move the markets (docs/npcs.md N1).
+import { LINES as LINE_NAMES, Traffic, solPorts, type NpcShip } from './sim/traffic';
+import { createTrafficView, npcLabel } from './render/traffic';
+import { NPC_CLASSES } from './sim/npcclass';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
 const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
@@ -771,6 +775,49 @@ const tradeSites: StationSite[][] = [];
   const markets = solSites.map((s) => siteMarket(s, SOL));
   tradeSites.push(markets);
   addSites(econ, markets);
+}
+
+// ---------- other ships (sim/traffic.ts, render/traffic.ts; docs/npcs.md stage N1) ----------
+// About 400 ships on timetables round Sol's stations, bases and workings: their
+// departures and arrivals move the markets (in time order, whatever the warp),
+// and the ones under way near the camera's focus are labelled, burning drives
+// glinting anywhere. Only while the player is in Sol; back after a long
+// absence, the queue starts again rather than replaying years.
+const traffic = new Traffic({ sys, ports: solPorts(sys, knownSites()), econ: () => econ, t: state.t });
+const trafficView = createTrafficView({ traffic, scene, layer: labelLayer, pick: (s) => focusNpc(s) });
+/** The camera can follow one of them: this target is moved to her each frame. */
+const npcTarget: Target = { name: '', kind: 'ship', radius: 100, pos: vec3(), body: null };
+let npcFocus: NpcShip | null = null;
+const inSol = () => here() === SOLSYS && !cross.ship;
+function focusNpc(s: NpcShip) {
+  npcFocus = s;
+  npcTarget.name = npcLabel(s);
+  npcTarget.radius = Math.max(50, NPC_CLASSES[s.cls].length / 2);
+  trafficView.position(s, state.t, npcTarget.pos);
+  setFocus(npcTarget);
+  state.dist = 2e6;
+}
+function trafficTick() {
+  if (npcFocus && (state.focus !== npcTarget || !inSol())) {
+    if (state.focus === npcTarget) setFocus(shipTarget);
+    npcFocus = null;
+  }
+  if (!inSol()) return;
+  // 0.4 ms a frame; more if far behind (just back in Sol, or a slow frame at the top warp).
+  traffic.advance(state.t, traffic.lag(state.t) > 30 * 86400 ? 1.5 : 0.4);
+  if (npcFocus) trafficView.position(npcFocus, state.t, npcTarget.pos);
+}
+/** The arrivals and departures board for a port, one line each. */
+function trafficBoard(id: string, limit = 10): string[] {
+  return traffic.board(id, state.t, { limit }).map((l) => {
+    const when = fmtDuration(Math.max(0, l.t - state.t));
+    const what = l.kind === 'inbound' ? `from ${l.other.name}, due in ${when}` : l.kind === 'in port' ? `sails for ${l.other.name} in ${when}` : `sailed for ${l.other.name}, due there in ${when}`;
+    const cargo = l.cargo.slice(0, 2).map((c) => {
+      const g = GOODS.find((x) => x.id === c.good)!;
+      return `${Math.round(c.units * g.unitMass).toLocaleString('en-GB')} t ${g.name.toLowerCase()}`;
+    });
+    return `${l.kind === 'inbound' ? 'In ' : l.kind === 'in port' ? 'Out' : 'Off'}  ${npcLabel(l.ship)} (${LINE_NAMES[l.ship.line]}) ${what}${cargo.length ? `: ${cargo.join(', ')}` : ''}`;
+  });
 }
 
 /** Bring a star's planets and stations into being, the first time anyone goes there. */
@@ -2829,6 +2876,7 @@ const tradeUi = createTradeUi({
     return `Passage to ${fast.to}: ${fmtCr(fast.cost)} flat out, ${fmtCr(half.cost)} at half light speed (${freight}). A star's Set course button shows its fare.`;
   },
   notices: () => (here() === SOLSYS && ramaBody() ? ['Observatories report a large object on an unbound orbit: Rama.'] : []),
+  traffic: (id) => (inSol() ? trafficBoard(id) : []),
 });
 
 // The economy in every save; generated systems' market sites are added again after a load.
@@ -2851,6 +2899,8 @@ registerSaveSection('trade', {
   },
   reset: () => resetTrade(),
 });
+// Other ships: only the seed and how far their events have run (sim/traffic.ts); the rest is derived.
+registerSaveSection('npcs', { save: () => traffic.snapshot(), load: (d) => traffic.load(d, state.t), reset: () => traffic.restart(state.t) });
 // ---------- mining ----------
 // Digging ore while landed, with mining gear fitted (src/sim/mining.ts; the
 // panel is src/ui/mining.ts). Key 4 starts and stops it; lifting off stops it.
@@ -3390,6 +3440,39 @@ function fleetHud(lines: string[]): void {
   const ap = fleet.cradleApproach(5000);
   if (ap) lines.push(`cradle  ${ap.host.name.replace(/[<&]/g, '')}   ${ap.range < 100 ? `${ap.range.toFixed(1)} m` : fmtDist(ap.range)}   closing ${ap.closing.toFixed(2)} m/s   ${ap.angle.toFixed(1)}° off   (latch: ≤1.2 m, ≤0.4 m/s, ≤6°)`);
 }
+/** window.space.npc: other ships (sim/traffic.ts), for the console and test scripts. */
+const npcApi = {
+  traffic,
+  /** The first n ships (or those whose name or id matches). */
+  list: (match: string | number = 20) => traffic.ships
+    .filter((s, i) => (typeof match === 'number' ? i < match : s.id === match || s.name.toLowerCase().includes(match.toLowerCase())))
+    .map((s) => { const w = traffic.where(s, state.t); return `${s.id} ${npcLabel(s)} (${s.role}, ${LINE_NAMES[s.line]}): ${w.state === 'port' ? `at ${w.at!.name}` : `${w.from!.name} > ${w.to!.name}`}${w.burning ? ', burning' : ''}`; }),
+  /** Where she is and what she is doing. */
+  info: (id: string) => {
+    const s = traffic.byId(id) ?? traffic.ships.find((x) => x.name === id);
+    if (!s) return `No ship ${id}`;
+    const w = traffic.where(s, state.t), v = w.voyage;
+    return { id: s.id, name: npcLabel(s), role: s.role, line: LINE_NAMES[s.line], state: w.state, at: w.at?.name, from: w.from?.name, to: w.to?.name,
+      next: fmtDuration(w.next - state.t), burning: w.burning, mode: v?.timing.mode, dv: v && Math.round(v.timing.dv), cargo: v?.cargo, slotDays: s.slot / 86400 };
+  },
+  /** Point the camera at her (she has no model yet: a label, and a glint when burning). */
+  goto: (id: string) => { const s = traffic.byId(id) ?? traffic.ships.find((x) => x.name === id); if (!s) return `No ship ${id}`; focusNpc(s); return npcLabel(s); },
+  /** The first ship under way near a body or station (by id), for goto. */
+  near: (bodyId = 'earth', within = 1e9) => {
+    const b = sys.get(bodyId), p = vec3();
+    return traffic.ships.filter((s) => traffic.where(s, state.t).state === 'under way')
+      .map((s) => ({ s, d: Math.hypot(...(['x', 'y', 'z'] as const).map((k) => trafficView.position(s, state.t, p)[k] - b.pos[k])) }))
+      .filter((x) => x.d < within).sort((a, b2) => a.d - b2.d).slice(0, 10).map((x) => `${x.s.id} ${npcLabel(x.s)} ${fmtDist(x.d)}`);
+  },
+  /** Arrivals and departures at a port. */
+  board: (id = 'highdock', limit = 20) => trafficBoard(id, limit),
+  stats: () => ({ ...traffic.stats, done: traffic.done, lag: traffic.lag(state.t), view: trafficView.counts() }),
+  /** Throw the event queue away and start it from now (nothing replayed). */
+  warmStart: () => traffic.restart(state.t),
+  /** Labels and glints on or off. */
+  show: (on = true) => (trafficView.on = on),
+};
+
 /** window.space.fleet: for the console and test scripts. */
 const fleetApi = {
   list: () => fleet.list(),
@@ -3973,6 +4056,7 @@ renderer.setAnimationLoop(() => {
   if (!state.paused && !surfaceHoldsTime()) state.t += dt * WARPS[warp]; // (landing: held while the ground loads)
   sys.update(state.t);
   stepCrossing(tBefore, state.t - tBefore);
+  trafficTick(); // other ships' departures and arrivals move the markets
   if (docking) {
     if (docking.flyTo(state.t)) {
       state.warp = 0;
@@ -4150,6 +4234,7 @@ renderer.setAnimationLoop(() => {
     }
   }
   placeWorld(cx, cy, cz);
+  trafficView.update(state.t, { x: cx, y: cy, z: cz }, f.pos, state.dist, inSol() && !starMap.open, camera); // other ships: glints, and who is labelled
   // Inside Rama the Sun is behind 100 m of hull: no globe or glare showing through it.
   {
     const rb = ramaBody();
@@ -4253,6 +4338,7 @@ renderer.setAnimationLoop(() => {
     placeLabel(v.label, s, show);
     v.label.classList.toggle('focus', isFocus);
   }
+  trafficView.labels(project);
   const nodePatch = patches.find((p) => p.end === 'node');
   if (nodePatch && ship.node) {
     stateAt(nodePatch.el, nodePatch.parent.def.mu, ship.node.t, nodePos);
@@ -4331,7 +4417,7 @@ renderer.setAnimationLoop(() => {
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, fleet: fleetApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 /** window.space.rings: Saturn's rings (sim/rings.ts, render/rings.ts). view('lit'|'unlit'|'shadow'|'ringshadow'|'edge', km) puts the camera there. */
 (window as unknown as { space: Record<string, unknown> }).space.rings = {

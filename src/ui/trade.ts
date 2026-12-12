@@ -13,6 +13,7 @@
 //   #trade-grapplefit, #trade-grappleoff         rock grapple: fit, take off (src/sim/grapple.ts)
 //   #trade-quote                 the live quote / last result line   #trade-account, #trade-hints, #trade-perf
 //   #trade-pb-<good>             the ≡ button by a good's name: opens the price board for it
+//   #trade-traffic               arrivals and departures of other ships (src/sim/traffic.ts)
 //   #trade-board                 the price board (src/ui/priceboard.ts)   #trade-board-close  its close button
 //                                its headings sort it (th[data-sort]: buy, sell, trip, name)
 import type { Ship } from '../sim/ship';
@@ -46,6 +47,8 @@ export interface TradeHooks {
   passage(): string | null;
   /** News for any port (an observatory's report, say): lines shown above the trade hints. */
   notices?(): string[];
+  /** Other ships bound for this port, lying here, or lately sailed (src/sim/traffic.ts): one line each, plain text. */
+  traffic?(stationId: string): string[];
   /** The flown ship's hull: unladen tanks and dry mass, for fuel (src/sim/shipclass.ts); the Packet's if not given. */
   hull?(): HullTanks;
   /** What a yard may fit the flown ship with (her class); everything if not given. */
@@ -94,7 +97,9 @@ export function createTradeUi(hooks: TradeHooks) {
     <div id="trade-perf" class="out"></div>
     <div id="trade-carrier" class="out"></div>
     <div class="sub">HINTS</div>
-    <div id="trade-hints" class="out"></div>`;
+    <div id="trade-hints" class="out"></div>
+    <div class="sub">TRAFFIC</div>
+    <div id="trade-traffic" class="out"></div>`;
   document.body.append(el);
 
   // Popup tips (src/ui/tips.ts); their wording is in src/ui/tradetips.ts.
@@ -113,6 +118,7 @@ export function createTradeUi(hooks: TradeHooks) {
   const gearOut = $('trade-gear'), gearFit = $<HTMLButtonElement>('trade-gearfit'), gearOff = $<HTMLButtonElement>('trade-gearoff');
   const grapOut = $('trade-grapple'), grapFit = $<HTMLButtonElement>('trade-grapplefit'), grapOff = $<HTMLButtonElement>('trade-grappleoff');
   const fuelOut = $('trade-fuel'), hullOut = $('trade-hull'), perfOut = $('trade-perf'), carrierOut = $('trade-carrier'), hintsOut = $('trade-hints');
+  const trafficOut = $('trade-traffic');
   const rows = new Map<string, HTMLTableRowElement>();
   for (const tr of table.querySelectorAll<HTMLTableRowElement>('tbody tr')) rows.set(tr.dataset.good!, tr);
   const board = $('trade-board'), boardTitle = $('trade-board-title'), boardBody = el.querySelector<HTMLElement>('#trade-board-table tbody')!, boardNote = $('trade-board-note');
@@ -296,6 +302,9 @@ export function createTradeUi(hooks: TradeHooks) {
     const sum = accountSummary(econ, t, at.id);
     account.innerHTML = `Credits <b>${fmtCr(sum.credits)}</b>   Hold <b>${fmtTonnes(sum.holdUsed)} / ${fmtTonnes(sum.holdCapacity)} t</b> (${fmtTonnes(sum.holdFree)} t free)` +
       (sum.lots.length ? `   cargo would fetch ${fmtCr(sum.cargoValue ?? 0)} here` : '');
+
+    const traffic = hooks.traffic?.(at.id) ?? [];
+    trafficOut.innerHTML = traffic.length ? traffic.map(esc).join('<br>') : 'No other ships due.';
 
     const v = marketView(econ, at.id, t);
     table.style.display = v ? '' : 'none';

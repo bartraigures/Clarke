@@ -38,6 +38,11 @@
 //   estimateRoute(econ, route)                 profit of a given cargo from one station to another
 //   bestTrades(econ, from, to, tBuy, tSell, opts?)     best single-good cargoes for a route
 //
+// Other ships (src/sim/traffic.ts)
+//   listPrice(econ, stationId, goodId, t)      buy/sell with stock at equilibrium: what NPC masters choose by
+//   shipTraffic(econ, stationId, goodId, units, t, takeFrac?)   stock moved by an NPC (no credits, no hold),
+//                                              back-dated exactly if the market was updated after t
+//
 // Saving
 //   snapshot(econ) -> EconomySnapshot (plain JSON, versioned); restore(snapshot) -> Economy
 //   Generated systems' sites must be added again after restore (they are derived, not saved).
@@ -1112,6 +1117,47 @@ export function bestTrades(econ: Economy, from: string, to: string, tBuy: number
     out.push({ good: g.id, name: g.name, units: q, tonnes: q * g.unitMass, cost: cost(q), revenue: profit(q) + cost(q), profit: profit(q) });
   });
   return out.sort((x, y) => y.profit - x.profit).slice(0, opts.limit ?? out.length);
+}
+
+// ------------------------------------------------------------------ other ships
+
+/**
+ * A station's list prices for a good at t: buy and sell with its stock at
+ * equilibrium, as the shipping news prints them. Other ships' masters
+ * (src/sim/traffic.ts) choose cargo from these, so their choices depend on
+ * the clock alone, never on what anyone has bought. Null if not traded there.
+ */
+export function listPrice(econ: Economy, stationId: string, goodId: GoodId, t: number): { buy: number; sell: number; eqStock: number } | null {
+  const p = stationProfile(econ, stationId);
+  const gi = GOOD_INDEX.get(goodId);
+  if (!p || gi === undefined || !p.goods[gi].traded) return null;
+  const c = pricing(p, gi, t);
+  return { buy: c.peq * (1 + c.spread / 2), sell: c.peq * (1 - c.spread / 2), eqStock: c.seq };
+}
+
+/**
+ * Stock moved by a ship that is not the player's: no credits, no hold. A
+ * positive `units` is a delivery, a negative one a loading, which takes at
+ * most `takeFrac` of the stock there. Done at time t, which may lie before
+ * the market was last brought up to date (the queue of other ships' events
+ * running behind the clock): the change is then decayed to that time as the
+ * market would have relaxed it, so the result does not depend on when it is
+ * applied. Returns the units actually moved (signed).
+ */
+export function shipTraffic(econ: Economy, stationId: string, goodId: GoodId, units: number, t: number, takeFrac = 0.5): number {
+  const p = stationProfile(econ, stationId);
+  const gi = GOOD_INDEX.get(goodId);
+  if (!p || gi === undefined || !p.goods[gi].traded || !(units !== 0)) return 0;
+  let st = econ.markets.get(p.id);
+  if (!st || t >= st.t) st = touch(econ, p, t);
+  const seq = p.goods[gi].eqStock, tau = GOODS[gi].tauDays * DAY;
+  if (!Number.isFinite(st.stock[gi])) st.stock[gi] = stockAt(econ, p, gi, st.t);
+  const lag = Math.max(0, st.t - t);
+  // The stock at t, wound back from the stored time (nothing else has moved it in between).
+  const S = lag > 0 ? seq + (st.stock[gi] - seq) * Math.exp(lag / tau) : st.stock[gi];
+  const moved = units > 0 ? units : -Math.min(-units, Math.max(0, takeFrac * S));
+  st.stock[gi] = Math.max(0, st.stock[gi] + moved * Math.exp(-lag / tau));
+  return moved;
 }
 
 // ------------------------------------------------------------------ saving
