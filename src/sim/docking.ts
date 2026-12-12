@@ -17,6 +17,8 @@ export interface Port {
   axis: Vec3;
   /** What the station calls it, such as N3. */
   name?: string;
+  /** A carrier's berths: true for a great berth (room for a barque), false for an ordinary one; unset elsewhere. */
+  great?: boolean;
 }
 
 /** The packet's port: at the tip of the nose, facing forward. Metres, ship axes. */
@@ -44,10 +46,10 @@ export function stationPorts(station: Body): Port[] {
   if (ports) return ports;
   ports = [];
   const L = layout(station);
-  const add = (pos: Vec3, axis: Vec3) =>
-    ports!.push({ pos: fromStation(pos), axis: fromStation(axis), name: String(ports!.length + 1).padStart(2, '0') });
+  const add = (pos: Vec3, axis: Vec3, great?: boolean) =>
+    ports!.push({ pos: fromStation(pos), axis: fromStation(axis), name: (great ? 'G' : '') + String(ports!.length + 1).padStart(2, '0'), ...(great === undefined ? {} : { great }) });
   if (isCarrier(station)) {
-    for (const bay of carrier(station).bays) add(bay.pos, bay.axis);
+    for (const bay of carrier(station).bays) add(bay.pos, bay.axis, !!bay.great);
   } else if (L.design === 'drum') {
     const z = L.coreHalf + COLLAR, ring = 0.62 * L.coreR;
     for (const sign of [1, -1]) {
@@ -177,7 +179,9 @@ export function approach(ship: Ship, station: Body, only?: Port): Approach {
   const spinning = isVisitor(station);
   const frameVel = spinning ? spinVelocity(station.def, vec3(px, py, pz)) : vec3();
   const turnError = spinning ? turnMismatch(ship, station) : 0;
-  for (const port of only ? [only] : stationPorts(station)) {
+  // A ship too big for a carrier's ordinary berths (the barque) is measured against its great berths only.
+  const ports = only ? [only] : ship.greatBerth ? stationPorts(station).filter((p) => p.great !== false) : stationPorts(station);
+  for (const port of ports) {
     const now = portNow(station, port, ship.t);
     const dx = px - now.pos.x, dy = py - now.pos.y, dz = pz - now.pos.z;
     const range = Math.hypot(dx, dy, dz);

@@ -10,6 +10,9 @@ import { buildPacket } from './packet';
 import { buildTug, setGrapple } from './tug';
 import { buildLander, buildLandingLegs, setLegDeploy } from './lander';
 import { buildAirLander, previewTiles, setEngineCovers, setFlaps, setLighterLegs } from './airlander';
+import { buildBarque } from './barque';
+import { BARQUE_CRADLES, slotOrigin } from '../../sim/cradles';
+import { SHIP_CLASSES } from '../../sim/shipclass';
 import { inspect, summary } from './shipcheck';
 import { encodePNG, rasterise, type Shot } from './softraster';
 
@@ -84,6 +87,31 @@ describe.skipIf(!OUT)('ship previews', () => {
       top: shot([38, 14, 22], [24, 0, 2], 40, [1, 0, 0]),
       base: shot([-40, 16, 24], [-12, 0, 0], 40, [1, 0, 0]),
       bay: shot([16, 6, 22], [13, 0, 4], 40, [1, 0, 0]),
+    });
+  });
+  test('barque', () => {
+    mkdirSync(OUT!, { recursive: true });
+    // With her landers on the cradles (in the game they are ships of their own, placed there by sim/fleet.ts ride).
+    const b = buildBarque({ lod: false });
+    const craft = process.env.SHIP_PREVIEW_CRAFT !== '0';
+    const scene = new THREE.Group().add(b);
+    if (craft) {
+      BARQUE_CRADLES.forEach((slot, k) => {
+        const cls = k === 1 ? 'lighter' : 'lander';
+        const m = cls === 'lighter' ? buildAirLander() : buildLander();
+        const o = slotOrigin(slot, SHIP_CLASSES[cls].port.pos);
+        m.position.set(o.x, o.y, o.z);
+        m.quaternion.set(slot.q[0], slot.q[1], slot.q[2], slot.q[3]);
+        scene.add(m);
+      });
+    }
+    shots('barque', scene, {
+      side: shot([0, 420, 0], [0, 0, 0], 30),
+      top: shot([0, 0, 420], [0, 0, 0], 30, [1, 0, 0]),
+      hero: shot([-230, 190, 120], [0, 0, 5], 34),
+      front: shot([230, -170, 90], [10, 0, 5], 34),
+      bow: shot([110, -45, 30], [75, 0, 5], 40),
+      stern: shot([-130, 50, 40], [-70, 0, 0], 40),
     });
   });
 });

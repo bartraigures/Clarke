@@ -21,7 +21,7 @@
 // (the same gravity, solved exactly); one that cannot (inside a habitat's air,
 // or on a path into the ground over known relief) cannot be left.
 import { elementsFromState, vec3, type Vec3 } from './kepler';
-import { qFromAxes, qmul, qrotate, type Quat } from './quat';
+import { qFromAxes, qmul, qrotate } from './quat';
 import { Ship, type ShipSnapshot } from './ship';
 import type { Body } from './system';
 import { CAPTURE, portOf, stationPorts } from './docking';
@@ -30,6 +30,9 @@ import { offsetLatLon, type Landed } from './surface';
 import { fittedMass, gearById } from './mining';
 import { grappleById, rockMass } from './grapple';
 import { SHIP_CLASSES, applyClassLoad, fitClass, isClassId, massNow, propellantOf, resaleOf, type ClassId } from './shipclass';
+import { CRADLE, slotOrigin, slotsOf, type CradleSlot } from './cradles';
+
+export { CRADLE, type CradleSlot } from './cradles';
 
 /** A ship's hold and fittings. */
 export interface Stores {
@@ -56,6 +59,8 @@ export interface FleetShip {
   stores: Stores;
   /** The ship whose cradle she rides, by id; null if free. */
   carriedBy: string | null;
+  /** Which of her host's cradle slots (sim/cradles.ts), by index; null if free. */
+  slot: number | null;
   hire: Hire | null;
 }
 
@@ -68,6 +73,8 @@ export interface FleetShipSnap {
   /** Null for the flown ship (hers are the economy's). */
   stores: Stores | null;
   carriedBy: string | null;
+  /** Her host's cradle slot. Saves made before the barque (one cradle, the Packet's) have none: slot 0. */
+  slot?: number | null;
   hire: Hire | null;
 }
 
@@ -77,34 +84,17 @@ export interface FleetSnap {
   ships: FleetShipSnap[];
 }
 
-/**
- * The Packet's lander cradle: a docking port on a short pylon under her keel,
- * between the landing-radar blisters, amidships over the hold (render/ships/
- * packet.ts: the belly tray is 9.9 m below her axis; the blisters at 2.5 m and
- * 22.5 m aft leave 14 m clear between them). It faces straight down (-z). Under
- * the keel because the roof is taken by the dorsal machinery spine, antenna and
- * radiator V, and the nose by the docking collar and grapple. The pinnace rides
- * on it crown-first, upside down, her legs out below the keel, her own x axis
- * along the Packet's +z. Metres, Packet axes.
- */
-export const CRADLE = {
-  pos: vec3(-12.5, 0, -11.5),
-  axis: vec3(0, 0, -1),
-  /** The carried ship's attitude in the host's axes: her +x (port side up) along the host's +z. */
-  q: [0, -Math.SQRT1_2, 0, Math.SQRT1_2] as Quat,
-};
-
-/** Where a carried ship's origin sits in the host's axes: her port face on the cradle's. */
-export function cradleOrigin(cls: ClassId, out = vec3()): Vec3 {
-  const p = SHIP_CLASSES[cls].port.pos;
-  const d = qrotate(CRADLE.q, p, vec3());
-  out.x = CRADLE.pos.x - d.x; out.y = CRADLE.pos.y - d.y; out.z = CRADLE.pos.z - d.z;
-  return out;
+/** Where a carried ship's origin sits in the host's axes: her port face on the slot's (default: the Packet's cradle). */
+export function cradleOrigin(cls: ClassId, slot: CradleSlot = CRADLE, out = vec3()): Vec3 {
+  return slotOrigin(slot, SHIP_CLASSES[cls].port.pos, out);
 }
 
 /** How a lander's port sits against a host's cradle. */
 export interface CradleApproach {
   host: FleetShip;
+  /** Which of her slots, by index, and the slot. */
+  slot: number;
+  cradle: CradleSlot;
   /** Port to port, m. */
   range: number;
   /** Speed of one port against the other, m/s, and of approach along the cradle's axis (positive closing). */
@@ -190,7 +180,7 @@ export class Fleet {
     cls: ClassId = 'packet',
     name = SHIP_CLASSES[cls].name,
   ) {
-    this.ships = [{ id: 's1', name, cls, ship: cockpit, stores: emptyStores(cls), carriedBy: null, hire: null }];
+    this.ships = [{ id: 's1', name, cls, ship: cockpit, stores: emptyStores(cls), carriedBy: null, slot: null, hire: null }];
     fitClass(cockpit, SHIP_CLASSES[cls]);
   }
 
@@ -239,6 +229,41 @@ export class Fleet {
   /** Ships on her cradles. */
   carried(host: FleetShip): FleetShip[] {
     return this.ships.filter((c) => c.carriedBy === host.id);
+  }
+
+  /** Her cradle slots (none for a ship that carries nothing). */
+  static slots(host: FleetShip): readonly CradleSlot[] {
+    return slotsOf(host.cls);
+  }
+
+  /** Who rides on her slot k, if anyone. */
+  onSlot(host: FleetShip, k: number): FleetShip | undefined {
+    return this.ships.find((c) => c.carriedBy === host.id && (c.slot ?? 0) === k);
+  }
+
+  /** Her first free slot that takes a ship of class cls (skipping `except`, a ship already on one), or null. */
+  freeSlot(host: FleetShip, cls: ClassId, except?: FleetShip): number | null {
+    const slots = Fleet.slots(host);
+    for (let k = 0; k < slots.length; k++) {
+      if (!slots[k].accepts.includes(cls)) continue;
+      const on = this.onSlot(host, k);
+      if (!on || on === except) return k;
+    }
+    return null;
+  }
+
+  /** The slot a carried ship rides on (her host's), or null. */
+  slotOf(fs: FleetShip): CradleSlot | null {
+    const host = fs.carriedBy ? this.byId(fs.carriedBy) : undefined;
+    return host ? Fleet.slots(host)[fs.slot ?? 0] ?? null : null;
+  }
+
+  /** Her cradles in words, one per slot: "1 Pinnace 1", "2 free (lighter)". Empty for a ship with none. */
+  cradleLine(host: FleetShip): string {
+    return Fleet.slots(host).map((sl, k) => {
+      const on = this.onSlot(host, k);
+      return `${k + 1} ${on ? on.name : `free (${sl.accepts.map((c) => SHIP_CLASSES[c].name.toLowerCase()).join(', ')})`}`;
+    }).join(', ');
   }
 
   /** A clamped rock's mass, kg. */
@@ -295,9 +320,9 @@ export class Fleet {
 
   /** Put a carried ship where her host's cradle has her now. */
   ride(fs: FleetShip): void {
-    const host = this.byId(fs.carriedBy!)?.ship;
-    if (!host) return;
-    const s = fs.ship, o = cradleOrigin(fs.cls);
+    const host = this.byId(fs.carriedBy!)?.ship, slot = this.slotOf(fs);
+    if (!host || !slot) return;
+    const s = fs.ship, o = cradleOrigin(fs.cls, slot);
     const d = qrotate(host.q, o, vec3());
     // The cradle moves with her turn as well as her motion: v + q (w x o).
     const spin = qrotate(host.q, cross(host.w, o), vec3());
@@ -305,7 +330,7 @@ export class Fleet {
     s.t = host.t;
     s.r.x = host.r.x + d.x; s.r.y = host.r.y + d.y; s.r.z = host.r.z + d.z;
     s.v.x = host.v.x + spin.x; s.v.y = host.v.y + spin.y; s.v.z = host.v.z + spin.z;
-    s.q = qmul(host.q, CRADLE.q);
+    s.q = qmul(host.q, slot.q);
     s.w.x = s.w.y = s.w.z = 0;
     s.docked = null;
     s.landed = null;
@@ -392,8 +417,8 @@ export class Fleet {
 
   // ------------------------------------------------------------ yards
 
-  /** A free port at a station (none of the fleet's ships docked at it), or null. */
-  freePort(station: Body): { pos: Vec3; axis: Vec3 } | null {
+  /** A free port at a station (none of the fleet's ships docked at it), or null; at a carrier, a great berth for a ship that needs one. */
+  freePort(station: Body, great = false): { pos: Vec3; axis: Vec3 } | null {
     const used: Vec3[] = [];
     for (const fs of this.ships) {
       const d = fs.ship.docked;
@@ -402,6 +427,7 @@ export class Fleet {
       used.push(vec3(d.offset.x + tip.x, d.offset.y + tip.y, d.offset.z + tip.z));
     }
     for (const p of stationPorts(station)) {
+      if (great && p.great === false) continue;
       if (used.some((u) => Math.hypot(u.x - p.pos.x, u.y - p.pos.y, u.z - p.pos.z) < 5)) continue;
       return p;
     }
@@ -441,16 +467,23 @@ export class Fleet {
     const n = this.ships.filter((s) => s.cls === cls).length + 1;
     do this.seq++; while (this.byId(`s${this.seq}`));
     const id = `s${this.seq}`;
-    const fs: FleetShip = { id, name: `${SHIP_CLASSES[cls].name} ${n}`, cls, ship, stores: emptyStores(cls), carriedBy: null, hire };
+    const fs: FleetShip = { id, name: `${SHIP_CLASSES[cls].name} ${n}`, cls, ship, stores: emptyStores(cls), carriedBy: null, slot: null, hire };
     this.ships.push(fs);
     return fs;
   }
 
-  /** The flown ship's free cradle, if she has one and is docked at this station. */
-  private freeCradleHere(station: Body): FleetShip | null {
+  /** The flown ship, if she is docked at this station with a free cradle slot that takes class cls. */
+  private freeCradleHere(station: Body, cls: ClassId): FleetShip | null {
     const h = this.current;
     if (h.ship.docked?.station !== station) return null;
-    return SHIP_CLASSES[h.cls].cradles > this.carried(h).length ? h : null;
+    return this.freeSlot(h, cls) !== null ? h : null;
+  }
+
+  /** Why a yard at this station does not build ships of class cls, or null. */
+  static yardRefusal(cls: ClassId, station: Body): string | null {
+    const c = SHIP_CLASSES[cls], min = c.yardMinRadius;
+    if (min && station.def.radius < min) return `${station.def.name}'s yard is too small to build a ${c.name.toLowerCase()}: only stations ${min / 1e3} km across and more do`;
+    return null;
   }
 
   /**
@@ -463,14 +496,16 @@ export class Fleet {
     const c = SHIP_CLASSES[cls], a = this.account();
     const no = (reason: string): Deal => ({ ok: false, reason, credits: c.price });
     if (!yard) return no(`No shipyard at ${station.def.name}`);
+    const small = Fleet.yardRefusal(cls, station);
+    if (small) return no(small);
     if (c.price > a.credits) return no(`A ${c.name} costs ${cr(c.price)}; you have ${cr(a.credits)}`);
-    const host = c.cradleRefusal === null ? this.freeCradleHere(station) : null;
-    const port = host ? null : this.freePort(station);
+    const host = c.cradleRefusal === null ? this.freeCradleHere(station, cls) : null;
+    const port = host ? null : this.freePort(station, !!c.greatBerth);
     if (!host && !port) return no(`No free berth at ${station.def.name}`);
     if (!commit) return { ok: true, credits: c.price };
     a.credits -= c.price;
     const fs = this.add(cls, this.berth(cls, station, port ?? stationPorts(station)[0], t), null);
-    if (host) this.mount(fs, host);
+    if (host) this.mount(fs, host, this.freeSlot(host, cls)!);
     return { ok: true, credits: c.price, index: this.ships.indexOf(fs) };
   }
 
@@ -485,13 +520,13 @@ export class Fleet {
     if (!c || c.hirePerDay === null) return no(`No ${c?.name ?? String(cls)} for hire anywhere: buy one`);
     if (!yard) return no(`No landers for hire at ${station.def.name}`);
     if (a.credits < 3 * rate) return no(`Hire is ${cr(rate)} a day, settled on return; the yard wants to see ${cr(3 * rate)}`);
-    const host = c.cradleRefusal === null ? this.freeCradleHere(station) : null;
+    const host = c.cradleRefusal === null ? this.freeCradleHere(station, cls) : null;
     const port = host ? null : this.freePort(station);
     if (!host && !port) return no(`No free berth at ${station.def.name}`);
     if (!commit) return { ok: true, credits: rate };
     const fs = this.add(cls, this.berth(cls, station, port ?? stationPorts(station)[0], t), { station: station.def.id, rate, since: t });
     fs.name = `${station.def.name} ${c.name.toLowerCase()}`;
-    if (host) this.mount(fs, host);
+    if (host) this.mount(fs, host, this.freeSlot(host, cls)!);
     return { ok: true, credits: rate, index: this.ships.indexOf(fs) };
   }
 
@@ -550,19 +585,31 @@ export class Fleet {
 
   // ------------------------------------------------------------ cradles
 
-  /** Why this ship cannot go on that host's cradle, or null if she can. */
-  mountRefusal(fs: FleetShip, host: FleetShip): string | null {
+  /** Why this ship cannot go on that host's cradle slot k (default: her first free one that takes her), or null if she can. */
+  mountRefusal(fs: FleetShip, host: FleetShip, k?: number): string | null {
     if (fs === host) return 'A ship cannot ride on herself';
     const no = SHIP_CLASSES[fs.cls].cradleRefusal;
     if (no) return no;
-    if (SHIP_CLASSES[host.cls].cradles <= this.carried(host).filter((c) => c !== fs).length) return `${host.name} has no free cradle`;
+    const slots = Fleet.slots(host);
+    if (!slots.length) return `${host.name} has no cradle`;
+    if (k === undefined) {
+      if (this.freeSlot(host, fs.cls, fs) !== null) return null;
+      const takes = slots.some((sl) => sl.accepts.includes(fs.cls));
+      return takes ? `${host.name} has no free cradle for a ${SHIP_CLASSES[fs.cls].name.toLowerCase()}` : slots[0].refuse;
+    }
+    const sl = slots[k];
+    if (!sl) return `${host.name} has no cradle ${k + 1}`;
+    if (!sl.accepts.includes(fs.cls)) return sl.refuse;
+    const on = this.onSlot(host, k);
+    if (on && on !== fs) return `${host.name}'s ${sl.name} is taken (${on.name})`;
     return null;
   }
 
-  /** Put a ship on a host's cradle (yard work, or a capture), counting her mass in the host's. Returns why not, or null. */
-  mount(fs: FleetShip, host: FleetShip): string | null {
-    const no = this.mountRefusal(fs, host);
+  /** Put a ship on a host's cradle slot k (default: the first free one that takes her) (yard work, or a capture), counting her mass in the host's. Returns why not, or null. */
+  mount(fs: FleetShip, host: FleetShip, k?: number): string | null {
+    const no = this.mountRefusal(fs, host, k);
     if (no) return no;
+    fs.slot = k ?? this.freeSlot(host, fs.cls, fs)!;
     fs.carriedBy = host.id;
     fs.ship.docked = null;
     this.ride(fs);
@@ -585,17 +632,18 @@ export class Fleet {
     if (h.landed || h.habLanded) return `${host.name} is on the ground: launch in orbit`;
     if (h.burn || h.controls.main > 0) return `${host.name}'s drive is firing`;
     this.ride(fs);
-    const out = qrotate(h.q, CRADLE.axis, vec3());
+    const out = qrotate(h.q, this.slotOf(fs)!.axis, vec3());
     const v = vec3(fs.ship.v.x + out.x * push, fs.ship.v.y + out.y * push, fs.ship.v.z + out.z * push);
     const q = fs.ship.q;
     fs.ship.place(fs.ship.parent, { ...fs.ship.r }, v, h.t);
     fs.ship.q = q;
     fs.carriedBy = null;
+    fs.slot = null;
     this.reload(host);
     return i;
   }
 
-  /** The flown lander's port against the nearest free cradle of another ship of the fleet within `within` m, or null. */
+  /** The flown lander's port against the nearest free cradle slot that takes her, of another ship of the fleet within `within` m, or null. */
   cradleApproach(within = 2000): CradleApproach | null {
     const me = this.current, s = me.ship;
     if (SHIP_CLASSES[me.cls].cradleRefusal !== null || s.docked || s.landed) return null;
@@ -606,20 +654,23 @@ export class Fleet {
     for (const host of this.ships) {
       const h = host.ship;
       // A host standing on the ground offers no cradle: it is for spaceflight (the keel is upright, 46 m up).
-      if (host === me || h.parent !== s.parent || SHIP_CLASSES[host.cls].cradles <= this.carried(host).length || h.landed || h.habLanded) continue;
-      const c = qrotate(h.q, CRADLE.pos, vec3()), ca = qrotate(h.q, CRADLE.axis, vec3());
-      const cv = qrotate(h.q, cross(h.w, CRADLE.pos), vec3());
-      const dx = s.r.x + p.x - h.r.x - c.x, dy = s.r.y + p.y - h.r.y - c.y, dz = s.r.z + p.z - h.r.z - c.z;
-      const range = Math.hypot(dx, dy, dz);
-      if (range > within || (best && range >= best.range)) continue;
-      const vx = s.v.x + pv.x - h.v.x - cv.x, vy = s.v.y + pv.y - h.v.y - cv.y, vz = s.v.z + pv.z - h.v.z - cv.z;
-      const facing = -(pa.x * ca.x + pa.y * ca.y + pa.z * ca.z);
-      best = {
-        host, range,
-        speed: Math.hypot(vx, vy, vz),
-        closing: -(vx * ca.x + vy * ca.y + vz * ca.z),
-        angle: (Math.acos(Math.min(1, Math.max(-1, facing))) * 180) / Math.PI,
-      };
+      if (host === me || h.parent !== s.parent || h.landed || h.habLanded) continue;
+      Fleet.slots(host).forEach((slot, k) => {
+        if (!slot.accepts.includes(me.cls) || this.onSlot(host, k)) return;
+        const c = qrotate(h.q, slot.pos, vec3()), ca = qrotate(h.q, slot.axis, vec3());
+        const cv = qrotate(h.q, cross(h.w, slot.pos), vec3());
+        const dx = s.r.x + p.x - h.r.x - c.x, dy = s.r.y + p.y - h.r.y - c.y, dz = s.r.z + p.z - h.r.z - c.z;
+        const range = Math.hypot(dx, dy, dz);
+        if (range > within || (best && range >= best.range)) return;
+        const vx = s.v.x + pv.x - h.v.x - cv.x, vy = s.v.y + pv.y - h.v.y - cv.y, vz = s.v.z + pv.z - h.v.z - cv.z;
+        const facing = -(pa.x * ca.x + pa.y * ca.y + pa.z * ca.z);
+        best = {
+          host, slot: k, cradle: slot, range,
+          speed: Math.hypot(vx, vy, vz),
+          closing: -(vx * ca.x + vy * ca.y + vz * ca.z),
+          angle: (Math.acos(Math.min(1, Math.max(-1, facing))) * 180) / Math.PI,
+        };
+      });
     }
     return best;
   }
@@ -635,6 +686,7 @@ export class Fleet {
     const me = this.current, s = me.ship;
     if (ap.speed <= CAPTURE.speed && ap.angle <= CAPTURE.angle) {
       me.carriedBy = ap.host.id;
+      me.slot = ap.slot;
       s.free = false;
       this.ride(me);
       this.switchTo(this.ships.indexOf(ap.host));
@@ -642,7 +694,7 @@ export class Fleet {
       return 'recovered';
     }
     // Too fast or too crooked: she rebounds off the cradle, keeping a third of her speed into it.
-    const ca = qrotate(ap.host.ship.q, CRADLE.axis, vec3());
+    const ca = qrotate(ap.host.ship.q, ap.cradle.axis, vec3());
     if (ap.closing > 0) {
       const k = 1.35 * ap.closing;
       s.v.x += k * ca.x; s.v.y += k * ca.y; s.v.z += k * ca.z;
@@ -665,6 +717,7 @@ export class Fleet {
     if (!port) return `No free berth at ${station.def.name}`;
     this.ride(fs);
     fs.carriedBy = null;
+    fs.slot = null;
     Fleet.dockAt(fs.ship, station, port);
     this.reload(host);
     return null;
@@ -682,7 +735,7 @@ export class Fleet {
     const h = host.ship, L = h.landed!, s = fs.ship;
     const body = h.parent;
     // The cradle's facing, in the host's local level (x east, y north): out from her keel.
-    const out = qrotate(L.q, CRADLE.axis, vec3());
+    const out = qrotate(L.q, (this.slotOf(fs) ?? CRADLE).axis, vec3());
     let ex = out.x, ny = out.y;
     const m = Math.hypot(ex, ny);
     if (m < 1e-6) { ex = 1; ny = 0; } else { ex /= m; ny /= m; }
@@ -699,6 +752,7 @@ export class Fleet {
       height: wrecked ? c.belly.span + 1 : (c.legs ?? c.belly).foot, q,
     };
     fs.carriedBy = null;
+    fs.slot = null;
     s.parent = body;
     s.t = h.t;
     s.gear = !wrecked && !!c.legs;
@@ -720,7 +774,7 @@ export class Fleet {
    * hull. Returns the news.
    */
   tearOff(fs: FleetShip, host: FleetShip): string {
-    const fall = Math.max(0, (SHIP_CLASSES[host.cls].legs?.foot ?? 0) + CRADLE.pos.x);
+    const fall = Math.max(0, (SHIP_CLASSES[host.cls].legs?.foot ?? 0) + (this.slotOf(fs) ?? CRADLE).pos.x);
     this.setDown(fs, host, true);
     host.ship.hull = Math.max(0, host.ship.hull - CRADLE_TEAR_DAMAGE);
     return `${host.name} came down with ${fs.name} on her cradle: the touchdown tore the cradle's pylon out of her keel and ` +
@@ -900,7 +954,11 @@ export class Fleet {
   /** Where she is, in words. */
   where(fs: FleetShip): string {
     const s = fs.ship;
-    if (fs.carriedBy) return `on ${this.byId(fs.carriedBy)?.name ?? 'a host'}'s cradle`;
+    if (fs.carriedBy) {
+      const host = this.byId(fs.carriedBy);
+      const many = host && Fleet.slots(host).length > 1;
+      return `on ${host?.name ?? 'a host'}'s cradle${many ? ` ${(fs.slot ?? 0) + 1}` : ''}`;
+    }
     if (s.crashed) {
       const w = s.wreckedOn ? (/^(burnt up|broke up)/.test(s.wreckedOn) ? s.wreckedOn : `wrecked on ${s.wreckedOn}`) : `wrecked on ${s.parent.def.name}`;
       const owed = this.owed(fs);
@@ -915,13 +973,13 @@ export class Fleet {
   }
 
   /** One line of figures for each ship. */
-  list(): { i: number; id: string; name: string; cls: string; where: string; fuel: number; cargo: number; hold: number; hull: number; active: boolean; carried: string | null; hired: boolean; wreck: boolean; owed: number | null }[] {
+  list(): { i: number; id: string; name: string; cls: string; where: string; fuel: number; cargo: number; hold: number; hull: number; active: boolean; carried: string | null; slot: number | null; cradles: string; hired: boolean; wreck: boolean; owed: number | null }[] {
     return this.ships.map((fs, i) => {
       const st = this.storesOf(fs);
       return {
         i, id: fs.id, name: fs.name, cls: SHIP_CLASSES[fs.cls].name, where: this.where(fs),
         fuel: fs.ship.propellant, cargo: cargoMass(accountOf(st)), hold: st.holdCapacity, hull: fs.ship.hull,
-        active: i === this.active, carried: fs.carriedBy, hired: !!fs.hire,
+        active: i === this.active, carried: fs.carriedBy, slot: fs.carriedBy ? fs.slot ?? 0 : null, cradles: this.cradleLine(fs), hired: !!fs.hire,
         wreck: fs.ship.crashed, owed: this.owed(fs),
       };
     });
@@ -938,6 +996,7 @@ export class Fleet {
         ship: i === this.active ? null : fs.ship.snapshot(),
         stores: i === this.active ? null : copyStores(fs.stores),
         carriedBy: fs.carriedBy,
+        slot: fs.carriedBy ? fs.slot ?? 0 : null,
         hire: fs.hire ? { ...fs.hire } : null,
       })),
     };
@@ -963,11 +1022,12 @@ export class Fleet {
       }
       const stores = f.stores ? copyStores(f.stores) : emptyStores(f.cls);
       stores.hold = stores.hold.filter((l) => goodById(l.good as GoodId) && l.units > 0);
-      ships.push({ id: f.id, name: f.name, cls: f.cls, ship, stores, carriedBy: f.carriedBy, hire: f.hire ? { ...f.hire } : null });
+      ships.push({ id: f.id, name: f.name, cls: f.cls, ship, stores, carriedBy: f.carriedBy, slot: f.carriedBy ? f.slot ?? null : null, hire: f.hire ? { ...f.hire } : null });
     });
     this.ships = ships;
     this.active = snap.active;
     this.seq = snap.seq;
+    this.settleSlots();
     for (const fs of this.ships) if (fs.carriedBy) this.ride(fs);
     // An older save may have a host standing on the ground with a ship on her cradle: set that ship down beside her, upright and sound.
     for (const fs of this.ships) {
@@ -978,9 +1038,31 @@ export class Fleet {
     this.markCradles();
   }
 
+  /**
+   * Every carried ship on a slot of her host's that takes her, one to a slot:
+   * a save from before the barque (the Packet's one cradle, no slots) puts
+   * her on slot 0; a slot out of range, taken, or not hers moves her to the
+   * first free one that is. One with no such slot left is set free beside her
+   * host (on her rails, where the cradle had her).
+   */
+  private settleSlots(): void {
+    for (const fs of this.ships) {
+      if (!fs.carriedBy) { fs.slot = null; continue; }
+      const host = this.byId(fs.carriedBy);
+      const slots = host ? Fleet.slots(host) : [];
+      const k = fs.slot ?? 0;
+      const clash = host && this.ships.some((o) => o !== fs && o.carriedBy === host.id && o.slot === k);
+      if (host && slots[k]?.accepts.includes(fs.cls) && !clash) { fs.slot = k; continue; }
+      fs.slot = null;
+      const free = host ? this.freeSlot(host, fs.cls, fs) : null;
+      if (free !== null) fs.slot = free;
+      else fs.carriedBy = null;
+    }
+  }
+
   /** A fleet of one: the flown ship, of this class (a new game, or an old save). */
   reset(cockpit: Ship, cls: ClassId = 'packet'): void {
-    this.ships = [{ id: 's1', name: SHIP_CLASSES[cls].name, cls, ship: cockpit, stores: emptyStores(cls), carriedBy: null, hire: null }];
+    this.ships = [{ id: 's1', name: SHIP_CLASSES[cls].name, cls, ship: cockpit, stores: emptyStores(cls), carriedBy: null, slot: null, hire: null }];
     this.active = 0;
     this.seq = 1;
     this.refit(this.current);

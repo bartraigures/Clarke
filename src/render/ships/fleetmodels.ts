@@ -9,6 +9,7 @@ import { buildPacket, SCALE } from './packet';
 import { buildTug } from './tug';
 import { buildLander } from './lander';
 import { buildAirLander } from './airlander';
+import { buildBarque } from './barque';
 
 let cradleMat: THREE.Material | null = null;
 
@@ -43,6 +44,7 @@ export function buildShipModel(cls: ClassId): THREE.Group {
   if (cls === 'hoy') return buildTug();
   if (cls === 'lander') return buildLander();
   if (cls === 'lighter') return buildAirLander();
+  if (cls === 'barque') return buildBarque(); // her cradles are part of her; the ships on them are drawn as ships of their own
   const p = buildPacket();
   p.add(buildCradle());
   return p;

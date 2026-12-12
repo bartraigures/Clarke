@@ -29,7 +29,10 @@ import { isClassId } from './sim/shipclass';
  *   5: the fleet. `fleet`: every ship owned or hired (src/sim/fleet.ts), which one
  *      is flown (she is `ship`, her hold the economy's), and each other one's
  *      state, class, name, hold and fittings, cradle and hire. Older saves are a
- *      fleet of one, the Packet.
+ *      fleet of one, the Packet. Since the barque each carried ship has a
+ *      `slot` (which of her host's cradles); saves without one are read as
+ *      slot 0, the Packet's one cradle (sim/fleet.ts settleSlots), so the
+ *      version stays 5.
  */
 export const SAVE_VERSION = 5;
 
@@ -314,6 +317,8 @@ function check(s: any): void {
       if (st.grapple !== null && typeof st.grapple !== 'string') fail(`${w}.stores.grapple`);
     }
     if (x.carriedBy !== null) str(x.carriedBy, `${w}.carriedBy`);
+    // (A cradle slot, since the barque: missing in older saves, which had the Packet's one cradle.)
+    if (x.slot !== undefined && x.slot !== null && !(Number.isInteger(x.slot) && x.slot >= 0)) fail(`${w}.slot`);
     if (x.hire !== null) { str(obj(x.hire, `${w}.hire`).station, `${w}.hire`); num(x.hire.rate, `${w}.hire`); num(x.hire.since, `${w}.hire`); }
   });
   for (const x of ships) if (x.carriedBy !== null && (!ids.has(x.carriedBy) || x.carriedBy === x.id)) fail('fleet.carriedBy');

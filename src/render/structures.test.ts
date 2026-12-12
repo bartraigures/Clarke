@@ -181,7 +181,7 @@ describe('carriers', () => {
       const d = m.getObjectByName('drive');
       expect(d).toBeTruthy();
       expect(d!.visible).toBe(false);
-      expect(carrier(sys.get(id)).bays.length).toBe(24);
+      expect(carrier(sys.get(id)).bays.length).toBe(28); // 24 berths and 4 great berths (barques)
     }
   });
 });
