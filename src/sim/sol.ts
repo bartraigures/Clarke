@@ -39,6 +39,14 @@ export interface BodyDef {
    * ship, src/sim/grapple.ts moveRock); absent for a body on its own orbit.
    */
   elements0?: Elements;
+  /**
+   * A loose boulder's working frame (src/sim/boulderfield.ts): the radius, m,
+   * of the frame a ship is counted in round it, in place of its Laplace sphere
+   * (metres, for a rock of a thousand tonnes). Entered only on request (the
+   * grapple's pilot), never by a ship passing by: ship.ts findEvent and rehome
+   * leave such bodies out.
+   */
+  frame?: number;
   /** Ring system: its extent, m. The profile is public/data/rings_<id>.json; photometry and shadows in src/sim/rings.ts. */
   rings?: { inner: number; outer: number };
   /** For a station: which of the station designs it is built to. Default 'drum'. */

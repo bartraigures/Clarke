@@ -46,7 +46,7 @@ import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
-import { addSites, carrierPassage, cargoMass, createEconomy, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
+import { addSites, carrierPassage, cargoMass, createEconomy, goodById, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { MINING_GEAR, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
 import { createMiningPanel } from './ui/mining';
 import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
@@ -55,6 +55,7 @@ import {
   type PushDirName,
 } from './sim/grapple';
 import { buildGrapple } from './render/ships/grapple';
+import { BoulderCatalogue, berthGap, oreValue, planHop, spinRefusal } from './sim/boulderfield';
 import { Fleet, cradleOrigin, type FleetShip } from './sim/fleet';
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
@@ -763,7 +764,7 @@ cross.frame = SOLSYS;
 /** The economy: markets, credits and the hold. Replaced when a save is loaded. */
 let econ = createEconomy();
 /** The ships owned (src/sim/fleet.ts): `ship` is the one flown; her class sets her drive, tanks, legs and port (src/sim/shipclass.ts). */
-const fleet = new Fleet(ship, () => econ.account, (id) => sys.get(id));
+const fleet = new Fleet(ship, () => econ.account, (id) => bodyById(id)); // (a boulder is brought into the world if a ship is at one)
 const flownClass = () => SHIP_CLASSES[fleet.current.cls];
 /** Market sites of each generated system made so far, to add again to an economy restored from a save. */
 const tradeSites: StationSite[][] = [];
@@ -1499,7 +1500,7 @@ let meetable: ReturnType<typeof shipsToMeet> = [];
 /** The ship is round a different star: the autopilot's places and the stations within reach are that star's. */
 function listDestinations() {
   const H = here();
-  destinations = sys.bodies.filter((b) => b.def.kind !== 'star' && sysOf(b) === H);
+  destinations = sys.bodies.filter((b) => b.def.kind !== 'star' && !b.def.frame && sysOf(b) === H); // boulders: the Boulders row
   stations = destinations.filter((b) => b.def.kind === 'station');
   visitors = destinations.filter(isVisitor);
   plan.setDestinations(destinationList());
@@ -1548,8 +1549,9 @@ const plan = createPlanPanel(ship, {
       cross.ship.coast();
       say('Drive cut: coasting');
     }
-    if (auto.target) auto.status = 'Autopilot cancelled';
+    if (auto.target || bgo.target) auto.status = 'Autopilot cancelled';
     auto.target = null;
+    bgo.target = null;
     stopSurface(); // and the landing autopilot
   },
   starAdvice,
@@ -1560,8 +1562,14 @@ const plan = createPlanPanel(ship, {
     || (!cross.ship && !ship.docked && !ship.crashed && !!groundFor(ship.parent)
       && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - ship.parent.def.radius < 600e3),
   landing: (what) => void (what === 'pad' ? landAtPad() : what === 'here' ? landHere() : climbToOrbit()),
-  grapple: () => (ship.clampedTo ? 'release' : !cross.ship && !ship.docked && !ship.crashed && !!econ.account.grapple && !clampRefusal(ship.parent)
-    && Math.hypot(ship.r.x, ship.r.y, ship.r.z) < 20 * ship.parent.def.radius + 5000 ? 'clamp' : null),
+  grapple: () => {
+    if (ship.clampedTo) return 'release';
+    const rock = rockAtHand(); // a boulder beside her, or the body she is round
+    return !cross.ship && !ship.docked && !ship.crashed && !!econ.account.grapple && !clampRefusal(rock)
+      && (rock !== ship.parent || Math.hypot(ship.r.x, ship.r.y, ship.r.z) < 20 * rock.def.radius + 5000) ? 'clamp' : null;
+  },
+  boulders: () => boulderRows,
+  boulderGo: (id) => void boulderGo(id),
   grappleAct: (what) => void (what === 'clamp' ? clampAtPole() : what === 'clampeq' ? clampAtEquator() : releaseRock()),
 });
 
@@ -3040,10 +3048,10 @@ function grappleTick(): void {
 let lastPushNote = -Infinity;
 /** Clamp on at the pole of this rock nearest her, by the autopilot (key 5). */
 function clampAtPole(pole?: 1 | -1): string {
-  const body = ship.parent;
+  const body = rockAtHand();
   if (ship.clampedTo) return say(`Already clamped to ${body.def.name}: u lets go`), 'Clamped';
   if (!ship.grapple) return say('No rock grapple fitted (b: station services at a yard)'), 'No grapple';
-  const no = clampRefusal(body);
+  const no = clampRefusal(body) ?? enterRock(body);
   if (no) return say(no, 7000), no;
   const ground = groundFor(body);
   if (!ground) return say(`No ground model for ${body.def.name}`), 'No ground';
@@ -3058,10 +3066,10 @@ function clampAtPole(pole?: 1 | -1): string {
  * the spin axis in pulses as the rock turns.
  */
 function clampAtEquator(): string {
-  const body = ship.parent;
+  const body = rockAtHand();
   if (ship.clampedTo) return say(`Already clamped to ${body.def.name}: u lets go`), 'Clamped';
   if (!ship.grapple) return say('No rock grapple fitted (b: station services at a yard)'), 'No grapple';
-  const no = clampRefusal(body);
+  const no = clampRefusal(body) ?? enterRock(body);
   if (no) return say(no, 7000), no;
   const ground = groundFor(body);
   if (!ground) return say(`No ground model for ${body.def.name}`), 'No ground';
@@ -3071,7 +3079,9 @@ function clampAtEquator(): string {
 }
 function clampAtPoint(lat: number, lon: number): string {
   if (!ship.grapple) return say('No rock grapple fitted (b: station services at a yard)'), 'No grapple';
-  return startSurface(() => SurfacePilot.clamp(ship, ship.parent, { lat, lon }, 'radial'));
+  const body = rockAtHand(), no = enterRock(body);
+  if (no) return say(no, 7000), no;
+  return startSurface(() => SurfacePilot.clamp(ship, body, { lat, lon }, 'radial'));
 }
 /** Let go of the rock (u): the screws back out and she drifts off along her axis; the pilot has her. */
 function releaseRock(): string {
@@ -3079,6 +3089,7 @@ function releaseRock(): string {
   if (!rock) return say('Not clamped to anything'), 'Not clamped';
   stopSurface();
   ship.release();
+  if (isBoulder(rock)) ship.changeFrame(rock.parent!); // its pull is nothing: count her round the Sun again
   grappleTick();
   setFlight(true);
   say(`Let go of ${rock.def.name}: drifting off at 0.25 m/s. Hand control`, 7000);
@@ -3751,6 +3762,215 @@ function setVisitors(list: VisitorSnap[]): void {
   for (const b of sys.bodies.filter(isVisitor)) removeVisitor(b.def.id);
   for (const x of list) addVisitor({ ...ramaDef(x.el, x.name), id: x.id, spinAxis: { ...x.axis } });
 }
+// ---------- loose boulders: the hoy's work (sim/boulderfield.ts, docs/mining.md stage 2) ----------
+// 240 boulders in six fields trailing small asteroids, as plain data. Only the
+// nearest dozen (and any targeted, clamped to, moved, focused or holding a
+// fleet ship) are bodies in the System with a model and a label; the rest
+// come and go as she moves. A boulder's frame is entered only to clamp on.
+const boulderCat = new BoulderCatalogue(SOL);
+/** Boulders made bodies at most at once by nearness (more are kept for the reasons above). */
+const BOULDERS_LIVE = 12;
+/** Made bodies within this distance of her; listed in the Boulders row (the nearest eight) within BOULDERS_LIST. */
+const BOULDERS_NEAR = 1e7, BOULDERS_LIST = 1e8;
+/** Hold this far off a boulder's surface, m. */
+const BOULDER_STANDOFF = 300;
+const isBoulder = (b: Body | null | undefined): b is Body => !!b && !!b.def.frame && !!boulderCat.get(b.def.id);
+/** A body by id, bringing a boulder into the world if it is one (for saves and the fleet). */
+function bodyById(id: string): Body {
+  return findBody(id) ?? addBoulder(id) ?? sys.get(id);
+}
+/** The asteroid whose field a boulder is in (null for anything else). */
+function fieldOf(b: Body): Body | null {
+  const fb = b.def.frame ? boulderCat.get(b.def.id) : undefined;
+  return fb ? findBody(fb.field) ?? null : null;
+}
+/** Make a catalogued boulder a body, with its model and label (no orbit line until it is moved). */
+function addBoulder(id: string): Body | undefined {
+  const have = findBody(id);
+  if (have) return have;
+  const fb = boulderCat.get(id);
+  if (!fb) return undefined;
+  const [b] = sys.add([{ ...fb.def, elements: { ...fb.def.elements! } }]);
+  sys.update(state.t);
+  const target: Target = { name: fb.def.name, kind: fb.def.kind, radius: fb.def.radius, pos: b.pos, body: b };
+  targets.push(target);
+  const v = makeView(target);
+  if (v.orbit) {
+    scene.remove(v.orbit);
+    v.orbit.geometry.dispose();
+    v.orbit = null;
+  }
+  views.push(v);
+  viewOfBody.set(b, v);
+  return b;
+}
+function dropBoulder(b: Body): void {
+  const v = viewOfBody.get(b);
+  if (v) {
+    scene.remove(v.object);
+    v.object.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
+    if (v.orbit) {
+      scene.remove(v.orbit);
+      v.orbit.geometry.dispose();
+    }
+    v.label.remove();
+    views.splice(views.indexOf(v), 1);
+    targets.splice(targets.indexOf(v.target), 1);
+    viewOfBody.delete(b);
+  }
+  const k = rocks.findIndex((r) => r.body === b);
+  if (k >= 0) rocks.splice(k, 1);
+  sys.remove(b.def.id);
+}
+/** Boulders that must stay bodies whatever their distance. */
+function boulderKeep(b: Body): boolean {
+  return !!b.def.elements0 || b === bgo.target || b === ship.parent || b === state.focus.body || fleet.ships.some((fs) => fs.ship.parent === b);
+}
+/** The nearest boulders to her now (heliocentric), as `near` gives them; empty away from Sol. */
+function boulderScan(n: number, radius: number) {
+  if (cross.ship || here() !== SOLSYS) return [];
+  return boulderCat.near(shipTarget.pos, state.t, n, radius, (fb) => {
+    const b = sys.has(fb.def.id) ? sys.get(fb.def.id) : null;
+    return b?.def.elements0 ? b.def.elements! : null;
+  });
+}
+let boulderRows: { id: string; text: string }[] = [];
+let boulderScanAt = -Infinity;
+/** Twice a second: bring the nearest into the world, let the far ones go, and redo the Boulders row. */
+function boulderTick(): void {
+  bgoTick();
+  const now = performance.now();
+  if (now - boulderScanAt < 500) return;
+  boulderScanAt = now;
+  const near = boulderScan(BOULDERS_LIVE, BOULDERS_LIST);
+  const want = new Set(near.filter((x) => x.distance < BOULDERS_NEAR).map((x) => x.fb.def.id));
+  for (const id of want) addBoulder(id);
+  for (const b of sys.bodies.filter(isBoulder)) {
+    if (want.has(b.def.id) || boulderKeep(b)) continue;
+    dropBoulder(b);
+  }
+  const tonnes = (fb: { boulder: { mass: number } }) => Math.round(fb.boulder.mass / 1000).toLocaleString('en-GB');
+  boulderRows = !econ.account.grapple ? [] : near.slice(0, 8).map((x) => ({
+    id: x.fb.def.id, text: `${x.fb.def.name}  ${x.fb.def.rock}  ${tonnes(x.fb)} t  ${fmtDist(Math.max(0, x.distance - x.fb.def.radius))}`,
+  }));
+}
+// Going to a boulder: hops (sim/boulderfield.ts planHop) until she is beside its berth, then station holding.
+const bgo = { target: null as Body | null, hops: 0, status: '' };
+function boulderGo(id: string): string {
+  const b = addBoulder(id);
+  if (!b) return `No boulder ${id}`;
+  if (cross.ship || ship.docked || ship.landed || ship.crashed) return say('Not from here: undock, lift off or let go first'), 'Not now';
+  if (ship.burn) return say('Burning: wait for the burn to finish'), 'Burning';
+  if (flight.on || surface) setFlight(false);
+  Object.assign(auto, { target: null });
+  ship.nodes = [];
+  Object.assign(bgo, { target: b, hops: 0 });
+  bgoSay(`To ${b.def.name}`);
+  setFocus(viewOfBody.get(b)!.target);
+  return bgo.status;
+}
+/** The boulder pilot's status, shown where the autopilot's is. */
+function bgoSay(status: string): void {
+  bgo.status = status;
+  if (!auto.target) auto.status = status;
+}
+function bgoTick(): void {
+  const b = bgo.target;
+  if (!b) return;
+  // Hand control, another autopilot or a cancelled course: she is no longer ours.
+  if (ship.crashed || ship.docked || ship.landed || cross.ship || flight.on || surface || docking) return void (bgo.target = null);
+  if (ship.burn || ship.nodes.length || auto.target) return;
+  const S = b.parent!;
+  const behind = b.def.radius + BOULDER_STANDOFF;
+  // In a boulder's own frame (one she was clamped to): back round the Sun first.
+  if (ship.parent !== S && isBoulder(ship.parent)) ship.changeFrame(S);
+  if (ship.parent !== S && ship.parent.parent !== S) {
+    // Round a planet or moon: the ordinary autopilot takes her to the field's asteroid first.
+    const fb = boulderCat.get(b.def.id)!;
+    if (bgo.hops > 0) return void (bgo.target = null, bgoSay(`Could not get clear to ${b.def.name}`));
+    bgo.hops = 1;
+    bgoSay(`To ${sys.get(fb.field).def.name} first, then ${b.def.name}`);
+    Object.assign(auto, { target: sys.get(fb.field), mode: 'now', legs: 0, arrival: {} });
+    return;
+  }
+  const hp = vec3(), hv = vec3();
+  hp.x = ship.r.x; hp.y = ship.r.y; hp.z = ship.r.z; hv.x = ship.v.x; hv.y = ship.v.y; hv.z = ship.v.z;
+  if (ship.parent !== S) {
+    hp.x += ship.parent.relPos.x; hp.y += ship.parent.relPos.y; hp.z += ship.parent.relPos.z;
+    hv.x += ship.parent.relVel.x; hv.y += ship.parent.relVel.y; hv.z += ship.parent.relVel.z;
+  }
+  const g = berthGap(hp, hv, b, behind, ship.t);
+  if (ship.parent === S && g.gap < 2000 && g.closing < 0.5) {
+    ship.holdStation(b, behind);
+    say(`Holding station ${BOULDER_STANDOFF} m off ${b.def.name}: clamp on from the Rock row (5)`, 8000);
+    bgo.target = null;
+    return bgoSay(`Holding station ${BOULDER_STANDOFF} m off ${b.def.name}`);
+  }
+  if (bgo.hops >= 6) return void (bgo.target = null, bgoSay(`Gave up on ${b.def.name}`));
+  const hop = planHop(ship, b, behind, ship.t, Math.max(10, 0.5 * ship.dvLeft));
+  if (!hop.ok) return void (say(hop.reason, 8000), (bgo.target = null), bgoSay(hop.reason));
+  ship.nodes = hop.nodes;
+  ship.armed = true;
+  bgo.hops++;
+  bgoSay(`${bgo.hops > 1 ? 'Trimming in on' : 'Hop to'} ${b.def.name}: ${fmtDuration(hop.tof)}, ${fmtSpeed(hop.dv)}`);
+}
+/** The rock the grapple would clamp on to: a boulder within its frame beside her, else the body she is round. */
+function rockAtHand(): Body {
+  if (isBoulder(ship.parent)) return ship.parent;
+  let best: Body | null = null, bestD = Infinity;
+  for (const b of sys.bodies) {
+    if (!isBoulder(b) || b.parent !== ship.parent) continue;
+    const d = Math.hypot(ship.r.x - b.relPos.x, ship.r.y - b.relPos.y, ship.r.z - b.relPos.z);
+    if (d < b.soi && d < bestD) [best, bestD] = [b, d];
+  }
+  return best ?? ship.parent;
+}
+/** Into a boulder's frame to clamp on (her state re-expressed, nothing else changed); why not, or null. */
+function enterRock(body: Body): string | null {
+  if (ship.parent === body || !isBoulder(body)) return null;
+  const spin = spinRefusal(body.def, ship.rcsAccel, ship.noseReach);
+  if (spin) return spin;
+  return ship.changeFrame(body) ? null : `Cannot close on ${body.def.name} now`;
+}
+/** window.space.boulders: for the console and test scripts. */
+const boulderApi = {
+  /** The n nearest boulders: index for goto/info, id, name, rock, tonnes, diameter, turn, distance. */
+  near: (n = 8) => boulderScan(n, 1e12).map((x) => ({
+    i: x.fb.index, id: x.fb.def.id, name: x.fb.def.name, rock: x.fb.def.rock, tonnes: Math.round(x.fb.boulder.mass / 1000),
+    diameterM: +x.fb.boulder.diameter.toFixed(1), turnMin: +(x.fb.boulder.spin.period / 60).toFixed(1), km: +(x.distance / 1e3).toFixed(1),
+    live: sys.has(x.fb.def.id),
+  })),
+  /** Fly to boulder i (catalogue index or id) and hold station beside it. */
+  goto: (i: number | string) => {
+    const fb = typeof i === 'number' ? boulderCat.all[i] : boulderCat.get(i);
+    return fb ? boulderGo(fb.def.id) : `No boulder ${i}`;
+  },
+  /** One boulder in full. */
+  info: (i: number | string) => {
+    const fb = typeof i === 'number' ? boulderCat.all[i] : boulderCat.get(i);
+    if (!fb) return `No boulder ${i}`;
+    const b = findBody(fb.def.id), el = b?.def.elements ?? fb.def.elements!;
+    const p = vec3();
+    stateAt(el, SOL[0].mu + fb.def.mu, state.t, p);
+    const c = flownClass(), load = shipLoad(econ.account) + fleet.carriedMass(fleet.current);
+    const f = classFigures(c, load, fb.boulder.mass / 1000);
+    const price = { C: goodById('carbonore')!.base, S: goodById('stonyore')!.base, M: goodById('metalore')!.base };
+    return {
+      i: fb.index, id: fb.def.id, name: fb.def.name, field: fb.field, rock: fb.def.rock, tonnes: +(fb.boulder.mass / 1000).toFixed(1),
+      diameterM: +fb.boulder.diameter.toFixed(2), densityKgM3: Math.round(fb.boulder.density), turnMin: +(fb.boulder.spin.period / 60).toFixed(2),
+      resourcesT: Object.fromEntries(Object.entries(fb.boulder.resources).map(([k, v]) => [k, +v.toFixed(3)])),
+      oreValueCr: Math.round(oreValue(fb, price)),
+      km: +(Math.hypot(p.x - shipTarget.pos.x, p.y - shipTarget.pos.y, p.z - shipTarget.pos.z) / 1e3).toFixed(2),
+      moved: !!b?.def.elements0, live: !!b,
+      spin: spinRefusal(fb.def, ship.rcsAccel, ship.noseReach) ?? 'she can follow its turn',
+      // The flown ship clamped to it, on full tanks: the rocket equation on the pair.
+      pair: { ship: c.name, dvFullTanksMs: Math.round(f.dvCapacity), accelMs2: +f.accel.toFixed(3), pushMN: +(f.push / 1e6).toFixed(2) },
+      going: bgo.target?.def.id === fb.def.id ? bgo.status : null,
+    };
+  },
+  status: () => bgo.status,
+  catalogue: boulderCat,
+};
 /** Rama appears: perihelion `days` from now, coming in across the Earth's orbit. */
 function createRama(days = 120): string {
   const b = addVisitor(makeRama(state.t, { daysToPerihelion: days }));
@@ -3999,7 +4219,7 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
       if (!st || st.pc === null) throw new Error('no such star in the catalogue');
       ensureSystem(st);
     },
-    find: findBody,
+    find: (id) => findBody(id) ?? addBoulder(id), // a boulder named by the save comes into the world
     setVisitors,
   });
   mid.changing = true;
@@ -4311,6 +4531,7 @@ renderer.setAnimationLoop(() => {
     }
   }
   autopilotTick();
+  boulderTick(); // boulders near her into the world, far ones out; a hop to one
   tradeUi.update(); // opens on docking, closes on undocking
   fleetPanel.update();
   // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
@@ -4514,7 +4735,7 @@ renderer.setAnimationLoop(() => {
     const s = v.screen;
     let show = s.visible && v.object.visible;
     const isFocus = v.target === f;
-    const parentBody = v.target.body ? v.target.body.parent : ship.parent;
+    const parentBody = v.target.body ? (fieldOf(v.target.body) ?? v.target.body.parent) : ship.parent; // a boulder's label gives way to its field's asteroid
     const parent = parentBody && viewOfBody.get(parentBody)!.screen;
     // Drop labels that would sit on top of their parent's.
     if (show && !isFocus && parent && parent.visible) show = Math.hypot(s.x - parent.x, s.y - parent.y) > 26;
@@ -4601,7 +4822,7 @@ renderer.setAnimationLoop(() => {
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, fleet: fleetApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, boulders: boulderApi, fleet: fleetApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 /** window.space.rings: Saturn's rings (sim/rings.ts, render/rings.ts). view('lit'|'unlit'|'shadow'|'ringshadow'|'edge', km) puts the camera there. */
 (window as unknown as { space: Record<string, unknown> }).space.rings = {

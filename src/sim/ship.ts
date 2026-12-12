@@ -111,6 +111,13 @@ function dist(parent: Body, el: Elements, c: Body, t: number): number {
   stateAt(c.def.elements!, c.orbitMu, t, sB);
   return Math.hypot(sA.x - sB.x, sA.y - sB.y, sA.z - sB.z);
 }
+const vA = vec3(), vB = vec3();
+/** Distance to c, and the speed of one against the other, at t. */
+function distSpeed(parent: Body, el: Elements, c: Body, t: number): { d: number; s: number } {
+  stateAt(el, parent.def.mu, t, sA, vA);
+  stateAt(c.def.elements!, c.orbitMu, t, sB, vB);
+  return { d: Math.hypot(sA.x - sB.x, sA.y - sB.y, sA.z - sB.z), s: Math.hypot(vA.x - vB.x, vA.y - vB.y, vA.z - vB.z) };
+}
 
 /** First time in (t0, tMax) at which the orbit enters child c's sphere of influence. */
 function firstEncounter(parent: Body, el: Elements, c: Body, t0: number, tMax: number): number | null {
@@ -122,18 +129,25 @@ function firstEncounter(parent: Body, el: Elements, c: Body, t0: number, tMax: n
   const vChild = Math.sqrt((c.orbitMu * (1 + ce.e)) / periapsis(ce));
   const vSum = vShip + vChild; // the two can never close faster than this
   const floor = (0.2 * c.soi) / vSum;
+  // A second safe step, for two bodies moving together (a ship holding station in an asteroid's field): their
+  // speed against each other, s, can grow by no more than the two pulls towards the parent together, A, so in a
+  // time h they close by at most s h + A h^2 / 2. Far better than the sum of speeds when s is small.
+  const A = parent.def.mu / periapsis(el) ** 2 + c.orbitMu / periapsis(ce) ** 2;
+  const safe = (gap: number, s: number) => Math.max(gap / vSum, A > 0 && Number.isFinite(A) ? (Math.sqrt(s * s + 2 * A * gap) - s) / A : 0);
 
   // Step forward by as much as is certain not to jump over the sphere: the
   // gap to it divided by the fastest possible closing speed. Far away that is
   // days at a time; close in it shortens to seconds, so nothing is missed
   // however small the body.
   let t = t0;
-  let d = dist(parent, el, c, t0);
+  let { d, s } = distSpeed(parent, el, c, t0);
   // If we start inside (we have just left this SOI), wait until we are clear of it.
   let wasInside = d < c.soi * 1.001;
   for (let guard = 0; t < tMax && guard < 400000; guard++) {
-    const tn = Math.min(tMax, t + Math.max(floor, wasInside ? floor : (d - c.soi) / vSum));
-    const dn = dist(parent, el, c, tn);
+    const tn = Math.min(tMax, t + Math.max(floor, wasInside ? floor : safe(d - c.soi, s)));
+    const ds = distSpeed(parent, el, c, tn);
+    const dn = ds.d;
+    s = ds.s;
     const inside = dn < c.soi;
     if (inside && !wasInside) {
       let lo = t, hi = tn;
@@ -173,7 +187,7 @@ export function findEvent(parent: Body, el: Elements, t0: number, air = false): 
     if (t !== null && t < best.t) best = { t, kind: 'exit', body: parent.parent };
   }
   for (const c of parent.children) {
-    if (!(c.soi > 0)) continue; // stations have no gravity to be captured by
+    if (!(c.soi > 0) || c.def.frame) continue; // stations have no gravity to be captured by; a boulder's frame is entered on request
     const t = firstEncounter(parent, el, c, t0, best.t);
     if (t !== null && t < best.t) best = { t, kind: 'enter', body: c };
   }
@@ -345,7 +359,7 @@ function rehome(s: FlightState): boolean {
     return true;
   }
   for (const c of s.parent.children) {
-    if (!(c.soi > 0)) continue;
+    if (!(c.soi > 0) || c.def.frame) continue;
     const ce = c.def.elements!;
     // Cheap rejection: not within the band of radii this child ever occupies.
     if (Math.abs(d - ce.a) > ce.a * ce.e + c.soi) continue;
@@ -1828,6 +1842,23 @@ export class Ship {
     this.airLosses = [];
     this.event = findEvent(this.parent, this.el, this.t, true);
     this.version++;
+  }
+
+  /**
+   * Count her from now round `to`: a child of her parent (entering a loose
+   * boulder's frame, sol.ts `frame`, which nothing enters by itself) or her
+   * parent's parent (leaving it). Exact: the same state, re-expressed. Not
+   * while docked, landed or burning. Returns whether it was done.
+   */
+  changeFrame(to: Body): boolean {
+    if (this.docked || this.landed || this.crashed || this.burn || this.habitat) return false;
+    if (to.parent === this.parent) enterFrame(to, this.r, this.v, this.t);
+    else if (this.parent.parent === to) exitFrame(this.parent, this.r, this.v, this.t);
+    else return false;
+    this.parent = to;
+    this.setOrbitFromState();
+    this.event = findEvent(this.parent, this.el, this.t);
+    return true;
   }
 
   setOrbitFromState(): void {
