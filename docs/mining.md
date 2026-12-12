@@ -30,7 +30,7 @@ Status 2026-12-12: **stage 1a built (sim/mining.ts, ui/mining.ts, render/ships/m
 
 Consequence: today only spheres are landable (`landability()` in `worldground.ts` rejects every `kind: 'asteroid'` as lumpy). So stage 1 splits:
 - **1a** mining gear, ore, refineries, mining panel: works wherever the ship is landed (Ceres, moons, generated worlds).
-- **1b** milligravity touchdown on the lumpy asteroids (Bennu, Eros, Ida, Psyche...), matching the rendered shape.
+- **1b** milligravity touchdown on the lumpy asteroids (Bennu, Eros, Ida, Psyche...), matching the rendered shape. **Built 2026-12-12** (`sim/rockshape.ts`, `rockground.ts`, `rockpilot.ts`; anchors in `landings.ts`). Gravity near a rock is still a point mass: an ellipsoid or polyhedron field for Eros-like peanuts is a known follow-up.
 - **1e** ore containers: buy/own containers, clamp points on the Packet (and dredger), fill by mining, unload at refineries; mass and Δv; model; retune prices for tonnes per trip.
 - **1d** pushing a rock: anchored ship + body fly as one mass; the body leaves its Kepler rails and becomes a flown object (saved); despin first; then deliver whole rocks (with stage 2's boulders) to a buyer or park them in orbit.
 - **1c** ship ownership (several ships, switch, save) and the dredger: model, buying one, unattended mining over time, transferring ore to the Packet.
