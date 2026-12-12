@@ -66,21 +66,8 @@ const RECENT = 600;
 const CACHE_MARGIN = 50, CACHE_TIME = 30;
 const wrapPi = (x: number) => x - 2 * Math.PI * Math.floor((x + Math.PI) / (2 * Math.PI));
 
-/** A hull as spheres in ship axes (x forward), m. */
-export interface HullSphere { at: Vec3; r: number }
-
-const line = (x0: number, x1: number, r: number): HullSphere[] => {
-  const n = Math.max(1, Math.ceil((x1 - x0) / r));
-  return Array.from({ length: n + 1 }, (_, i) => ({ at: vec3(x0 + ((x1 - x0) * i) / n, 0, 0), r }));
-};
-/** Hulls by ship class: the Packet's from collision.ts; the others as a line of spheres down the axis, as wide as the hull. */
-export const HULLS: Record<string, HullSphere[]> = {
-  packet: HULL,
-  hoy: line(-20, 19.5, 4.5),
-  lander: line(-11, 17.4, 5),
-  lighter: line(-12, 28, 6),
-};
-export const hullFor = (classId: string): HullSphere[] => HULLS[classId] ?? HULL;
+export { HULLS, hullFor, type HullSphere } from './hulls';
+import type { HullSphere } from './hulls';
 
 /** Mass per m2 of ring, per unit optical depth, in radii lo..hi under a law, kg. */
 export function massPerTau(law: SizeLaw, lo: number, hi: number): number {
@@ -191,7 +178,7 @@ export class RingHitter {
    * changed: the caller takes the damage, the velocity change and the
    * knocked pieces.
    */
-  sweep(path: ShipPath, q: Quat, t0: number, t1: number, massKg: number, hull: HullSphere[] = HULL): RingSweep {
+  sweep(path: ShipPath, q: Quat, t0: number, t1: number, massKg: number, hull: readonly HullSphere[] = HULL): RingSweep {
     const out: RingSweep = { energy: 0, damage: 0, swept: 0, hits: [], knocked: [], dv: vec3(), speed: 0, first: NaN };
     if (!(t1 > t0)) return out;
     for (const [id, t] of this.recent) if (Math.abs(t1 - t) > RECENT) this.recent.delete(id);
@@ -241,7 +228,7 @@ export class RingHitter {
   }
 
   /** Sweep one stretch of her path in chunks of straight relative motion. */
-  private window(path: ShipPath, q: Quat, wa: number, wb: number, M: number, hull: HullSphere[], reach: number, zone: number, out: RingSweep, dvRing: Vec3): void {
+  private window(path: ShipPath, q: Quat, wa: number, wb: number, M: number, hull: readonly HullSphere[], reach: number, zone: number, out: RingSweep, dvRing: Vec3): void {
     const F = this.F;
     const r = vec3(), v = vec3(), pa = vec3(), pb = vec3(), va = vec3(), vb = vec3(), rel = vec3(), tmp = vec3();
     // Harmless all through (sampled at both ends and the middle)? Then there is nothing to do.

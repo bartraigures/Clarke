@@ -71,8 +71,8 @@ Radiators (all ships) are dark grey coated panels; only their coolant tubes glow
 
 ## Known gaps
 
-- Station collisions still use the Packet's hull spheres for every class (`collision.ts HULL`): a barque's ring and radiators pass through structure the Packet's hull would not reach.
-- At a station (not a carrier) she docks at any port, and her 180 m hull may overlap ships at neighbouring ports (nothing checks ship against ship when docked).
+- Done (2026-12-12): every class has its own hull spheres (`sim/hulls.ts`; the barque 79, her ring as 30 spheres carrying its spin, so a touch against it slides at 9.5 m/s), used for stations, ring pieces and other ships (`sim/shiphit.ts`). Ships on her cradles are part of her hull.
+- Done (2026-12-12): ports are given only with room for her hull beside the ships lying at the neighbouring ports (`shiphit.ts portClear`, `harbour.ts berthsClash`, DOCK_CLEAR 5 m, her roll taken as any).
 - Not yet seen in a browser.
 
 ## Ideas for the survey kit (visual only for now)

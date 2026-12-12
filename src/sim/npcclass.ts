@@ -143,3 +143,9 @@ export function npcTripFuel(c: NpcClass, dv: number, cargoTonnes: number): numbe
 
 /** Does she burn caloric (a torch), or plain reaction mass? */
 export const burnsCaloric = (c: NpcClass) => c.tank.exhaustVelocity >= 1e6;
+
+/** Her mass for a collision, kg: dry, half her tanks and half her hold (what each NPC carries is not tracked). */
+export const npcMassKg = (id: NpcClassId): number => {
+  const c = NPC_CLASSES[id];
+  return (c.dryTonnes + 0.5 * npcPropellant(c) + 0.5 * c.holdTonnes) * 1000;
+};

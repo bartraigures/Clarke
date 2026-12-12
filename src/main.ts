@@ -31,7 +31,7 @@ import { createPlanPanel, shipDestinations, type ArrivalChoice, type Destination
 import { createSky } from './render/sky';
 import { buildStation, spinStation } from './render/station';
 import { createDockingDisplay } from './ui/docking';
-import { SHIP_PORT, approach, contact, stationPorts, undock, type Approach } from './sim/docking';
+import { SHIP_PORT, approach, contact, portOf, stationPorts, undock, type Approach } from './sim/docking';
 import { qFromAxes, qslerp } from './sim/quat';
 import { DockPilot, canDock } from './sim/dockpilot';
 import { CradlePilot, cradleApproachView } from './sim/cradlepilot';
@@ -40,7 +40,7 @@ import { ringAngle } from './sim/barque';
 import { SHIP_STANDOFF, isShipBody, shipBody, shipGoal, shipIdOf, shipsToMeet, type ShipGoal } from './sim/rendezvous';
 import { HabPilot } from './sim/habpilot';
 import { ENTER, EYE_IN, HAB_WARP, axial, habReadout, hoverState, within } from './sim/spinhab';
-import { collide } from './sim/collision';
+import { HULL, collide } from './sim/collision';
 import { buildRock, isRock } from './render/rocks';
 import { buildRingDisc, loadRings, ringedGlobeMaterial } from './render/rings';
 import { regionAt, ringViewDirection, sunElevation, tauAt, type RingView } from './sim/rings';
@@ -65,7 +65,7 @@ import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
 import { GOODS, REACTION_MAX, addSites, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { ARMS, armById, armsOf, armsSoldAt, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
-import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo } from './sim/damage';
+import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hitAt, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo } from './sim/damage';
 import { HEAT_SHOWN, WEAPON_LIMIT, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
 import { setArms } from './render/ships/raiderkit';
 import { buildPacketArms } from './render/ships/packetarms';
@@ -124,8 +124,8 @@ import { siteGroundJob, siteTable, tranquilityJob, type SiteGround, type Tranqui
 // Other ships: Sol's traffic as voyage records that move the markets (docs/npcs.md N1).
 import { LINES as LINE_NAMES, Traffic, solPorts, type NpcShip } from './sim/traffic';
 import { createTrafficView, npcLabel } from './render/traffic';
-import { NPC_CLASSES } from './sim/npcclass';
-import { CAP as NEAR_CAP, NearField, STILL_CAP as NEAR_STILL_CAP, nearCaps } from './sim/nearfield';
+import { NPC_CLASSES, npcMassKg } from './sim/npcclass';
+import { CAP as NEAR_CAP, NearField, STILL_CAP as NEAR_STILL_CAP, nearCaps, type NearShip } from './sim/nearfield';
 import { contactList, sensorRange, type ContactFilter, type Observer } from './sim/contacts';
 import { stateIn } from './sim/legestimate';
 import { createContactsPanel } from './ui/contacts';
@@ -136,8 +136,11 @@ import { createTouchUi } from './ui/touch';
 import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, arrivalWhy, isNpcBody, npcGoal, npcIdOf, npcStandoff, type NpcGoal } from './sim/npcmeet';
 // Weapons (docs/privateer.md stage P2): the fight, ships off their timetables, the practice hulk, the panel and the effects.
 import { C_LIGHT, DRONE, Fight, LASER, SLUG, TICK, presentedSize, type CombatTarget, type HeatPort, type StateFn } from './sim/combat';
-import { LooseShips, lookAlong, npcLayout } from './sim/npcloose';
-import { HULK_PREFIX, hulkState, makeHulk, placeHulk, type Hulk } from './sim/hulk';
+import { LooseShips, lookAlong, npcLayout, type LooseShip } from './sim/npcloose';
+import { HULK_MASS, HULK_PREFIX, hulkState, knockHulk, makeHulk, placeHulk, type Hulk } from './sim/hulk';
+import { resolveShips, sweepShips, type HullBody, type Lying, type RelMotion, type ShipBlow, type ShipContact } from './sim/shiphit';
+import { hullReach } from './sim/hulls';
+import { playerAtPort } from './sim/harbour';
 import { buildHulkModel, createCombatView, type CombatDraw } from './render/combat';
 import { createCombatPanel, estimateParts } from './ui/combat';
 
@@ -2557,7 +2560,7 @@ function startDocking(station: Body) {
   held.clear();
   flight.lights = true;
   // A port no other ship holds (sim/harbour.ts), the nearest; held for her while she docks.
-  const free = inSol() && station.def.kind === 'station' ? nearField.portForPlayer(station.def.id, shipTarget.pos, state.t) : null;
+  const free = inSol() && station.def.kind === 'station' ? nearField.portForPlayer(station.def.id, shipTarget.pos, state.t, lyingAt(station, false)) : null; // (the NPCs' own ports: the harbour's)
   docking = new DockPilot(ship, station, free);
 }
 
@@ -4315,7 +4318,7 @@ function combatTick(): void {
   }
   for (const { h, view } of hulks) {
     placeHulk(h.body, state.t);
-    const q = lookAlong(h.body.relVel); // nose along her orbit, as she was left
+    const q = h.q ?? lookAlong(h.body.relVel); // as she was left: nose along her orbit
     view.object.quaternion.set(q[0], q[1], q[2], q[3]);
   }
   ship.heatExtra = heatHook;
@@ -4388,7 +4391,7 @@ function placeHulkAhead(km: number): string {
   targets.push(target);
   hulks.push({ h, view });
   placeHulk(h.body, state.t);
-  const q = lookAlong(h.body.relVel);
+  const q = (h.q = lookAlong(h.body.relVel)); // kept: a knock moves her, it does not turn her
   object.quaternion.set(q[0], q[1], q[2], q[3]);
   if (armedNow()) selectTarget(h.id);
   return `${h.name}: a gutted brig ${km} km ahead on your orbit${armedNow() ? '; targeted (9: weapons)' : ''}`;
@@ -5742,7 +5745,8 @@ const fleetApi = {
     if (!st || st.def.kind !== 'station' || isVisitor(st)) return `No station ${id}`;
     const no = leaveRefusal();
     if (no) return no;
-    const port = fleet.freePort(st, ship.greatBerth); // (at a carrier, a barque takes a great berth)
+    // (at a carrier, a barque takes a great berth; and a port with room for her hull beside the ships docked round it)
+    const port = fleet.freePort(st, ship.greatBerth, { hull: fleet.hullOf(fleet.current), port: flownClass().port.pos }, lyingAt(st));
     if (!port) return `No free port at ${st.def.name}`;
     setFlight(false);
     Object.assign(auto, { target: null, status: 'No destination set', legs: 0 });
@@ -6744,6 +6748,7 @@ renderer.setAnimationLoop(() => {
   npcHoldTick(); // beside another ship: keep with her
   combatTick(); // weapons: the fight up to now, its heat into her store (sim/combat.ts)
   const ringPre = ringSnap(); // where she starts this frame, for the ring pieces she may meet on the way (ringHitTick)
+  shipHitSnap(); // and for the ships she may meet (shipHitTick)
   if (docking) {
     if (docking.flyTo(state.t)) {
       state.warp = 0;
@@ -6776,6 +6781,7 @@ renderer.setAnimationLoop(() => {
   grappleTick(); // a rock clamped or let go, or pushed: drive, tanks and the rock's orbit
   fleetTick(); // the other ships move on; a pinnace may meet a cradle
   damageTick(); // cargo spilled by hits; heat news
+  shipHullTick(); // her hull as stations and ships meet it: her class's, with any ships on her cradles
   // Structure is solid: check the ship against any station it shares an orbit with.
   if (!ship.docked && !ship.crashed && !ship.landed && !ship.habLanded && !docking) {
     for (const st of visitors.length ? [...stations, ...visitors] : stations) {
@@ -6794,6 +6800,7 @@ renderer.setAnimationLoop(() => {
       } else if (!flight.on) setFlight(true); // knocked off its orbit: the pilot has the ship
     }
   }
+  shipHitTick(); // other ships' hulls: NPCs, hulks, her own fleet (sim/shiphit.ts)
   ringHitTick(ringPre); // Saturn's ring pieces: what she swept and struck this frame (sim/ringhit.ts)
   const near = ship.free || ship.docked ? nearStation() : null;
   if (near && ship.free && !docking && near.range < 50) {
@@ -7259,6 +7266,307 @@ function toRing(km: number, heightM: number, relMs: number, where: 'day' | 'shad
   return `In the ring plane at ${km.toLocaleString('en')} km (${reg}, tau ${R ? tauAt(R, rho).toFixed(2) : '?'}), ${Math.abs(heightM)} m ${heightM * side >= 0 ? 'off the sunlit face' : 'off the unlit face'} (${heightM >= 0 ? 'north' : 'south'}), ${relMs} m/s against the ring; ${(((lam - lamSun) * 180) / Math.PI).toFixed(0)}° round from the Sun`;
 }
 
+// ---------- ship against ship (sim/shiphit.ts) ----------
+// The flown ship meets other ships' hulls: the ships the near field flies (moored, docked, under way), ships off their
+// timetables (sim/npcloose.ts), the practice hulks, and her own fleet (docked, parked, in orbit; a ship on a cradle is
+// part of her host). Each frame her motion against each of them is swept (warp-safe: the relative motion's cubic through
+// both ends of the frame, in short straight pieces); a touch is a blow by real masses (restitution 0.2), each ship damaged
+// by her share of it. A struck NPC leaves her timetable as when fired on (she runs, or drifts if the blow disabled her);
+// a scrape below SCRAPE leaves her on it, her station-keeping taking up the nudge. Ramming an NPC is an incident (P4).
+/** Her state at the start of the frame, and her parent's place then (from the end of the last frame). */
+const hitPre = { ok: false, t: 0, parent: null as Body | null, r: vec3(), v: vec3() };
+const hitLastP = { t: NaN, body: null as Body | null, pos: vec3(), vel: vec3() };
+/** Each promoted NPC's place at the end of the last frame (system frame), by index: her start for this frame's sweep. */
+const npcPrev = new Map<number, { t: number; x: number; y: number; z: number; vx: number; vy: number; vz: number }>();
+const hm: RelMotion = { t0: 0, t1: 0, r0: vec3(), v0: vec3(), r1: vec3(), v1: vec3() };
+const meHit: HullBody = { q: [0, 0, 0, 1], hull: HULL, mass: 1 };
+const youHit: HullBody = { q: [0, 0, 0, 1], hull: HULL, mass: 1, fixed: false };
+const hv0 = vec3(), hv1 = vec3();
+let shipHitNoteAt = -Infinity;
+/** A lander within this much of a free cradle on a ship of her fleet is meeting it: the cradle's rules (fleet.cradleContact) have the touch. */
+const CRADLE_GRACE = 40;
+
+/** Is lander `me` within CRADLE_GRACE of a free cradle on `host` that takes her (port to collar)? */
+function cradleGrace(host: FleetShip, me: FleetShip): boolean {
+  const slots = Fleet.slots(host), h = host.ship, s = me.ship;
+  if (h.parent !== s.parent) return false;
+  for (let k = 0; k < slots.length; k++) {
+    const sl = slots[k];
+    if (!sl.accepts.includes(me.cls) || fleet.onSlot(host, k)) continue;
+    const c = qrotate(h.q, sl.pos, hv0), p = qrotate(s.q, portOf(s).pos, hv1);
+    if (Math.hypot(h.r.x + c.x - s.r.x - p.x, h.r.y + c.y - s.r.y - p.y, h.r.z + c.z - s.r.z - p.z) < CRADLE_GRACE) return true;
+  }
+  return false;
+}
+
+function shipHitSnap(): void {
+  hitPre.ok = !(cross.ship || ship.docked || ship.landed || ship.crashed || ship.habLanded || ship.habitat);
+  hitPre.t = ship.t;
+  hitPre.parent = ship.parent;
+  Object.assign(hitPre.r, ship.r);
+  Object.assign(hitPre.v, ship.v);
+}
+
+/** Her hull, with any ships on her cradles, for stations, ring pieces and other ships; and for the harbours' ports. */
+function shipHullTick(): void {
+  const hull = fleet.hullOf(fleet.current);
+  ship.hullSpheres = hull;
+  const key = `${fleet.current.cls}:${hull.length}`;
+  if (playerAtPort.key !== key) Object.assign(playerAtPort, { hull, port: flownClass().port.pos, key });
+}
+
+/** The ships lying at a station now, for choosing a port (station frame): her fleet's docked there, and the NPCs docked there. */
+function lyingAt(station: Body, npcs = true): Lying[] {
+  const out: Lying[] = [];
+  for (const fs of fleet.ships) {
+    const d = fs.ship.docked;
+    if (!d || d.station !== station || d.q || fs === fleet.current) continue;
+    out.push({ origin: d.offset, q: fs.ship.q, hull: fleet.hullOf(fs) });
+  }
+  if (npcs && inSol()) {
+    for (const p of nearField.promoted.values()) {
+      const n = p.near;
+      if (!n || !n.still || n.phase !== 'docked') continue;
+      const o = vec3(n.pos.x - station.pos.x, n.pos.y - station.pos.y, n.pos.z - station.pos.z);
+      if (Math.hypot(o.x, o.y, o.z) > 3 * station.def.radius + 500) continue;
+      out.push({ origin: o, q: n.q, hull: hullFor(n.cls) });
+    }
+  }
+  return out;
+}
+
+/** Fill hm.r1/v1 (other's place and velocity against hers at t1, her parent's frame) from a place relative to `frame`; false if too far to matter. */
+function hitEnd(frame: Body, r: Vec3, v: Vec3, reach: number): boolean {
+  const P = ship.parent;
+  hm.r1.x = frame.pos.x + r.x - P.pos.x - ship.r.x; hm.r1.y = frame.pos.y + r.y - P.pos.y - ship.r.y; hm.r1.z = frame.pos.z + r.z - P.pos.z - ship.r.z;
+  hm.v1.x = frame.vel.x + v.x - P.vel.x - ship.v.x; hm.v1.y = frame.vel.y + v.y - P.vel.y - ship.v.y; hm.v1.z = frame.vel.z + v.z - P.vel.z - ship.v.z;
+  const h = hm.t1 - hm.t0;
+  const mine = Math.hypot(ship.v.x - hitPre.v.x, ship.v.y - hitPre.v.y, ship.v.z - hitPre.v.z);
+  return Math.hypot(hm.r1.x, hm.r1.y, hm.r1.z) < reach + (Math.hypot(hm.v1.x, hm.v1.y, hm.v1.z) + mine) * h + 50;
+}
+/** Fill hm.r0/v0 from the other's place relative to her parent at t0 (r, v). */
+function hitStart(r: Vec3, v: Vec3): void {
+  hm.r0.x = r.x - hitPre.r.x; hm.r0.y = r.y - hitPre.r.y; hm.r0.z = r.z - hitPre.r.z;
+  hm.v0.x = v.x - hitPre.v.x; hm.v0.y = v.y - hitPre.v.y; hm.v0.z = v.z - hitPre.v.z;
+}
+/** No start known (a ship just promoted): a test at the frame's end only. */
+function hitStatic(): void {
+  hm.t0 = hm.t1;
+  Object.assign(hm.r0, hm.r1);
+  Object.assign(hm.v0, hm.v1);
+}
+
+/** After she has moved this frame: her sweep against every ship near her. */
+function shipHitTick(): void {
+  const P = ship.parent, t1 = ship.t;
+  const ok = hitPre.ok && hitPre.parent === P && t1 >= hitPre.t && !ship.docked && !ship.landed && !ship.crashed && !ship.habLanded && !ship.habitat && !cross.ship;
+  if (ok) {
+    meHit.q = ship.q;
+    meHit.hull = ship.hullSpheres ?? HULL;
+    meHit.mass = ship.airMass + ship.clampMass;
+    meHit.fixed = false;
+    const myReach = hullReach(meHit.hull);
+    const lastOk = hitLastP.body === P && hitLastP.t === hitPre.t;
+    // The ships the near field flies.
+    if (nearField.on && inSol()) {
+      for (const p of nearField.promoted.values()) {
+        const n = p.near;
+        if (!n) continue;
+        hm.t0 = hitPre.t; hm.t1 = t1;
+        const hull = hullFor(n.cls), reach = myReach + hullReach(hull);
+        hm.r1.x = n.pos.x - P.pos.x - ship.r.x; hm.r1.y = n.pos.y - P.pos.y - ship.r.y; hm.r1.z = n.pos.z - P.pos.z - ship.r.z;
+        hm.v1.x = n.vel.x - P.vel.x - ship.v.x; hm.v1.y = n.vel.y - P.vel.y - ship.v.y; hm.v1.z = n.vel.z - P.vel.z - ship.v.z;
+        const h = t1 - hitPre.t;
+        if (Math.hypot(hm.r1.x, hm.r1.y, hm.r1.z) > reach + (Math.hypot(hm.v1.x, hm.v1.y, hm.v1.z) + Math.hypot(ship.v.x - hitPre.v.x, ship.v.y - hitPre.v.y, ship.v.z - hitPre.v.z)) * h + 50) continue;
+        const pr = npcPrev.get(n.ship.idx);
+        if (pr && lastOk && pr.t === hitPre.t) {
+          hv0.x = pr.x - hitLastP.pos.x; hv0.y = pr.y - hitLastP.pos.y; hv0.z = pr.z - hitLastP.pos.z;
+          hv1.x = pr.vx - hitLastP.vel.x; hv1.y = pr.vy - hitLastP.vel.y; hv1.z = pr.vz - hitLastP.vel.z;
+          hitStart(hv0, hv1);
+        } else hitStatic();
+        youHit.q = n.q; youHit.hull = hull; youHit.mass = npcMassKg(n.cls);
+        youHit.fixed = n.still && n.phase === 'docked';
+        const c = sweepShips(meHit, youHit, hm);
+        if (c) { hitNpc(n, c); break; }
+      }
+    }
+    // Ships off their timetables that the near field is not flying.
+    for (const l of loose.map.values()) {
+      if (ship.crashed || (nearField.on && nearField.promoted.has(l.ship.idx))) continue;
+      hm.t0 = hitPre.t; hm.t1 = t1;
+      const hull = hullFor(l.ship.cls);
+      l.stateAt(t1, hv0, hv1);
+      if (!hitEnd(l.frame, hv0, hv1, myReach + hullReach(hull))) continue;
+      l.stateAt(hitPre.t, hv0, hv1);
+      inParent(l.frame, hv0, hv1, hitPre.t, P);
+      hitStart(hv0, hv1);
+      youHit.q = l.attitude(t1).q; youHit.hull = hull; youHit.mass = npcMassKg(l.ship.cls); youHit.fixed = false;
+      const c = sweepShips(meHit, youHit, hm);
+      if (c) { hitLoose(l, c); break; }
+    }
+    // The practice hulks.
+    for (const { h } of hulks) {
+      if (ship.crashed) break;
+      const B = h.body;
+      if (!B.parent) continue;
+      hm.t0 = hitPre.t; hm.t1 = t1;
+      const hull = hullFor('hulk');
+      if (!hitEnd(B.parent, B.relPos, B.relVel, myReach + hullReach(hull))) continue;
+      hulkState(h, hitPre.t, hv0, hv1);
+      inParent(B.parent, hv0, hv1, hitPre.t, P);
+      hitStart(hv0, hv1);
+      youHit.q = h.q ?? lookAlong(B.relVel); youHit.hull = hull; youHit.mass = HULK_MASS; youHit.fixed = false;
+      const c = sweepShips(meHit, youHit, hm);
+      if (c) { hitHulk(h, c); break; }
+    }
+    // Her own fleet: docked, parked, in orbit (a ship on a cradle is part of her host's hull).
+    for (const fs of fleet.ships) {
+      if (ship.crashed) break;
+      const s = fs.ship;
+      if (fs === fleet.current || fs.carriedBy || s.crashed || s.habitat) continue;
+      // A lander coming in to a free cradle, or just launched from one: the cradle's own rules.
+      if (cradleGrace(fleet.current, fs) || cradleGrace(fs, fleet.current)) continue;
+      hm.t0 = hitPre.t; hm.t1 = t1;
+      const hull = fleet.hullOf(fs);
+      if (!hitEnd(s.parent, s.r, s.v, myReach + hullReach(hull))) continue;
+      // Her start: on rails exactly; docked, where the station was; otherwise straight back along her velocity.
+      if (s.docked && !s.docked.q) {
+        const st = s.docked.station;
+        stateAt(st.def.elements!, st.orbitMu, hitPre.t, hv0, hv1);
+        hv0.x += s.docked.offset.x; hv0.y += s.docked.offset.y; hv0.z += s.docked.offset.z;
+      } else if (!s.free && !s.burn && !s.landed && !s.docked) stateAt(s.el, s.parent.def.mu, hitPre.t, hv0, hv1);
+      else {
+        const h = t1 - hitPre.t;
+        hv0.x = s.r.x - s.v.x * h; hv0.y = s.r.y - s.v.y * h; hv0.z = s.r.z - s.v.z * h;
+        Object.assign(hv1, s.v);
+      }
+      inParent(s.parent, hv0, hv1, hitPre.t, P);
+      hitStart(hv0, hv1);
+      youHit.q = s.q; youHit.hull = hull; youHit.mass = s.airMass + s.clampMass; youHit.fixed = !!(s.docked || s.landed);
+      const c = sweepShips(meHit, youHit, hm);
+      if (c) { hitFleet(fs, c); break; }
+    }
+  }
+  // Where the parent and the promoted were at the end of this frame: the start of the next one's sweep.
+  hitLastP.t = ship.t; hitLastP.body = P;
+  Object.assign(hitLastP.pos, P.pos); Object.assign(hitLastP.vel, P.vel);
+  if (nearField.on) {
+    for (const p of nearField.promoted.values()) {
+      const n = p.near;
+      if (!n) continue;
+      let e = npcPrev.get(n.ship.idx);
+      if (!e) npcPrev.set(n.ship.idx, (e = { t: 0, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0 }));
+      e.t = ship.t; e.x = n.pos.x; e.y = n.pos.y; e.z = n.pos.z; e.vx = n.vel.x; e.vy = n.vel.y; e.vz = n.vel.z;
+    }
+    if (npcPrev.size > 4 * (nearField.promoted.size + 10)) for (const k of [...npcPrev.keys()]) if (!nearField.promoted.has(k)) npcPrev.delete(k);
+  }
+}
+
+/** The blow at a contact, and her own part of it: her velocity, her place (on from the touch to the frame's end), her damage. */
+function hitMe(c: ShipContact): { blow: ShipBlow; worst: string } | null {
+  const blow = resolveShips(meHit, youHit, c.n, c.w);
+  // Already touching and not closing: only eased apart.
+  ship.setFree(true);
+  const after = ship.t - c.t;
+  const push = c.depth > 0 ? c.depth + 0.05 : 0;
+  ship.r.x -= c.n.x * push; ship.r.y -= c.n.y * push; ship.r.z -= c.n.z * push;
+  if (!blow) return null;
+  ship.r.x += blow.dvA.x * after; ship.r.y += blow.dvA.y * after; ship.r.z += blow.dvA.z * after;
+  ship.v.x += blow.dvA.x; ship.v.y += blow.dvA.y; ship.v.z += blow.dvA.z;
+  let worst = '';
+  if (blow.damageA > 0) {
+    const rep = ship.hitAt(c.atA, blow.damageA);
+    const w = Object.entries(rep.lost).filter(([p]) => p !== 'structure').sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))[0];
+    if (w && isSubId(w[0])) worst = `${SUB_NAMES[w[0]].toLowerCase()} ${Math.round(ship.parts[w[0]] * 100)}%`;
+    if (ship.hull <= 1e-12) ship.wreck('a collision');
+  }
+  if (ship.crashed) {
+    stopDocking();
+    flight.on = false;
+    auto.target = null;
+  } else if (!flight.on && !docking) setFlight(true); // knocked off her course: the pilot has her
+  return { blow, worst };
+}
+/** The last blow, for space.shiphit.last(). */
+let lastShipHit: { who: string; t: number; closing: number; slide: number; energyMJ: number; dvMe: number; dvHer: number; damageMe: number; damageHer: number; hullMe: number; hers: string } | null = null;
+/** The HUD line for a blow. */
+function hitNote(who: string, blow: ShipBlow, worst: string, hers: string): void {
+  const now = performance.now();
+  lastShipHit = {
+    who, t: ship.t, closing: blow.closing, slide: blow.slide, energyMJ: blow.energy / 1e6, dvMe: Math.hypot(blow.dvA.x, blow.dvA.y, blow.dvA.z),
+    dvHer: Math.hypot(blow.dvB.x, blow.dvB.y, blow.dvB.z), damageMe: blow.damageA, damageHer: blow.damageB, hullMe: ship.hull, hers,
+  };
+  if (ship.crashed) return say(`WRECKED in a collision with ${who} at ${blow.closing.toFixed(1)} m/s`, 12000);
+  if (blow.damageA <= 0 && blow.damageB <= 0) {
+    if (now - shipHitNoteAt > 2000) say(`Scraped ${who} at ${blow.closing.toFixed(1)} m/s`);
+  } else say(`Struck ${who} at ${blow.closing.toFixed(1)} m/s: ${blow.damageA > 0 ? `${worst || 'hull'}, hull ${(ship.hull * 100).toFixed(0)}%` : 'no harm to her'}${hers ? `, ${hers}` : ''}`, 8000);
+  shipHitNoteAt = now;
+}
+/** Her state just after the blow at the frame's end, relative to her parent: hers before it, moved on by dv from the touch. */
+function knocked(r: Vec3, v: Vec3, dv: Vec3, c: ShipContact): void {
+  const after = ship.t - c.t;
+  r.x += dv.x * after; r.y += dv.y * after; r.z += dv.z * after;
+  v.x += dv.x; v.y += dv.y; v.z += dv.z;
+}
+/** An NPC rammed: off her timetable (unless only scraped), her damage, the incident. */
+function strikeNpc(s: NpcShip, r: Vec3, v: Vec3, c: ShipContact, blow: ShipBlow): string {
+  if (blow.damageB <= 0) return '';
+  const P = ship.parent;
+  // Away from her rammer: from the touch towards her.
+  const res = loose.ram(s, ship.t, P, r, v, c.n, c.atB, blow.damageB);
+  const tg = fight?.targets.get(s.id);
+  if (tg) { tg.parts = res.ship.parts; tg.layout = res.ship.layout; }
+  combatIncident(ship.t, s, vec3(ship.r.x + c.point.x, ship.r.y + c.point.y, ship.r.z + c.point.z));
+  const hull = Math.round(hullOf(res.ship.parts) * 100);
+  return res.disabled || res.ship.rec.disabled ? `her hull ${hull}%: disabled, adrift` : `her hull ${hull}%: she runs`;
+}
+function hitNpc(n: NearShip, c: ShipContact): void {
+  const res = hitMe(c);
+  if (!res) return;
+  const P = ship.parent;
+  const r = vec3(n.pos.x - P.pos.x, n.pos.y - P.pos.y, n.pos.z - P.pos.z), v = vec3(n.vel.x - P.vel.x, n.vel.y - P.vel.y, n.vel.z - P.vel.z);
+  knocked(r, v, res.blow.dvB, c);
+  hitNote(npcLabel(n.ship), res.blow, res.worst, strikeNpc(n.ship, r, v, c, res.blow));
+}
+function hitLoose(l: LooseShip, c: ShipContact): void {
+  const res = hitMe(c);
+  if (!res) return;
+  const r = vec3(), v = vec3();
+  l.stateAt(ship.t, r, v);
+  inParent(l.frame, r, v, ship.t);
+  knocked(r, v, res.blow.dvB, c);
+  // Even a scrape moves a ship adrift: her new path from here.
+  const hers = res.blow.damageB > 0 ? strikeNpc(l.ship, r, v, c, res.blow) : (loose.ram(l.ship, ship.t, ship.parent, r, v, c.n, c.atB, 0), '');
+  hitNote(npcLabel(l.ship), res.blow, res.worst, hers);
+}
+function hitHulk(h: Hulk, c: ShipContact): void {
+  const res = hitMe(c);
+  if (!res) return;
+  const r = vec3(), v = vec3();
+  hulkState(h, ship.t, r, v);
+  knocked(r, v, res.blow.dvB, c);
+  knockHulk(h, ship.t, r, v);
+  if (res.blow.damageB > 0) hitAt(h.parts, h.layout, c.atB, res.blow.damageB);
+  hitNote(h.name, res.blow, res.worst, res.blow.damageB > 0 ? `her hull ${Math.round(hullOf(h.parts) * 100)}%` : '');
+}
+function hitFleet(fs: FleetShip, c: ShipContact): void {
+  const res = hitMe(c);
+  if (!res) return;
+  const s = fs.ship;
+  if (!youHit.fixed) {
+    const after = ship.t - c.t, wasFree = s.free;
+    s.setFree(true);
+    s.r.x += res.blow.dvB.x * after; s.r.y += res.blow.dvB.y * after; s.r.z += res.blow.dvB.z * after;
+    s.v.x += res.blow.dvB.x; s.v.y += res.blow.dvB.y; s.v.z += res.blow.dvB.z;
+    if (!wasFree) s.setFree(false); // back on rails, on her new orbit
+  }
+  if (res.blow.damageB > 0) {
+    s.hitAt(c.atB, res.blow.damageB);
+    if (s.hull <= 1e-12) s.wreck(`a collision with ${fleet.current.name}`);
+  }
+  hitNote(fs.name, res.blow, res.worst, res.blow.damageB > 0 ? (s.crashed ? 'she is wrecked' : `her hull ${Math.round(s.hull * 100)}%`) : '');
+}
+
 // ---------- the ship among the ring pieces (sim/ringhit.ts; docs/rings.md R3) ----------
 /** Her state at the start of a frame (null: nothing to sweep). */
 function ringSnap(): { parent: Body; t: number; r: Vec3; v: Vec3; el: typeof ship.el; rails: boolean } | null {
@@ -7341,6 +7649,50 @@ function ringLoad(list: unknown): void {
 
 // For poking at from the console.
 Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+/** window.space.shiphit: ship against ship (sim/shiphit.ts), for the console and test scripts. */
+(window as unknown as { space: Record<string, unknown> }).space.shiphit = {
+  /**
+   * Put her `m` metres from a ship, coming straight at her at `speed` m/s, `off` metres abeam of her centre: `id` an NPC
+   * the near field flies ('n12': space.npc.promoted()), a hulk ('hulk:1': space.combat.hulk(km) places one), or one of
+   * your own ships ('fleet:2', by index). From where she is now, along the line between them.
+   */
+  ram: (id: string, speed = 3, m = 300, off = 0): string => {
+    if (ship.docked || ship.landed || ship.crashed) return 'Undock (or lift off) first';
+    const P = ship.parent;
+    let pos: Vec3 | null = null, vel: Vec3 | null = null, name = id;
+    const n = nearField.ships().find((x) => x.id === id);
+    const hk = hulks.find((x) => x.h.id === id)?.h;
+    const fs = id.startsWith('fleet:') ? fleet.ships[Number(id.slice(6))] : undefined;
+    if (n) { pos = n.pos; vel = n.vel; name = npcLabel(n.ship); }
+    else if (hk && hk.body.parent === P) { pos = hk.body.pos; vel = hk.body.vel; name = hk.name; }
+    else if (fs && fs !== fleet.current && !fs.carriedBy && fs.ship.parent === P) {
+      pos = vec3(P.pos.x + fs.ship.r.x, P.pos.y + fs.ship.r.y, P.pos.z + fs.ship.r.z);
+      vel = vec3(P.vel.x + fs.ship.v.x, P.vel.y + fs.ship.v.y, P.vel.z + fs.ship.v.z);
+      name = fs.name;
+    }
+    if (!pos || !vel) return `No ship ${id} near her (an NPC within the near field, a hulk round ${P.def.name}, or fleet:i)`;
+    const tr = vec3(pos.x - P.pos.x, pos.y - P.pos.y, pos.z - P.pos.z), tv = vec3(vel.x - P.vel.x, vel.y - P.vel.y, vel.z - P.vel.z);
+    let d = vec3(ship.r.x - tr.x, ship.r.y - tr.y, ship.r.z - tr.z);
+    let L = Math.hypot(d.x, d.y, d.z);
+    if (!(L > 1)) { d = vec3(0, 0, 1); L = 1; }
+    d = vec3(d.x / L, d.y / L, d.z / L);
+    const side = Math.abs(d.z) < 0.9 ? vec3(-d.y, d.x, 0) : vec3(1, 0, 0);
+    const sl = Math.hypot(side.x, side.y, side.z);
+    setFlight(true);
+    stopDocking();
+    auto.target = null;
+    ship.nodes = [];
+    ship.setFree(true);
+    ship.r.x = tr.x + d.x * m + (side.x / sl) * off; ship.r.y = tr.y + d.y * m + (side.y / sl) * off; ship.r.z = tr.z + d.z * m + (side.z / sl) * off;
+    ship.v.x = tv.x - d.x * speed; ship.v.y = tv.y - d.y * speed; ship.v.z = tv.z - d.z * speed;
+    ship.q = lookAlong(vec3(-d.x, -d.y, -d.z));
+    ship.w.x = ship.w.y = ship.w.z = 0;
+    state.warp = 0;
+    return `${m} m from ${name}, closing at ${speed} m/s${off ? `, ${off} m abeam` : ''}: contact in about ${Math.max(0, (m - 100) / Math.max(speed, 1e-3)).toFixed(0)} s`;
+  },
+  /** The last blow: who, when, and the figures. */
+  last: () => lastShipHit,
+};
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 /** window.space.memory(): JS heap (Chrome), GPU objects, and the CPU copies let go after upload (render/release.ts), MB. */
 (window as unknown as { space: Record<string, unknown> }).space.memory = () => {

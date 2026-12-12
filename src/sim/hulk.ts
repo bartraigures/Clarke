@@ -8,6 +8,7 @@
 // practice target. Pure, DOM-free.
 import { elementsFromState, stateAt, vec3, type Elements, type Vec3 } from './kepler';
 import type { Body } from './system';
+import type { Quat } from './quat';
 import { layoutForHull, soundParts, type Conditions, type PartLayout } from './damage';
 import { NPC_CLASSES } from './npcclass';
 
@@ -21,6 +22,17 @@ export interface Hulk {
   parts: Conditions;
   layout: PartLayout;
   length: number;
+  /** Her attitude (ship axes to system axes), fixed as she was left; set by whoever places her. */
+  q?: Quat;
+}
+
+/** Her mass, kg: a brig's dry hull (gutted: no propellant, no cargo). */
+export const HULK_MASS = NPC_CLASSES.brig.dryTonnes * 1000;
+
+/** She is knocked at t: her state relative to her parent just after it (r, v); a new orbit from there. */
+export function knockHulk(h: Hulk, t: number, r: Vec3, v: Vec3): void {
+  h.body.def = { ...h.body.def, elements: elementsFromState(r, v, h.body.orbitMu, t) };
+  placeHulk(h.body, t);
 }
 
 /**

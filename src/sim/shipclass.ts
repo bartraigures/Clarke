@@ -28,11 +28,12 @@ import { BARQUE, BARQUE_PORT } from './barque';
 import { LUGGER, PRIVATEER, PRIVATEER_YARDS, RAIDER_YARD_NOTE } from './raiders';
 import { PACKET_LAYOUT, layoutForHull, type PartLayout } from './damage';
 import { heatClassOf, type HeatClass } from './heat';
+import { hullFor, type HullSphere } from './hulls';
 
 export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'privateer' | 'lugger';
 
-/** A hull sphere for station collisions (sim/collision.ts): centre in ship axes, m, and radius, m. */
-export interface HullSphere { at: Vec3; r: number }
+/** A hull sphere for collisions (sim/hulls.ts): centre in ship axes, m, and radius, m. */
+export type { HullSphere } from './hulls';
 
 export interface ShipClass {
   id: ClassId;
@@ -97,7 +98,7 @@ export interface ShipClass {
   crew: number;
   /** Extra berths for prize crews (a privateer's: each prize she takes needs some of them to sail her home). */
   prizeCrew?: number;
-  /** Her hull as spheres for station collisions; unset: the Packet's (sim/collision.ts HULL). */
+  /** Her hull as spheres for collisions; unset: her class's in sim/hulls.ts. */
   hull?: readonly HullSphere[];
   /** Built only at these stations' yards (ids); unset: any yard. */
   yards?: readonly string[];
@@ -550,7 +551,7 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): voi
   s.noLanding = c.landRefusal ?? null;
   s.greatBerth = !!c.greatBerth;
   s.rcsAngular = c.rcsAngular;
-  s.hullSpheres = c.hull ?? null;
+  s.hullSpheres = c.hull ?? hullFor(c.id); // stations, ring pieces and other ships meet her own shape (sim/hulls.ts)
   s.dryKg = c.dryTonnes * 1000;
   s.fixedThrust = c.fixedThrust;
   s.propKg = propellantOf(c) * 1000;

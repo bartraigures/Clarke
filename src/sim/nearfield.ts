@@ -26,7 +26,8 @@ import type { Body } from './system';
 import { NPC_CLASSES, type NpcClassId } from './npcclass';
 import { homeOf } from './legestimate';
 import { pointFrame } from './surface';
-import { Harbours, emptyPose, type Harbour, type NpcPose } from './harbour';
+import { Harbours, PLAYER, emptyPose, playerAtPort, type Harbour, type NpcPose } from './harbour';
+import { portClear, type Lying } from './shiphit';
 import { RCS_SHARE, stepAt, stepIndex } from './porttrack';
 import type { NpcShip, NpcWhere, Traffic } from './traffic';
 
@@ -314,11 +315,13 @@ export class NearField {
 
   /**
    * A free port for the player's docking autopilot at a station: the nearest
-   * to `from` (system frame) that no ship holds over the next two hours. It is
+   * to `from` (system frame) that no ship holds over the next two hours, with
+   * room for her hull (harbour.ts playerAtPort) beside the ships lying at the
+   * ports round it then, and beside `others` (her own fleet's, station frame). It is
    * held for her until `releasePilot` (or until she docks there). Null if all
    * are taken.
    */
-  portForPlayer(stationId: string, from: Vec3, t: number): number | null {
+  portForPlayer(stationId: string, from: Vec3, t: number, others: readonly Lying[] = []): number | null {
     if (!this.harbours.map.has(stationId) && !this.traffic.ports.some((p) => p.id === stationId)) return null;
     const h = this.harbours.harbour(stationId);
     if (!this.harbours.active.has(stationId)) h.advance(t);
@@ -329,6 +332,9 @@ export class NearField {
     geo.berths.forEach((b, k) => {
       const busy = (h.uses[k] ?? []).some((u) => u.stay && u.t1 > t && u.t0 < t + 7200);
       if (busy) return;
+      // Room for her hull beside the ships at the neighbouring ports (harbour.ts berthsClash), and beside her own fleet's (`others`).
+      if (h.crowded(k, PLAYER, t, t + 7200)) return;
+      if (others.length && !portClear({ pos: b.P, axis: b.n }, playerAtPort.hull, playerAtPort.port, others)) return;
       const d = Math.hypot(st.x + b.P.x - from.x, st.y + b.P.y - from.y, st.z + b.P.z - from.z);
       if (d < bd) { bd = d; best = k; }
     });

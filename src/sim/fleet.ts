@@ -32,6 +32,8 @@ import { armsResale, armsState, cleanArms } from './arms';
 import { grappleById, rockMass } from './grapple';
 import { SHIP_CLASSES, applyClassLoad, fitClass, isClassId, massNow, propellantOf, resaleOf, type ClassId } from './shipclass';
 import { CRADLE, slotOrigin, slotsOf, type CradleSlot } from './cradles';
+import { hullFor, hullWithRiders, type HullSphere } from './hulls';
+import { portClear, type Lying } from './shiphit';
 
 export { CRADLE, type CradleSlot } from './cradles';
 
@@ -431,20 +433,46 @@ export class Fleet {
   // ------------------------------------------------------------ yards
 
   /** A free port at a station (none of the fleet's ships docked at it), or null; at a carrier, a great berth for a ship that needs one. */
-  freePort(station: Body, great = false): { pos: Vec3; axis: Vec3 } | null {
+  /**
+   * A free port at a station for a ship of hull `me` (her hull and her own
+   * port, ship axes): none of the fleet's ships docked at it, and her hull
+   * clear of every ship lying at the station (the fleet's, and `others`, such
+   * as NPCs) by DOCK_CLEAR at any roll (sim/shiphit.ts portClear). Without
+   * `me`, only the port itself must be free.
+   */
+  freePort(station: Body, great = false, me?: { hull: readonly HullSphere[]; port: Vec3 }, others: readonly Lying[] = []): { pos: Vec3; axis: Vec3 } | null {
     const used: Vec3[] = [];
+    const lying: Lying[] = [...others];
     for (const fs of this.ships) {
       const d = fs.ship.docked;
       if (!d || d.station !== station) continue;
       const tip = qrotate(fs.ship.q, portOf(fs.ship).pos, vec3());
       used.push(vec3(d.offset.x + tip.x, d.offset.y + tip.y, d.offset.z + tip.z));
+      if (!d.q) lying.push({ origin: d.offset, q: fs.ship.q, hull: this.hullOf(fs) }); // (a turning visitor's ports are not checked)
     }
     for (const p of stationPorts(station)) {
       if (great && p.great === false) continue;
       if (used.some((u) => Math.hypot(u.x - p.pos.x, u.y - p.pos.y, u.z - p.pos.z) < 5)) continue;
+      if (me && !portClear(p, me.hull, me.port, lying)) continue;
       return p;
     }
     return null;
+  }
+
+  /** Her hull as other ships and stations meet it: her class's, with the ships on her cradles (sim/hulls.ts). */
+  hullOf(fs: FleetShip): readonly HullSphere[] {
+    const riders: { cls: string; slot: CradleSlot; port: Vec3 }[] = [];
+    for (const c of this.ships) {
+      if (c.carriedBy !== fs.id) continue;
+      const slot = this.slotOf(c);
+      if (slot) riders.push({ cls: c.cls, slot, port: SHIP_CLASSES[c.cls].port.pos });
+    }
+    return hullWithRiders(fs.cls, riders);
+  }
+
+  /** What a new ship of class cls needs clear at a port. */
+  static shapeOf(cls: ClassId): { hull: readonly HullSphere[]; port: Vec3 } {
+    return { hull: hullFor(cls), port: SHIP_CLASSES[cls].port.pos };
   }
 
   /** Dock a ship outright at a (still) station's port, latched square: for yards, and for test scripts. */
@@ -514,7 +542,7 @@ export class Fleet {
     if (small) return no(small);
     if (c.price > a.credits) return no(`A ${c.name} costs ${cr(c.price)}; you have ${cr(a.credits)}`);
     const host = c.cradleRefusal === null ? this.freeCradleHere(station, cls) : null;
-    const port = host ? null : this.freePort(station, !!c.greatBerth);
+    const port = host ? null : this.freePort(station, !!c.greatBerth, Fleet.shapeOf(cls));
     if (!host && !port) return no(`No free berth at ${station.def.name}`);
     if (!commit) return { ok: true, credits: c.price };
     a.credits -= c.price;
@@ -535,7 +563,7 @@ export class Fleet {
     if (!yard) return no(`No landers for hire at ${station.def.name}`);
     if (a.credits < 3 * rate) return no(`Hire is ${cr(rate)} a day, settled on return; the yard wants to see ${cr(3 * rate)}`);
     const host = c.cradleRefusal === null ? this.freeCradleHere(station, cls) : null;
-    const port = host ? null : this.freePort(station);
+    const port = host ? null : this.freePort(station, false, Fleet.shapeOf(cls));
     if (!host && !port) return no(`No free berth at ${station.def.name}`);
     if (!commit) return { ok: true, credits: rate };
     const fs = this.add(cls, this.berth(cls, station, port ?? stationPorts(station)[0], t), { station: station.def.id, rate, since: t });
@@ -727,7 +755,7 @@ export class Fleet {
     const host = this.byId(fs.carriedBy)!;
     const station = host.ship.docked?.station;
     if (!station) return `${host.name} is not docked: stow her at a station, or launch her in open space`;
-    const port = this.freePort(station);
+    const port = this.freePort(station, false, Fleet.shapeOf(fs.cls));
     if (!port) return `No free berth at ${station.def.name}`;
     this.ride(fs);
     fs.carriedBy = null;

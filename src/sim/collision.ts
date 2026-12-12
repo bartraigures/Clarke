@@ -116,7 +116,7 @@ export function stationClearance(station: Body, sx: number, sy: number, sz: numb
   return d;
 }
 
-/** The packet's hull as spheres: centre (ship axes, m) and radius. The last is the docking collar. */
+/** The packet's hull as spheres: centre (ship axes, m) and radius. The last is the docking collar. (Every class's: sim/hulls.ts.) */
 export const HULL: { at: Vec3; r: number }[] = [
   { at: vec3(-45, 0, -1), r: 9 },
   { at: vec3(-27, 0, -1), r: 9.5 },
@@ -158,17 +158,18 @@ const last = new WeakMap<Ship, { station: Body; t: number; x: number; y: number;
 
 /** The deepest-buried hull sphere with the ship's centre at (cx, cy, cz) from the station, or null if clear. */
 function deepest(ship: Ship, station: Body, cx: number, cy: number, cz: number) {
-  let worst = 0, at: Vec3 | null = null, sphere: Vec3 | null = null;
-  for (const s of ship.hullSpheres ?? HULL) {
+  let worst = 0, at: Vec3 | null = null, sphere: Vec3 | null = null, spin = 0;
+  for (const s of (ship.hullSpheres ?? HULL) as readonly { at: Vec3; r: number; spin?: number }[]) {
     qrotate(ship.q, s.at, p);
     const d = stationClearance(station, cx + p.x, cy + p.y, cz + p.z, ship.t) - s.r;
     if (d < worst) {
       worst = d;
       at = vec3(cx + p.x, cy + p.y, cz + p.z);
       sphere = s.at;
+      spin = s.spin ?? 0;
     }
   }
-  return at ? { depth: -worst, at, sphere: sphere! } : null;
+  return at ? { depth: -worst, at, sphere: sphere!, spin } : null;
 }
 
 /**
@@ -227,9 +228,11 @@ export function collide(ship: Ship, station: Body): Hit | null {
   const om = nearestTurns * wheelRate(station);
   // The spin of the part touched, as a vector in system axes: a turning ring's, or a visitor's whole body.
   const ax = isVisitor(station) ? spinVector(station.def) : fromStation(fromRings(station, vec3(om, 0, 0)));
-  const vx = ship.v.x - sv.x - (ax.y * a.z - ax.z * a.y);
-  const vy = ship.v.y - sv.y - (ax.z * a.x - ax.x * a.z);
-  const vz = ship.v.z - sv.z - (ax.x * a.y - ax.y * a.x);
+  // A turning part of hers (the barque's habitat ring) adds its own motion: spin about her +X, at the sphere that touched.
+  const own = hit.spin ? qrotate(ship.q, vec3(0, -hit.spin * hit.sphere.z, hit.spin * hit.sphere.y), vec3()) : null;
+  const vx = ship.v.x - sv.x - (ax.y * a.z - ax.z * a.y) + (own?.x ?? 0);
+  const vy = ship.v.y - sv.y - (ax.z * a.x - ax.x * a.z) + (own?.y ?? 0);
+  const vz = ship.v.z - sv.z - (ax.x * a.y - ax.y * a.x) + (own?.z ?? 0);
   const into = -(vx * n.x + vy * n.y + vz * n.z);
   const slide = Math.hypot(vx + into * n.x, vy + into * n.y, vz + into * n.z);
   // Stepping real forces from here on: the ship is no longer on a clean orbit.

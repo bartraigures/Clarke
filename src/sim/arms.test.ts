@@ -117,7 +117,7 @@ describe('the armed classes', () => {
     expect(f.ship.port?.pos.x).toBe(48);
     expect(f.ship.noLanding).toBeTruthy();
     expect(f.fleet.switchTo(0)).toBeNull();
-    expect(f.ship.hullSpheres).toBeNull(); // the Packet's again
+    expect(f.ship.hullSpheres).toBe(HULL); // the Packet's again
   });
 });
 

@@ -30,8 +30,11 @@ import { homeOf, segPos, stateIn, type Port, type Seg } from './legestimate';
 import { pointFrame } from './surface';
 import { NPC_CLASSES, type NpcClassId } from './npcclass';
 import type { NpcShip, NpcWhere, Traffic, Voyage } from './traffic';
+import { SHIP_CLASSES } from './shipclass';
+import { hullFor, type HullSphere } from './hulls';
+import { DOCK_CLEAR, dockedAttitude, dockedOrigin, hullGap, rollSwept, type Lying } from './shiphit';
 import {
-  PAD_HOVER, TURN_TIME, UPRIGHT, ZONE, groundPlan, groundSpot, joinAt, joinAttitude, joinThrust, joinRecord, lookAlong, mooring,
+  PAD_HOVER, TURN_TIME, UPRIGHT, ZONE, berthPoints, groundPlan, groundSpot, joinAt, joinAttitude, joinThrust, joinRecord, lookAlong, mooring,
   stationGeo, stationLegs, stationPlan, stepAt, stepIndex,
   type Join, type ShipGeo, type StationAlloc, type StationGeo, type Step,
 } from './porttrack';
@@ -82,6 +85,42 @@ const mix = (a: number, b: number) => {
   h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12;
   return h >>> 0;
 };
+
+// ------------------------------------------------------------------ neighbours at the ports
+
+/** The player's ship as the harbours see her at a port: her hull (with any ships on her cradles) and her own port; set by main.ts. */
+export const playerAtPort: { hull: readonly HullSphere[]; port: Vec3; key: string } = { hull: hullFor('packet'), port: SHIP_CLASSES.packet.port.pos, key: 'packet' };
+/** Stands for the player's ship in a berth clash. */
+export const PLAYER = 'player';
+type BerthShip = NpcClassId | typeof PLAYER;
+
+const clashCache = new WeakMap<StationGeo, Map<string, boolean>>();
+/**
+ * A ship lying at berth j would leave too little room (sim/shiphit.ts
+ * DOCK_CLEAR) for one at berth k? NPCs lie as their port tracks put them
+ * (origin at the berth's B, nose in); the player at any roll. Cached.
+ */
+export function berthsClash(geo: StationGeo, k: number, a: BerthShip, j: number, b: BerthShip): boolean {
+  if (k === j) return false;
+  let m = clashCache.get(geo);
+  if (!m) clashCache.set(geo, (m = new Map()));
+  const ka = a === PLAYER ? `p:${playerAtPort.key}` : a, kb = b === PLAYER ? `p:${playerAtPort.key}` : b;
+  const key = k < j ? `${k}|${ka}|${j}|${kb}` : `${j}|${kb}|${k}|${ka}`;
+  let c = m.get(key);
+  if (c === undefined) {
+    const lie = (i: number, x: BerthShip): Lying => {
+      const br = geo.berths[i];
+      if (x === PLAYER) {
+        const q = dockedAttitude(br.n);
+        return { origin: dockedOrigin(br.P, q, playerAtPort.port), q, hull: rollSwept(playerAtPort.hull) };
+      }
+      return { origin: berthPoints(br, sgOf(x)).B, q: lookAlong(vec3(-br.n.x, -br.n.y, -br.n.z)), hull: hullFor(x) };
+    };
+    c = hullGap(lie(k, a), lie(j, b)) < DOCK_CLEAR;
+    m.set(key, c);
+  }
+  return c;
+}
 
 const free = (list: Use[] | undefined, t0: number, t1: number, skip?: Stay) => !list || list.every((u) => u.stay === skip || u.t1 <= t0 || u.t0 >= t1);
 
@@ -223,7 +262,7 @@ export class Harbour {
     // Her mooring: the lowest free over her stay (unlimited: further rings out).
     let m = 0;
     while (!free(this.moorings[m], st.A, st.D + 60)) m++;
-    const ok = (k: number, t0: number, t1: number) => !this.claimed(k, t1) && free(this.uses[k], t0, t1);
+    const ok = (k: number, t0: number, t1: number) => !this.claimed(k, t1) && free(this.uses[k], t0, t1) && !this.crowded(k, st.ship.cls, t0, t1);
     // Straight in from the zone's edge.
     for (const k of order(1)) {
       const L = stationLegs(geo, sg, k, m);
@@ -264,6 +303,20 @@ export class Harbour {
     } else st.alloc = { berth: -1, mooring: m, callIn: null, work: 0 };
   }
 
+  /** Would a ship of class cls at port k, from t0 to t1, lie too close to anyone given a neighbouring port then (or the player's)? */
+  crowded(k: number, cls: BerthShip, t0: number, t1: number): boolean {
+    const geo = this.geo!;
+    for (let j = 0; j < this.uses.length; j++) {
+      const list = this.uses[j];
+      if (j === k || !list) continue;
+      for (const u of list) {
+        if (u.t1 <= t0 || u.t0 >= t1 || (!u.stay && cls === PLAYER)) continue;
+        if (berthsClash(geo, k, cls, j, u.stay ? u.stay.ship.cls : PLAYER)) return true;
+      }
+    }
+    return false;
+  }
+
   private allocGround(st: Stay): void {
     for (let k = 0; k < 4096; k++) {
       const sp = groundSpot(this.port.pads, k);
@@ -286,7 +339,8 @@ export class Harbour {
     if (this.claims.some((c) => c.berth === k)) return;
     this.claims.push({ berth: k, t0 });
     this.useFor(k).push({ t0, t1: Infinity, stay: null });
-    this.reshuffle((st) => st.alloc ? st.alloc.berth === k : st.spot === k, t0);
+    // Anyone given it moves, and at a station anyone given a port too close to her for the time she holds it.
+    this.reshuffle((st) => st.alloc ? st.alloc.berth === k || (st.alloc.berth >= 0 && !!this.geo && berthsClash(this.geo, k, PLAYER, st.alloc.berth, st.ship.cls)) : st.spot === k, t0);
   }
 
   /** The player has let go of every claim, at t. */

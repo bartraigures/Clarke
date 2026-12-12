@@ -17,7 +17,7 @@
 import { elementsFromState, stateAt, vec3, type Elements, type Vec3 } from './kepler';
 import type { Quat } from './quat';
 import type { Body } from './system';
-import { cleanParts, driveFactor, layoutForHull, soundParts, type Conditions, type PartLayout } from './damage';
+import { cleanParts, driveFactor, hitAt, hullOf, layoutForHull, soundParts, type Conditions, type HitReport, type PartLayout } from './damage';
 import { NPC_CLASSES } from './npcclass';
 import { TICK } from './combat';
 import { NPC_BODY_PREFIX, npcReach } from './npcmeet';
@@ -29,6 +29,8 @@ export const FLEE_BURN = 600;
 export const DISABLED_SHARE = 0.02;
 /** Her radiators below this: she cannot run her drive at all (no heat store to speak of on a merchantman). */
 export const RADIATORS_OUT = 0.1;
+/** A single blow taking this much of her hull disables her (a ram: sim/shiphit.ts). */
+export const RAM_DISABLE = 0.25;
 /** Checkpoints along her burn, every so many grid steps. */
 const CHECK = 64;
 
@@ -211,16 +213,7 @@ export class LooseShips implements LooseHook {
   strike(s: NpcShip, t: number, frame: Body, r: Vec3, v: Vec3, away: Vec3, why = 'fired on'): LooseShip {
     const had = this.map.get(s.idx);
     if (had) return had;
-    // Her gravity frame: up from a station (or a rock too small to pull) to a body with a sphere of its own.
-    let f = frame;
-    const rr = vec3(r.x, r.y, r.z), vv = vec3(v.x, v.y, v.z);
-    const fp = vec3(), fv = vec3();
-    while (f.parent && f.def.elements && !(f.soi > 0) && f.def.kind !== 'star') {
-      stateAt(f.def.elements, f.orbitMu, t, fp, fv);
-      rr.x += fp.x; rr.y += fp.y; rr.z += fp.z;
-      vv.x += fv.x; vv.y += fv.y; vv.z += fv.z;
-      f = f.parent;
-    }
+    const { f, rr, vv } = gravityFrame(frame, r, v, t);
     const n = Math.hypot(away.x, away.y, away.z) || 1;
     const rec: LooseRecord = {
       id: s.id, t0: t, frame: f.def.id, r: [rr.x, rr.y, rr.z], v: [vv.x, vv.y, vv.z], dir: [away.x / n, away.y / n, away.z / n],
@@ -230,6 +223,41 @@ export class LooseShips implements LooseHook {
     this.map.set(s.idx, ls);
     this.traffic.strike(s, t);
     return ls;
+  }
+
+  /**
+   * She is rammed at t (sim/shiphit.ts): `frame`, r, v her state just after
+   * the blow; `away` the way she would run (from the rammer); the blow takes
+   * `damage` of her hull on the parts nearest `at` (her axes). Off her
+   * timetable from now on, as when fired on: she flees, burning away, unless
+   * the blow disables her (her drive or radiators gone, or RAM_DISABLE of
+   * her hull in one blow). Already loose, her path starts again from the
+   * blow (her burn, if any is left, goes on). Returns what became of her.
+   */
+  ram(s: NpcShip, t: number, frame: Body, r: Vec3, v: Vec3, away: Vec3, at: Vec3, damage: number): { ship: LooseShip; fresh: boolean; disabled: boolean; lost: HitReport } {
+    const had = this.map.get(s.idx);
+    let ls: LooseShip;
+    if (!had) ls = this.strike(s, t, frame, r, v, away, 'rammed by the player');
+    else {
+      // A new path from the blow, her parts and her state kept.
+      const { f, rr, vv } = gravityFrame(frame, r, v, t);
+      const rec: LooseRecord = {
+        ...had.rec, t0: t, frame: f.def.id, r: [rr.x, rr.y, rr.z], v: [vv.x, vv.y, vv.z],
+        burnEnd: Math.max(t, had.rec.burnEnd), changes: [[t, had.shareAt(t)]], parts: { ...had.parts },
+      };
+      ls = new LooseShip(s, rec, f);
+      ls.parts = had.parts; // the same object: a fight holding her parts sees the blow
+      this.map.set(s.idx, ls);
+    }
+    const lost = damage > 0 ? hitAt(ls.parts, ls.layout, at, damage) : { lost: {}, hull: 0, cargo: 0 };
+    const was = ls.rec.disabled;
+    this.damaged(s, t);
+    if (!ls.rec.disabled && (damage >= RAM_DISABLE || hullOf(ls.parts) <= 1e-9)) {
+      ls.rec.disabled = true;
+      ls.rec.parts = { ...ls.parts };
+      ls.setShare(t, 0);
+    }
+    return { ship: ls, fresh: !had, disabled: ls.rec.disabled && !was, lost };
   }
 
   /** Her parts were hit at t: her drive share follows them; disabled if it is gone. Returns true if she was disabled now. */
@@ -323,6 +351,20 @@ export class LooseShips implements LooseHook {
 }
 
 const tmpV = vec3();
+
+/** A place relative to `frame`, moved up to her gravity frame: from a station (or a rock too small to pull) to a body with a sphere of its own. */
+function gravityFrame(frame: Body, r: Vec3, v: Vec3, t: number): { f: Body; rr: Vec3; vv: Vec3 } {
+  let f = frame;
+  const rr = vec3(r.x, r.y, r.z), vv = vec3(v.x, v.y, v.z);
+  const fp = vec3(), fv = vec3();
+  while (f.parent && f.def.elements && !(f.soi > 0) && f.def.kind !== 'star') {
+    stateAt(f.def.elements, f.orbitMu, t, fp, fv);
+    rr.x += fp.x; rr.y += fp.y; rr.z += fp.z;
+    vv.x += fv.x; vv.y += fv.y; vv.z += fv.z;
+    f = f.parent;
+  }
+  return { f, rr, vv };
+}
 const bodies = new WeakMap<NpcShip, Body>();
 
 /** An attitude with the nose (+x) along d, up as near +z as it goes. */
