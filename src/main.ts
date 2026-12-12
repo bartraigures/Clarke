@@ -86,7 +86,8 @@ import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/ba
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
 import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, usesHeightMap } from './sim/landings';
 import { paintedTypeOf, seaAt, seaColour, siteMarket, systemSites, type GeneratedSite } from './sim/worldground';
-import { PATCH, globeJob, globeMask, patchCentre, patchJob, type TerrainPatch } from './render/worldrelief';
+import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type TerrainPatch } from './render/worldrelief';
+import { releaseGeometryAfterUpload, releaseTextureAfterUpload, released } from './render/release';
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
 import { DETAIL_PERIOD, GROUND_FLOOR, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
 import { ShipShadows, airFill, shadowSwitch, sunAngle, type ShadowInput } from './render/shadows';
@@ -371,7 +372,7 @@ function loadFull(k: Skin) {
       if (!map && i + 1 < files.length) return attempt(i + 1);
       k.busy = false;
       if (!map) return void (k.noHi = true);
-      k.hi = map;
+      k.hi = releaseTextureAfterUpload(map); // the full-size picture goes once on the GPU (the small one stays: pixelsOf reads it)
       showSkin(k, map);
     });
   attempt(0);
@@ -459,22 +460,19 @@ async function loadTerrain(k: Skin) {
       const R = k.body.def.radius;
       // Levelled under surface sites exactly as the physics' ground is (groundFor).
       const vr = levelled((u, y) => heightMapRadius(map, u, y), levelledFor(k.body.def.id), R);
-      const geo = new THREE.SphereGeometry(1, RELIEF_SEGMENTS.w, RELIEF_SEGMENTS.h);
-      const pos = geo.attributes.position, uv = geo.attributes.uv;
-      for (let n = 0; n < pos.count; n++) {
-        const f = vr(uv.getX(n), uv.getY(n)) / R;
-        pos.setXYZ(n, pos.getX(n) * f, pos.getY(n) * f, pos.getZ(n) * f);
-      }
+      // The sphere straight into typed arrays (render/worldrelief.ts reliefSphere: the same vertices as SphereGeometry scaled, without its 100+ MB of plain arrays).
+      const geo = reliefSphere(RELIEF_SEGMENTS.w, RELIEF_SEGMENTS.h, (u, y) => vr(u, y) / R);
       geo.computeBoundingSphere();
       k.relief = geo;
       k.smooth = k.mesh.geometry;
     }
     if (!k.hi && !k.busy) return; // moved away while loading
     k.mesh.geometry = k.relief;
+    releaseGeometryAfterUpload(k.mesh, true); // its vertices go once drawn; the index stays (the terrain patch's hole is cut in it)
     loadMap(`${k.name}_normal.jpg`, (map) => {
       if (!map) return;
       if (!k.hi && !k.busy) return map.dispose();
-      k.normal = map;
+      k.normal = releaseTextureAfterUpload(map);
       const m = k.material as THREE.MeshStandardMaterial;
       m.normalMap = map;
       m.needsUpdate = true;
@@ -616,6 +614,7 @@ function updateReliefs(pxOf: (b: Body) => number) {
     k.smooth = k.mesh.geometry;
     k.relief = step.value;
     k.mesh.geometry = step.value;
+    releaseGeometryAfterUpload(k.mesh, true); // its vertices go once drawn; the index stays (the terrain patch's hole is cut in it)
     break;
   }
 }
@@ -694,6 +693,9 @@ function makeView(target: Target): View {
     sphere.rotation.x = Math.PI / 2; // poles along +z; rotation.y then turns it about its axis
     sphere.scale.set(def.radius, def.polar ?? def.radius, def.radius); // oblate when it has a polar radius (Saturn)
     spin = sphere;
+    // The globe's vertices go once drawn (render/release.ts); the index stays (the terrain patch's hole is cut in it). Not
+    // for the lumpy rocks, whose sphere is thrown away for their shape.
+    if (!isRock(def.id, def.kind, def.radius)) releaseGeometryAfterUpload(sphere, true);
     object = new THREE.Group().add(sphere);
     object.rotation.set(((def.tilt ?? 0) * Math.PI) / 180, 0, ((def.node ?? 0) * Math.PI) / 180, 'ZXY'); // Rz(node) Rx(tilt), as sim/surface.ts bodyFrame
     if (isRock(def.id, def.kind, def.radius)) {
@@ -6238,6 +6240,17 @@ function ringLoad(list: unknown): void {
 // For poking at from the console.
 Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
+/** window.space.memory(): JS heap (Chrome), GPU objects, and the CPU copies let go after upload (render/release.ts), MB. */
+(window as unknown as { space: Record<string, unknown> }).space.memory = () => {
+  const mb = (n: number) => Math.round(n / 1048576);
+  const heap = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize;
+  const gpu = renderer.info.memory as unknown as Record<string, number>;
+  return {
+    heapMB: heap === undefined ? null : mb(heap),
+    gpu: { textures: gpu.textures, texturesMB: mb(gpu.texturesSize ?? 0), geometries: gpu.geometries, attributesMB: mb((gpu.attributesSize ?? 0) + (gpu.indexAttributesSize ?? 0)) },
+    released: { textures: released.textures, texturesMB: mb(released.textureBytes), geometries: released.geometries, geometryMB: mb(released.geometryBytes) },
+  };
+};
 /** window.space.rings: Saturn's rings (sim/rings.ts, render/rings.ts). view('lit'|'unlit'|'shadow'|'ringshadow'|'edge', km) puts the camera there. */
 /** window.space.shadows: the flown ship's shadow on the ground (render/shadows.ts); the terrain's own (terrain*) and rocks', bases' and Tranquility's (casters*) (stage 2). */
 (window as unknown as { space: Record<string, unknown> }).space.shadows = {

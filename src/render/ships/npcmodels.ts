@@ -8,6 +8,7 @@
 // Built models are kept as templates per class and variant and cloned for
 // each ship drawn (geometry and materials shared).
 import * as THREE from 'three/webgpu';
+import { releaseGeometryAfterUpload } from '../release';
 import { NPC_CLASSES, type NpcClassId } from '../../sim/npcclass';
 import type { ClassId } from '../../sim/shipclass';
 import { brigVariant, buildBrig } from './brig';
@@ -56,7 +57,7 @@ const templates = new Map<string, THREE.Group>();
 export function npcModel(cls: NpcClassId, seed: number): THREE.Group {
   const key = npcVariantKey(cls, seed);
   let t = templates.get(key);
-  if (!t) templates.set(key, (t = buildNpcModel(cls, seed)));
+  if (!t) templates.set(key, (t = releaseGeometryAfterUpload(buildNpcModel(cls, seed)))); // clones share its geometry (render/release.ts)
   const c = t.clone(true);
   c.userData = { ...t.userData };
   return c;

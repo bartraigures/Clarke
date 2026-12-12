@@ -18,6 +18,7 @@
 // All pixel generation is pure (typed arrays in, typed arrays out) so it can
 // be checked without a canvas; the DataTexture wrappers are thin.
 import * as THREE from 'three/webgpu';
+import { releaseTextureAfterUpload } from './release';
 import { clamp, float, mix, normalMap, smoothstep, texture, uv, vec2, vec3, vec4 } from 'three/tsl';
 
 /** A colour as a constant shader vec3 (linear). */
@@ -492,7 +493,7 @@ export function dataTexture(data: Uint8Array, w: number, h: number, o: { srgb?: 
   t.anisotropy = 8;
   t.name = o.name ?? '';
   t.needsUpdate = true;
-  return t;
+  return releaseTextureAfterUpload(t); // never painted again: the pixels go once on the GPU
 }
 
 export type DetailKind = 'plating' | 'machinery' | 'foil' | 'radiator' | 'tiles' | 'ablator';

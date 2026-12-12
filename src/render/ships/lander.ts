@@ -20,6 +20,7 @@
 // by the Packet's landing legs below); each lander is the same few merged
 // meshes, built once and cloned.
 import * as THREE from 'three/webgpu';
+import { releaseGeometryAfterUpload } from '../release';
 import { bake, bellMaterial, chamferBox, glass, glow, hazardMaterial, revolve, rodMesh, surface } from '../hullkit';
 
 /** Metres per design unit (the same as the Packet's). */
@@ -137,7 +138,7 @@ function quad(g: THREE.Object3D, k: Kit, at: THREE.Vector3, out: THREE.Vector3) 
 let template: THREE.Group | null = null;
 
 export function buildLander(): THREE.Group {
-  template ??= makeLander();
+  template ??= releaseGeometryAfterUpload(makeLander()); // clones share its geometry: arrays let go once drawn (render/release.ts)
   return template.clone();
 }
 

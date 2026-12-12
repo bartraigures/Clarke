@@ -18,6 +18,7 @@
 // 'legs' (setLighterLegs), 'covers' (setEngineCovers), and the hidden 'plume'
 // under the engines. Everything else is merged per material.
 import * as THREE from 'three/webgpu';
+import { releaseGeometryAfterUpload } from '../release';
 import { Raster, ablatorTile, bake, bellMaterial, chamferBox, dataTexture, glass, glow, revolve, rodMesh, stencilText, surface } from '../hullkit';
 import { LIGHTER } from '../../sim/shipclass';
 
@@ -260,7 +261,7 @@ let template: THREE.Group | null = null;
 
 /** A lighter: legs folded, flaps flush, engine covers open. Copies share geometry and materials. */
 export function buildAirLander(): THREE.Group {
-  template ??= makeAirLander();
+  template ??= releaseGeometryAfterUpload(makeAirLander()); // clones share its geometry: arrays let go once drawn (render/release.ts)
   const g = template.clone();
   setLighterLegs(g, 0);
   setFlaps(g, 0);
