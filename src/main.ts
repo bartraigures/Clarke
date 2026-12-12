@@ -3355,7 +3355,8 @@ function launchLander(i?: number): string {
 }
 
 function fleetRows(): FleetRow[] {
-  return fleet.list().map((r) => ({ ...r, launch: !!r.carried && r.carried === fleet.current.id }));
+  // Any ship on a cradle offers "launch"; if her host is docked or landed, the button says why not (fleet.launch).
+  return fleet.list().map((r) => ({ ...r, launch: !!r.carried }));
 }
 function yardView(): YardView | null {
   const st = yardHere();

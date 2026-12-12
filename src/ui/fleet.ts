@@ -24,7 +24,7 @@ export interface FleetRow {
   /** The host's id, when riding a cradle. */
   carried: string | null;
   hired: boolean;
-  /** A lander on the flown ship's cradle, launchable now. */
+  /** A lander on a cradle: offer "launch" (refused with a reason if her host is docked or landed). */
   launch?: boolean;
 }
 
@@ -55,7 +55,7 @@ export function fleetHtml(rows: FleetRow[], yard: YardView | null): string {
       r.active ? '<b>flown</b>' : r.carried ? '' : btn('fly', 'fly', 'Fly her: she gets the camera and the helm'),
       btn('view', 'view', 'Put the camera on her'),
       btn('rename', 'rename', 'Give her a new name'),
-      r.launch ? btn('launch', 'launch', 'Cast her off the cradle and fly her') : '',
+      r.launch ? btn('launch', 'launch', 'Cast her off the cradle and fly her (her host must be in open space, not docked or landed)') : '',
     ].filter(Boolean).join(' ');
     out.push(`<tr${r.active ? ' class="on"' : ''}><td class="name">${esc(r.name)}${r.hired ? ' (hired)' : ''}</td><td>${esc(r.cls)}</td><td class="name">${esc(r.where)}</td>` +
       `<td>${(r.fuel * 100).toFixed(0)}%</td><td>${t(r.cargo)}/${t(r.hold)} t</td><td>${(r.hull * 100).toFixed(0)}%</td><td>${acts}</td></tr>`);
