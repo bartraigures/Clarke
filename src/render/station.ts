@@ -1,279 +1,215 @@
-// The standard wheel station: a spoked rim round a hub with a docking port at
-// each end. Built in metres to the proportions the collision code uses, and
-// painted with things of known size (4 m hull plates, 1.2 m windows, a ranging
-// target round each port) so a pilot can judge distance by eye.
+// The wheel stations, in metres, to the shapes the collision code uses
+// (sim/collision.ts layout): everything solid stays inside those shapes, and
+// what stands proud of them (rails, lamps, clamps, sign boards, containers on
+// an apron) is a few metres at most.
+//
+// Plain working hardware: painted plating with seams and fasteners, windows in
+// rows at deck spacing (4 m), recessed radiator troughs, service tracks,
+// clamps and lamps, restrained markings. The still parts (core, axle, hub,
+// spine) are a warm grey; the turning rings and spokes a cooler white with
+// darker sleeves, and a yellow and black collar marks every place where a
+// turning part meets a still one.
+//
+// Detail is in two tiers. What reads from tens of kilometres (the masses, the
+// window bands, the targets, numbers and lamps) is always drawn, merged into
+// one mesh per material. What only reads close in (collars, clamps, rails,
+// containers, handrails, service arms) is drawn within a few kilometres of
+// each docking face (structkit nearOnly).
 import * as THREE from 'three/webgpu';
 import { layout, toStation, wheelAngle } from '../sim/collision';
 import { stationPorts } from '../sim/docking';
 import { isCarrier } from '../sim/carrier';
 import type { Body } from '../sim/system';
 import { buildCarrier } from './carrier';
+import {
+  Kit, lampG, bandStack, inside, blinkMat, boxG, cylG, digitsMat, frame, hazardMat, lampMat, nearOnly, numberG, place, plainMat,
+  plateMat, polyFace, polyRing, radiatorMat, rodG, targetTextures, torusG, windowMat, annulusG, type Band,
+} from './structkit';
 
-const CREAM = '#e4dccb', ORANGE = '#d9622b', CHARCOAL = '#2c2d30', LIT = '#ffd98a';
+/** Detail near the docking faces is drawn within this distance of each face's middle, m. */
+export const NEAR_RANGE = 3500;
 
-function rng(seed: number) {
-  return () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
-}
+const lazy = <T>(make: () => T) => {
+  let v: T | undefined;
+  return () => (v ??= make());
+};
 
-interface Paint {
-  g: CanvasRenderingContext2D;
-  /** The same picture in light only: what glows in shadow. */
-  e: CanvasRenderingContext2D;
-  w: number;
-  h: number;
-}
-
-function canvases(w: number, h: number): Paint & { finish: () => { map: THREE.CanvasTexture; glow: THREE.CanvasTexture } } {
-  const a = document.createElement('canvas'), b = document.createElement('canvas');
-  a.width = b.width = w;
-  a.height = b.height = h;
-  const g = a.getContext('2d')!, e = b.getContext('2d')!;
-  e.fillStyle = '#000';
-  e.fillRect(0, 0, w, h);
+/** The stations' materials, shared by all of them. */
+const MAT = lazy(() => {
+  const strobe = blinkMat(0xffffff, 9);
   return {
-    g, e, w, h,
-    finish: () => {
-      const map = new THREE.CanvasTexture(a), glow = new THREE.CanvasTexture(b);
-      for (const t of [map, glow]) {
-        t.colorSpace = THREE.SRGBColorSpace;
-        t.anisotropy = 8;
-        t.wrapS = t.wrapT = THREE.RepeatWrapping;
-      }
-      return { map, glow };
-    },
+    still: plateMat(0xd0cabd),
+    stillDark: plateMat(0x7a7873),
+    rot: plateMat(0xdcdfe1),
+    rotDark: plateMat(0x646a72),
+    stillWin: windowMat(0xc6c0b3),
+    rotWin: windowMat(0xd4d7d9),
+    radiator: radiatorMat(0xd2d4d6, 0),
+    machine: plainMat(0x55585d, 0.55, 0.5),
+    rail: plainMat(0x8b8e93, 0.45, 0.65),
+    paintYellow: plainMat(0x8f7420, 0.7, 0.15),
+    board: plainMat(0x262729, 0.85, 0.1),
+    cargo: plainMat(0xffffff, 0.75, 0.2),
+    hazard: hazardMat(),
+    digits: digitsMat(1.5),
+    lampWhite: lampMat(0xfff1d6, 5),
+    lampRed: lampMat(0xff3020, 4),
+    lampGreen: lampMat(0x30ff60, 4),
+    lampAmber: lampMat(0xffb347, 3),
+    strobe,
   };
+});
+
+/** Muted container paints. */
+const CARGO = [0x7a3b2e, 0x2f4a5e, 0x8a8d90, 0xb8b2a2, 0x5a6b45, 0x9a6a2a, 0x4b4e52];
+
+/** A ranging target's material, for a target of this radius. Matte, so the ship's floodlights do not wash it out; the lamps glow. */
+const targetMats = new Map<number, THREE.MeshStandardMaterial>();
+function targetMat(radius: number): THREE.MeshStandardMaterial {
+  let m = targetMats.get(radius);
+  if (!m) {
+    const t = targetTextures(radius);
+    m = new THREE.MeshStandardMaterial({ map: t.map, emissiveMap: t.glow, emissive: 0xffffff, emissiveIntensity: 3, roughness: 0.92, metalness: 0 });
+    targetMats.set(radius, m);
+  }
+  return m;
 }
 
-/** Hull plating: plates `plate` px square in slightly varying tones, with seams, rivet rows and grime. */
-function plating(p: Paint, plate: number, rnd: () => number, base = CREAM) {
-  const { g, w, h } = p;
-  g.fillStyle = base;
-  g.fillRect(0, 0, w, h);
-  for (let y = 0; y < h; y += plate) {
-    for (let x = 0; x < w; x += plate * (rnd() < 0.3 ? 2 : 1)) {
-      const t = rnd();
-      g.fillStyle = t < 0.5 ? `rgba(0, 0, 0, ${0.02 + t * 0.14})` : `rgba(255, 255, 255, ${(t - 0.5) * 0.16})`;
-      g.fillRect(x, y, plate * 2, plate);
-    }
-  }
-  g.strokeStyle = 'rgba(30, 25, 20, 0.45)';
-  g.lineWidth = Math.max(1, plate / 24);
-  for (let y = 0; y <= h; y += plate) { g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke(); }
-  for (let x = 0; x <= w; x += plate) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke(); }
-  for (let k = 0; k < (w * h) / 500; k++) {
-    g.fillStyle = `rgba(${60 + rnd() * 40}, ${45 + rnd() * 30}, 30, ${0.03 + rnd() * 0.08})`;
-    const s = 1 + rnd() * plate * 0.12;
-    g.fillRect(rnd() * w, rnd() * h, s * (1 + rnd() * 4), s);
-  }
-}
+const seedOf = (body: Body) => [...body.def.id].reduce((a, ch) => a * 31 + ch.charCodeAt(0), 7) >>> 0;
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 
-function hazard(g: CanvasRenderingContext2D, y: number, height: number, w: number) {
-  g.fillStyle = '#e8b62a';
-  g.fillRect(0, y, w, height);
-  g.fillStyle = CHARCOAL;
-  for (let x = -height; x < w; x += height * 2) {
-    g.beginPath();
-    g.moveTo(x, y + height); g.lineTo(x + height, y); g.lineTo(x + height * 2, y); g.lineTo(x + height, y + height);
-    g.fill();
-  }
+/** A disc facing +z with UVs 0..1 across it, v running down the picture (row 0 at the top, +y). */
+function pictureDiscG(r: number, sides = 96): THREE.BufferGeometry {
+  const g = new THREE.CircleGeometry(r, sides);
+  const uv = g.attributes.uv as THREE.BufferAttribute;
+  for (let k = 0; k < uv.count; k++) uv.setY(k, 1 - uv.getY(k));
+  return g;
 }
 
 /**
- * A ranging target round a port. Rings every 10 m with
- * their radius painted beside them, a cross to line up on, lamps every 5 m
- * along the cross, and a solid arrow marking the station's "up" for roll.
+ * A flat rectangle: corner o, edges along eu (lenU m) and ev (lenV m), facing
+ * n; cut into cells of about `cell` m. UVs are metres along eu and ev, plus
+ * the offsets.
  */
-function capSkin(radius: number, seed: number) {
-  const S = 2048, PX = S / (2 * radius), C = S / 2;
-  const p = canvases(S, S);
-  const rnd = rng(seed);
-  plating(p, 4 * PX, rnd, '#8d8a82');
-  const { g, e } = p;
-  g.lineWidth = 0.5 * PX;
-  for (let r = 10; r < radius; r += 10) {
-    g.strokeStyle = r % 20 === 0 ? '#f4efe3' : ORANGE;
-    g.beginPath();
-    g.arc(C, C, r * PX, 0, Math.PI * 2);
-    g.stroke();
-    g.fillStyle = '#f4efe3';
-    g.font = `900 ${3.2 * PX}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
-    g.textAlign = 'left';
-    g.textBaseline = 'bottom';
-    for (const a of [Math.PI / 4, (3 * Math.PI) / 4, (5 * Math.PI) / 4, (7 * Math.PI) / 4]) {
-      g.fillText(String(r), C + Math.cos(a) * r * PX + PX, C + Math.sin(a) * r * PX);
+function sheet(o: THREE.Vector3, eu: THREE.Vector3, ev: THREE.Vector3, lenU: number, lenV: number, n: THREE.Vector3, cell = 80, u0 = 0, v0 = 0): THREE.BufferGeometry {
+  const nu = Math.max(1, Math.min(96, Math.ceil(lenU / cell))), nv = Math.max(1, Math.min(96, Math.ceil(lenV / cell)));
+  const pos: number[] = [], nrm: number[] = [], uv: number[] = [], idx: number[] = [];
+  for (let j = 0; j <= nv; j++) {
+    for (let i = 0; i <= nu; i++) {
+      const u = (lenU * i) / nu, v = (lenV * j) / nv;
+      pos.push(o.x + eu.x * u + ev.x * v, o.y + eu.y * u + ev.y * v, o.z + eu.z * u + ev.z * v);
+      nrm.push(n.x, n.y, n.z);
+      uv.push(u0 + u, v0 + v);
     }
   }
-  // The cross, with a lamp every 5 m.
-  g.fillStyle = '#f4efe3';
-  g.fillRect(C - radius * PX, C - 0.4 * PX, 2 * radius * PX, 0.8 * PX);
-  g.fillRect(C - 0.4 * PX, C - radius * PX, 0.8 * PX, 2 * radius * PX);
-  for (let r = 10; r < radius; r += 5) {
-    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      for (const ctx of [g, e]) {
-        ctx.fillStyle = dy < 0 ? '#7dffb0' : '#fff2dc'; // the "up" arm is green
-        ctx.beginPath();
-        ctx.arc(C + dx * r * PX, C + dy * r * PX, 0.45 * PX, 0, Math.PI * 2);
-        ctx.fill();
-      }
+  const flip = new THREE.Vector3().crossVectors(eu, ev).dot(n) < 0;
+  for (let j = 0; j < nv; j++) {
+    for (let i = 0; i < nu; i++) {
+      const a = j * (nu + 1) + i, b = a + 1, c = a + nu + 1, d = c + 1;
+      if (flip) idx.push(a, d, b, a, c, d);
+      else idx.push(a, b, d, a, d, c);
     }
   }
-  // "Up" arrow, 8 m long, pointing away from the port.
-  g.fillStyle = ORANGE;
-  g.beginPath();
-  g.moveTo(C, C - 54 * PX); g.lineTo(C - 4 * PX, C - 46 * PX); g.lineTo(C + 4 * PX, C - 46 * PX);
-  g.fill();
-  // Hazard collar round the port itself, 4 to 8 m out, in twelve blocks.
-  for (let k = 0; k < 24; k++) {
-    g.fillStyle = k % 2 ? CHARCOAL : '#e8b62a';
-    g.beginPath();
-    g.moveTo(C, C);
-    g.arc(C, C, 8 * PX, (k * Math.PI) / 12, ((k + 1) * Math.PI) / 12);
-    g.fill();
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  return g;
+}
+
+/** Where a docking bay is: its port, the face's outward normal, which way is "up" on its target, its number and target radius. */
+interface Bay { port: THREE.Vector3; n: THREE.Vector3; up: THREE.Vector3; name: string; tR: number }
+
+/** A marker at each port (not drawn) so the model can be checked against the sim: "port-01" etc. */
+function portMarker(out: THREE.Object3D, b: Bay): void {
+  const m = new THREE.Object3D();
+  m.name = `port-${b.name}`;
+  m.position.copy(b.port);
+  m.userData.axis = b.n.clone();
+  out.add(m);
+}
+
+/**
+ * A docking bay on a flat face: a ranging target on a 0.3 m plinth, the
+ * bay's number on a lit board beside it on the "up" side, floodlight posts
+ * either side; close in, the port's collar and neck, four latches, a folded
+ * service arm, handrails at the board, containers and a service pod on the
+ * apron.
+ */
+function addBay(far: Kit, near: Kit, b: Bay, rnd: () => number): void {
+  const M = MAT();
+  const n = b.n.clone().normalize(), up = b.up.clone().normalize(), side = new THREE.Vector3().crossVectors(up, n);
+  const o = b.port.clone().addScaledVector(n, -4); // the face under the port
+  const at = (s: number, u: number, h: number) => o.clone().addScaledVector(side, s).addScaledVector(up, u).addScaledVector(n, h);
+  const F = (p: THREE.Vector3) => frame(p, side, up, n);
+  const tR = b.tR;
+  // Target on its plinth.
+  far.add(targetMat(tR), pictureDiscG(tR), F(at(0, 0, 0.3)));
+  far.add(M.stillDark, cylG(tR, tR, 0.3, 64, true, 999), frame(at(0, 0, 0.15), side, n, up.clone().negate()));
+  // The number, on a lit board.
+  const hN = Math.max(6, Math.min(12, tR * 0.2)), bw = hN * 0.62 * b.name.length + 0.5 * hN, bh = hN * 1.3;
+  const sb = at(0, tR + bh / 2 + 4, 0);
+  far.add(M.board, boxG(bw, bh, 0.8), F(sb.clone().addScaledVector(n, 0.45)));
+  far.add(M.digits, numberG(b.name, hN), F(sb.clone().addScaledVector(n, 0.97)));
+  // Floodlight posts either side of the target, heads angled in.
+  for (const s of [-1, 1]) {
+    const p = at(s * (tR + 4), 0, 0);
+    far.add(M.machine, boxG(0.6, 0.6, 3), F(p.clone().addScaledVector(n, 1.5)));
+    far.add(M.lampWhite, boxG(1.8, 1.2, 0.5), F(p.clone().addScaledVector(n, 3.1)));
+    // Red and green either side, as a ship's running lights.
+    far.add(s < 0 ? M.lampRed : M.lampGreen, lampG(0.6), F(at(s * (tR + 4), tR * 0.5, 0.6)));
   }
-  g.fillStyle = CHARCOAL;
-  g.beginPath();
-  g.arc(C, C, 4 * PX, 0, Math.PI * 2);
-  g.fill();
-  const t = p.finish();
-  t.map.wrapS = t.map.wrapT = t.glow.wrapS = t.glow.wrapT = THREE.ClampToEdgeWrapping;
-  return t;
-}
-
-const loader = new THREE.TextureLoader();
-const CREAM_TILE = loader.load(`${import.meta.env.BASE_URL}textures/hull-cream.jpg`);
-const MECH_TILE = loader.load(`${import.meta.env.BASE_URL}textures/hull-mech.jpg`);
-for (const t of [CREAM_TILE, MECH_TILE]) {
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 8;
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-}
-/** Metres covered by one repeat of the plating picture. Its panels then come out 5 to 9 m across. */
-const TILE = 22;
-
-/** One 64 m square of lit windows, to glow over the plating. Returns the glow picture only. */
-function windowGlow(seed: number): THREE.CanvasTexture {
-  const PX = 8;
-  const p = canvases(64 * PX, 64 * PX);
-  const rnd = rng(seed);
-  for (const y of [6, 11, 16, 38, 43, 48]) {
-    for (let x = 1; x < 64; x += 3.2) {
-      if (rnd() < 0.42) {
-        p.e.fillStyle = LIT;
-        p.e.fillRect(x * PX, y * PX, 1.4 * PX, 1.1 * PX);
-      }
+  // ---- close in
+  near.add(M.rail, torusG(3.2, 0.5, 8, 32), F(b.port));
+  near.add(M.machine, cylG(3, 3, 4, 24, true), place(o.x + n.x * 2, o.y + n.y * 2, o.z + n.z * 2, n));
+  near.add(M.hazard, annulusG(tR, tR + 1.6, 96), F(at(0, 0, 0.06)));
+  for (let k = 0; k < 4; k++) {
+    const a = (k * Math.PI) / 2 + Math.PI / 4;
+    near.add(M.paintYellow, boxG(0.8, 0.8, 1.6), F(at(4.4 * Math.cos(a), 4.4 * Math.sin(a), 0.3 + 3.2)));
+  }
+  // Service arm, folded along the diagonal between two arms of the cross.
+  const d = side.clone().add(up).normalize();
+  const a0 = at(0, 0, 1.2).addScaledVector(d, 12), a1 = at(0, 0, 1.2).addScaledVector(d, tR - 6);
+  near.add(M.machine, rodG(a0, a1, 0.5, 6));
+  near.add(M.machine, boxG(2, 2, 1.2), F(a1.clone().addScaledVector(n, -0.3)));
+  // Handrails along the board's foot, posts every 2 m (a person's height for scale).
+  const rail0 = sb.clone().addScaledVector(up, -bh / 2 - 1.5);
+  for (let x = -bw / 2; x <= bw / 2 + 0.01; x += 2) near.add(M.rail, cylG(0.04, 0.04, 1.1, 5, true), place(rail0.x + side.x * x + n.x * 0.55, rail0.y + side.y * x + n.y * 0.55, rail0.z + side.z * x + n.z * 0.55, n));
+  near.add(M.rail, rodG(rail0.clone().addScaledVector(side, -bw / 2).addScaledVector(n, 1.1), rail0.clone().addScaledVector(side, bw / 2).addScaledVector(n, 1.1), 0.05, 5));
+  // Containers and a service pod on the apron beside the board.
+  for (const s of [-1, 1]) {
+    const n2 = 1 + Math.floor(rnd() * 3);
+    for (let k = 0; k < n2; k++) {
+      const c = at(s * (bw / 2 + 9 + k * 2.9), tR + 6, 1.3);
+      near.add(M.cargo, boxG(2.6, 12.2, 2.6), F(c), CARGO[Math.floor(rnd() * CARGO.length)]);
     }
   }
-  return p.finish().glow;
+  const pod = at(-(tR * 0.75), tR * 0.75, 1.3);
+  near.add(M.stillDark, boxG(4, 2.6, 2.6), F(pod));
+  near.add(M.lampAmber, boxG(2.2, 0.08, 0.5), F(pod.clone().addScaledVector(up, -1.32).addScaledVector(n, 0.3)));
 }
 
-/** Hull plating over an area `across` by `down` metres, optionally with window lights. */
-function plated(across: number, down: number, glow?: THREE.Texture, tile = CREAM_TILE): THREE.MeshStandardMaterial {
-  const map = tile.clone();
-  map.repeat.set(Math.max(1, Math.round(across / TILE)), Math.max(1, Math.round(down / TILE)));
-  let emissiveMap: THREE.Texture | undefined;
-  if (glow) {
-    emissiveMap = glow.clone();
-    emissiveMap.repeat.set(Math.max(1, Math.round(across / 64)), Math.max(1, Math.round(down / 64)));
+/** Recess depths along a 12-sided core's side: a band set in by d along the side's normal is at circumradius r - d / cos 15. */
+const inset = (r: number, d: number, n: number) => r - d / Math.cos(Math.PI / n);
+
+/**
+ * A stack along z of flush plating with recessed bands, from z0 to z1:
+ * features are [centre z, height, kind] with kind window or radiator.
+ */
+function sideBands(z0: number, z1: number, r: number, n: number, features: [number, number, 'win' | 'rad'][], flush: THREE.Material, win: THREE.Material): Band[] {
+  const M = MAT();
+  const fs = features.map(([c, h, k]) => [Math.max(z0, c - h / 2), Math.min(z1, c + h / 2), k] as const).sort((a, b) => a[0] - b[0]);
+  const out: Band[] = [];
+  let z = z0;
+  for (const [a, b, k] of fs) {
+    if (a > z) out.push({ z0: z, z1: a, r, mat: flush });
+    out.push({ z0: a, z1: b, r: inset(r, k === 'win' ? 1.6 : 2.4, n), mat: k === 'win' ? win : M.radiator });
+    z = b;
   }
-  return new THREE.MeshStandardMaterial({
-    map, emissiveMap, emissive: emissiveMap ? 0xffffff : 0x000000, emissiveIntensity: 1.6, roughness: 0.8, metalness: 0.1,
-  });
+  if (z < z1) out.push({ z0: z, z1, r, mat: flush });
+  return out;
 }
-
-/** Paint that lies over the plating: see-through except where there is livery. */
-function livery(w: number, h: number, draw: (g: CanvasRenderingContext2D) => void, repeatX = 1): THREE.MeshStandardMaterial {
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  const g = c.getContext('2d')!;
-  draw(g);
-  // Worn paint: nick small holes in it.
-  const rnd = rng(w * 31 + h);
-  g.globalCompositeOperation = 'destination-out';
-  for (let k = 0; k < 2500; k++) {
-    g.fillStyle = `rgba(0, 0, 0, ${0.3 + rnd() * 0.6})`;
-    g.fillRect(rnd() * w, rnd() * h, 1 + rnd() * 5, 1 + rnd() * 3);
-  }
-  const map = new THREE.CanvasTexture(c);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.anisotropy = 8;
-  map.wrapS = map.wrapT = THREE.RepeatWrapping;
-  map.repeat.set(repeatX, 1);
-  return new THREE.MeshStandardMaterial({
-    map, transparent: true, alphaTest: 0.5, roughness: 0.75, metalness: 0.05, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
-  });
-}
-
-const FONT = '"Helvetica Neue", Helvetica, Arial, sans-serif';
-
-/** A flat face of the core: plating, twelve bay recesses with their numbers, and a big central mark. */
-function faceSkin(coreR: number, bays: { x: number; y: number; name: string }[], seed: number): THREE.MeshStandardMaterial {
-  const S = 4096, PX = S / (2 * coreR), C = S / 2;
-  const p = canvases(S, S);
-  const { g, e } = p;
-  plating(p, 8 * PX, rng(seed));
-  for (const bay of bays) {
-    const a = Math.atan2(bay.y, bay.x), r0 = 0.4 * coreR, r1 = 0.82 * coreR, half = 0.2;
-    // Canvas y runs downward, so angles are mirrored.
-    const pt = (r: number, da: number): [number, number] => [C + r * Math.cos(a + da) * PX, C - r * Math.sin(a + da) * PX];
-    g.beginPath();
-    g.moveTo(...pt(r0, -half * 0.8)); g.lineTo(...pt(r1, -half)); g.lineTo(...pt(r1, half)); g.lineTo(...pt(r0, half * 0.8));
-    g.closePath();
-    g.fillStyle = '#5a5b5e';
-    g.fill();
-    g.strokeStyle = '#e8b62a';
-    g.lineWidth = 2.5 * PX;
-    g.setLineDash([6 * PX, 4 * PX]);
-    g.stroke();
-    g.setLineDash([]);
-    g.fillStyle = CHARCOAL;
-    g.font = `900 ${0.085 * coreR * PX}px ${FONT}`;
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.fillText(bay.name, ...pt(0.895 * coreR, 0));
-    // Bay floodlights at the outer corners.
-    for (const da of [-half, half]) {
-      for (const ctx of [g, e]) {
-        ctx.fillStyle = '#fff2dc';
-        ctx.beginPath();
-        ctx.arc(...pt(r1 + 4, da), 2.2 * PX, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-  }
-  g.strokeStyle = '#b8322a';
-  g.lineWidth = 0.014 * coreR * PX;
-  for (const r of [0.12, 0.22]) {
-    g.beginPath();
-    g.arc(C, C, r * coreR * PX, 0, Math.PI * 2);
-    g.stroke();
-  }
-  g.fillStyle = CHARCOAL;
-  g.fillRect(C - 0.3 * coreR * PX, C - PX, 0.6 * coreR * PX, 2 * PX);
-  g.fillRect(C - PX, C - 0.3 * coreR * PX, 2 * PX, 0.6 * coreR * PX);
-  const t = p.finish();
-  for (const x of [t.map, t.glow]) x.wrapS = x.wrapT = THREE.ClampToEdgeWrapping;
-  // The faces are floodlit: they show dimly by their own light even in shadow.
-  return new THREE.MeshStandardMaterial({
-    map: t.map, emissiveMap: t.map, emissive: 0xffffff, emissiveIntensity: 0.22, roughness: 0.8, metalness: 0.1,
-  });
-}
-
-/** Diagonal livery blocks and a big numeral, for the outside of a band `aspect` times longer than wide. */
-const bandPaint = (numeral: string, repeat: number) =>
-  livery(2048, 256, (g) => {
-    for (const [x, colour] of [[260, ORANGE], [520, '#b8322a']] as const) {
-      g.fillStyle = colour;
-      g.beginPath();
-      g.moveTo(x, 256); g.lineTo(x + 210, 256); g.lineTo(x + 420, 0); g.lineTo(x + 210, 0);
-      g.fill();
-    }
-    g.fillStyle = '#b8322a';
-    g.font = `900 190px ${FONT}`;
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.fillText(numeral, 1400, 136);
-  }, repeat);
 
 /**
  * Build a station, in metres: a still twelve-sided core with docking bays on
@@ -284,113 +220,137 @@ export function buildStation(body: Body): THREE.Group {
   if (isCarrier(body)) return buildCarrier(body);
   const L = layout(body);
   if (L.design === 'spine') return buildSpine(body);
-  const seed = [...body.def.id].reduce((a, ch) => a * 31 + ch.charCodeAt(0), 7) >>> 0;
+  const M = MAT();
+  const seed = seedOf(body), rnd = rng(seed);
   // Modelled in the station's own axes, then turned to its fixed attitude (axle to the north).
   const whole = new THREE.Group();
+  whole.name = `station-${body.def.id}`;
   const out = new THREE.Group();
   out.rotation.y = -Math.PI / 2;
   whole.add(out);
-  const glow = windowGlow(seed);
-  const ports = stationPorts(body).map((p) => ({ ...p, pos: toStation(p.pos) }));
+  const far = new Kit(seed);
+  const H = L.coreHalf, Rc = 0.98 * L.coreR, rin = Rc * Math.cos(Math.PI / 12);
+  const lamp = (mat: THREE.Material, p: THREE.Vector3, r = 1.2) => far.add(mat, lampG(r), place(p.x, p.y, p.z));
 
-  // ---- the still core ----
-  const side = plated(2 * Math.PI * L.coreR, 2 * L.coreHalf, glow);
-  side.flatShading = true;
-  const core = new THREE.Mesh(new THREE.CylinderGeometry(L.coreR, L.coreR, 2 * L.coreHalf, 12, 1, true), side);
-  core.rotation.x = Math.PI / 2;
-  out.add(core);
-  // Livery and the station's name round the core's sides.
-  const sidePaint = livery(4096, 512, (g) => {
-    for (const x0 of [0, 2048]) {
-      for (const [x, colour] of [[150, ORANGE], [420, '#b8322a']] as const) {
-        g.fillStyle = colour;
-        g.beginPath();
-        g.moveTo(x0 + x, 512); g.lineTo(x0 + x + 230, 512); g.lineTo(x0 + x + 560, 0); g.lineTo(x0 + x + 330, 0);
-        g.fill();
+  // ---- the still core: twelve sides with window bands and radiator troughs, corners at multiples of 30 degrees
+  const fH = (f: number) => f * H;
+  const feats: [number, number, 'win' | 'rad'][] = [
+    [0, 16, 'win'], [fH(0.3), 16, 'win'], [-fH(0.3), 16, 'win'], [fH(0.82), 16, 'win'], [-fH(0.82), 16, 'win'],
+    [fH(0.56), fH(0.18), 'rad'], [-fH(0.56), fH(0.18), 'rad'],
+  ];
+  bandStack(far, [
+    { z0: -H, z1: -H + 6, r: Rc, mat: M.stillDark },
+    ...sideBands(-H + 6, H - 6, Rc, 12, feats, M.still, M.stillWin),
+    { z0: H - 6, z1: H, r: Rc, mat: M.stillDark },
+  ], 12, 0, false, M.stillDark);
+  // Running lights round the core's rims and strobes at its corners.
+  for (let k = 0; k < 12; k++) {
+    const a = (k * Math.PI) / 6;
+    for (const s of [1, -1]) {
+      lamp(M.strobe, V(Rc * Math.cos(a), Rc * Math.sin(a), s * (H - 1)), 1.6);
+      const b = a + Math.PI / 12;
+      lamp(s > 0 ? M.lampGreen : M.lampRed, V(rin * Math.cos(b), rin * Math.sin(b), s * (H - 3)), 1.2);
+    }
+  }
+
+  // ---- the faces: plating, a machinery well at the middle, a dark frame at the rim, and twelve bays
+  const ports = stationPorts(body).map((p) => ({ ...p, pos: toStation(p.pos), axis: toStation(p.axis) }));
+  const ring = 0.62 * L.coreR, spacing = 2 * ring * Math.sin(Math.PI / 12);
+  const tR = [60, 50, 40, 30, 25].find((r) => 2 * r <= 0.95 * spacing && ring + r + 30 < rin) ?? 20;
+  const rWell = Math.min(0.17 * L.coreR, ring - tR - 20);
+  const nears: Kit[] = [];
+  for (const sign of [1, -1]) {
+    const near = new Kit(seed + (sign > 0 ? 1 : 2));
+    nears.push(near);
+    // The face is built facing +z and turned over for the south face (which flips y).
+    const turn = sign > 0 ? new THREE.Matrix4().makeTranslation(0, 0, H) : new THREE.Matrix4().makeRotationX(Math.PI).premultiply(new THREE.Matrix4().makeTranslation(0, 0, -H));
+    far.add(M.still, polyFace(12, Rc - 10, rWell + 4, 0, 10, 4), turn);
+    far.add(M.stillDark, polyRing(12, Rc - 10, Rc, 0, 1, 1), turn);
+    far.add(M.hazard, annulusG(rWell, rWell + 4, 64), turn);
+    // Machinery well: 6 m deep, ribbed floor, a hatch in the middle.
+    bandStack(far, [{ z0: -6, z1: 0, r: rWell, mat: M.stillDark }], 64, 0, true, undefined, turn);
+    const floor = polyFace(64, rWell, rWell * 0.18, 0, 3, 1);
+    floor.translate(0, 0, -6);
+    far.add(M.machine, floor, turn);
+    far.add(M.stillDark, cylG(rWell * 0.18, rWell * 0.18, 1.5, 32).rotateX(Math.PI / 2).translate(0, 0, -5.25), turn);
+    for (let k = 0; k < 12; k++) {
+      const a = (k * Math.PI) / 6 + Math.PI / 12;
+      const rib = boxG(rWell * 0.8, 3, 2.5).translate(rWell * 0.58, 0, -4.75).applyMatrix4(new THREE.Matrix4().makeRotationZ(a));
+      far.add(M.machine, rib, turn);
+    }
+    // Service tracks between the bays: two kerbs and a line of amber lamps, out along each corner line.
+    for (let k = 0; k < 12; k++) {
+      const a = (k * Math.PI) / 6, c = Math.cos(a), s = Math.sin(a);
+      const r0 = rWell + 10, r1 = rin - 14;
+      for (const off of [-4, 4]) {
+        near.add(M.rail, boxG(r1 - r0, 0.6, 0.5).translate((r0 + r1) / 2, off, 0.25).applyMatrix4(new THREE.Matrix4().makeRotationZ(a)), turn);
       }
-      g.fillStyle = CHARCOAL;
-      g.font = `italic 900 210px ${FONT}`;
-      g.textAlign = 'left';
-      g.textBaseline = 'middle';
-      g.fillText(body.def.name.toUpperCase(), x0 + 1000, 262, 950);
+      for (let r = r0; r <= r1; r += 25) {
+        const p = V(r * c, r * s, 0.2).applyMatrix4(turn);
+        far.add(M.lampAmber, boxG(0.8, 0.8, 0.4), place(p.x, p.y, p.z));
+      }
     }
-    hazard(g, 0, 26, 4096);
-    hazard(g, 486, 26, 4096);
-  });
-  sidePaint.flatShading = true;
-  const paint = new THREE.Mesh(new THREE.CylinderGeometry(L.coreR + 0.8, L.coreR + 0.8, 2 * L.coreHalf, 12, 1, true), sidePaint);
-  paint.rotation.x = Math.PI / 2;
-  out.add(paint);
-
-  // Faces, bays and their ranging targets.
-  const target = capSkin(60, seed + 1);
-  const targetMat = new THREE.MeshStandardMaterial({
-    map: target.map, emissiveMap: target.glow, emissive: 0xffffff, emissiveIntensity: 1.6, roughness: 0.8, metalness: 0.1,
-    polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
-  });
-  const collar = new THREE.MeshStandardMaterial({ color: 0xff8a3c, roughness: 0.6, metalness: 0.2, emissive: 0x552200 });
-  const throat = new THREE.MeshStandardMaterial({ map: MECH_TILE, roughness: 0.7, metalness: 0.4 });
-  for (const sign of [1, -1]) {
-    const mine = ports.filter((p) => Math.sign(p.pos.z) === sign);
-    // The south face is the north one turned over about x, which flips y.
-    const face = new THREE.Mesh(
-      new THREE.CircleGeometry(L.coreR, 12),
-      faceSkin(L.coreR, mine.map((p) => ({ x: p.pos.x, y: sign * p.pos.y, name: p.name ?? '' })), seed + (sign > 0 ? 5 : 6)),
-    );
-    face.position.z = sign * L.coreHalf;
-    if (sign < 0) face.rotation.x = Math.PI;
-    out.add(face);
-    for (const port of mine) {
-      const disc = new THREE.Mesh(new THREE.CircleGeometry(60, 96), targetMat);
-      disc.position.set(port.pos.x, port.pos.y, sign * (L.coreHalf + 0.4));
-      if (sign < 0) disc.rotation.x = Math.PI;
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(3.2, 0.5, 12, 40), collar);
-      ring.position.set(port.pos.x, port.pos.y, port.pos.z);
-      const neck = new THREE.Mesh(new THREE.CylinderGeometry(3, 3, Math.abs(port.pos.z) - L.coreHalf, 24), throat);
-      neck.rotation.x = Math.PI / 2;
-      neck.position.set(port.pos.x, port.pos.y, (port.pos.z + sign * L.coreHalf) / 2);
-      out.add(disc, ring, neck);
+    for (const p of ports.filter((q) => Math.sign(q.pos.z) === sign)) {
+      const port = V(p.pos.x, p.pos.y, p.pos.z), n = V(0, 0, sign);
+      const outward = V(p.pos.x, p.pos.y, 0).normalize();
+      const bay: Bay = { port, n, up: outward, name: p.name ?? '', tR };
+      addBay(far, near, bay, rnd);
+      portMarker(out, bay);
     }
   }
 
-  // ---- the axle and its bearings ----
-  const axleLong = 2 * (L.ringX + L.ringWide / 2 + 0.02 * L.R);
-  const axle = new THREE.Mesh(
-    new THREE.CylinderGeometry(L.axleR, L.axleR, axleLong, 40),
-    plated(2 * Math.PI * L.axleR, axleLong, undefined, MECH_TILE),
-  );
-  axle.rotation.z = Math.PI / 2;
-  out.add(axle);
-  const stripes = livery(1024, 128, (g) => hazard(g, 0, 128, 1024), 6);
-  for (const sign of [1, -1]) {
-    for (const x of [L.coreR + 0.012 * L.R, L.ringX - L.ringWide / 2 - 0.012 * L.R]) {
-      const bearing = new THREE.Mesh(new THREE.CylinderGeometry(L.axleR * 1.7, L.axleR * 1.7, 0.02 * L.R, 48), stripes);
-      bearing.rotation.z = Math.PI / 2;
-      bearing.position.x = sign * x;
-      const drum = new THREE.Mesh(
-        new THREE.CylinderGeometry(L.axleR * 1.68, L.axleR * 1.68, 0.02 * L.R, 48),
-        plated(2 * Math.PI * L.axleR * 1.7, 0.02 * L.R, undefined, MECH_TILE),
-      );
-      drum.rotation.z = Math.PI / 2;
-      drum.position.x = sign * x;
-      out.add(drum, bearing);
+  // ---- the axle (still), from each side of the core to the ends of the rings, with pipe runs, frames and collars
+  const X = L.ringX + L.ringWide / 2, xa = rin - 20;
+  const alongX = (g: THREE.BufferGeometry) => g.rotateZ(-Math.PI / 2); // a part built along y, laid along x
+  for (const s of [1, -1]) {
+    const x0 = s * xa, x1 = s * X, mid = (x0 + x1) / 2, len = Math.abs(x1 - x0);
+    far.add(M.still, alongX(cylG(L.axleR, L.axleR, len, 48, true)).translate(mid, 0, 0));
+    // Frames every 48 m.
+    for (let x = xa + 24; x < X - 10; x += 48) far.add(M.stillDark, alongX(torusG(L.axleR, 0.9, 6, 48).rotateX(Math.PI / 2)).translate(s * x, 0, 0));
+    // Four pipe runs along it.
+    for (let k = 0; k < 4; k++) {
+      const a = Math.PI / 4 + (k * Math.PI) / 2, rr = L.axleR + 1.3;
+      far.add(M.rail, alongX(cylG(1.1, 1.1, len, 8, true)).translate(mid, rr * Math.cos(a), rr * Math.sin(a)));
     }
+    // Where it leaves the core: a housing collar.
+    far.add(M.stillDark, alongX(cylG(L.axleR + 3, L.axleR + 3, 40, 48)).translate(s * (rin + 10), 0, 0));
+    // Still collars, yellow and black, either side of the ring's turning sleeve.
+    const sleeve = L.spoke + 5;
+    for (const e of [-1, 1]) {
+      far.add(M.hazard, alongX(cylG(L.axleR + 3, L.axleR + 3, 6, 48, true)).translate(s * (L.ringX + e * (sleeve + 4)), 0, 0));
+      far.add(M.stillDark, alongX(cylG(L.axleR + 2.6, L.axleR + 2.6, 6.4, 48)).translate(s * (L.ringX + e * (sleeve + 4)), 0, 0));
+    }
+    // End cap: a dark disc, an antenna stub, a strobe.
+    far.add(M.stillDark, polyFace(48, L.axleR, 4, 0, 2, 1).rotateY((s * Math.PI) / 2).translate(x1, 0, 0));
+    far.add(M.rail, alongX(cylG(0.4, 0.4, 3, 6)).translate(x1 + s * 1.5, 0, 0));
+    lamp(M.strobe, V(x1 + s * 3, 0, 0), 1.4);
   }
 
-  addRings(out, body, glow);
+  const turning = addRings(out, body, L.axleR, seed);
+  out.add(far.build('station-far'));
+  for (const [k, near] of nears.entries()) {
+    const sign = k === 0 ? 1 : -1;
+    out.add(nearOnly(near.build('station-near'), V(0, 0, sign * H), NEAR_RANGE + L.coreR));
+  }
+  whole.userData.turning = turning;
   return whole;
 }
 
-/** The two turning habitat rings, with spokes and beacons, as groups named "ring+" and "ring-". */
-function addRings(out: THREE.Group, body: Body, glow: THREE.Texture): void {
-  const L = layout(body);
-  const ro = L.R + L.ringThick / 2, ri = L.R - L.ringThick / 2, round = 2 * Math.PI * L.R;
-  const outer = plated(round, L.ringWide);
-  const inner = plated(round, L.ringWide, glow);
-  inner.side = THREE.BackSide;
-  const wall = plated(2 * ro, 2 * ro, glow);
-  const spokeMat = plated(2 * L.R, 2 * L.spoke, glow);
-  const beacon = new THREE.MeshBasicMaterial({ color: 0xff3020 });
+function rng(seed: number) {
+  return () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+}
+
+/**
+ * The two turning habitat rings, as groups named "ring+" and "ring-": the
+ * band with recessed window and radiator courses round its outside, decks of
+ * windows on its side walls and inner face, three spokes (six arms) with
+ * windows down their sides and lift rails, a turning sleeve where they meet
+ * the still axle or hub (radius `hub0`), and lamps round both rims.
+ */
+function addRings(out: THREE.Group, body: Body, hub0: number, seed: number): THREE.Group[] {
+  const L = layout(body), M = MAT();
+  const ro = L.R + L.ringThick / 2, ri = L.R - L.ringThick / 2, W = L.ringWide, S = 256;
+  const groups: THREE.Group[] = [];
   for (const sign of [1, -1]) {
     const spin = new THREE.Group();
     spin.name = sign > 0 ? 'ring+' : 'ring-';
@@ -401,147 +361,236 @@ function addRings(out: THREE.Group, body: Body, glow: THREE.Texture): void {
     if (L.ringAxis === 'x') g.rotation.z = Math.PI / 2;
     else g.rotation.x = Math.PI / 2;
     spin.add(g);
-    g.add(new THREE.Mesh(new THREE.CylinderGeometry(ro, ro, L.ringWide, 256, 1, true), outer));
-    g.add(new THREE.Mesh(new THREE.CylinderGeometry(ri, ri, L.ringWide, 256, 1, true), inner));
-    g.add(new THREE.Mesh(new THREE.CylinderGeometry(ro + 0.8, ro + 0.8, L.ringWide, 256, 1, true), bandPaint(sign > 0 ? '04' : '07', 6)));
+    const k = new Kit(seed + (sign > 0 ? 11 : 12));
+    // Kit parts are built round z, so lay z onto y.
+    const zy = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
+    // Outside: plating, two radiator courses and a window course, each recessed.
+    const h = W / 2;
+    const outer: Band[] = [
+      { z0: -h, z1: -0.86 * h, r: ro, mat: M.rotDark },
+      { z0: -0.86 * h, z1: -0.62 * h, r: ro, mat: M.rot },
+      { z0: -0.62 * h, z1: -0.3 * h, r: ro - 2.4, mat: M.radiator },
+      { z0: -0.3 * h, z1: -0.1 * h, r: ro, mat: M.rot },
+      { z0: -0.1 * h, z1: 0.1 * h, r: ro - 1.4, mat: M.rotWin },
+      { z0: 0.1 * h, z1: 0.3 * h, r: ro, mat: M.rot },
+      { z0: 0.3 * h, z1: 0.62 * h, r: ro - 2.4, mat: M.radiator },
+      { z0: 0.62 * h, z1: 0.86 * h, r: ro, mat: M.rot },
+      { z0: 0.86 * h, z1: h, r: ro, mat: M.rotDark },
+    ];
+    bandStack(k, outer, S, 0, false, M.rotDark, zy);
+    // Inside face (towards the axis): windows, with plain courses at the edges.
+    bandStack(k, [
+      { z0: -h, z1: -0.7 * h, r: ri, mat: M.rot },
+      { z0: -0.7 * h, z1: 0.7 * h, r: ri + 1.2, mat: M.rotWin },
+      { z0: 0.7 * h, z1: h, r: ri, mat: M.rot },
+    ], S, 0, true, M.rotDark, zy);
+    // Side walls: decks of windows following the circles, a dark frame course at the rims.
     for (const s of [1, -1]) {
-      const w = new THREE.Mesh(new THREE.RingGeometry(ri, ro, 256), wall);
-      w.rotation.x = -s * Math.PI / 2;
-      w.position.y = s * L.ringWide / 2;
-      g.add(w);
+      const wall = annulusG(ri + 4, ro - 4, S, Math.max(1, Math.round((ro - ri) / 24)));
+      const rim = (r0: number, r1: number) => annulusG(r0, r1, S, 1);
+      const m = new THREE.Matrix4().makeTranslation(0, 0, s * h).premultiply(zy);
+      if (s < 0) m.multiply(new THREE.Matrix4().makeRotationX(Math.PI));
+      k.add(M.rotWin, wall, m);
+      k.add(M.rotDark, rim(ri, ri + 4), m.clone());
+      k.add(M.rotDark, rim(ro - 4, ro), m.clone());
     }
-    for (let k = 0; k < 3; k++) {
-      const spoke = new THREE.Mesh(new THREE.BoxGeometry(2 * ri, 2 * L.spoke, 2 * L.spoke), spokeMat);
-      spoke.rotation.y = -(k * Math.PI) / 3;
-      g.add(spoke);
+    // Spokes: six arms from the sleeve to the ring, windows on their sides, plain on their faces, lift rails down each face.
+    const sp = L.spoke, len = ri - (hub0 + 3);
+    for (let a = 0; a < 6; a++) {
+      const th = (a * Math.PI) / 3, c = Math.cos(th), sn = Math.sin(th);
+      const mid = hub0 + 3 + len / 2;
+      // Built along y, then laid along local x and turned to angle th: windows on its +-x sides (which face along the axis, seen as
+      // the wheel is seen face on), plain plating and lift rails on its +-z faces (round the wheel).
+      const turn = new THREE.Matrix4().makeRotationY(-th).multiply(new THREE.Matrix4().makeRotationZ(-Math.PI / 2));
+      const shift = new THREE.Matrix4().makeTranslation(mid * c, 0, mid * sn);
+      const arm = (geo: THREE.BufferGeometry) => geo.applyMatrix4(turn).applyMatrix4(shift);
+      k.add(M.rotWin, arm(sheet(V(sp, -len / 2, -sp), V(0, 1, 0), V(0, 0, 1), len, 2 * sp, V(1, 0, 0))));
+      k.add(M.rotWin, arm(sheet(V(-sp, -len / 2, -sp), V(0, 1, 0), V(0, 0, 1), len, 2 * sp, V(-1, 0, 0))));
+      for (const z of [-1, 1]) {
+        k.add(M.rot, arm(sheet(V(-sp, -len / 2, z * sp), V(0, 1, 0), V(1, 0, 0), len, 2 * sp, V(0, 0, z))));
+        for (const x of [-0.35, 0.35]) k.add(M.rail, arm(boxG(1.2, len - 8, 1.2).translate(x * sp, 0, z * (sp + 0.6))));
+      }
+      // Root collars where the arm meets the sleeve and the ring.
+      k.add(M.rotDark, arm(boxG(2 * sp + 3, 8, 2 * sp + 3).translate(0, -len / 2 + 4, 0)));
+      k.add(M.rotDark, arm(boxG(2 * sp + 3, 8, 2 * sp + 3).translate(0, len / 2 - 4, 0)));
     }
-    for (let k = 0; k < 36; k++) {
-      const a = (k * Math.PI) / 18;
+    // The turning sleeve on the still axle or hub, with dark blocks to show it turning.
+    k.add(M.rotDark, cylG(hub0 + 2.5, hub0 + 2.5, 2 * sp + 10, 64, true));
+    for (let q = 0; q < 8; q++) {
+      const a = (q * Math.PI) / 4;
+      k.add(M.machine, boxG(6, 2 * sp + 10, 1.5), place((hub0 + 3) * Math.cos(a), 0, (hub0 + 3) * Math.sin(a), undefined, -a + Math.PI / 2));
+    }
+    // Lamps round both rims: red steady every 10 degrees, white strobes at the spoke ends.
+    for (let q = 0; q < 36; q++) {
+      const a = (q * Math.PI) / 18;
       for (const s of [1, -1]) {
-        const m = new THREE.Mesh(new THREE.SphereGeometry(3, 8, 6), beacon);
-        m.position.set(ro * Math.cos(a), s * L.ringWide / 2, ro * Math.sin(a));
-        g.add(m);
+        const p = V(ro * Math.cos(a), s * (h + 0.6), ro * Math.sin(a));
+        k.add(q % 6 === 0 ? M.strobe : M.lampRed, lampG(q % 6 === 0 ? 2.2 : 1.6), place(p.x, p.y, p.z));
       }
     }
+    g.add(k.build('ring-hull'));
     out.add(spin);
+    groups.push(spin);
   }
+  return groups;
 }
 
 /**
  * The spine station: a long square spine with bays down its four sides at
- * both ends, cargo stacked between them, a tower at each tip, and the two
- * rings turning round a hub at its middle.
+ * both ends, cargo wells between them, a control block at each tip, and the
+ * two rings turning round a hub at its middle.
  */
 function buildSpine(body: Body): THREE.Group {
-  const L = layout(body);
-  const seed = [...body.def.id].reduce((a, ch) => a * 31 + ch.charCodeAt(0), 7) >>> 0;
-  const rnd = rng(seed);
+  const L = layout(body), M = MAT();
+  const seed = seedOf(body), rnd = rng(seed);
   const whole = new THREE.Group();
+  whole.name = `station-${body.def.id}`;
   const out = new THREE.Group();
   out.rotation.y = -Math.PI / 2;
   whole.add(out);
-  const glow = windowGlow(seed);
-  const a = L.spineWide, long = 2 * L.spineHalf;
+  const far = new Kit(seed);
+  const a = L.spineWide, S = L.spineHalf;
+  const Zh = L.ringX + L.ringWide / 2 + 0.03 * L.R;
+  const tR = Math.min(60, Math.floor((a - 18) / 5) * 5);
+  const block = 0.9 * a; // the control block at each tip
+  const winW = 10, depthWin = 1.2;
+  const lamp = (mat: THREE.Material, p: THREE.Vector3, r = 1.2) => far.add(mat, lampG(r), place(p.x, p.y, p.z));
+  const Z = V(0, 0, 1);
+  const portZ = [0.7, 1.05, 1.4, 1.75, 2.1].map((f) => f * L.R);
+  const wellHalf = (0.35 * L.R - 2 * (tR + 28)) / 2;
+  const wells = [0.875, 1.225, 1.575, 1.925].map((f) => f * L.R);
+  const wd = Math.min(16, 0.25 * a), wu = a - winW - 8; // well depth, and half its width across
+  const nears = new Map<string, Kit>();
 
-  // Spine: plated on its four long sides.
-  const sideMat = plated(long, 2 * a, glow);
-  const endMat = plated(2 * a, 2 * a);
-  const spine = new THREE.Mesh(new THREE.BoxGeometry(long, 2 * a, 2 * a), [endMat, endMat, sideMat, sideMat, sideMat, sideMat]);
-  spine.rotation.y = -Math.PI / 2; // its length along z
-  out.add(spine);
-  // Hub the rings turn on, with hazard bearings.
-  const hubLong = 2 * (L.ringX + L.ringWide / 2 + 0.03 * L.R);
-  const hub = new THREE.Mesh(new THREE.CylinderGeometry(L.hubR, L.hubR, hubLong, 48), plated(2 * Math.PI * L.hubR, hubLong, undefined, MECH_TILE));
-  hub.rotation.x = Math.PI / 2;
-  out.add(hub);
-  const stripes = livery(1024, 128, (g) => hazard(g, 0, 128, 1024), 8);
-  for (const z of [hubLong / 2 - 0.012 * L.R, -(hubLong / 2 - 0.012 * L.R)]) {
-    const band = new THREE.Mesh(new THREE.CylinderGeometry(L.hubR + 0.8, L.hubR + 0.8, 0.024 * L.R, 48, 1, true), stripes);
-    band.rotation.x = Math.PI / 2;
-    band.position.z = z;
-    out.add(band);
-  }
-  // A control tower at each tip, with a mast.
-  for (const end of [1, -1]) {
-    const tower = new THREE.Mesh(new THREE.BoxGeometry(3.2 * a, 3.2 * a, 2.4 * a), plated(3.2 * a, 3.2 * a, glow));
-    tower.position.z = end * (L.spineHalf + 1.2 * a);
-    const mast = new THREE.Mesh(new THREE.CylinderGeometry(2, 4, 3 * a, 8), new THREE.MeshStandardMaterial({ map: MECH_TILE, roughness: 0.6, metalness: 0.5 }));
-    mast.position.set(0, 1.6 * a + 1.5 * a, end * (L.spineHalf + 1.2 * a));
-    const lampTop = new THREE.Mesh(new THREE.SphereGeometry(4, 8, 6), new THREE.MeshBasicMaterial({ color: end > 0 ? 0x30ff60 : 0xff3020 }));
-    lampTop.position.copy(mast.position).y += 1.5 * a + 4;
-    out.add(tower, mast, lampTop);
-  }
-
-  // Bays: a ranging target, collar and number on the spine's side for each.
-  const target = capSkin(60, seed + 1);
-  const targetMat = new THREE.MeshStandardMaterial({
-    map: target.map, emissiveMap: target.glow, emissive: 0xffffff, emissiveIntensity: 1.6, roughness: 0.8, metalness: 0.1,
-    polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
-  });
-  const collar = new THREE.MeshStandardMaterial({ color: 0xff8a3c, roughness: 0.6, metalness: 0.2, emissive: 0x552200 });
-  const throat = new THREE.MeshStandardMaterial({ map: MECH_TILE, roughness: 0.7, metalness: 0.4 });
-  const Z = new THREE.Vector3(0, 0, 1), Y = new THREE.Vector3(0, 1, 0);
-  const used: number[] = [];
-  for (const port of stationPorts(body)) {
-    const pos = toStation(port.pos), ax = toStation(port.axis);
-    const n = new THREE.Vector3(ax.x, ax.y, ax.z);
-    const face = new THREE.Vector3(pos.x, pos.y, pos.z).addScaledVector(n, -4); // on the spine's skin
-    const disc = new THREE.Mesh(new THREE.CircleGeometry(Math.min(60, a - 6), 96), targetMat);
-    disc.quaternion.setFromUnitVectors(Z, n);
-    disc.position.copy(face).addScaledVector(n, 0.4);
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(3.2, 0.5, 12, 40), collar);
-    ring.quaternion.copy(disc.quaternion);
-    ring.position.set(pos.x, pos.y, pos.z);
-    const neck = new THREE.Mesh(new THREE.CylinderGeometry(3, 3, 4, 24), throat);
-    neck.quaternion.setFromUnitVectors(Y, n);
-    neck.position.copy(face).addScaledVector(n, 2);
-    // Bay number, 40 m tall, on the skin beside the target, towards the middle of the station.
-    const label = new THREE.Mesh(new THREE.PlaneGeometry(80, 40), livery(512, 256, (g) => {
-      g.fillStyle = '#b8322a';
-      g.font = `900 230px ${FONT}`;
-      g.textAlign = 'center';
-      g.textBaseline = 'middle';
-      g.fillText(port.name ?? '', 256, 138, 480);
-    }));
-    label.quaternion.copy(disc.quaternion);
-    label.position.copy(face).addScaledVector(n, 0.5);
-    label.position.z -= Math.sign(pos.z) * 115;
-    out.add(disc, ring, neck, label);
-    used.push(pos.z);
-  }
-
-  // Cargo: stacks of containers on the skin between the bays.
-  const colours = [0xb8322a, 0xd9622b, 0x8a8f96, 0xe4dccb, 0x3f5c7a, 0x2c2d30];
-  const box = new THREE.BoxGeometry(12, 6, 6);
-  const stacks = new THREE.InstancedMesh(box, new THREE.MeshStandardMaterial({ roughness: 0.8, metalness: 0.2 }), 1400);
-  const m = new THREE.Matrix4(), col = new THREE.Color(), q = new THREE.Quaternion(), v = new THREE.Vector3(), one = new THREE.Vector3(1, 1, 1);
-  let count = 0;
-  const X = new THREE.Vector3(1, 0, 0);
-  for (const end of [1, -1]) {
-    for (const f of [0.875, 1.225, 1.575, 1.925]) { // midway between bays
-      for (const [nx, ny] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
-        if (rnd() < 0.25) continue;
-        const n = new THREE.Vector3(nx, ny, 0), across = new THREE.Vector3(-ny, nx, 0);
-        // Box length along the spine, height along the face's normal.
-        q.setFromUnitVectors(X, Z).premultiply(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), n));
-        const tall = 2 + Math.floor(rnd() * 4);
-        for (let i = -3; i <= 3; i++) {
-          for (let j = -4; j <= 4; j++) {
-            const h = Math.max(0, tall - Math.floor(rnd() * 3));
-            for (let k = 0; k < h && count < 1400; k++) {
-              v.set(0, 0, end * f * L.R + i * 12.6).addScaledVector(n, a + 3 + k * 6.2).addScaledVector(across, j * 6.6);
-              stacks.setMatrixAt(count, m.compose(v, q, one));
-              stacks.setColorAt(count++, col.setHex(colours[Math.floor(rnd() * colours.length)]));
+  for (const [nx, ny] of [[1, 0], [0, 1], [-1, 0], [0, -1]] as const) {
+    const n = V(nx, ny, 0), t = V(-ny, nx, 0); // outward normal, and across the face
+    const P = (u: number, z: number, h = 0) => n.clone().multiplyScalar(a + h).addScaledVector(t, u).addScaledVector(Z, z);
+    for (const end of [1, -1]) {
+      const near = new Kit(seed + 100 + nears.size);
+      nears.set(`${nx},${ny},${end}`, near);
+      // Along this half of the face, from the hub to the control block (z measured outward from the middle).
+      const z0 = Zh - 2, z1 = S - block;
+      const Zs = (z: number) => end * z;
+      // A run of face from za to zb (outward distances), across u from ua to ub, at height h.
+      const flat = (mat: THREE.Material, ua: number, ub: number, za: number, zb: number, h = 0) => {
+        const lo = Math.min(Zs(za), Zs(zb));
+        far.add(mat, sheet(P(ua, lo, h), t, Z, ub - ua, Math.abs(zb - za), n, 80, ua, lo));
+      };
+      // Walls of a recess: along z at u (facing +t or -t), and across u at z (facing along z).
+      const wallZ = (mat: THREE.Material, u: number, facing: number, za: number, zb: number, d: number) => {
+        const lo = Math.min(Zs(za), Zs(zb));
+        far.add(mat, sheet(P(u, lo, -d), Z, n, Math.abs(zb - za), d, t.clone().multiplyScalar(facing), 80, lo, 0));
+      };
+      const wallU = (mat: THREE.Material, z: number, facing: number, ua: number, ub: number, d: number) => {
+        far.add(mat, sheet(P(ua, Zs(z), -d), t, n, ub - ua, d, Z.clone().multiplyScalar(facing * end), 80, ua, 0));
+      };
+      // Corner frames and the recessed window courses along both edges.
+      for (const e of [-1, 1]) {
+        const ua = e > 0 ? a - 2 : -a, ub = e > 0 ? a : -a + 2;
+        flat(M.stillDark, ua, ub, z0, S);
+        const wa = e > 0 ? a - 2 - winW : -a + 2, wb = wa + winW;
+        flat(M.stillWin, wa, wb, z0, z1, -depthWin);
+        wallZ(M.stillDark, wa, 1, z0, z1, depthWin);
+        wallZ(M.stillDark, wb, -1, z0, z1, depthWin);
+        wallU(M.stillDark, z1, -1, wa, wb, depthWin);
+      }
+      // The middle of the face: plating, with cargo wells between the bays.
+      const mu0 = -a + 2 + winW, mu1 = a - 2 - winW;
+      let z = z0;
+      const wellsHere = [...wells, (Zh + portZ[0] - tR - 30) / 2].filter((c) => c - wellHalf > z0 + 10).sort((p, q) => p - q);
+      for (const c of wellsHere) {
+        const half = c < portZ[0] ? Math.min(wellHalf, (portZ[0] - tR - 30 - Zh) / 2) : wellHalf;
+        if (half < 30) continue;
+        const wa = c - half, wb = c + half;
+        flat(M.still, mu0, mu1, z, wa);
+        // Margins either side of the well, its floor and walls.
+        flat(M.still, mu0, -wu, wa, wb);
+        flat(M.still, wu, mu1, wa, wb);
+        flat(M.machine, -wu, wu, wa, wb, -wd);
+        wallZ(M.stillDark, -wu, 1, wa, wb, wd);
+        wallZ(M.stillDark, wu, -1, wa, wb, wd);
+        wallU(M.stillDark, wa, 1, -wu, wu, wd);
+        wallU(M.stillDark, wb, -1, -wu, wu, wd);
+        // Gantry bridges across the well (on rails flush with the face), yellow.
+        for (const f of [0.3, 0.7]) {
+          const zc = Zs(wa + (wb - wa) * f);
+          far.add(M.paintYellow, boxG(4, 2 * wu + 6, 2.2), frame(P(0, zc, 1.1), Z, t, n));
+          far.add(M.machine, boxG(5, 6, 2), frame(P(wu * (f - 0.5), zc, -1), Z, t, n));
+        }
+        for (const u of [-wu - 2, wu + 2]) near.add(M.rail, boxG(0.6, 2 * half, 0.4), frame(P(u, Zs(c), 0.2), t, Z, n));
+        // Containers racked in the well, three tiers at most, colours muted.
+        // About 250 containers a well whatever its size (a big station's wells are fuller looking from afar, not more costly).
+        const across = Math.floor((2 * wu - 4) / 2.9), along = Math.floor((2 * half - 8) / 12.8);
+        const fill = Math.min(0.4, 125 / (across * along));
+        for (let i = 0; i < along; i++) {
+          for (let j = 0; j < across; j++) {
+            const tiers = rnd() < fill ? 1 + Math.floor(rnd() * 3) : 0;
+            for (let q = 0; q < tiers; q++) {
+              const p = P(-wu + 2 + 1.45 + j * 2.9, Zs(wa + 4 + 6.4 + i * 12.8), -wd + 1.3 + q * 2.65);
+              near.add(M.cargo, boxG(2.6, 12.2, 2.6), frame(p, t, Z, n), CARGO[Math.floor(rnd() * CARGO.length)]);
             }
           }
         }
+        z = wb;
       }
+      flat(M.still, mu0, mu1, z, z1);
+      // The control block at the tip: windows all across, a frame course, beacons.
+      flat(M.stillWin, -a + 2, a - 2, z1, S - 4);
+      flat(M.stillDark, -a + 2, a - 2, S - 4, S);
+      // Bays.
+      for (const zc of portZ) {
+        const port = n.clone().multiplyScalar(a + 4).addScaledVector(Z, end * zc);
+        const name = stationPorts(body).find((p) => {
+          const q = toStation(p.pos);
+          return Math.abs(q.x - port.x) < 0.5 && Math.abs(q.y - port.y) < 0.5 && Math.abs(q.z - port.z) < 0.5;
+        })?.name ?? '';
+        const bay: Bay = { port, n, up: V(0, 0, -end), name, tR };
+        addBay(far, near, bay, rnd);
+        portMarker(out, bay);
+      }
+      // Lamps along the edges every 50 m.
+      for (let zz = z0 + 25; zz < S; zz += 50) for (const e of [-1, 1]) lamp(M.lampAmber, P(e * (a - 1), Zs(zz), 0.4), 0.8);
     }
   }
-  stacks.count = count;
-  out.add(stacks);
+  // Tips: end faces with windows, a dish and an antenna, strobes at the corners.
+  for (const end of [1, -1]) {
+    const m = new THREE.Matrix4().makeTranslation(0, 0, end * S);
+    if (end < 0) m.multiply(new THREE.Matrix4().makeRotationX(Math.PI));
+    far.add(M.stillWin, sheet(V(-a, -a, 0), V(1, 0, 0), V(0, 1, 0), 2 * a, 2 * a, V(0, 0, 1)), m);
+    // A dish lying in the face, its bowl open outward: a cap of a sphere whose centre is out beyond the face.
+    const rd = Math.min(0.3 * a, 28), dd = Math.min(3, 0.25 * rd), rho = (rd * rd + dd * dd) / (2 * dd);
+    const dish = inside(new THREE.SphereGeometry(rho, 32, 6, 0, Math.PI * 2, 0, Math.asin(rd / rho)));
+    dish.rotateX(-Math.PI / 2).translate(0, 0, rho + 0.4);
+    far.add(M.rot, dish, m);
+    far.add(M.rail, cylG(0.5, 0.8, 3, 8).rotateX(Math.PI / 2).translate(0, 0, 1.5), m);
+    for (const [x, y] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) lamp(M.strobe, V(x * (a - 1), y * (a - 1), end * (S + 1)), 1.6);
+  }
+  // The hub: windows round its middle, hazard collars beside the rings' sleeves, plain plating between, end faces.
+  const sl = L.spoke + 5;
+  const hubBands: Band[] = [];
+  const marks = [-Zh, -L.ringX - sl - 8, -L.ringX - sl - 2, -L.ringX + sl + 2, -L.ringX + sl + 8, L.ringX - sl - 8, L.ringX - sl - 2, L.ringX + sl + 2, L.ringX + sl + 8, Zh];
+  const mats = [M.still, M.hazard, M.stillDark, M.hazard, M.stillWin, M.hazard, M.stillDark, M.hazard, M.still];
+  for (let k = 0; k < mats.length; k++) {
+    if (marks[k + 1] > marks[k]) hubBands.push({ z0: marks[k], z1: marks[k + 1], r: mats[k] === M.stillWin ? L.hubR - 1.4 : L.hubR, mat: mats[k] });
+  }
+  bandStack(far, hubBands, 96, 0, false, M.stillDark);
+  for (const end of [1, -1]) {
+    const m = new THREE.Matrix4().makeTranslation(0, 0, end * Zh);
+    if (end < 0) m.multiply(new THREE.Matrix4().makeRotationX(Math.PI));
+    far.add(M.stillDark, polyRing(96, a, L.hubR, 0, 1, 2), m);
+    for (let k = 0; k < 12; k++) {
+      const q = (k * Math.PI) / 6;
+      lamp(k % 3 ? M.lampRed : M.strobe, V((L.hubR - 2) * Math.cos(q), (L.hubR - 2) * Math.sin(q), end * (Zh + 0.8)), 1.4);
+    }
+  }
 
-  addRings(out, body, glow);
+  const turning = addRings(out, body, L.hubR, seed);
+  out.add(far.build('station-far'));
+  for (const [key, near] of nears) {
+    const [nx, ny, end] = key.split(',').map(Number);
+    out.add(nearOnly(near.build('station-near'), V(nx * a, ny * a, end * 1.4 * L.R), NEAR_RANGE + 0.8 * L.R));
+  }
+  whole.userData.turning = turning;
   return whole;
 }
 
