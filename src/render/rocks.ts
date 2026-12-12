@@ -3,70 +3,7 @@
 // repeatable shape, less round the smaller they are. Craters and surface
 // mottling are invented, apart from Phobos's great crater Stickney.
 import * as THREE from 'three/webgpu';
-
-/** Real half-lengths in km: towards the parent / long axis, across, and pole to pole. */
-const KNOWN: Record<string, [number, number, number]> = {
-  phobos: [13.0, 11.4, 9.1],
-  deimos: [8.0, 6.1, 5.1],
-  amalthea: [125, 73, 64],
-  hyperion: [180, 133, 103],
-  proteus: [212, 208, 201],
-  eros: [17.2, 5.6, 5.6],
-  ida: [29.9, 12.7, 9.3],
-  gaspra: [9.1, 5.2, 4.5],
-  bennu: [0.282, 0.268, 0.249],
-  apophis: [0.225, 0.17, 0.16],
-  psyche: [139, 116, 94],
-  vesta: [286, 279, 223],
-  pallas: [284, 266, 239],
-  juno: [144, 125, 100],
-};
-
-/** A named crater: longitude and latitude (deg, east positive), angular radius (rad), depth (fraction of radius). */
-const LANDMARKS: Record<string, [number, number, number, number][]> = {
-  phobos: [[-49, 1, 0.42, 0.11]], // Stickney, 9 km across on a 22 km moon
-  vesta: [[-59, -75, 0.85, 0.07]], // Rheasilvia, the giant south-polar basin
-};
-
-function rng(seed: string): () => number {
-  let h = 2166136261;
-  for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619);
-  return () => {
-    h = Math.imul(h ^ (h >>> 15), 2246822507);
-    h = Math.imul(h ^ (h >>> 13), 3266489909);
-    return ((h ^= h >>> 16) >>> 0) / 4294967296;
-  };
-}
-
-/** Smooth 3D value noise in 0..1, with its own lattice per seed. */
-function makeNoise(seed: number) {
-  const hash = (x: number, y: number, z: number) => {
-    let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(z, 2147483647) ^ seed;
-    h = Math.imul(h ^ (h >>> 13), 1274126177);
-    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-  };
-  const fade = (t: number) => t * t * (3 - 2 * t);
-  const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
-  const noise = (x: number, y: number, z: number) => {
-    const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
-    const u = fade(x - xi), v = fade(y - yi), w = fade(z - zi);
-    return lerp(
-      lerp(lerp(hash(xi, yi, zi), hash(xi + 1, yi, zi), u), lerp(hash(xi, yi + 1, zi), hash(xi + 1, yi + 1, zi), u), v),
-      lerp(lerp(hash(xi, yi, zi + 1), hash(xi + 1, yi, zi + 1), u), lerp(hash(xi, yi + 1, zi + 1), hash(xi + 1, yi + 1, zi + 1), u), v),
-      w,
-    );
-  };
-  /** Several layers of noise, centred on zero. */
-  return (x: number, y: number, z: number, octaves: number) => {
-    let sum = 0, amp = 0.5, f = 1;
-    for (let o = 0; o < octaves; o++) {
-      sum += amp * (noise(x * f + 17.3, y * f + 5.1, z * f + 9.7) - 0.5);
-      amp *= 0.5;
-      f *= 2.03;
-    }
-    return sum;
-  };
-}
+import { KNOWN, ROCK_SEGMENTS, rockShape } from '../sim/rockshape';
 
 /** Bodies that get a lumpy shape: asteroids, and small moons with no photographic map. */
 export function isRock(id: string, kind: string, radius: number): boolean {
@@ -79,59 +16,9 @@ export function isRock(id: string, kind: string, radius: number): boolean {
  * Also returns how far its longest axis sticks out, as a multiple of the radius.
  */
 export function buildRock(id: string, radius: number): { geometry: THREE.BufferGeometry; reach: number } {
-  const r = rng(id);
-  const fbm = makeNoise(Math.floor(r() * 2 ** 31));
+  const { surface, fbm } = rockShape(id, radius);
 
-  // Proportions: real if known, otherwise random, and rounder for bigger bodies
-  // (gravity pulls anything much over 200 km across into a ball).
-  let axes = KNOWN[id];
-  if (!axes) {
-    const odd = Math.min(0.5, Math.max(0.04, 0.5 - 0.42 * Math.min(1, radius / 200e3)));
-    axes = [1 + r() * odd, 1, 1 - r() * odd * 0.8];
-  }
-  const mean = Math.cbrt(axes[0] * axes[1] * axes[2]);
-  const [ax, ay, az] = [axes[0] / mean, axes[2] / mean, axes[1] / mean]; // x: long, y: pole, z: across
-  const lumpiness = Math.min(0.16, Math.max(0.02, 0.16 - 0.13 * Math.min(1, radius / 250e3)));
-
-  // Craters: a few big ones, many small.
-  const craters: { x: number; y: number; z: number; cosLimit: number; rho: number; depth: number }[] = [];
-  const add = (x: number, y: number, z: number, rho: number, depth: number) =>
-    craters.push({ x, y, z, cosLimit: Math.cos(Math.min(Math.PI, rho * 1.5)), rho, depth });
-  for (const [lon, lat, rho, depth] of LANDMARKS[id] ?? []) {
-    const l = (lon * Math.PI) / 180, p = (lat * Math.PI) / 180;
-    add(Math.cos(p) * Math.cos(l), Math.sin(p), -Math.cos(p) * Math.sin(l), rho, depth);
-  }
-  const scatter = (count: number, lo: number, hi: number) => {
-    for (let k = 0; k < count; k++) {
-      const z = 2 * r() - 1, a = 2 * Math.PI * r(), s = Math.sqrt(1 - z * z);
-      const rho = lo + (hi - lo) * r() * r();
-      add(s * Math.cos(a), z, s * Math.sin(a), rho, rho * (0.22 + 0.12 * r()));
-    }
-  };
-  scatter(5 + Math.floor(r() * 5), 0.12, 0.34);
-  scatter(200, 0.035, 0.12);
-
-  /** Surface radius in direction (x, y, z), and how much craters have dug in there. */
-  const surface = (x: number, y: number, z: number, out: { r: number; dug: number }) => {
-    let R = 1 / Math.sqrt((x / ax) ** 2 + (y / ay) ** 2 + (z / az) ** 2);
-    R *= 1 + lumpiness * 2 * fbm(x * 1.6, y * 1.6, z * 1.6, 4) + 0.012 * fbm(x * 14, y * 14, z * 14, 3);
-    let dug = 0;
-    for (const c of craters) {
-      const cos = x * c.x + y * c.y + z * c.z;
-      if (cos < c.cosLimit) continue;
-      const t = Math.acos(Math.min(1, cos)) / c.rho;
-      if (t < 1) {
-        const bowl = (1 - t * t) ** 2;
-        R -= c.depth * bowl;
-        dug += bowl * Math.min(1, c.rho * 6);
-      }
-      R += 0.22 * c.depth * Math.exp(-(((t - 1) / 0.22) ** 2)); // raised rim
-    }
-    out.r = R;
-    out.dug = dug;
-  };
-
-  const geometry = new THREE.SphereGeometry(1, 384, 192);
+  const geometry = new THREE.SphereGeometry(1, ROCK_SEGMENTS.w, ROCK_SEGMENTS.h);
   const pos = geometry.attributes.position, nor = geometry.attributes.normal;
   const col = new Float32Array(pos.count * 3);
   const s0 = { r: 0, dug: 0 }, s1 = { r: 0, dug: 0 }, s2 = { r: 0, dug: 0 };

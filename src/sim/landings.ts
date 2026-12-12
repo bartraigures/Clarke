@@ -17,11 +17,12 @@
 // nothing; the grounds are memoised per body and site list.
 import type { BodyDef } from './sol';
 import {
-  MIDBAY, MOON_TERRAIN, PACKET_GEAR, classifyTouchdown, minSafeOrbitHeight,
+  MIDBAY, MOON_TERRAIN, PACKET_GEAR, TOUCHDOWN, classifyTouchdown, minSafeOrbitHeight,
   type Contact, type Gear, type Ground, type HeightMap, type SurfaceSite, type TerrainRange, type Touchdown,
 } from './surface';
 import type { Body } from './system';
-import { attachHeightMap, descentOptions, groundFor, judgeTouchdown, landability, surfaceAt, terrainRangeOf, type Landability, type SurfaceInfo } from './worldground';
+import { rockGround, rockRange } from './rockground';
+import { attachHeightMap, descentOptions, groundFor, isLumpy, judgeTouchdown, landability, surfaceAt, terrainRangeOf, type Landability, type SurfaceInfo } from './worldground';
 
 /** Bodies whose ground is a measured height map (main.ts fetches it): their bases and terrain are set here by hand. */
 export const HEIGHT_MAP_BODIES = new Set(['moon']);
@@ -60,6 +61,7 @@ export const landingRule = (def: BodyDef, accel = 9.81): Landability => landabil
 export function terrainOf(def: BodyDef): TerrainRange {
   if (def.id === 'moon') return MOON_TERRAIN;
   if (HEIGHT_MAP_BODIES.has(def.id)) return { min: 0, max: 0 };
+  if (isLumpy(def)) return rockRange(def.id, def.radius);
   return terrainRangeOf(def);
 }
 
@@ -72,7 +74,9 @@ const grounds = new Map<string, Ground | null>();
 export function generatedGround(def: BodyDef): Ground | null {
   let g = grounds.get(def.id);
   if (g === undefined) {
-    g = HEIGHT_MAP_BODIES.has(def.id) || !landability(def).landable ? null : groundFor(def, sitesOn(def.id));
+    g = HEIGHT_MAP_BODIES.has(def.id) || !landability(def).landable ? null
+      : isLumpy(def) ? rockGround(def.id, def.radius)
+      : groundFor(def, sitesOn(def.id));
     grounds.set(def.id, g);
   }
   return g;
@@ -114,6 +118,7 @@ export function surfaceInfo(def: BodyDef): ((lat: number, lon: number) => Surfac
  */
 export function judgeLanding(c: Contact, body: Body, gear: Gear = PACKET_GEAR): Touchdown {
   const def = body.def;
+  if (isLumpy(def)) return judgeRock(c, body, gear);
   const info = surfaceInfo(def);
   if (!info) return classifyTouchdown(c, def.id, gear, sitesOn(def.id));
   return judgeTouchdown(c, def.id, info(c.lat, c.lon), gear, sitesOn(def.id));
@@ -137,5 +142,51 @@ export function descentFor(body: Body, aimGroundRadius: number, accel: number): 
       share: 0.6,
     };
   }
+  if (isLumpy(def)) {
+    // A big rock (Psyche, Vesta): as any world, but over the rock's own peaks (its long ends).
+    const range = rockRange(def.id, def.radius), R = def.radius;
+    const safe = Math.max(0, range.max) + Math.max(5000, 0.005 * R);
+    const periapsis = Math.max(15000, range.max - (aimGroundRadius - R) + 5000);
+    const vp = Math.sqrt(def.mu / (aimGroundRadius + periapsis));
+    return { orbit: Math.max(50e3, safe + 10e3), periapsis, share: Math.max(0.03, Math.min(0.6, (vp * vp) / (2 * accel * 4 * periapsis))) };
+  }
   return descentOptions(def, aimGroundRadius, accel);
+}
+
+// ---------- small rocks ----------
+
+/**
+ * Anchors: four ground screws in the feet, driven on contact, each holding
+ * 25 kN in loose regolith; 100 kN in all. They hold a laden Packet (taken at
+ * 2,500 t) wherever her weight is less than that: gravity under 0.04 m/s^2
+ * (Eros, Ida, Bennu, Phobos...; not Psyche or Vesta). Held, she cannot tip,
+ * so she stands square to the ground whatever its slope, up to ANCHOR.slope,
+ * where the feet no longer find purchase.
+ */
+export const ANCHOR = { hold: 100e3, refMass: 2.5e6, capture: 0.5, slope: 40 * (Math.PI / 180) };
+
+/** Surface gravity of a body at its mean radius, m/s^2. */
+export const surfaceGravity = (def: BodyDef): number => def.mu / (def.radius * def.radius);
+
+/** Do the anchors hold a ship on this body? */
+export const anchorsHold = (def: BodyDef): boolean => surfaceGravity(def) * ANCHOR.refMass <= ANCHOR.hold;
+
+/**
+ * A touchdown on a lumpy rock. Where anchors hold: judged square to the
+ * ground (how her legs meet it, not the vertical), anchored if she comes in
+ * slowly enough for the screws to bite, otherwise a rebound; where they do
+ * not (a big rock such as Psyche): as on any world, upright, toppling on a
+ * slope past the legs' 12 degrees.
+ */
+export function judgeRock(c: Contact, body: Body, gear: Gear = PACKET_GEAR): Touchdown {
+  const slope = c.slope ?? 0;
+  if (!anchorsHold(body.def)) {
+    if (slope > TOUCHDOWN.tiltCrash) return { kind: 'crash', site: null, pad: null, damage: 1, impact: c.down, reason: `toppled on a ${(slope * 180 / Math.PI).toFixed(0)} deg slope` };
+    return classifyTouchdown({ ...c, tilt: Math.max(c.tilt, slope) }, body.def.id, gear, []);
+  }
+  if (slope > ANCHOR.slope) return { kind: 'crash', site: null, pad: null, damage: 1, impact: c.down, reason: `the feet found no purchase on a ${(slope * 180 / Math.PI).toFixed(0)} deg face and she toppled` };
+  const td = classifyTouchdown({ ...c, tilt: c.normalTilt ?? c.tilt }, body.def.id, gear, []);
+  if (td.kind === 'crash') return td;
+  if (c.down > ANCHOR.capture) return { ...td, bounce: true, reason: `${td.reason}: too fast for the anchors (${c.down.toFixed(2)} m/s, they bite under ${ANCHOR.capture} m/s), she rebounds` };
+  return { ...td, anchored: true, reason: `${td.reason}, anchored` };
 }

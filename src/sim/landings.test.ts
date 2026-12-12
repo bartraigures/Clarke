@@ -190,11 +190,11 @@ describe('the landing autopilot on generated worlds, flying the real Ship', () =
 describe('who the autopilot will fly, and where', () => {
   const sys = new System(SOL);
   sys.update(4e8);
-  it('refuses atmospheres, giants, lumpy rocks, and gravity past half the thrust; offers the rest', () => {
+  it('refuses atmospheres, giants and gravity past half the thrust; offers the rest, lumpy rocks included', () => {
     expect(autopilotRefusal(sys.get('venus'), 9.81)).toMatch(/atmosphere/);
     expect(autopilotRefusal(sys.get('titan'), 9.81)).toMatch(/atmosphere/);
     expect(autopilotRefusal(sys.get('jupiter'), 9.81)).toMatch(/No landing/);
-    expect(autopilotRefusal(sys.get('phobos'), 9.81)).toMatch(/No landing/);
+    expect(autopilotRefusal(sys.get('phobos'), 9.81)).toBeNull(); // a small rock: hovered down to (rockpilot.ts)
     for (const id of ['moon', 'mars', 'ceres', 'callisto', 'mercury', 'pluto']) expect(autopilotRefusal(sys.get(id), 9.81), id).toBeNull();
     // Mercury at 0.38 g: by hand only for a ship whose drive is weaker than 0.76 g.
     expect(autopilotRefusal(sys.get('mercury'), 7)).toMatch(/by hand/);

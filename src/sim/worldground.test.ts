@@ -412,7 +412,7 @@ const SYSTEMS = (() => {
 describe('who can land where', () => {
   const sol = (id: string) => landability(SOL.find((d) => d.id === id)!);
 
-  it('Sol: airless and thin-air solid bodies yes; atmospheres later; giants and rocks never', () => {
+  it('Sol: airless and thin-air solid bodies yes, lumpy rocks too; atmospheres later; giants never', () => {
     const rows: string[] = [];
     for (const d of SOL) {
       const l = landability(d);
@@ -422,7 +422,8 @@ describe('who can land where', () => {
     for (const id of ['mercury', 'ceres', 'callisto', 'ganymede', 'europa', 'io', 'rhea', 'charon', 'oberon', 'enceladus', 'eris', 'moon']) expect(sol(id).landable, id).toBe(true);
     for (const id of ['mars', 'pluto', 'triton']) { expect(sol(id).landable, id).toBe(true); expect(sol(id).thinAir, id).toBe(true); }
     for (const id of ['venus', 'earth', 'titan']) { expect(sol(id).landable, id).toBe(false); expect(sol(id).needsAtmosphere, id).toBe(true); }
-    for (const id of ['jupiter', 'saturn', 'uranus', 'neptune', 'sun', 'highdock', 'phobos', 'vesta', 'eros', 'mimas', 'hyperion']) expect(sol(id).landable, id).toBe(false);
+    for (const id of ['jupiter', 'saturn', 'uranus', 'neptune', 'sun', 'highdock']) expect(sol(id).landable, id).toBe(false);
+    for (const id of ['phobos', 'vesta', 'eros', 'mimas', 'hyperion']) expect(sol(id).landable, id).toBe(true);
     expect(sol('moon').heightMap).toBe(true);
     // Their ground is defined even when they cannot be landed on yet.
     expect(Number.isFinite(groundFor(SOL.find((d) => d.id === 'titan')!)(10, 20))).toBe(true);

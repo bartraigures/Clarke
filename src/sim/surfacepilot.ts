@@ -36,9 +36,10 @@ import type { Body } from './system';
 import {
   PACKET_GEAR, aimAt, aimAtPad, bodyFrame, deorbitTiming, guideAscent, guideDescent, inertialToFixed, latLon, minSafeOrbitHeight,
   noseOf, padLatLon, planAscent, pointFrame, rangeBearing, surfaceReadout, toLocal,
-  type Aim, type AscentPhase, type AscentPlan, type DescentPhase, type DescentPlan, type Pad, type SurfaceSite, type TerrainRange,
+  type Aim, type AscentPhase, type AscentPlan, type DescentPhase, type DescentPlan, type Ground, type Pad, type SurfaceSite, type TerrainRange,
 } from './surface';
-import { descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
+import { anchorsHold, descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
+import { guideHover, type HoverPhase, type HoverPlan } from './rockpilot';
 
 // ---------- what stands where ----------
 
@@ -85,7 +86,7 @@ export function parkedAt(bodyId: string, lat: number, lon: number): string | nul
 // ---------- the autopilot ----------
 
 export type SurfaceTarget = { kind: 'pad'; site: string; pad: string } | { kind: 'point'; lat: number; lon: number };
-export type SurfacePhase = 'align' | DescentPhase | AscentPhase;
+export type SurfacePhase = 'align' | DescentPhase | AscentPhase | HoverPhase;
 
 /** The autopilot's progress as plain data, for the save. */
 export interface SurfacePilotSnap {
@@ -184,6 +185,8 @@ export class SurfacePilot {
   private descent: DescentPlan | null = null;
   private ascent: AscentPlan | null = null;
   private aligns = 0;
+  /** On a small rock (landings.ts anchorsHold): the hover guidance's plan (rockpilot.ts) instead of a descent orbit. */
+  private hover: HoverPlan | null = null;
 
   private constructor(
     readonly ship: Ship,
@@ -209,6 +212,15 @@ export class SurfacePilot {
     const ground = ship.groundOf(body);
     if (!ground) throw new Error(`No ground model for ${body.def.name}`);
     const { aim, name } = resolveTarget(target, body, ship);
+    if (anchorsHold(body.def)) {
+      // A small rock: hover down to it on the thrusters (rockpilot.ts), from anywhere near it.
+      const p = new SurfacePilot(ship, body, 'land', target, 'approach');
+      p.aim = aim;
+      p.name = name;
+      p.hover = hoverPlan(ship, body, aim, ground, false);
+      p.begin();
+      return p;
+    }
     const mu = body.def.mu, R = body.def.radius, terrain = terrainOf(body);
     const read = surfaceReadout(body, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accel });
     let phase: SurfacePhase;
@@ -253,6 +265,25 @@ export class SurfacePilot {
     if (ship.docked) throw new Error('Undock first');
     const refused = autopilotRefusal(body, ship.accel);
     if (refused) throw new Error(refused.replace('fly her down by hand', 'fly her up by hand'));
+    if (anchorsHold(body.def)) {
+      // A small rock: up her own axis clear of its long ends, then round into an orbit (rockpilot.ts).
+      const ground = ship.groundOf(body);
+      if (!ground) throw new Error(`No ground model for ${body.def.name}`);
+      let aim: Aim;
+      if (ship.landed) aim = { lat: ship.landed.lat, lon: ship.landed.lon, groundRadius: ship.landed.groundRadius };
+      else {
+        const ll = latLon(inertialToFixed(body, ship.t, ship.r).r);
+        aim = aimAt(ll.lat, ll.lon, ground);
+      }
+      const p = new SurfacePilot(ship, body, 'ascend', null, 'rise');
+      p.aim = aim;
+      p.hover = hoverPlan(ship, body, aim, ground, true);
+      p.name = `orbit ${fmtKm(p.hover.hover)} up`;
+      if (ship.landed) ship.liftOffNow(0.05);
+      else ship.setFree(true);
+      p.begin();
+      return p;
+    }
     const h = Math.max(height, minSafeOrbitHeight(body, terrainOf(body)) + 10e3);
     let lat: number, lon: number, groundRadius: number, azimuth = 90, phase: SurfacePhase = 'rise';
     if (ship.landed) {
@@ -285,6 +316,15 @@ export class SurfacePilot {
     const p = new SurfacePilot(ship, body, s.mode, s.target, s.phase);
     p.tf = s.tf ?? undefined;
     p.aligns = s.aligns;
+    const ground = ship.groundOf(body);
+    if (anchorsHold(body.def) && s.aim && ground) {
+      p.aim = { ...s.aim };
+      p.name = s.target ? resolveTarget(s.target, body, ship).name : '';
+      p.hover = hoverPlan(ship, body, p.aim, ground, s.mode === 'ascend');
+      if (s.mode === 'ascend') p.name = `orbit ${fmtKm(p.hover.hover)} up`;
+      p.begin();
+      return p;
+    }
     if (s.mode === 'land') {
       if (!s.aim) throw new Error('landing with no aim');
       p.aim = { ...s.aim };
@@ -354,6 +394,10 @@ export class SurfacePilot {
         this.alignStep(t);
         continue;
       }
+      if (this.hover) {
+        this.hoverStep(t);
+        continue;
+      }
       const s = { t: ship.t, r: { ...ship.r }, v: { ...ship.v }, nose: noseOf(ship.q) };
       let cmd;
       if (this.mode === 'land') {
@@ -393,6 +437,33 @@ export class SurfacePilot {
     }
     if (this.done) this.letGo();
     return this.done;
+  }
+
+  /** One step of the small-rock guidance: the thrusters push, the nose holds square to the site. */
+  private hoverStep(t: number): void {
+    const ship = this.ship, c = ship.controls;
+    const cmd = guideHover(this.hover!, this.phase as HoverPhase, { t: ship.t, r: { ...ship.r }, v: { ...ship.v } });
+    c.main = 0;
+    if (cmd.phase === 'orbit') {
+      c.thrust.x = c.thrust.y = c.thrust.z = 0;
+      ship.setFree(false);
+      this.finish(`In orbit round ${this.body.def.name}, ${this.name.replace(/^orbit /, '')}`);
+      return;
+    }
+    this.phase = cmd.phase;
+    this.status = `${this.mode === 'land' ? this.name : 'Lift-off'}: ${cmd.status}`;
+    if (this.mode === 'land' && cmd.height < 300) ship.gear = true;
+    if (this.mode === 'ascend' && cmd.height > 50) ship.gear = false;
+    this.steer(cmd.nose);
+    const inv: Quat = [-ship.q[0], -ship.q[1], -ship.q[2], ship.q[3]];
+    qrotate(inv, vec3(cmd.push.x / ship.rcsAccel, cmd.push.y / ship.rcsAccel, cmd.push.z / ship.rcsAccel), c.thrust);
+    const near = cmd.height < 60;
+    this.idle = near ? 0 : 60;
+    ship.advance(Math.min(t, ship.t + (near ? 0.1 : 0.5)));
+    if (ship.landed && this.mode === 'land') {
+      this.phase = 'down';
+      this.finish(ship.touchdown ? `Down: ${ship.touchdown.reason}` : `Down at ${this.name}`);
+    }
   }
 
   /**
@@ -586,3 +657,17 @@ function fixedToSystemDir(body: Body, t: number, lat: number, lon: number): Vec3
   const x = Math.cos(la) * Math.cos(lo), y = Math.cos(la) * Math.sin(lo), z = Math.sin(la);
   return vec3(f.x.x * x + f.y.x * y + f.z.x * z, f.x.y * x + f.y.y * y + f.z.y * z, f.x.z * x + f.y.z * y + f.z.z * z);
 }
+
+/**
+ * The small-rock plan: hover 200 m over the site (feet), or climbing, high
+ * enough over the site to clear the rock's long ends by 500 m; going round
+ * at least 500 m clear of its highest ground.
+ */
+function hoverPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, climbing: boolean): HoverPlan {
+  const top = body.def.radius + terrainOf(body).max;
+  const safeRadius = top + 500;
+  const hover = climbing ? Math.max(300, safeRadius - aim.groundRadius) : 200;
+  return { body, aim, ground, gear: PACKET_GEAR, rcs: ship.rcsAccel, hover, safeRadius };
+}
+
+const fmtKm = (m: number) => (m >= 2000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);

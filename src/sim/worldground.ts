@@ -992,7 +992,9 @@ export function landability(def: BodyDef, opts: { accel?: number } = {}): Landab
   const g = def.mu / (def.radius * def.radius), escape = Math.sqrt((2 * def.mu) / Math.max(def.radius, 1));
   const base = { gravity: g, escape, thinAir: false, heightMap: false, needsAtmosphere: false, autopilot: false };
   if (def.kind === 'star' || def.kind === 'station' || def.kind === 'ship') return { ...base, landable: false, reason: 'not a solid body', type: null };
-  if (isLumpy(def)) return { ...base, landable: false, reason: 'small lumpy body (rocks.ts): out of scope', type: null };
+  // A lumpy small body: no air, the drawn rock is the ground (rockground.ts). On the smallest the
+  // ship weighs next to nothing: the landing guidance hovers down to them (surfacepilot.ts).
+  if (isLumpy(def)) return { ...base, landable: true, autopilot: g <= 0.5 * accel, reason: 'airless small body: the drawn rock is the ground', type: null };
   const painted = paintedTypeOf(def);
   const photo = SOL_PHOTO[def.id];
   const type = painted?.type ?? photo?.type ?? null;

@@ -176,6 +176,21 @@ export type Ground = (lat: number, lon: number) => number;
 export const meanGround = (body: Body): Ground => () => body.def.radius;
 
 /**
+ * The outward normal of the ground at (lat, lon), body-fixed axes: from the
+ * ground's own radii a quarter degree either way (about a third of a drawn
+ * rock's triangle; on a big world far finer than its relief).
+ */
+export function groundNormal(ground: Ground, lat: number, lon: number, step = 0.25): Vec3 {
+  const P = (la: number, lo: number) => mul(fixedDir(la, lo), ground(la, lo));
+  const la = Math.max(-90 + step, Math.min(90 - step, lat));
+  const de = sub(P(la, lon + step), P(la, lon - step)), dn = sub(P(la + step, lon), P(la - step, lon));
+  let n = unit(cross(de, dn));
+  if (!Number.isFinite(n.x) || len(n) < 0.5) return fixedDir(lat, lon);
+  if (dot(n, fixedDir(lat, lon)) < 0) n = mul(n, -1);
+  return n;
+}
+
+/**
  * A height map as installed in public/textures (<name>_height.json + .bin):
  * an equirectangular grid of 16-bit samples, row 0 at the north pole, column
  * 0 at longitude -180; radius = base + scale * sample.
@@ -513,6 +528,10 @@ export interface Contact {
   /** Where the ship's centre line meets the ground. */
   lat: number;
   lon: number;
+  /** Slope of the ground there: its normal against the vertical from the centre, rad (contactState fills it). */
+  slope?: number;
+  /** Angle between the ship's nose and the ground's normal, rad: how squarely her legs meet it (contactState fills it). */
+  normalTilt?: number;
 }
 
 export interface Touchdown {
@@ -526,6 +545,10 @@ export interface Touchdown {
   /** The blow, m/s. */
   impact: number;
   reason: string;
+  /** Held by her anchors on a small rock: she stands square to the ground (settleSquare). */
+  anchored?: boolean;
+  /** Too fast for the anchors to bite on a small rock: she rebounds instead of standing (ship.ts). */
+  bounce?: boolean;
 }
 
 /** Which pad (if any) a point is on, with the whole gear footprint inside the pad's flat. */
@@ -586,9 +609,11 @@ export function contactState(body: Body, t: number, r: Vec3, v: Vec3, q: Quat, w
   const rel = sub(v, cross(f.w, r));
   const vUp = dot(rel, up);
   const side = len(sub(rel, mul(up, vUp)));
+  const n = fromFixedAxes(f, groundNormal(ground, ll.lat, ll.lon));
   return {
     height: ll.radius - ground(ll.lat, ll.lon),
     down: -vUp, side, tilt: Math.acos(clamp(dot(nose, up), -1, 1)), rate: len(w), lat: ll.lat, lon: ll.lon,
+    slope: Math.acos(clamp(dot(n, up), -1, 1)), normalTilt: Math.acos(clamp(dot(nose, n), -1, 1)),
   };
 }
 
@@ -611,6 +636,12 @@ export interface Landed {
   height: number;
   /** Attitude in local axes (x east, y north, z up). */
   q: Quat;
+  /**
+   * The axis she stands along, local axes, when it is not straight up: on a
+   * small rock, anchored square to sloping ground (settleSquare). Her origin
+   * is `height` along it from the ground point.
+   */
+  up?: Vec3;
 }
 
 /** Ship axes for standing upright: nose (x) up, port (y) east, roof (z) north. */
@@ -640,10 +671,29 @@ export function settle(body: Body, t: number, r: Vec3, q: Quat, ground: Ground, 
   return { body: body.def.id, lat: ll.lat, lon: ll.lon, groundRadius: ground(ll.lat, ll.lon), height: gear.foot, q: qFromAxes(noseL, portL, roofL) };
 }
 
+/**
+ * Settle square to the ground: as settle, but standing along the ground's
+ * normal instead of the vertical. For a small rock, where anchors hold her
+ * feet and her weight is far too small to tip her (landings.ts anchorsHold).
+ */
+export function settleSquare(body: Body, t: number, r: Vec3, q: Quat, ground: Ground, gear: Gear = PACKET_GEAR): Landed {
+  const base = settle(body, t, r, q, ground, gear);
+  const l = enu(base.lat, base.lon);
+  const nf = groundNormal(ground, base.lat, base.lon);
+  const nL = vec3(dot(nf, l.east), dot(nf, l.north), dot(nf, l.up)); // the normal in local axes
+  const roof0 = qrotate(base.q, vec3(0, 0, 1), vec3());
+  let roofL = sub(roof0, mul(nL, dot(roof0, nL)));
+  if (len(roofL) < 1e-6) roofL = sub(vec3(0, 1, 0), mul(nL, nL.y));
+  roofL = unit(roofL);
+  const portL = cross(roofL, nL);
+  return { ...base, q: qFromAxes(nL, portL, roofL), up: nL };
+}
+
 /** Where a landed ship is at time t: position and velocity relative to the body's centre (system axes) and attitude. */
 export function landedState(body: Body, landed: Landed, t: number): { r: Vec3; v: Vec3; q: Quat; frame: SiteFrame } {
   const fr = pointFrame(body, landed.lat, landed.lon, landed.groundRadius, t);
-  const { r, v } = fromLocal(fr, vec3(0, 0, landed.height), vec3());
+  const a = landed.up ?? vec3(0, 0, 1);
+  const { r, v } = fromLocal(fr, mul(a, landed.height), vec3());
   return { r, v, q: qmul(fr.q, landed.q), frame: fr };
 }
 
@@ -654,7 +704,9 @@ export function landedState(body: Body, landed: Landed, t: number): { r: Vec3; v
  */
 export function liftOff(body: Body, landed: Landed, t: number, rise = 0): { r: Vec3; v: Vec3; q: Quat } {
   const s = landedState(body, landed, t);
-  return { r: s.r, v: add(s.v, mul(s.frame.up, rise)), q: s.q };
+  const a = landed.up ?? vec3(0, 0, 1);
+  const dir = add(add(mul(s.frame.east, a.x), mul(s.frame.north, a.y)), mul(s.frame.up, a.z));
+  return { r: s.r, v: add(s.v, mul(dir, rise)), q: s.q };
 }
 
 // =====================================================================

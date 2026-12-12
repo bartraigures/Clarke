@@ -9,7 +9,7 @@ import {
 import type { Body } from './system';
 import { qrotate, qturn, type Quat } from './quat';
 import {
-  PACKET_GEAR, bodyFrame, contactState, latLon, liftOff, landedState, noseOf, settle, toFixedAxes,
+  PACKET_GEAR, bodyFrame, contactState, fromFixedAxes, groundNormal, latLon, liftOff, landedState, noseOf, settle, settleSquare, toFixedAxes,
   type Contact, type Gear, type Ground, type Landed, type Touchdown,
 } from './surface';
 import { judgeLanding } from './landings';
@@ -261,6 +261,10 @@ export const BELLY_GEAR: Gear = { foot: 56.25, span: 9 };
 export const NOSE_TIP = 57;
 /** Above this height over the mean radius no ground is looked for: higher than any relief on a body with a height map. */
 const GROUND_CEILING = 30e3;
+/** Of the speed into the ground, what the legs give back in a rebound (crushable, damped legs). */
+const REBOUND = 0.2;
+/** Of the speed across the ground, what sliding feet keep in a rebound. */
+const SLIDE = 0.7;
 
 /** A ship under thrust: which body it is near, and its state relative to that body. */
 export interface FlightState {
@@ -645,6 +649,10 @@ export class Ship {
       if (blocked) td = { ...td, kind: 'crash', damage: 1, reason: `came down on ${blocked}` };
     }
     if (td.kind !== 'crash' && this.hull - td.damage <= 0) td = { ...td, kind: 'crash', damage: 1, reason: `${td.reason}: the damaged hull gave way` };
+    if (td.kind !== 'crash' && td.bounce) {
+      this.rebound(ground, cs.lat, cs.lon, td);
+      return;
+    }
     this.touchdown = { ...td, t: this.t, down: cs.down, side: cs.side, tilt: cs.tilt, rate: cs.rate };
     if (td.kind === 'crash') {
       this.hull = 0;
@@ -659,7 +667,33 @@ export class Ship {
       return;
     }
     this.hull = Math.max(0, this.hull - td.damage);
-    this.land(settle(this.parent, this.t, this.r, this.q, ground, gear));
+    this.land((td.anchored ? settleSquare : settle)(this.parent, this.t, this.r, this.q, ground, gear));
+  }
+
+  /**
+   * A rebound off a small rock (too fast for the anchors to bite): the legs
+   * give back REBOUND of the speed into the ground, along the ground's
+   * normal; sliding feet keep SLIDE of the speed across it. Measured against
+   * the turning ground. She stays in free flight: on a rock whose escape
+   * speed is a few cm/s a hard arrival can send her off it altogether.
+   */
+  private rebound(ground: Ground, lat: number, lon: number, td: Touchdown): void {
+    const f = bodyFrame(this.parent, this.t);
+    const n = fromFixedAxes(f, groundNormal(ground, lat, lon));
+    const wr = { x: f.w.y * this.r.z - f.w.z * this.r.y, y: f.w.z * this.r.x - f.w.x * this.r.z, z: f.w.x * this.r.y - f.w.y * this.r.x };
+    const rel = { x: this.v.x - wr.x, y: this.v.y - wr.y, z: this.v.z - wr.z };
+    const vn = rel.x * n.x + rel.y * n.y + rel.z * n.z;
+    if (vn >= 0) return;
+    const tx = rel.x - vn * n.x, ty = rel.y - vn * n.y, tz = rel.z - vn * n.z;
+    const out = -vn * REBOUND;
+    this.v.x = wr.x + tx * SLIDE + n.x * out;
+    this.v.y = wr.y + ty * SLIDE + n.y * out;
+    this.v.z = wr.z + tz * SLIDE + n.z * out;
+    this.hull = Math.max(0, this.hull - td.damage);
+    this.touchdown = { ...td, t: this.t, down: -vn, side: Math.hypot(tx, ty, tz), tilt: 0, rate: 0 };
+    this.controls.main = 0;
+    this.setOrbitFromState();
+    this.version++;
   }
 
   /** Stand on the ground: the drive is cut and the turning body carries her. */
