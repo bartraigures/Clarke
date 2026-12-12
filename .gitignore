@@ -4,3 +4,6 @@ dist
 *.log
 .claude/worktrees
 CLAUDE.md
+
+# KTX encoder (local tool, not committed)
+tools/ktx/
