@@ -6,10 +6,17 @@
 // the market table's cells are written per row from the live market
 // (goodTip, stockTip and the rest below). The first line of each tip is its heading.
 import {
-  GOODS, accountSummary, bestSells, bestTrades, goodById, marketView, type Economy, type GoodId, type MarketLine, type MarketView, type SellHint,
+  GOODS, SOL_MARKET, accountSummary, bestSells, bestTrades, goodById, marketView, type Economy, type GoodId, type MarketLine, type MarketView, type SellHint,
 } from '../sim/trade';
 import type { TipSource } from './tips';
 import { fmtCr, fmtPrice, fmtTonnes, sellHintLines, tradeIdeaLines, type RouteIdea } from './tradeview';
+import { boardSummary, priceBoard } from './priceboard';
+
+const pct = (x: number) => `${Math.round(x * 100)}%`;
+/** Sol's strongest lean (|a| 0.9) on the price: what a producer asks and a consumer pays, against the usual. */
+const SOL_LOW = Math.exp(-SOL_MARKET.k * 0.9), SOL_HIGH = Math.exp(SOL_MARKET.k * 0.9);
+/** In words, for the P/C tips: "about a third off where it is made, about half again where it is used". */
+export const SOL_LEAN = `up to about ${pct(1 - SOL_LOW)} off where it is made and ${pct(SOL_HIGH - 1)} over where it is used, so about ${(SOL_HIGH / SOL_LOW).toFixed(1)} times between them`;
 
 export const TRADE_TIPS: Record<string, string> = {
   // The market table's headings.
@@ -22,14 +29,14 @@ You cannot buy more than this. Buying lowers it and the price rises; selling rai
   'col.buy': `Buy: what the next unit costs you
 A big order costs more than units × this figure: each unit is priced at the stock left after the one before, so the average climbs as you buy. Point at a buy button for the exact total.`,
   'col.sell': `Sell: what the market pays for your next unit
-Always below Buy: the gap is the spread, the market's cut. It is 5% of the price at Sol's stations, 8 to 16% around other stars (wider where settlements are small), 14% on a carrier, and 3 points more on hazardous Caloric and Fissiles. So buying and selling again at the same station always loses money.
+Always below Buy: the gap is the spread, the market's cut. It is ${pct(SOL_MARKET.spread)} of the price at Sol's stations, 8 to 16% around other stars (wider where settlements are small), 14% on a carrier, and 3 points more on hazardous Caloric and Fissiles. So buying and selling again at the same station always loses money.
 Selling a lot floods the market: stock rises and the price falls under your own order. Twice the normal stock takes about a quarter off the price; four times, about half.`,
   'col.trend': `Tr: the price a week from now
 If nobody trades: ▲ more than 1% dearer, ▼ more than 1% cheaper, – within 1%. Prices move as stock drifts back to normal (after your own trades too) and wander slowly over months and years.`,
   'col.pc': `P/C: what this place makes and uses
 P: produced here, so stock is deep and the price low: a good place to buy.
 C: consumed here, so stock is thin and the price high: a good place to sell.
-Blank: neither leans strongly. In Sol the markets are joined up and the difference is small (about 12% either way); around other stars it can be two or three times the price.`,
+Blank: neither leans strongly. In Sol the difference is ${SOL_LEAN}; around other stars it can be more again. The ≡ button by a good's name shows every station's prices for it.`,
   'col.held': `Held: units of it in your hold
 Point at a figure for what you paid and what it would fetch here.`,
   'col.buybtns': `Buy buttons
@@ -59,10 +66,10 @@ Caloric is the drive fuel: a dense energetic compound that heats reaction mass (
 Fuel % is how full the tanks are by mass. Full tanks hold about 2,200 t of propellant (44 t of caloric) and give 8,000 km/s of Δv with an empty hold.
 Fuel is bought off this market's Caloric stock, so it raises Caloric's price here. Caloric bought in the market table goes in the hold as cargo, not in the tanks.`,
   fuel10: 'Fuel +10%\nAdds a tenth of full tanks by mass: about 220 t of propellant, 4.4 t of caloric. Point at it for the price.',
-  fuelfill: 'Fill the tanks\nPoint at it for the tonnes of caloric and the price. A fill from empty is about 44 t of caloric, roughly 13,000 to 17,000 cr at Sol\'s prices.',
+  fuelfill: 'Fill the tanks\nPoint at it for the tonnes of caloric and the price. A fill from empty is about 44 t of caloric: roughly 10,000 cr on the Moon, where it is made, to 18,000 cr at Earth or Mars.',
   hull: `Hull
 Hull strength left. Collisions with stations and hard landings wear it down; at 0% the ship is wrecked, and a weak hull can give way in a landing it would otherwise survive.
-Each % repaired costs 0.6 t of Refined Metals and 0.1 t of Machinery at this market's prices, plus 30 cr of labour: about 130 cr a % in Sol, half as much again aboard a carrier.`,
+Each % repaired costs 0.6 t of Refined Metals and 0.1 t of Machinery at this market's prices, plus 30 cr of labour: about 115 to 135 cr a % in Sol, half as much again aboard a carrier.`,
   rep10: 'Repair +10%\nRestores a tenth of the hull. Point at it for the price.',
   repfull: 'Repair in full\nRestores the hull to 100%. Point at it for the price.',
   perf: `Cargo and the drive
@@ -79,6 +86,19 @@ Its 45 t counts against acceleration and Δv like cargo, whether digging or not.
   gearfit: 'Fit mining gear\nBuy and fit the rig here. Point at it for the price.',
   gearoff: 'Remove the gear\nThe yard takes it back at half price and the ship is 45 t lighter.',
   close: 'Close (b)\nb opens it again while docked, or landed on a pad.',
+
+  // The price board (src/ui/priceboard.ts), opened by the ≡ button by a good's name.
+  'pb.title': `Price board
+One good at every station, base and carrier in this system: what it costs to buy and fetches to sell there. Green marks the cheapest place to buy, orange the dearest to sell. Ore shows only the refineries that buy it. Close it with ×, or the ≡ button again.`,
+  'pb.col.market': 'Market\nThe station, surface base or carrier. Click to sort by name.',
+  'pb.col.pc': 'P/C\nP: made there, so cheap. C: used there, so dear.',
+  'pb.col.buy': 'Buy: the price of the next unit there\nBig orders cost more as the stock falls. — where none is for sale. Click to sort, cheapest first.',
+  'pb.col.sell': 'Sell: what the next unit fetches there\nBig lots fetch less as the market fills. Click to sort, dearest first.',
+  'pb.col.stock': 'Stock: units in that market now',
+  'pb.col.trip': 'Trip: a fast transfer from here at the present drive\nAccelerate half way, brake the rest (bases add 3 hours for the descent). An Economy transfer takes far longer but costs little fuel. Click to sort, nearest first.',
+  'pb.col.dist': 'Dist: straight-line distance from here now',
+  'pb.col.news': `News: how old these prices are
+Prices come by radio at light speed: a second from the Moon, minutes from Mars, hours from the outer planets. Prices from another star are years old.`,
 };
 
 /** Element ids on the panel and the tip each carries. */
@@ -123,8 +143,7 @@ export function stockTip(line: MarketLine): string {
 export function priceTip(line: MarketLine, side: 'buy' | 'sell'): string {
   const head = side === 'buy' ? TRADE_TIPS['col.buy'] : TRADE_TIPS['col.sell'];
   if (!line.traded) return head;
-  const spread = line.mid > 0 ? ((line.buy - line.sell) / line.mid) * 100 : 0;
-  return `${head}\nHere: buy ${fmtPrice(line.buy)}, sell ${fmtPrice(line.sell)}, a spread of about ${spread.toFixed(0)}%.`;
+  return `${head}\nHere: buy ${fmtPrice(line.buy)}, sell ${fmtPrice(line.sell)}, a spread of ${(line.spread * 100).toFixed(0)}%.`;
 }
 
 /** The trend cell. */
@@ -141,7 +160,7 @@ export function trendTip(line: MarketLine): string {
 /** The P/C cell. */
 export function roleTip(line: MarketLine, view: Pick<MarketView, 'name' | 'kind'>): string {
   if (!line.traded) return `P/C\n${line.name} is not traded here.`;
-  const strength = view.kind === 'sol' ? 'In Sol the effect on price is small, about 12% at most.' : 'Away from Sol the effect on price is large.';
+  const strength = view.kind === 'sol' ? `In Sol the effect on price is ${SOL_LEAN}.` : 'Away from Sol the effect on price is larger still.';
   if (line.role === 'produces') return `P: ${view.name} produces this\nStock runs deep and the price low: buy here, sell where it is marked C. ${strength}`;
   if (line.role === 'consumes') return `C: ${view.name} consumes this\nStock runs thin and the price high: sell here, buy where it is marked P. ${strength}`;
   return `P/C: blank\n${view.name} neither makes nor uses much ${line.name}; its price here is near the usual.`;
@@ -159,13 +178,26 @@ export interface TradeTipContext {
   econ(): Economy;
   now(): number;
   dockedAt(): { id: string } | null;
-  peers(): { id: string; name: string; travel: number }[];
+  peers(): { id: string; name: string; travel: number; distance?: number }[];
+}
+
+/** The ≡ button's tip: the one-line summary of a good's price board. */
+export function boardTip(ctx: TradeTipContext, good: GoodId): string | null {
+  const at = ctx.dockedAt();
+  const g = goodById(good);
+  if (!at || !g) return null;
+  const econ = ctx.econ();
+  const here = { id: at.id, name: econ.sites.get(at.id)?.name ?? at.id };
+  const b = priceBoard(econ, good, here, ctx.peers().filter((p) => p.id !== at.id), ctx.now());
+  return `Prices in this system: ${g.name}\n${boardSummary(b)}.\nClick for every station's prices.`;
 }
 
 /** The tip source for the station services panel: static tips, and the market table's per-row tips from the live market. */
 export function tradeTipSource(ctx: TradeTipContext): TipSource {
   return (key) => {
     if (key in TRADE_TIPS) return TRADE_TIPS[key];
+    const pb = /^pb:(\w+)$/.exec(key);
+    if (pb) return boardTip(ctx, pb[1] as GoodId);
     const m = /^(good|stock|buy|sell|trend|role|held|unit):(\w+)$/.exec(key);
     if (!m) return null;
     const [, kind, good] = m;

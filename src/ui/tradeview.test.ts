@@ -67,7 +67,7 @@ describe('quote lines', () => {
   });
 
   it('words fuel and repair quotes', () => {
-    const econ = createEconomy();
+    const econ = createEconomy({ credits: 50_000 });
     expect(fuelLine(fuelQuote(econ, 'highdock', T0, PACKET_TANK), 'Fill').text).toBe('Tanks are full');
     const half = fuelLine(fuelQuote(econ, 'highdock', T0, { ...PACKET_TANK, dvSpent: 4e6 }), 'Fill');
     expect(half.text).toMatch(/^Fill: [\d.]+% → 100\.0%, .* t caloric, [\d,]+ cr$/);

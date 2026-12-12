@@ -11,6 +11,9 @@
 //   #trade-rep10, #trade-repfull                 repairs: +10% of hull, to full
 //   #trade-gearfit, #trade-gearoff               mining gear: fit, take off (src/sim/mining.ts)
 //   #trade-quote                 the live quote / last result line   #trade-account, #trade-hints, #trade-perf
+//   #trade-pb-<good>             the ≡ button by a good's name: opens the price board for it
+//   #trade-board                 the price board (src/ui/priceboard.ts)   #trade-board-close  its close button
+//                                its headings sort it (th[data-sort]: buy, sell, trip, name)
 import type { Ship } from '../sim/ship';
 import {
   GOODS, PACKET_TANK, accountSummary, bestSells, bestTrades, buy, buyRepair, marketView, maxBuy, quoteBuy, quoteSell,
@@ -19,6 +22,7 @@ import {
 import { shipFuel } from '../sim/loading';
 import { MINING_GEAR, fitGear, gearById, gearSoldAt, removeGear, shipLoad } from '../sim/mining';
 import { fmtSpeed } from './format';
+import { BOARD_HEADINGS, boardCells, priceBoard, type BoardPlace, type BoardSort } from './priceboard';
 import { addTipSource, installTips } from './tips';
 import { TRADE_TIP_HEADINGS, TRADE_TIP_IDS, tradeTipSource } from './tradetips';
 import {
@@ -32,8 +36,8 @@ export interface TradeHooks {
   ship: Ship;
   /** Where the ship is docked, or null. */
   dockedAt(): { id: string; name: string; body: string; system: string } | null;
-  /** The other stations in this system, with a guessed travel time to each, s. */
-  peers(): { id: string; name: string; travel: number }[];
+  /** The other stations and bases in this system, with a guessed travel time to each, s, and the distance, m. */
+  peers(): { id: string; name: string; travel: number; distance?: number }[];
   /** Cargo has come aboard or gone ashore (the ship's drive and tanks follow it). */
   cargoChanged(): void;
   /** Berthed on a carrier: a line about passage and fares, if any. */
@@ -60,8 +64,16 @@ export function createTradeUi(hooks: TradeHooks) {
       <thead><tr><th class="name" data-tip="col.goods">Goods</th><th data-tip="col.unit">t/unit</th><th data-tip="col.stock">Stock</th><th data-tip="col.buy">Buy</th><th data-tip="col.sell">Sell</th>
         <th data-tip="col.trend">Tr</th><th data-tip="col.pc">P/C</th><th data-tip="col.held">Held</th>
         <th colspan="3" class="grp" data-tip="col.buybtns">buy</th><th colspan="3" class="grp" data-tip="col.sellbtns">sell</th></tr></thead>
-      <tbody>${GOODS.map((g) => `<tr data-good="${g.id}"><td class="name" data-tip="good:${g.id}">${esc(g.name)}</td>${['unit', 'stock', 'buy', 'sell', 'trend', 'role', 'held'].map((k) => `<td data-tip="${k}:${g.id}"></td>`).join('')}${btns('buy', g.id)}${btns('sell', g.id)}</tr>`).join('')}</tbody>
+      <tbody>${GOODS.map((g) => `<tr data-good="${g.id}"><td class="name" data-tip="good:${g.id}"><button class="pb" id="trade-pb-${g.id}" data-pb="${g.id}" data-tip="pb:${g.id}">≡</button> ${esc(g.name)}</td>${['unit', 'stock', 'buy', 'sell', 'trend', 'role', 'held'].map((k) => `<td data-tip="${k}:${g.id}"></td>`).join('')}${btns('buy', g.id)}${btns('sell', g.id)}</tr>`).join('')}</tbody>
     </table>
+    <div id="trade-board" style="display: none">
+      <div class="row"><span id="trade-board-title" data-tip="pb.title"></span><span class="grow"></span><button class="close" id="trade-board-close">×</button></div>
+      <table id="trade-board-table"><thead><tr>${BOARD_HEADINGS.map((h, i) => {
+        const sort = ({ 0: 'name', 2: 'buy', 3: 'sell', 5: 'trip' } as Record<number, BoardSort>)[i];
+        return `<th${i === 0 ? ' class="name"' : ''}${sort ? ` data-sort="${sort}"` : ''} data-tip="pb.col.${h.toLowerCase().replace('/', '')}">${h}</th>`;
+      }).join('')}</tr></thead><tbody></tbody></table>
+      <div id="trade-board-note" class="out"></div>
+    </div>
     <div class="row"><label>Quantity</label><input id="trade-qty" type="number" min="1" step="1" value="1">
       <span id="trade-sel"></span><button id="trade-qbuy">Buy</button><button id="trade-qsell">Sell</button></div>
     <div id="trade-qquote" class="out"></div>
@@ -92,7 +104,8 @@ export function createTradeUi(hooks: TradeHooks) {
   const gearOut = $('trade-gear'), gearFit = $<HTMLButtonElement>('trade-gearfit'), gearOff = $<HTMLButtonElement>('trade-gearoff');
   const fuelOut = $('trade-fuel'), hullOut = $('trade-hull'), perfOut = $('trade-perf'), carrierOut = $('trade-carrier'), hintsOut = $('trade-hints');
   const rows = new Map<string, HTMLTableRowElement>();
-  for (const tr of el.querySelectorAll<HTMLTableRowElement>('tbody tr')) rows.set(tr.dataset.good!, tr);
+  for (const tr of table.querySelectorAll<HTMLTableRowElement>('tbody tr')) rows.set(tr.dataset.good!, tr);
+  const board = $('trade-board'), boardTitle = $('trade-board-title'), boardBody = el.querySelector<HTMLElement>('#trade-board-table tbody')!, boardNote = $('trade-board-note');
 
   let open = false;
   let dockedId: string | null = null;
@@ -100,6 +113,9 @@ export function createTradeUi(hooks: TradeHooks) {
   let hover: HTMLButtonElement | null = null;
   let last: Msg | null = null;
   let lastRefresh = -Infinity, lastHints = -Infinity;
+  /** The good whose price board is open, and its order. */
+  let boardGood: GoodId | null = null;
+  let boardSort: BoardSort = 'buy';
 
   const show = (out: HTMLElement, m: Msg | null) => {
     out.textContent = m ? m.text : '';
@@ -214,6 +230,30 @@ export function createTradeUi(hooks: TradeHooks) {
     hintsOut.textContent = lines.join('\n');
   }
 
+  /** Every market in this system, here first, for the price board. */
+  function places(at: { id: string; name: string }): { here: BoardPlace; others: BoardPlace[] } {
+    return { here: { id: at.id, name: at.name }, others: hooks.peers().filter((p) => p.id !== at.id) };
+  }
+
+  function drawBoard(at: { id: string; name: string }) {
+    board.style.display = boardGood ? '' : 'none';
+    if (!boardGood) return;
+    const { here, others } = places(at);
+    const b = priceBoard(hooks.econ(), boardGood, here, others, hooks.now(), boardSort);
+    boardTitle.innerHTML = `<b>${esc(b.name.toUpperCase())}</b>: where to buy and sell it in this system`;
+    boardBody.innerHTML = boardCells(b).map((r) => `<tr class="${r.here ? 'here' : ''}">${r.cells.map((c, i) => {
+      const cls = [i === 0 ? 'name' : '', i === 1 ? (c === 'P' ? 'prod' : c === 'C' ? 'cons' : '') : '', i === 2 && r.cheapest ? 'cheap' : '', i === 3 && r.dearest ? 'dear' : ''].filter(Boolean).join(' ');
+      return `<td${cls ? ` class="${cls}"` : ''}>${esc(c)}</td>`;
+    }).join('')}</tr>`).join('');
+    const notes = [];
+    if (b.cheapest) notes.push(`Cheapest to buy: ${b.cheapest.name}.`);
+    else if (b.ore) notes.push('Only refineries trade ore, and none sells it.');
+    if (b.dearest) notes.push(`Dearest to sell: ${b.dearest.name}.`);
+    if (b.untraded.length) notes.push(`Not traded at ${b.untraded.join(', ')}.`);
+    notes.push('Click a heading to sort.');
+    boardNote.textContent = notes.join(' ');
+  }
+
   function refresh() {
     lastRefresh = performance.now();
     const at = station();
@@ -267,6 +307,8 @@ export function createTradeUi(hooks: TradeHooks) {
       carrierOut.textContent = `A carrier's chandlery: only ${kept}; repairs at half again a yard's price.${pass ? `\n${pass}` : ''}`;
     } else carrierOut.textContent = '';
 
+    drawBoard(at);
+
     if (performance.now() - lastHints > 3000) {
       lastHints = performance.now();
       hints(at);
@@ -281,6 +323,7 @@ export function createTradeUi(hooks: TradeHooks) {
     if (!open) tips.hide();
     if (open) {
       last = null;
+      boardGood = null;
       lastHints = -Infinity;
       refresh();
     }
@@ -301,8 +344,14 @@ export function createTradeUi(hooks: TradeHooks) {
     const target = e.target as HTMLElement;
     const b = target.closest<HTMLButtonElement>('button');
     if (!b) {
+      // A price board heading sorts the board.
+      const th = target.closest<HTMLElement>('#trade-board th[data-sort]');
+      if (th) {
+        boardSort = th.dataset.sort as BoardSort;
+        return refresh();
+      }
       // A row picks the good for the typed quantity.
-      const tr = target.closest<HTMLTableRowElement>('tbody tr');
+      const tr = target.closest<HTMLTableRowElement>('#trade-market tbody tr');
       if (tr && !tr.classList.contains('off')) {
         selected = tr.dataset.good as GoodId;
         refresh();
@@ -312,6 +361,15 @@ export function createTradeUi(hooks: TradeHooks) {
     b.blur(); // hand the keyboard back to the game
     const d = b.dataset;
     if (b.id === 'trade-close') return setOpen(false);
+    if (b.id === 'trade-board-close') {
+      boardGood = null;
+      return refresh();
+    }
+    if (d.pb) {
+      // The ≡ button: open this good's price board, or close it if it is already open.
+      boardGood = boardGood === d.pb ? null : (d.pb as GoodId);
+      return refresh();
+    }
     if (d.side) {
       selected = d.good as GoodId;
       return trade(d.side as Side, d.good as GoodId, unitsFor(d.side as Side, d.good as GoodId, d.n!));

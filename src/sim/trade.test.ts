@@ -369,9 +369,10 @@ describe('the trade loop', () => {
       }
     }
     console.log(`\nBest in-system trades, ${START_CREDITS} cr and ${PACKET_HOLD_TONNES} t hold, from ${(T0 / YEAR + 2000).toFixed(0)} (E = Economy, F = Fast, fuel bought where loaded, tanks full at start)\n${head}\n${rows.join('\n')}`);
-    // Modest margins in Sol: worth doing on a small stake, not a fortune.
-    expect(bestNetEcon).toBeGreaterThan(0.04 * START_CREDITS);
-    expect(bestNetEcon).toBeLessThan(0.5 * START_CREDITS);
+    // Good margins in Sol since the 2026-12-12 retune (producers and consumers differ by up to about
+    // 1.5x each way): a leg can earn half the stake or more, but never many times it.
+    expect(bestNetEcon).toBeGreaterThan(0.3 * START_CREDITS);
+    expect(bestNetEcon).toBeLessThan(1.5 * START_CREDITS);
     // Fast usually earns less than Economy once its fuel is paid for.
     expect(fastLosses / fastRows).toBeGreaterThan(0.5);
 
@@ -426,10 +427,11 @@ describe('the trade loop', () => {
     expect(GOODS.find((g) => g.id === toProx[0].good)!.unitMass).toBeLessThan(1);
   });
 
-  it('lets a careful in-system trader roughly double the stake in a dozen runs', () => {
+  it('lets a careful in-system trader grow a small stake many times in a dozen runs, slowing as the markets run thin', () => {
     const econ = createEconomy();
     let t = T0, at = 'highdock';
     const log: string[] = [];
+    const returns: number[] = [];
     for (let run = 0; run < 12; run++) {
       let best: { to: string; good: GoodId; units: number; net: number; time: number; dv: number } | null = null;
       for (const to of SOL_STATIONS) {
@@ -449,14 +451,19 @@ describe('the trade loop', () => {
       expect(buy(econ, at, best.good, best.units, t).ok).toBe(true);
       t += best.time;
       expect(sell(econ, best.to, best.good, best.units, t).ok).toBe(true);
+      returns.push((econ.account.credits - c0) / c0);
       log.push(`${padr(stationProfile(econ, at)!.name, 14)} > ${padr(stationProfile(econ, best.to)!.name, 14)} ${padr(best.good, 11)} ${pad(best.units, 5)}  ${pad(econ.account.credits - c0, 6)} cr -> ${econ.account.credits}`);
       at = best.to;
       t += 2 * DAY;
     }
     const growth = econ.account.credits / START_CREDITS;
     console.log(`\nA dozen Economy runs from ${START_CREDITS} cr (${((t - T0) / YEAR).toFixed(1)} years):\n${log.join('\n')}\nx${growth.toFixed(2)}`);
-    expect(growth).toBeGreaterThan(1.4);
-    expect(growth).toBeLessThan(4);
+    // Since the 2026-12-12 retune a leg on a small stake returns over half of it, so a stake
+    // compounds fast; but the return falls as the cargo outgrows the markets' depth.
+    expect(growth).toBeGreaterThan(10);
+    expect(growth).toBeLessThan(200);
+    expect(returns[0]).toBeGreaterThan(0.4);
+    expect(returns[returns.length - 1]).toBeLessThan(0.25);
   });
 
   it('hints where the hold sells best', () => {
