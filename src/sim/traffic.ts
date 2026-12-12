@@ -354,6 +354,16 @@ class Queue {
       i = p;
     }
   }
+  /** Keep only the events `keep` says to (then put the heap back in order). */
+  filter(keep: (e: Ev) => boolean): number {
+    const before = this.h.length;
+    const kept = this.h.filter(keep);
+    this.h.length = 0;
+    for (const e of kept) this.push(e);
+    return before - kept.length;
+  }
+  /** Every event queued (a copy), for tests. */
+  list(): Ev[] { return [...this.h]; }
   pop(): Ev | undefined {
     const h = this.h;
     if (!h.length) return undefined;
@@ -373,6 +383,16 @@ class Queue {
     }
     return top;
   }
+}
+
+/** Where ships off their timetables are (sim/npcloose.ts). */
+export interface LooseHook {
+  /** Fill w with her place at t (frame, r, state 'under way', burning); false if she is not loose at t. */
+  place(s: NpcShip, t: number, w: NpcWhere): boolean;
+  /** Her attitude and drive at t, for the near field's models. */
+  attitude(s: NpcShip, t: number): { q: [number, number, number, number]; drive: boolean; throttle: number; phase: string } | null;
+  /** Her stand-in Body at t (an 'npc:' body on her orbit), for the autopilot. */
+  body(s: NpcShip, t: number): Body | null;
 }
 
 export interface TrafficOpts {
@@ -405,6 +425,17 @@ export class Traffic {
   stats: TrafficStats = { events: 0, departures: 0, arrivals: 0, loaded: 0, landed: 0, short: 0, caloric: 0, fallbacks: 0, voyages: 0 };
   /** Optional: every market move, for tests and the debug hooks. */
   onTrade: ((e: { t: number; ship: NpcShip; port: Port; good: GoodId; units: number }) => void) | null = null;
+
+  /**
+   * Ships off their timetables for good (stage P2, docs/privateer.md): fired
+   * on, they fled (or drift disabled), from the time given. No event of hers
+   * at or after it is queued or applied: her cargo never arrives, so her
+   * voyage's market effect stops there. Where she is comes from `loose`
+   * (sim/npcloose.ts) from then on.
+   */
+  readonly struck = new Map<number, number>();
+  /** Where a struck ship is (sim/npcloose.ts LooseShips); without it she stays on her timetable's record. */
+  loose: LooseHook | null = null;
 
   private readonly econ: () => Economy;
   private readonly portIndex = new Map<string, number>();
@@ -642,6 +673,29 @@ export class Traffic {
 
   // -------------------------------------------------------------- events
 
+  /**
+   * Take her off her timetable for good from t: every event of hers at or
+   * after t is dropped from the queue (her cargo does not arrive; nothing
+   * more of hers moves a market). Returns the events dropped.
+   */
+  strike(s: NpcShip, t: number): number {
+    const was = this.struck.get(s.idx);
+    if (was !== undefined && was <= t) return 0;
+    this.struck.set(s.idx, t);
+    return this.queue.filter((e) => e.ship !== s.idx || e.t < t);
+  }
+
+  /** Her events still queued (for tests and hooks). */
+  queuedFor(s: NpcShip): { t: number; kind: 'depart' | 'arrive'; n: number }[] {
+    return this.queue.list().filter((e) => e.ship === s.idx).map((e) => ({ t: e.t, kind: e.kind === 0 ? 'depart' : 'arrive', n: e.n }));
+  }
+
+  /** Off her timetable at t? */
+  isStruck(s: NpcShip, t = Infinity): boolean {
+    const w = this.struck.get(s.idx);
+    return w !== undefined && t >= w;
+  }
+
   /** Throw away the queue and start it again: the next event of every ship after t. Nothing before t is applied. */
   restart(t: number): void {
     this.queue.clear();
@@ -651,11 +705,12 @@ export class Traffic {
 
   /** Queue her first event strictly after t, looking from slot n on. */
   private queueNext(s: NpcShip, t: number, n: number): void {
+    const off = this.struck.get(s.idx) ?? Infinity;
     for (let k = 0; k < 64; k++, n++) {
       const v = this.voyage(s, n);
       if (!v) continue;
-      if (v.timing.depart > t) return this.queue.push({ t: v.timing.depart, ship: s.idx, kind: 0, n });
-      if (v.timing.arrive > t) return this.queue.push({ t: v.timing.arrive, ship: s.idx, kind: 1, n });
+      if (v.timing.depart > t) { if (v.timing.depart < off) this.queue.push({ t: v.timing.depart, ship: s.idx, kind: 0, n }); return; }
+      if (v.timing.arrive > t) { if (v.timing.arrive < off) this.queue.push({ t: v.timing.arrive, ship: s.idx, kind: 1, n }); return; }
     }
   }
 
@@ -689,6 +744,7 @@ export class Traffic {
 
   private apply(e: Ev): void {
     const s = this.ships[e.ship];
+    if (e.t >= (this.struck.get(e.ship) ?? Infinity)) return; // off her timetable: nothing more of hers happens
     const v = this.voyage(s, e.n)!;
     const econ = this.econ();
     this.stats.events++;
@@ -711,7 +767,7 @@ export class Traffic {
           this.onTrade?.({ t: e.t, ship: s, port: A, good: 'caloric', units: -got });
         }
       }
-      this.queue.push({ t: v.timing.arrive, ship: s.idx, kind: 1, n: e.n });
+      if (v.timing.arrive < (this.struck.get(e.ship) ?? Infinity)) this.queue.push({ t: v.timing.arrive, ship: s.idx, kind: 1, n: e.n });
     } else {
       this.stats.arrivals++;
       const B = this.ports[v.to];
@@ -745,6 +801,10 @@ export class Traffic {
 
   /** Where her voyage record and timetable alone put her (stage N1): at the port's point while in port. */
   whereRecord(s: NpcShip, t: number, out: NpcWhere | null = null): NpcWhere {
+    if (this.loose && this.struck.size && this.isStruck(s, t)) {
+      const w = out ?? { frame: this.ports[0].body, r: vec3(), state: 'under way', at: null, from: null, to: null, next: Infinity, burning: false, voyage: null };
+      if (this.loose.place(s, t, w)) return w;
+    }
     const n = this.slotAt(s, t);
     // The voyage of this slot, or (before she sails) she is still at this slot's port.
     const v = this.voyage(s, n);

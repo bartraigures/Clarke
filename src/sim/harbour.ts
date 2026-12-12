@@ -176,6 +176,7 @@ export class Harbour {
   private extend(H: number): void {
     const fresh: Stay[] = [];
     for (const s of this.ships) {
+      if (this.traffic.struck.has(s.idx)) continue; // off her timetable (fled, or adrift): no more stays
       let c = this.cursor.get(s.idx)!;
       for (let k = 0; k < 64; k++) {
         const st = stayFrom(this.traffic, s, c);
@@ -588,6 +589,9 @@ export class Harbours {
       o.phase = w.state === 'port' ? 'in port' : w.burning ? 'under power' : 'coasting';
       o.still = w.state === 'port';
       o.src = 'record';
+      // Off her timetable (sim/npcloose.ts): her own attitude and drive.
+      const lp = this.traffic.loose && this.traffic.isStruck(s, t) ? this.traffic.loose.attitude(s, t) : null;
+      if (lp) { o.q = lp.q; o.drive = lp.drive; o.throttle = lp.throttle; o.phase = lp.phase; o.still = false; }
       return o;
     }
     const { h, st, kind } = sel;

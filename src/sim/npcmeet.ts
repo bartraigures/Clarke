@@ -127,7 +127,7 @@ export function npcStandoff(b: Body, t: number, want = NPC_STANDOFF): number {
 /** Where to go to meet NPC ship s at t. */
 export type NpcGoal =
   /** Coasting on an arc until `until`: her stand-in Body. */
-  | { kind: 'orbit'; ship: NpcShip; body: Body; until: number; to: Port; arrive: number }
+  | { kind: 'orbit'; ship: NpcShip; body: Body; until: number; to: Port | null; arrive: number }
   /** In port: the port; she sails at `sails` (Infinity: not on her timetable) for `to`. */
   | { kind: 'port'; ship: NpcShip; port: Port; sails: number; to: Port | null }
   /** Under thrust or on a short hop: meet her at her destination when she arrives. */
@@ -139,6 +139,11 @@ export type NpcGoal =
  * already under way (it carries on nearer the end of her arc).
  */
 export function npcGoal(traffic: Traffic, s: NpcShip, t: number, from: Body | null = null, chasing = false): NpcGoal {
+  // Off her timetable (fled, or drifting disabled: sim/npcloose.ts): her own orbit, round her own body.
+  if (traffic.loose && traffic.isStruck(s, t)) {
+    const b = traffic.loose.body(s, t);
+    if (b) return { kind: 'orbit', ship: s, body: b, until: t + LOOSE_HORIZON, to: null, arrive: Infinity };
+  }
   const w = traffic.where(s, t);
   if (w.state === 'port' || !w.voyage) return { kind: 'port', ship: s, port: w.at!, sails: w.next, to: w.to };
   const seg = npcSegAt(traffic, s, t)!;
@@ -160,6 +165,9 @@ export function arrivalWhy(g: NpcGoal & { kind: 'arrival' }): string {
     default: return 'no rendezvous could be planned';
   }
 }
+
+/** How far ahead a rendezvous with a ship off her timetable is planned, s (she keeps her orbit: re-fitted each leg). */
+export const LOOSE_HORIZON = 30 * 86400;
 
 /** How far from the workings' diggings the landing autopilot sets down, m. */
 export const BESIDE_PORT = 400;
