@@ -1,6 +1,6 @@
 # Asteroid mining and rock capture: plan
 
-Status 2026-12-12: **not started; nothing here is approved yet.** The owner asked for two things (2026-12-11): "mining of asteroids", and "capture of small asteroids with special ships" (tow a whole rock to a station or refinery). Everything below the "Owner's words" section is a proposal by Claude. Settle the open questions with the owner before building.
+Status 2026-12-12: **stage 1 decisions settled (see "Owner's decisions"); stage 1a in progress.** The owner asked for two things (2026-12-11): "mining of asteroids", and "capture of small asteroids with special ships" (tow a whole rock to a station or refinery). Everything below the "Owner's words" section is a proposal by Claude. Settle the open questions with the owner before building.
 
 ## Owner's words (the only fixed requirements)
 
@@ -8,6 +8,17 @@ Status 2026-12-12: **not started; nothing here is approved yet.** The owner aske
 - Capture of small asteroids with special ships, towed to a station.
 - Working craft are small (the tug was cut from 158 m to about 41 m: "the spacecraft would be a lot smaller!").
 - The general rules in `CLAUDE.md` apply: real physics, open world (everything doable by hand), naval class names (the tug is a *hoy*), realistic hardware.
+
+## Owner's decisions (2026-12-12)
+
+- **Ore as new goods:** three ores (carbonaceous, stony, metal), bought by stations with refineries.
+- **The Packet mines,** with mining gear bought and fitted at a station. No separate mining class for now.
+- **Landed only:** the ship must be touched down to mine; no mining while holding station.
+- **Profit about equal to trading:** slower but steady, no purchase cost; metal rocks pay best but lie far out.
+
+Consequence: today only spheres are landable (`landability()` in `worldground.ts` rejects every `kind: 'asteroid'` as lumpy). So stage 1 splits:
+- **1a** mining gear, ore, refineries, mining panel: works wherever the ship is landed (Ceres, moons, generated worlds).
+- **1b** milligravity touchdown on the lumpy asteroids (Bennu, Eros, Ida, Psyche...), matching the rendered shape.
 
 ## What already exists
 
