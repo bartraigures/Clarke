@@ -74,6 +74,12 @@ Layout of the inner floor (radius 8 km, circumference 50.3 km, length 50 km): th
 
 ---
 
+### To fix later (owner, 2026-12-12)
+
+Seen in the browser after R3 was merged:
+- Labels of solar-system bodies (Sun, Venus, Halley, asteroids) show through the hull while the camera is inside Rama. Hide labels that are behind the hull when the eye is inside.
+- The light troughs read as plain white bands with fine lines, not glazing. Give them depth and structure: recessed glazing, visible frames and mullions, a softer glow.
+
 ## 2. Other eggs: a short list
 
 Each one rests on code that exists or on code that the visitor builds anyway.
