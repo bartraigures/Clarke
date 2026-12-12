@@ -65,9 +65,9 @@ const pad = (s: string | number, n: number) => String(s).padStart(n);
 const padr = (s: string | number, n: number) => String(s).padEnd(n);
 
 describe('goods', () => {
-  it('has 12 to 16 goods with sane figures, caloric among them', () => {
+  it('has 12 to 18 goods with sane figures, caloric among them', () => {
     expect(GOODS.length).toBeGreaterThanOrEqual(12);
-    expect(GOODS.length).toBeLessThanOrEqual(16);
+    expect(GOODS.length).toBeLessThanOrEqual(18);
     expect(new Set(GOODS.map((g) => g.id)).size).toBe(GOODS.length);
     for (const g of GOODS) {
       expect(g.unitMass).toBeGreaterThan(0);
@@ -133,7 +133,7 @@ describe('markets', () => {
     // Prices decades on differ, but stay within reason.
     const ratios = SOL_STATIONS.flatMap((id) => {
       const a = marketView(econ, id, T0)!.lines, b = marketView(econ, id, T0 + 40 * YEAR)!.lines;
-      return a.map((l, i) => b[i].mid / l.mid);
+      return a.filter((l) => l.traded).map((l) => b.find((x) => x.good === l.good)!.mid / l.mid); // (ores: refineries only)
     });
     expect(ratios.some((r) => Math.abs(r - 1) > 0.05)).toBe(true);
     expect(ratios.every((r) => r > 0.7 && r < 1.4)).toBe(true);

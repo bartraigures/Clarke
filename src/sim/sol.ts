@@ -35,6 +35,12 @@ export interface BodyDef {
   dayHours?: number;
   /** Which way longitude 0 faced at J2000, degrees. */
   spin0?: number;
+  /**
+   * What its rock is, for mining (src/sim/mining.ts): C carbon-rich, S stony,
+   * M metal, V basaltic (Vesta's kind; mined as stony ore). Left out, mining.ts
+   * rockOf gives a default from what the body is.
+   */
+  rock?: 'C' | 'S' | 'M' | 'V';
   /** For a catalogue planet: its kind words (stars.ts classify) and equilibrium temperature, K, for painting its surface. */
   surface?: { kind: string; temp: number | null };
 }
@@ -65,13 +71,13 @@ const MARS = 25.19, JUP = 3.13, SAT = 26.73, URA = 97.77, NEP = 28.32, PLU = 122
 export const SOL: BodyDef[] = [
   { tilt: 7.25, dayHours: 609.12, spin0: 0, id: 'sun', name: 'Sun', kind: 'star', mu: 1.32712440018e20, radius: 6.957e8, color: 0xfff2d0 },
 
-  { tilt: 0.03, dayHours: 1407.6, spin0: 0, id: 'mercury', name: 'Mercury', kind: 'planet', parent: 'sun', mu: 2.2032e13, radius: 2.4397e6, color: 0x9a8f86,
+  { tilt: 0.03, dayHours: 1407.6, spin0: 0, id: 'mercury', rock: 'S', name: 'Mercury', kind: 'planet', parent: 'sun', mu: 2.2032e13, radius: 2.4397e6, color: 0x9a8f86,
     elements: planet(0.38709927, 0.20563593, 7.00497902, 252.2503235, 77.45779628, 48.33076593) },
-  { tilt: 2.64, dayHours: -5832.5, spin0: 0, id: 'venus', name: 'Venus', kind: 'planet', parent: 'sun', mu: 3.24859e14, radius: 6.0518e6, color: 0xe3c98f,
+  { tilt: 2.64, dayHours: -5832.5, spin0: 0, id: 'venus', rock: 'S', name: 'Venus', kind: 'planet', parent: 'sun', mu: 3.24859e14, radius: 6.0518e6, color: 0xe3c98f,
     elements: planet(0.72333566, 0.00677672, 3.39467605, 181.9790995, 131.60246718, 76.67984255) },
   { tilt: 23.44, dayHours: 23.9345, spin0: 280.46, id: 'earth', name: 'Earth', kind: 'planet', parent: 'sun', mu: 3.986004418e14, radius: 6.371e6, color: 0x3d6fb8,
     elements: planet(1.00000261, 0.01671123, -0.00001531, 100.46457166, 102.93768193, 0) },
-  { tilt: 25.19, dayHours: 24.6229, spin0: 176.6, id: 'mars', name: 'Mars', kind: 'planet', parent: 'sun', mu: 4.282837e13, radius: 3.3895e6, color: 0xc1552f,
+  { tilt: 25.19, dayHours: 24.6229, spin0: 176.6, id: 'mars', rock: 'S', name: 'Mars', kind: 'planet', parent: 'sun', mu: 4.282837e13, radius: 3.3895e6, color: 0xc1552f,
     elements: planet(1.52371034, 0.0933941, 1.84969142, -4.55343205, -23.94362959, 49.55953891) },
   { tilt: 3.13, dayHours: 9.925, spin0: 0, id: 'jupiter', name: 'Jupiter', kind: 'planet', parent: 'sun', mu: 1.26686534e17, radius: 6.9911e7, color: 0xc9a77c,
     elements: planet(5.202887, 0.04838624, 1.30439695, 34.39644051, 14.72847983, 100.47390909) },
@@ -83,13 +89,13 @@ export const SOL: BodyDef[] = [
   { tilt: 28.32, dayHours: 16.11, spin0: 0, id: 'neptune', name: 'Neptune', kind: 'planet', parent: 'sun', mu: 6.836529e15, radius: 2.4622e7, color: 0x4a6fd8,
     elements: planet(30.06992276, 0.00859048, 1.77004347, -55.12002969, 44.96476227, 131.78422574) },
 
-  { id: 'moon', name: 'Moon', kind: 'moon', parent: 'earth', mu: 4.9048695e12, radius: 1.7374e6, color: 0xa9a7a2,
+  { id: 'moon', rock: 'S', name: 'Moon', kind: 'moon', parent: 'earth', mu: 4.9048695e12, radius: 1.7374e6, color: 0xa9a7a2,
     elements: moon(384400, 0.0549, 5.145, 134.96, 318.15, 125.08) },
-  { id: 'phobos', name: 'Phobos', kind: 'moon', parent: 'mars', mu: 7.087e5, radius: 11.27 * km, color: 0x8a7d72, elements: sat(MARS, 9376, 0.0151, 200) },
-  { id: 'deimos', name: 'Deimos', kind: 'moon', parent: 'mars', mu: 9.62e4, radius: 6.2 * km, color: 0x9a8f82, elements: sat(MARS, 23463, 0.0003, 320) },
+  { id: 'phobos', rock: 'C', name: 'Phobos', kind: 'moon', parent: 'mars', mu: 7.087e5, radius: 11.27 * km, color: 0x8a7d72, elements: sat(MARS, 9376, 0.0151, 200) },
+  { id: 'deimos', rock: 'C', name: 'Deimos', kind: 'moon', parent: 'mars', mu: 9.62e4, radius: 6.2 * km, color: 0x9a8f82, elements: sat(MARS, 23463, 0.0003, 320) },
 
   { id: 'amalthea', name: 'Amalthea', kind: 'moon', parent: 'jupiter', mu: 1.38e8, radius: 83.5 * km, color: 0xa8553a, elements: sat(JUP, 181400, 0.003, 130) },
-  { id: 'io', name: 'Io', kind: 'moon', parent: 'jupiter', mu: 5.9599e12, radius: 1.8216e6, color: 0xe0cf6a, elements: sat(JUP, 421800, 0.0041, 0) },
+  { id: 'io', rock: 'S', name: 'Io', kind: 'moon', parent: 'jupiter', mu: 5.9599e12, radius: 1.8216e6, color: 0xe0cf6a, elements: sat(JUP, 421800, 0.0041, 0) },
   { id: 'europa', name: 'Europa', kind: 'moon', parent: 'jupiter', mu: 3.2027e12, radius: 1.5608e6, color: 0xcdbfa4, elements: sat(JUP, 671100, 0.009, 90) },
   { id: 'ganymede', name: 'Ganymede', kind: 'moon', parent: 'jupiter', mu: 9.8878e12, radius: 2.6341e6, color: 0x9c8f80, elements: sat(JUP, 1070400, 0.0013, 180) },
   { id: 'callisto', name: 'Callisto', kind: 'moon', parent: 'jupiter', mu: 7.1793e12, radius: 2.4103e6, color: 0x6e645a, elements: sat(JUP, 1882700, 0.0074, 270) },
