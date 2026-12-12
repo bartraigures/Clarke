@@ -8,13 +8,17 @@
 // orbit at any date is NOT real, again except for the Moon.
 import type { Elements, Vec3 } from './kepler';
 import { MINOR } from './minor';
+import { COMETS } from './comets';
 
 export const AU = 1.495978707e11;
 export const DAY = 86400;
 export const J2000_UNIX = 946728000;
 
-/** visitor: something passing through on an unbound (hyperbolic) orbit, such as Rama (src/sim/rama.ts). */
-export type BodyKind = 'star' | 'planet' | 'dwarf' | 'asteroid' | 'moon' | 'station' | 'ship' | 'visitor';
+/**
+ * visitor: something passing through on an unbound (hyperbolic) orbit, such as Rama (src/sim/rama.ts).
+ * comet: one of the real comets (src/sim/comets.ts), moved along JPL's integrated path, not fixed elements.
+ */
+export type BodyKind = 'star' | 'planet' | 'dwarf' | 'asteroid' | 'comet' | 'moon' | 'station' | 'ship' | 'visitor';
 
 export interface BodyDef {
   id: string;
@@ -130,6 +134,7 @@ export const SOL: BodyDef[] = [
   { id: 'nereid', name: 'Nereid', kind: 'moon', parent: 'neptune', mu: 2.06e9, radius: 170 * km, color: 0x9a9a9a, elements: sat(NEP + 7, 5513800, 0.7507, 340) },
 
   ...MINOR,
+  ...COMETS,
   { id: 'charon', name: 'Charon', kind: 'moon', parent: 'pluto', mu: 1.058e11, radius: 606 * km, color: 0x9a938c, elements: sat(PLU, 19591, 0.0002, 0) },
 
   // Stations: no gravity of their own, just somewhere to go.

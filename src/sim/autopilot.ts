@@ -659,7 +659,9 @@ function planFastAt(ship: Ship, B: Body, ts: number): LegPlan {
   }
   if (!cur || !(cur.dr < 50e3 && cur.dv < 25)) return failed(`Could not converge on a fast transfer to ${B.def.name}`);
 
-  if (cur.low < 50e3) return failed(`Fast transfer to ${B.def.name} would pass too close to a surface`);
+  // 50 km clear of every surface; but a comet or small rock whose whole sphere of influence is
+  // smaller than that is parked closer in, so there only half the parking height is asked for.
+  if (cur.low < Math.min(50e3, 0.5 * (rp - B.def.radius))) return failed(`Fast transfer to ${B.def.name} would pass too close to a surface`);
 
   const dv1 = vec3(x[0], x[1], x[2]), dv2 = vec3(x[3], x[4], x[5]);
   const total = len(dv1) + len(dv2);

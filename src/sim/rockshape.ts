@@ -25,6 +25,16 @@ export const KNOWN: Record<string, [number, number, number]> = {
   vesta: [286, 279, 223],
   pallas: [284, 266, 239],
   juno: [144, 125, 100],
+  // Comet nuclei whose shapes were seen by spacecraft (src/sim/cometdata.ts).
+  // The rest (Encke, 29P, Tempel-Tuttle, Swift-Tuttle, Hale-Bopp) get a seeded
+  // shape. A two-lobed nucleus is one lump in its big lobe's proportions until
+  // stage C3 of docs/comets.md gives it its two lobes.
+  halley: [15.3, 7.2, 7.2],
+  tempel1: [7.6, 4.9, 4.9],
+  borrelly: [8, 3.2, 3.2],
+  cg67p: [4.1, 3.3, 1.8],
+  wild2: [5.5, 4.0, 3.3],
+  hartley2: [2.33, 0.9, 0.9],
 };
 
 /** A named crater: longitude and latitude (deg, east positive), angular radius (rad), depth (fraction of radius). */

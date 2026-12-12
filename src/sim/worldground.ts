@@ -975,7 +975,7 @@ export interface Landability {
 
 /** Lumpy small bodies (render/rocks.ts isRock): out of scope here. */
 const ROCK_IDS = new Set(['phobos', 'deimos', 'amalthea', 'hyperion', 'proteus', 'eros', 'ida', 'gaspra', 'bennu', 'apophis', 'psyche', 'vesta', 'pallas', 'juno']);
-export const isLumpy = (def: BodyDef) => ROCK_IDS.has(def.id) || def.kind === 'asteroid' || (def.kind === 'moon' && def.radius < 220e3);
+export const isLumpy = (def: BodyDef) => ROCK_IDS.has(def.id) || def.kind === 'asteroid' || def.kind === 'comet' || (def.kind === 'moon' && def.radius < 220e3);
 
 /**
  * Can a ship land on this body now?
