@@ -7,7 +7,7 @@
 //
 // Element ids, for driving it from a script:
 //   #fleet (the panel), #fleet-close, #fleet-note (the last result)
-//   buttons carry data-act (fly, view, rename, launch, refuel, stow, buy, hire, sell) and data-i or data-cls (buy and hire).
+//   buttons carry data-act (fly, view, rename, launch, refuel, stow, abandon, buy, hire, sell, scrap, settle) and data-i or data-cls (buy and hire).
 import { fmtCr } from './tradeview';
 
 export interface FleetRow {
@@ -30,6 +30,10 @@ export interface FleetRow {
   refuel?: boolean;
   /** A lander on a docked host's cradle: offer "stow" at a free port there. */
   stow?: boolean;
+  /** A wreck: offer "abandon" (unless she is flown, or her hire is owed). */
+  wreck?: boolean;
+  /** A wrecked hired ship's damage charge, still owed (settle it at a yard). */
+  owed?: number | null;
 }
 
 export interface YardView {
@@ -38,6 +42,10 @@ export interface YardView {
   /** Landers for hire here, one row each (data-cls on the button). */
   hire: { cls: string; name: string; rate: number; ok: boolean; reason?: string }[];
   sell: { i: number; name: string; credits: number; ok: boolean; reason?: string; hired: boolean }[];
+  /** Wrecks the yard will fetch and scrap: her scrap value, its fee for fetching her, and the difference (credits, negative: you pay). */
+  scrap?: { i: number; name: string; value: number; fee: number; credits: number; ok: boolean; reason?: string }[];
+  /** Wrecked hired ships whose hire can be settled here. */
+  settle?: { i: number; name: string; charge: number; ok: boolean; reason?: string }[];
 }
 
 export interface FleetHooks {
@@ -63,6 +71,7 @@ export function fleetHtml(rows: FleetRow[], yard: YardView | null): string {
       r.launch ? btn('launch', 'launch', 'Cast her off the cradle and fly her (her host must be in open space, not docked or landed)') : '',
       r.refuel ? btn('refuel', 'refuel', 'Fill her tanks from the water (Water & Volatiles) in her host\'s hold') : '',
       r.stow ? btn('stow', 'stow', 'Berth her at a free port of this station, off the cradle') : '',
+      r.wreck && !r.active && !r.owed ? btn('abandon', 'abandon', 'Leave the wreck where she lies: off your list, for nothing') : '',
     ].filter(Boolean).join(' ');
     out.push(`<tr${r.active ? ' class="on"' : ''}><td class="name">${esc(r.name)}${r.hired ? ' (hired)' : ''}</td><td>${esc(r.cls)}</td><td class="name">${esc(r.where)}</td>` +
       `<td>${(r.fuel * 100).toFixed(0)}%</td><td>${t(r.cargo)}/${t(r.hold)} t</td><td>${(r.hull * 100).toFixed(0)}%</td><td>${acts}</td></tr>`);
@@ -78,6 +87,14 @@ export function fleetHtml(rows: FleetRow[], yard: YardView | null): string {
     }
     for (const s of yard.sell) {
       out.push(`<tr><td class="name">${esc(s.name)}</td><td>${s.hired ? `owes ${fmtCr(-s.credits)}` : fmtCr(s.credits)}</td><td><button data-act="sell" data-i="${s.i}"${s.ok ? '' : ' disabled'}>${s.hired ? 'hand back' : 'sell'}</button></td><td class="name dim">${s.ok ? '' : esc(s.reason ?? '')}</td></tr>`);
+    }
+    for (const w of yard.scrap ?? []) {
+      const net = w.credits >= 0 ? `you get ${fmtCr(w.credits)}` : `you pay ${fmtCr(-w.credits)}`;
+      out.push(`<tr><td class="name">${esc(w.name)} (wreck)</td><td>${net}</td><td><button data-act="scrap" data-i="${w.i}"${w.ok ? '' : ' disabled'}>scrap</button></td>` +
+        `<td class="name dim">${w.ok ? `scrap ${fmtCr(w.value)} less the yard's salvage fee ${fmtCr(w.fee)}` : esc(w.reason ?? '')}</td></tr>`);
+    }
+    for (const w of yard.settle ?? []) {
+      out.push(`<tr><td class="name">${esc(w.name)} (wrecked, hired)</td><td>owes ${fmtCr(w.charge)}</td><td><button data-act="settle" data-i="${w.i}"${w.ok ? '' : ' disabled'}>settle</button></td><td class="name dim">${w.ok ? 'the damage charge settles her hire' : esc(w.reason ?? '')}</td></tr>`);
     }
     out.push('</tbody></table>');
   }

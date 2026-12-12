@@ -9,7 +9,7 @@ import { Ship } from './ship';
 import { SOL } from './sol';
 import { System } from './system';
 import { createEconomy, dvSpentAt, type Economy } from './trade';
-import { CRADLE_TEAR_DAMAGE, Fleet, SET_DOWN_OFF, type FleetSnap } from './fleet';
+import { CRADLE_TEAR_DAMAGE, Fleet, SALVAGE_FEE, SET_DOWN_OFF, type FleetSnap } from './fleet';
 import { SHIP_CLASSES, propellantOf } from './shipclass';
 import { decode, encode, placesOf, resolveSnapshot, takeSnapshot, SectionRegistry } from '../save';
 import { SurfacePilot } from './surfacepilot';
@@ -19,8 +19,8 @@ const T0 = 8.1e8;
 const len = (a: Vec3) => Math.hypot(a.x, a.y, a.z);
 const gap = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 
-/** A Packet bought a pinnace at High Dock (on her cradle), then put in a 100 km lunar orbit. */
-function setup(water = 0) {
+/** A Packet bought (or hired) a pinnace at High Dock (on her cradle), then put in a 100 km lunar orbit. */
+function setup(water = 0, hired = false) {
   const sys = new System(SOL);
   sys.update(T0);
   const econ: { e: Economy } = { e: createEconomy({ credits: 3e6 }) };
@@ -30,7 +30,7 @@ function setup(water = 0) {
   ship.groundOf = (b) => (b === moon ? ground : null);
   const fleet = new Fleet(ship, () => econ.e.account, (id) => sys.get(id));
   Fleet.dockAt(ship, highdock, fleet.freePort(highdock)!);
-  const q = fleet.buy('lander', highdock, T0, true);
+  const q = hired ? fleet.hire(highdock, T0, true) : fleet.buy('lander', highdock, T0, true);
   expect(q.ok).toBe(true);
   if (water > 0) econ.e.account.hold.push({ good: 'water', units: water, paid: 14 * water });
   const host = fleet.current, pin = fleet.ships[q.index!];
@@ -203,5 +203,127 @@ describe('no landing with a ship on the cradle', () => {
     expect(nose.x * up.x + nose.y * up.y + nose.z * up.z).toBeGreaterThan(0.999);
     // And the autopilot will fly the host now.
     expect(() => SurfacePilot.ascend(host.ship, host.ship.parent)).not.toThrow(/Launch/);
+  });
+});
+
+/** Restore a fleet through an encoded save, as a load does. */
+function roundTrip(f: ReturnType<typeof setup>) {
+  const snap = takeSnapshot({
+    t: f.ship.t, clockLag: 0, systems: [], ship: f.ship.snapshot(), carriers: placesOf([]), berths: [], cross: null, auto: null, docking: null,
+    visitors: [], moved: [], fleet: f.fleet.snapshot(), view: { focus: null, dist: 190, yaw: 0, pitch: 0, orbits: true },
+  }, new SectionRegistry(), 1);
+  const back = decode(encode(snap));
+  const sys = new System(SOL);
+  sys.update(f.ship.t);
+  const find = (id: string) => { try { return sys.get(id); } catch { return undefined; } };
+  const get = resolveSnapshot(back, { ensureStar: () => undefined, find });
+  const cockpit = new Ship(sys.get('sun'), { a: 1e11, e: 0, i: 0, lan: 0, argp: 0, M0: 0, epoch: 0 }, 0);
+  cockpit.restore(back.ship, get);
+  const econ = createEconomy({ credits: 1 });
+  const g = new Fleet(cockpit, () => econ.account, get);
+  g.restore(back.fleet as FleetSnap, cockpit);
+  return g;
+}
+
+/** Launch the pinnace in lunar orbit and wreck her there (the Packet flown). */
+function wreckPin(f: ReturnType<typeof setup>) {
+  expect(f.fleet.launch(f.index)).toBe(f.index);
+  f.pin.ship.wreck('a test');
+}
+
+describe('wrecks', () => {
+  it('a yard scraps a wreck by salvage contract: scrap value less a fee that grows with the distance', () => {
+    const f = setup();
+    wreckPin(f);
+    const value = Fleet.scrapValue('lander');
+    expect(value).toBe(Math.round(0.07 * SHIP_CLASSES.lander.price));
+    // From High Dock to lunar orbit: about the Moon's distance, so about SALVAGE_FEE.
+    const q = f.fleet.scrap(f.index, f.highdock, true, false);
+    expect(q.ok).toBe(true);
+    expect(q.fee).toBe(Math.round(SALVAGE_FEE * Math.sqrt(q.distance / 384_400e3)));
+    expect(q.fee).toBeGreaterThan(1500);
+    expect(q.fee).toBeLessThan(2500);
+    expect(q.credits).toBe(value - q.fee);
+    expect(f.fleet.scrap(f.index, f.highdock, false).reason).toMatch(/No shipyard/);
+    const c0 = f.econ.e.account.credits;
+    expect(f.fleet.scrap(f.index, f.highdock, true).ok).toBe(true);
+    expect(f.econ.e.account.credits).toBe(c0 + value - q.fee);
+    expect(f.fleet.ships).toHaveLength(1);
+    expect(f.fleet.current).toBe(f.host);
+  });
+
+  it('nearby salvage is nearly free; from Mars it costs more than the wreck is worth', () => {
+    const f = setup();
+    Fleet.dockAt(f.ship, f.highdock, f.fleet.freePort(f.highdock)!);
+    expect(f.fleet.stow(f.index)).toBeNull();
+    f.pin.ship.wreck('a test');
+    expect(f.fleet.scrap(f.index, f.highdock, true, false).fee).toBeLessThan(5);
+    // Now lying in low Mars orbit.
+    const mars = f.sys.get('mars'), r = mars.def.radius + 1e5;
+    f.pin.ship.crashed = false;
+    f.pin.ship.place(mars, vec3(r, 0, 0), vec3(0, Math.sqrt(mars.def.mu / r), 0), T0);
+    f.pin.ship.wreck('a test');
+    const q = f.fleet.scrap(f.index, f.highdock, true, false);
+    expect(q.fee).toBeGreaterThan(20_000);
+    expect(q.fee).toBeLessThan(70_000);
+    expect(q.credits).toBeLessThan(0);
+    f.econ.e.account.credits = 100;
+    expect(f.fleet.scrap(f.index, f.highdock, true).reason).toMatch(/costs/);
+    f.econ.e.account.credits = 1e6;
+    expect(f.fleet.scrap(f.index, f.highdock, true).ok).toBe(true);
+    expect(f.econ.e.account.credits).toBe(1e6 + q.credits);
+  });
+
+  it('a wreck can be abandoned anywhere, for nothing; a sound ship, the flown one or a hired wreck cannot', () => {
+    const f = setup();
+    expect(f.fleet.launch(f.index)).toBe(f.index);
+    expect(f.fleet.abandon(f.index)).toMatch(/not a wreck/);
+    f.pin.ship.wreck('a test');
+    f.fleet.switchTo(f.index);
+    expect(f.fleet.abandon(f.index)).toMatch(/aboard her/);
+    f.fleet.switchTo(0);
+    const c0 = f.econ.e.account.credits;
+    expect(f.fleet.abandon(f.index)).toBeNull();
+    expect(f.fleet.ships.map((s) => s.name)).toEqual(['Packet']);
+    expect(f.econ.e.account.credits).toBe(c0);
+    const h = setup(0, true);
+    wreckPin(h);
+    expect(h.fleet.abandon(h.index)).toMatch(/settle the hire/);
+    expect(h.fleet.scrap(h.index, h.highdock, true).reason).toMatch(/settle the hire/);
+  });
+
+  it('a wrecked hired ship owes a damage charge, shown until paid at a yard', () => {
+    const f = setup(0, true);
+    wreckPin(f);
+    const charge = Fleet.wreckCharge('lander');
+    expect(charge).toBe(22_500);
+    expect(f.fleet.owed(f.pin)).toBe(charge);
+    expect(f.fleet.where(f.pin)).toBe('wrecked on a test (hire owed 22,500 cr)');
+    expect(f.fleet.list()[f.index].owed).toBe(charge);
+    // Saves keep it: nothing new is saved, the hire and the wreck are.
+    const g = roundTrip(f);
+    expect(g.owed(g.ships[1])).toBe(charge);
+    expect(g.where(g.ships[1])).toMatch(/hire owed 22,500 cr/);
+    expect(f.fleet.settle(f.index, f.highdock, false).reason).toMatch(/No shipyard/);
+    const c0 = f.econ.e.account.credits;
+    expect(f.fleet.settle(f.index, f.highdock, true).ok).toBe(true);
+    expect(f.econ.e.account.credits).toBe(c0 - charge);
+    expect(f.fleet.ships).toHaveLength(1);
+  });
+
+  it('or it is taken at the next dock, when the purse allows', () => {
+    const f = setup(0, true);
+    wreckPin(f);
+    f.econ.e.account.credits = 1000;
+    const poor = f.fleet.settleAtDock(f.highdock);
+    expect(poor).toHaveLength(1);
+    expect(poor[0]).toMatch(/still owed/);
+    expect(f.fleet.ships).toHaveLength(2);
+    f.econ.e.account.credits = 30_000;
+    const paid = f.fleet.settleAtDock(f.highdock);
+    expect(paid[0]).toBe('High Dock took 22,500 cr for the wrecked High Dock pinnace: her hire is settled');
+    expect(f.econ.e.account.credits).toBe(7_500);
+    expect(f.fleet.ships).toHaveLength(1);
+    expect(f.fleet.settleAtDock(f.highdock)).toEqual([]);
   });
 });

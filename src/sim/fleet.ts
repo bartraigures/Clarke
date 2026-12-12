@@ -129,6 +129,32 @@ interface Build {
 
 export interface Deal { ok: boolean; reason?: string; credits: number; index?: number }
 
+/** Scrapping a wreck by salvage contract: her scrap value less the yard's fee for fetching her, credits. */
+export interface ScrapDeal extends Deal { value: number; fee: number; distance: number }
+
+/**
+ * Wrecks (owner, 2026-12-12). A yard buys a wreck for scrap at SCRAP_SHARE of
+ * her class's new price: a wreck has nothing left worth a refit, only metal
+ * and parts, so there is no further scaling by hull (it is 0). Nobody can
+ * tow a wreck in yet, so a yard fetches her itself, by salvage contract, for
+ * a fee growing with the straight-line distance from the yard to her now:
+ *   fee = SALVAGE_FEE * sqrt(distance / 384,400 km)
+ * the square root because a recovery's cost grows more with the delta-v of
+ * the trip than with its length. A wreck at the yard's own doors costs a few
+ * credits; one on the Moon, from High Dock, 2,000 cr; one on Mars about
+ * 28,000 to 62,000 cr as the planets move. The yard pays the difference, or
+ * the player does when the fee is the larger.
+ */
+export const SCRAP_SHARE = 0.07;
+export const SALVAGE_FEE = 2000;
+const LUNAR_DISTANCE = 384_400e3;
+/**
+ * A wrecked hired ship: the yard's damage charge, a set share of her class's
+ * new price, settles the hire in full (the day rate included). Paid at any
+ * yard, or taken automatically at the next dock.
+ */
+export const WRECK_HIRE_SHARE = 0.5;
+
 /** Refuelling a carried lander from her host's hold. */
 export interface HoldRefuel {
   ok: boolean;
@@ -761,13 +787,125 @@ export class Fleet {
     return { ok: true, tonnes: take, caloricTonnes, from, to: s.propellant };
   }
 
+  // ------------------------------------------------------------ wrecks
+
+  /** A yard's scrap price for a wreck of this class, credits. */
+  static scrapValue(cls: ClassId): number {
+    return Math.round(SCRAP_SHARE * SHIP_CLASSES[cls].price);
+  }
+
+  /** The damage charge that settles a wrecked hired ship's hire, credits. */
+  static wreckCharge(cls: ClassId): number {
+    return Math.round(WRECK_HIRE_SHARE * SHIP_CLASSES[cls].price);
+  }
+
+  /** What is owed for a wrecked hired ship, or null (not wrecked, or not hired). */
+  owed(fs: FleetShip): number | null {
+    return fs.ship.crashed && fs.hire ? Fleet.wreckCharge(fs.cls) : null;
+  }
+
+  /** Straight-line distance from a station to a ship now, m (both from their bodies' positions at the system's last update). */
+  static distance(fs: FleetShip, station: Body): number {
+    const s = fs.ship, p = s.parent.pos, q = station.pos;
+    return Math.hypot(p.x + s.r.x - q.x, p.y + s.r.y - q.y, p.z + s.r.z - q.z);
+  }
+
+  /** A yard's fee for fetching a wreck from where she lies (see SALVAGE_FEE), credits. */
+  static salvageFee(fs: FleetShip, station: Body): number {
+    return Math.round(SALVAGE_FEE * Math.sqrt(Fleet.distance(fs, station) / LUNAR_DISTANCE));
+  }
+
+  /** Take ship i out of the fleet, keeping the flown one flown. */
+  private remove(i: number): void {
+    const flown = this.current;
+    this.ships.splice(i, 1);
+    this.active = this.ships.indexOf(flown);
+    this.markCradles();
+  }
+
+  /** Why wreck i cannot be scrapped or abandoned (an owned wreck, not the flown ship), or null. */
+  private wreckRefusal(i: number): string | null {
+    const fs = this.ships[i];
+    if (!fs) return 'No such ship';
+    if (!fs.ship.crashed) return `${fs.name} is not a wreck`;
+    if (i === this.active) return 'Switch to another ship first: you are aboard her';
+    if (fs.hire) return `${fs.name} was hired: settle the hire (${cr(Fleet.wreckCharge(fs.cls))}) at a yard`;
+    return null;
+  }
+
+  /**
+   * Scrap wreck i at this station's yard by salvage contract (commit false:
+   * just quote): the yard fetches her from wherever she lies and pays her
+   * scrap value less its fee; or, when the fee is the larger, charges the
+   * difference. Her hold goes with her.
+   */
+  scrap(i: number, station: Body, yard: boolean, commit = true): ScrapDeal {
+    const fs = this.ships[i];
+    const value = fs ? Fleet.scrapValue(fs.cls) : 0, fee = fs ? Fleet.salvageFee(fs, station) : 0;
+    const distance = fs ? Fleet.distance(fs, station) : 0;
+    const out = { value, fee, distance, credits: value - fee };
+    if (!yard) return { ok: false, reason: `No shipyard at ${station.def.name}`, ...out };
+    const no = this.wreckRefusal(i);
+    if (no) return { ok: false, reason: no, ...out };
+    const a = this.account();
+    if (out.credits < 0 && -out.credits > a.credits) return { ok: false, reason: `Fetching ${fs.name} costs ${cr(fee)} against her scrap value of ${cr(value)}: you have ${cr(a.credits)}`, ...out };
+    if (!commit) return { ok: true, ...out };
+    a.credits += out.credits;
+    this.remove(i);
+    return { ok: true, ...out };
+  }
+
+  /** Abandon wreck i where she lies: off the fleet's list, for nothing. Returns why not, or null. */
+  abandon(i: number): string | null {
+    const no = this.wreckRefusal(i);
+    if (no) return no;
+    this.remove(i);
+    return null;
+  }
+
+  /** Settle a wrecked hired ship's hire at a yard (commit false: just quote): the damage charge is paid and the yard writes her off. */
+  settle(i: number, station: Body, yard: boolean, commit = true): Deal {
+    const fs = this.ships[i];
+    const charge = fs ? this.owed(fs) : null;
+    if (!fs || charge === null) return { ok: false, reason: fs ? `${fs.name} owes nothing` : 'No such ship', credits: 0 };
+    if (!yard) return { ok: false, reason: `No shipyard at ${station.def.name}`, credits: charge };
+    if (i === this.active) return { ok: false, reason: 'Switch to another ship first: you are aboard her', credits: charge };
+    const a = this.account();
+    if (charge > a.credits) return { ok: false, reason: `${fs.name}'s damage charge is ${cr(charge)}; you have ${cr(a.credits)}`, credits: charge };
+    if (!commit) return { ok: true, credits: charge };
+    a.credits -= charge;
+    this.remove(i);
+    return { ok: true, credits: charge };
+  }
+
+  /**
+   * Docked at a station: take what is owed for wrecked hired ships (not the
+   * flown one), each that can be paid. Returns the news, one line each.
+   */
+  settleAtDock(station: Body): string[] {
+    const news: string[] = [];
+    for (let i = this.ships.length - 1; i >= 0; i--) {
+      const fs = this.ships[i], charge = this.owed(fs);
+      if (charge === null || i === this.active) continue;
+      const r = this.settle(i, station, true);
+      news.unshift(r.ok
+        ? `${station.def.name} took ${cr(charge)} for the wrecked ${fs.name}: her hire is settled`
+        : `${fs.name}'s hire is still owed: ${r.reason}`);
+    }
+    return news;
+  }
+
   // ------------------------------------------------------------ describing
 
   /** Where she is, in words. */
   where(fs: FleetShip): string {
     const s = fs.ship;
     if (fs.carriedBy) return `on ${this.byId(fs.carriedBy)?.name ?? 'a host'}'s cradle`;
-    if (s.crashed) return s.wreckedOn ? (/^(burnt up|broke up)/.test(s.wreckedOn) ? s.wreckedOn : `wrecked on ${s.wreckedOn}`) : `wrecked on ${s.parent.def.name}`;
+    if (s.crashed) {
+      const w = s.wreckedOn ? (/^(burnt up|broke up)/.test(s.wreckedOn) ? s.wreckedOn : `wrecked on ${s.wreckedOn}`) : `wrecked on ${s.parent.def.name}`;
+      const owed = this.owed(fs);
+      return owed === null ? w : `${w} (hire owed ${cr(owed)})`;
+    }
     if (s.docked) return `docked at ${s.docked.station.def.name}`;
     if (s.landed?.clamped) return `clamped to ${s.parent.def.name}`;
     if (s.landed) return `landed on ${s.parent.def.name}`;
@@ -777,13 +915,14 @@ export class Fleet {
   }
 
   /** One line of figures for each ship. */
-  list(): { i: number; id: string; name: string; cls: string; where: string; fuel: number; cargo: number; hold: number; hull: number; active: boolean; carried: string | null; hired: boolean }[] {
+  list(): { i: number; id: string; name: string; cls: string; where: string; fuel: number; cargo: number; hold: number; hull: number; active: boolean; carried: string | null; hired: boolean; wreck: boolean; owed: number | null }[] {
     return this.ships.map((fs, i) => {
       const st = this.storesOf(fs);
       return {
         i, id: fs.id, name: fs.name, cls: SHIP_CLASSES[fs.cls].name, where: this.where(fs),
         fuel: fs.ship.propellant, cargo: cargoMass(accountOf(st)), hold: st.holdCapacity, hull: fs.ship.hull,
         active: i === this.active, carried: fs.carriedBy, hired: !!fs.hire,
+        wreck: fs.ship.crashed, owed: this.owed(fs),
       };
     });
   }
