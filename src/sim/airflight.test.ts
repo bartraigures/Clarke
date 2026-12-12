@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { apoapsis, periapsis, type Vec3 } from './kepler';
+import { apoapsis, periapsis, stateAt, vec3, type Vec3 } from './kepler';
 import { SOL } from './sol';
 import { System, type Body } from './system';
-import { Ship, predict } from './ship';
-import { airOf, type AirTrim } from './aero';
+import { Ship, airWarpRate, predict } from './ship';
+import { airOf, density, type AirTrim } from './aero';
+import { bodyFrame } from './surface';
 import { entryState } from './airflight';
 import { parkingRadius } from './autopilot';
 
@@ -95,6 +96,53 @@ describe('time warp, saving, prediction', () => {
     expect(a.airPeak.q).toBeGreaterThan(10);
     expect(gap(A.r, B.r)).toBeLessThan(1);
     expect(Math.abs(A.Q - B.Q) / A.Q).toBeLessThan(1e-3);
+  });
+
+  it('the game\'s frame loop (60 frames a second, warp capped by airWarpRate) flies one Mars pass alike at x1, x20 and x200, as the first-order drag estimate says', () => {
+    const mars = body('mars');
+    const drops: number[] = [];
+    let one: Ship | null = null;
+    for (const warp of [1, 20, 200]) {
+      // As space.air.pass(): 20,000 x 65 km, broadside, polar, two minutes short of the air.
+      const ship = packetFor(mars, 20000, 65, { mode: 'broadside', bank: 0 }, { polar: true, lead: 120 });
+      const apo0 = apoapsis(ship.el);
+      let t = ship.t, was = false;
+      for (let i = 0; i < 1e6; i++) {
+        t += (1 / 60) * Math.min(warp, airWarpRate(ship, t)); // main.ts: state.t += dt * WARPS[min(warp, warpLimit())]
+        ship.advance(t);
+        if (ship.airNow) was = true;
+        else if (was) break; // out again: main.ts stops the warp here
+      }
+      expect(ship.airNow).toBeNull();
+      drops.push(apo0 - apoapsis(ship.el));
+      one = ship;
+    }
+    // First-order estimate: the drag of the vacuum Kepler path (no feedback); its work W per kg
+    // takes 1/a up by 2 W / mu (energy -mu / 2a), and with the periapsis kept the apoapsis drops by 2 da.
+    // (The closed form sqrt(2 pi r_p H) misses that her path curves less than the ground:
+    // with e = 0.74 the drag arc is sqrt((1 + e) / e) = 1.5 times longer.)
+    const ship = one!, air = airOf(mars.def)!, R = mars.def.radius, mu = mars.def.mu;
+    const cdA = (ship.airPeak.g * 9.80665 * ship.airMass) / ship.airPeak.q; // her drag area, as flown
+    const el = packetFor(mars, 20000, 65, null, { polar: true, lead: 120 }).el;
+    const w = bodyFrame(mars, T0).w, r = vec3(), v = vec3();
+    let work = 0;
+    const tp = el.epoch, dt = 0.25;
+    for (let t = tp - 900; t < tp + 900; t += dt) {
+      stateAt(el, mu, t, r, v);
+      const h = Math.hypot(r.x, r.y, r.z) - R;
+      if (h > air.top) continue;
+      const ux = v.x - (w.y * r.z - w.z * r.y), uy = v.y - (w.z * r.x - w.x * r.z), uz = v.z - (w.x * r.y - w.y * r.x);
+      const vr = Math.hypot(ux, uy, uz);
+      const D = 0.5 * density(air, h) * vr * cdA / ship.airMass; // per unit of vr: drag/m = D vr
+      work += D * (ux * v.x + uy * v.y + uz * v.z) * dt;
+    }
+    const est = 2 * (el.a - 1 / (1 / el.a + (2 * work) / mu));
+    console.log(`frame loop, Mars pass: x1 ${kms(drops[0])} km, x20 ${kms(drops[1])}, x200 ${kms(drops[2])}; first-order drag estimate ${kms(est)} km`);
+    for (const d of drops) {
+      expect(Math.abs(d - drops[0])).toBeLessThan(1); // metres
+      expect(Math.abs(d / 1784e3 - 1)).toBeLessThan(0.03); // the pass test above
+      expect(Math.abs(d / est - 1)).toBeLessThan(0.03);
+    }
   });
 
   it('saved mid-pass and loaded, she flies on exactly as before', () => {
