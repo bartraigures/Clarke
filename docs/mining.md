@@ -22,6 +22,7 @@ Status 2026-12-12: **stage 1a built (sim/mining.ts, ui/mining.ts, render/ships/m
   - **No upkeep for now:** it digs until its bin is full, then waits. Wear could come later.
 
 - **Any ship anchored to a rock can push it** (owner, 2026-12-12): once landed or clamped on an asteroid, the ship acts as a tug and moves the rock elsewhere. Real physics on the combined mass. The purpose-built tug (hoy) is just better at it (grapple, thrust, propellant).
+  - **Nose-first grapple** (owner, 2026-12-12): not from the landing legs, where the drive points into the rock (the exhaust would push the rock back as hard as the anchors pull it, and blast it). The Packet fits a rock grapple at her nose (bought at yards, like the mining gear), clamps on nose-first and pushes with the drive pointing away. The hoy does the same, better.
   - Thrust must point through the combined centre of mass, or the pair turns; a spinning rock must be despun first (`despin` in `tug.ts`); anchoring holds the ship in milligravity.
   - The pair flies as one ship: mass = ship + propellant + rock; same autopilot, nodes and time warp. Rock mass from body `mu / G`.
   - Rough numbers, Packet with full tanks (1,800 t dry + 2,206 t propellant, exhaust 10,000 km/s): a 20 m boulder (~8,000 t) gets about 2 km/s of Δv; Bennu (73 million t) about 300 m/s, over weeks of thrust.
