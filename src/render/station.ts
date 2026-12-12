@@ -38,12 +38,12 @@ const lazy = <T>(make: () => T) => {
 const MAT = lazy(() => {
   const strobe = blinkMat(0xffffff, 9);
   return {
-    still: plateMat(0xb2ab9e),
-    stillDark: plateMat(0x6e6c68),
-    rot: plateMat(0xc6cacd),
-    rotDark: plateMat(0x5b6068),
-    stillWin: windowMat(0xa9a397),
-    rotWin: windowMat(0xbfc3c6),
+    still: plateMat(0xd0cabd),
+    stillDark: plateMat(0x7a7873),
+    rot: plateMat(0xdcdfe1),
+    rotDark: plateMat(0x646a72),
+    stillWin: windowMat(0xc6c0b3),
+    rotWin: windowMat(0xd4d7d9),
     radiator: radiatorMat(0xd2d4d6, 0),
     machine: plainMat(0x55585d, 0.55, 0.5),
     rail: plainMat(0x8b8e93, 0.45, 0.65),
@@ -150,8 +150,8 @@ function addBay(far: Kit, near: Kit, b: Bay, rnd: () => number): void {
   // The number, on a lit board.
   const hN = Math.max(6, Math.min(12, tR * 0.2)), bw = hN * 0.62 * b.name.length + 0.5 * hN, bh = hN * 1.3;
   const sb = at(0, tR + bh / 2 + 4, 0);
-  far.add(M.board, boxG(bw, bh, 0.8), F(sb.clone().addScaledVector(n, 0.4)));
-  far.add(M.digits, numberG(b.name, hN), F(sb.clone().addScaledVector(n, 0.84)));
+  far.add(M.board, boxG(bw, bh, 0.8), F(sb.clone().addScaledVector(n, 0.45)));
+  far.add(M.digits, numberG(b.name, hN), F(sb.clone().addScaledVector(n, 0.97)));
   // Floodlight posts either side of the target, heads angled in.
   for (const s of [-1, 1]) {
     const p = at(s * (tR + 4), 0, 0);

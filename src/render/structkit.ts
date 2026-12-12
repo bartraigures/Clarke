@@ -210,7 +210,7 @@ export function platingSet(px = 1024, seed = 11): SurfaceSet {
     const dRow = len2(fv - 0.06, along(u)), dCol = len2(fu - 0.06, along(v));
     const fast = Math.min(fv > 0.03 ? dRow : 9, fu > 0.03 ? dCol : 9);
     if (fast < 0.011) h += 0.002 * (1 - fast / 0.011);
-    let base = 0.74 + 0.05 * (id - 0.5), rough = 0.58 + 0.12 * id2, metal = 0;
+    let base = 0.8 + 0.05 * (id - 0.5), rough = 0.58 + 0.12 * id2, metal = 0;
     // Hatches, vents and doublers, one plate in so many.
     const cu = u - 2, cv = v - 1;
     if (id < 0.07) {

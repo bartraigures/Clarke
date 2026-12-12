@@ -159,7 +159,7 @@ function buildPad(k: Kit, soil: Soil, id: string, R: number, towardBase: number,
   for (let q = 0; q < uv.count; q++) uv.setXY(q, p.getX(q), p.getY(q)); // metres; the picture's own repeat fits it
   k.add(padMat(R), face, new THREE.Matrix4().makeRotationX(-Math.PI / 2).setPosition(at(0, 0, 0.02)));
   // The number, 14 m tall, at the south edge, reading with north up; faintly luminous paint.
-  k.add(M.DIGITS, numberG(id, 14), new THREE.Matrix4().makeRotationX(-Math.PI / 2).setPosition(at(0, -0.86 * R, 0.04)));
+  k.add(M.DIGITS, numberG(id, 14), new THREE.Matrix4().makeRotationX(-Math.PI / 2).setPosition(at(0, -0.86 * R, 0.08)));
   // A low kerb round the flat, and the berm with its gap towards the base.
   k.add(soil.SINTER, torusG(R + 1.8, 0.6, 6, 96).rotateX(Math.PI / 2), T(0, 0, 0));
   k.add(soil.BERM, bermG(R + 3, Math.PI - towardBase));
@@ -342,7 +342,7 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
   box(k, M.YELLOW, 10.6, 0.35, 0.35, -40, -118.3, 6.2);
   pipe(k, M.HULL, 2.2, 0, -66, 0, -95, 2.2, 14);
   // A row of windows down each side of the workshop module.
-  for (const s of [-1, 1]) box(k, WIN, 30, 0.12, 3.2, 5, -100 + s * 4.5, 4.3);
+  for (const s of [-1, 1]) box(k, WIN, 30, 0.12, 3.2, 5, -100 + s * 4.62, 4.3);
   // Hand rails and steps at the airlock end, for scale.
   for (let q = 0; q < 6; q++) post(k, M.STEEL, 0.04, 1.1, -21 + q * 0.9, -104.5, 0, 4);
   pipe(k, M.STEEL, 0.05, -21, -104.5, -16.5, -104.5, 1.1, 4);

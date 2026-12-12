@@ -30,8 +30,8 @@ const lazy = <T>(make: () => T) => {
 const MAT = lazy(() => ({
   gold: foilMat(0xd9a640),
   silver: foilMat(0xd2d5d9),
-  white: plateMat(0xc8cac6),
-  whiteWin: windowMat(0xc2c4c0, 2.2),
+  white: plateMat(0xd8dad6),
+  whiteWin: windowMat(0xd0d2ce, 2.2),
   shield: plateMat(0x74767a, { normal: 1.6 }),
   shieldDark: plateMat(0x4a4c50),
   radiator: radiatorMat(0x4a3a34, 0.55),
@@ -213,9 +213,9 @@ function radiator(k: Kit, p: Part, truss: number): void {
       k.add(M.radiator, g, f);
     }
     // Frames: along the long edges, across every 100 m.
-    for (const e of [1, -1]) k.add(M.dark, boxG(2 * long, 3, 1.2), basis(at(e * (span - 1.5), 0, side * (th - 0.6))));
+    for (const e of [1, -1]) k.add(M.dark, boxG(2 * long, 3, 1.2), basis(at(e * (span - 1.5), 0, side * (th - 0.4))));
     for (let z = -long; z <= long + 0.1; z += Math.max(50, (2 * long) / Math.round((2 * long) / 100))) {
-      for (const e of [1, -1]) k.add(M.dark, boxG(2.4, span - truss - 8, 1.2), basis(at(e * (truss + 8 + span) / 2, Math.max(-long + 1.2, Math.min(long - 1.2, z)), side * (th - 0.6))));
+      for (const e of [1, -1]) k.add(M.dark, boxG(2.4, span - truss - 8, 1.2), basis(at(e * (truss + 8 + span) / 2, Math.max(-long + 1.2, Math.min(long - 1.2, z)), side * (th - 0.4))));
     }
   }
   // Edges and ends.

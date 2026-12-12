@@ -27,24 +27,25 @@ export function padPixels(R: number, px = 1024, seed = 5): Pixels {
       const n = tone(x + 64, y + 64);
       let v = 0.34 * (0.85 + 0.3 * n);
       // Sintered slabs, 8 m, with joints.
-      if (Math.abs(((x + 1000) % 8) - 4) > 3.92 || Math.abs(((y + 1000) % 8) - 4) > 3.92) v *= 0.8;
-      v *= 0.97 + 0.06 * hash3(Math.floor((x + 1000) / 8), Math.floor((y + 1000) / 8), 0, seed);
+      const sx = x + 1000, sy = y + 1000, fx = sx - Math.floor(sx / 8) * 8, fy = sy - Math.floor(sy / 8) * 8;
+      if (fx < 0.08 || fx > 7.92 || fy < 0.08 || fy > 7.92) v *= 0.8;
+      v *= 0.97 + 0.06 * hash3(Math.floor(sx / 8), Math.floor(sy / 8), 0, seed);
       // Scorch, darkest at the middle.
       v *= 1 - 0.55 * clamp01(1 - r / (0.45 * R)) ** 1.5;
       let c = [v, v * 0.99, v * 0.97];
-      const ring = (rr: number, w: number, col: number[]) => {
-        if (Math.abs(r - rr) < w / 2) c = col;
-      };
-      ring(R - 3, 2, PAINT); // edge of the flat
-      ring(0.72 * R, 2.5, YEL); // touchdown limit
-      ring(0.42 * R, 1.5, PAINT);
-      ring(0.16 * R, 1.2, YEL);
-      const arm = 0.42 * R;
-      if ((Math.abs(x) < 1.5 && Math.abs(y) < arm) || (Math.abs(y) < 1.5 && Math.abs(x) < arm)) c = PAINT;
+      if (Math.abs(r - (R - 3)) < 1) c = PAINT; // edge of the flat
+      else if (Math.abs(r - 0.72 * R) < 1.25) c = YEL; // touchdown limit
+      else if (Math.abs(r - 0.42 * R) < 0.75) c = PAINT;
+      else if (Math.abs(r - 0.16 * R) < 0.6) c = YEL;
+      const arm = 0.42 * R, ax = Math.abs(x), ay = Math.abs(y);
+      if ((ax < 1.5 && ay < arm) || (ay < 1.5 && ax < arm)) c = PAINT;
       // Ranging ticks every 10 m along the cross's lines, out to the edge; longer at 50 m.
-      for (const [a, b] of [[x, y], [y, x]]) {
-        const d = Math.round(Math.abs(a) / 10) * 10;
-        if (d >= 10 && d < R - 5 && Math.abs(Math.abs(a) - d) < 0.4 && Math.abs(b) < (d % 50 === 0 ? 4 : 2)) c = PAINT;
+      if (ax < 4 || ay < 4) {
+        for (let w = 0; w < 2; w++) {
+          const a = w ? ay : ax, b = w ? ax : ay;
+          const d = Math.round(a / 10) * 10;
+          if (d >= 10 && d < R - 5 && Math.abs(a - d) < 0.4 && b < (d % 50 === 0 ? 4 : 2)) c = PAINT;
+        }
       }
       const q = 4 * (j * px + i);
       for (let k = 0; k < 3; k++) data[q + k] = Math.round(clamp01(c[k]) * 255);
@@ -68,12 +69,12 @@ export interface ApronSpec {
 }
 
 /**
- * The apron, `px` square over 2 x apron metres, row 0 at the south: the
+ * The apron, `px` square over 2 x apron metres (2 m a pixel at Midbay), row 0 at the south: the
  * ground colour with patches of lighter and darker regolith, twin rover
  * tracks, blast-darkened rings round each pad, wear by kind, and an edge that
  * fades into the plain ground colour.
  */
-export function apronPixels(s: ApronSpec, px = 2048): Pixels {
+export function apronPixels(s: ApronSpec, px = 1536): Pixels {
   const A = s.apron, M = (2 * A) / px;
   const shade = new Float32Array(px * px).fill(1);
   const patch = field([4096, 4096], 1 / 128, 3, s.seed);
@@ -104,12 +105,14 @@ export function apronPixels(s: ApronSpec, px = 2048): Pixels {
       let k = shade[j * px + i] * (0.88 + 0.24 * patch(x + 2048, y + 2048));
       let tr = 1, tg = 1, tb = 1;
       for (const p of s.pads) {
-        const d = Math.hypot(x - p.east, y - p.north) - p.radius;
+        const dx = x - p.east, dy = y - p.north, d2 = dx * dx + dy * dy, far = p.radius + 150;
+        if (d2 >= far * far) continue;
         // Blast-darkened ground just outside each pad, thinning out over 150 m.
-        if (d > 0 && d < 150) k *= 1 - 0.22 * (1 - d / 150) ** 2;
+        const d = Math.sqrt(d2) - p.radius;
+        if (d > 0) k *= 1 - 0.22 * (1 - d / 150) ** 2;
       }
       if (s.kind === 'mine' && y < -100 && y > -300 && x > 0 && x < 1400) { const f = 1 - Math.abs(y + 180) / 120; k *= 1 - 0.25 * clamp01(f); tr = 1.02; }
-      if (s.kind === 'iceworks' && x < 0 && y < 0) { const f = clamp01(1 - Math.hypot(x + 150, y + 150) / 300); k *= 1 + 0.18 * f; tb = 1 + 0.06 * f; }
+      if (s.kind === 'iceworks' && x < 150 && y < 150) { const f = clamp01(1 - Math.sqrt((x + 150) ** 2 + (y + 150) ** 2) / 300); k *= 1 + 0.18 * f; tb = 1 + 0.06 * f; }
       // Fade to the plain ground at the edge.
       const e = clamp01((r - 0.85 * A) / (0.15 * A));
       k = k * (1 - e) + e;
