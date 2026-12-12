@@ -8,6 +8,8 @@ import { AU, J2000_UNIX, SOL, type BodyDef, type BodyKind } from './sim/sol';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
 import { NOSE_TIP, Ship, findEvent, predict, type Patch } from './sim/ship';
+import { AIR_RULES, HEAT_SHIELDS, MATERIALS, airOf, isAirWreck, shieldById, steadyLimit, type AirTrim } from './sim/aero';
+import { entryState } from './sim/airflight';
 import { berthBehind, parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
 import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_OMEGA, RAMA_REACH, RAMA_TOP, fromBody, inShipAxes, isVisitor, makeRama, ramaDef, spinVector, toBody, visitorBasis, visitorClearance } from './sim/rama';
 import { FIRST_BAND_MID, buildRama, buildRamaInterior, spinRama } from './render/rama';
@@ -1270,7 +1272,7 @@ function refreshTrajectory() {
   refreshLivePath();
   const n = ship.node;
   // During a burn the path ahead is redrawn twice a second, not every frame.
-  const tick = ship.burn ? Math.floor(performance.now() / 500) : 0;
+  const tick = ship.burn || ship.airNow ? Math.floor(performance.now() / 500) : 0; // (and in air: the pass ahead)
   const key = `${ship.version}|${tick}|${ship.nodes.length}|${n ? `${n.t},${n.prograde},${n.normal},${n.radial},${n.inertial ? Math.hypot(n.inertial.x, n.inertial.y, n.inertial.z) : ''},${n.aim ?? ''},${n.window ?? ''}` : ''}`;
   if (key === trajectoryKey) return;
   trajectoryKey = key;
@@ -1869,6 +1871,8 @@ const burnDir = vec3(), nodePos = vec3();
 
 /** Highest warp that will not rush the ship into an armed burn. */
 function warpLimit(): number {
+  // In air (sim/airflight.ts): steps of 1/32 to 8 s on a fixed grid, the same at any warp; capped only for the work per frame.
+  if (ship.airNow) return ship.free ? 2 : ship.airNow.q > 1 ? 3 : 4; // x100 by hand, x1,000 in the air, x10,000 high in it
   if (ship.burn || (ship.clampedTo && ship.controls.main > 0)) return BURN_MAX_WARP; // (or pushing a rock by hand)
   const sw = surfaceWarpLimit(); // low over the ground, or the landing autopilot waiting
   if (sw !== null) return sw;
@@ -1886,6 +1890,11 @@ function warpLimit(): number {
   if (ship.armed && ship.node) {
     const wait = ship.burnStart() - state.t;
     while (max > 0 && WARPS[max] * 0.5 > wait) max--;
+  }
+  if (ship.nextEvent.kind === 'air' && !ship.docked && !ship.landed) {
+    // Easing down to x1,000 by the time she reaches the air.
+    const wait = ship.nextEvent.t - state.t;
+    while (max > 3 && WARPS[max] * 0.5 > wait) max--;
   }
   return max;
 }
@@ -2662,7 +2671,7 @@ function surfaceHud(lines: string[]): void {
     if (groundPending(ship.parent)) lines.push('        loading the ground…');
     // Generated ground: what it is, and whether the autopilot may fly here.
     const rule = landingRule(ship.parent.def, ship.accel);
-    const notes = [rule.thinAir ? 'thin air (ignored)' : '', !rule.autopilot ? `${(rule.gravity / 9.81).toFixed(2)} g: land by hand, no autopilot` : ''].filter(Boolean);
+    const notes = [rule.thinAir ? 'thin air' : '', !rule.autopilot ? `${(rule.gravity / 9.81).toFixed(2)} g: land by hand, no autopilot` : ''].filter(Boolean);
     if (notes.length) lines.push(`        ${notes.join('   ')}`);
   } else if (!cross.ship && !ship.crashed && !ship.docked) {
     // Low over a body with no landing: say why, once she is within 100 km.
@@ -3102,6 +3111,93 @@ function grappleHud(lines: string[]): void {
     }
   }
 }
+// ---------- air: drag, heating, loads (src/sim/aero.ts, src/sim/airflight.ts) ----------
+
+const FACE_NAMES = { tail: 'tail', nose: 'nose', belly: 'belly', side: 'flank' } as const;
+
+/** HUD lines while she is in air. */
+function airHud(lines: string[]): void {
+  const a = ship.airNow;
+  if (!a || ship.crashed) return;
+  const T = ship.skin.T[a.hottest], mat = MATERIALS[ship.skinOf(a.hottest)];
+  const heat = a.heat[a.hottest], lim = steadyLimit(ship.skinOf(a.hottest));
+  const trim = ship.burn ? 'nose along the burn' : a.swung ? '<b>swung tail-first</b> (the air is too strong to hold her)' : ship.airTrim
+    ? `${ship.airTrim.mode === 'belly' ? `belly-first ${Math.round(((ship.airTrim.alpha ?? 50 * Math.PI / 180) * 180) / Math.PI)}°` : ship.airTrim.mode === 'tail' ? 'tail-first' : ship.airTrim.mode === 'nose' ? 'nose-first' : 'broadside'}, bank ${Math.round((ship.airTrim.bank * 180) / Math.PI)}°`
+    : 'held as she is';
+  const warn = (on: boolean, x: string) => (on ? `<b>${x}</b>` : x);
+  const g = Math.hypot(a.gAxial, a.gLateral);
+  lines.push(`<b>IN AIR</b>   ${ship.parent.def.name} ${fmtDist(a.h)} up   q <b>${a.q < 1e4 ? `${a.q.toFixed(a.q < 10 ? 2 : 0)} Pa` : `${(a.q / 1e3).toFixed(1)} kPa`}</b>   Mach ${a.mach.toFixed(1)}   air ${a.rho.toExponential(2)} kg/m³   ${(a.alpha * 180 / Math.PI).toFixed(0)}° off tail-first: ${trim}`);
+  lines.push(`        heat ${warn(heat > lim, `${(heat / 1e3).toFixed(1)} kW/m²`)} on her ${FACE_NAMES[a.hottest]} (${mat.name}, ${(lim / 1e3).toFixed(0)} steady)   skin ${warn(a.near > 0.8, `${T.toFixed(0)} K`)}${Number.isFinite(mat.Tmax) ? ` of ${mat.Tmax}` : ''}   taken ${(ship.skin.Q[a.hottest] / 1e6).toFixed(1)} MJ/m²${ship.shield?.material === 'ablator' ? `   ablator ${ship.skin.abl.toFixed(1)} kg/m²` : ''}`);
+  lines.push(`        load ${warn(g > AIR_RULES.gWarn || a.gAxial > 0.8 * AIR_RULES.gAxial || a.gLateral > 0.8 * AIR_RULES.gLateral, `${g.toFixed(2)} g`)} (${a.gAxial.toFixed(2)} along, ${a.gLateral.toFixed(2)} across; limits ${AIR_RULES.gAxial}, ${AIR_RULES.gLateral})   peaks ${(ship.airPeak.heat / 1e3).toFixed(1)} kW/m², ${ship.airPeak.g.toFixed(2)} g${ship.legsLost ? '   <b>legs torn off</b>' : ''}`);
+}
+
+/** Each frame: fittings the air has torn off come off her account; the mining gear's place under her keel is known to the ship. */
+function airTick(): void {
+  for (const l of ship.airLosses.splice(0)) {
+    if (l.what === 'gear' && econ.account.gear) {
+      econ.account.gear = null;
+      cargoChanged();
+      say('The air tore the mining gear off her keel', 8000);
+    } else if (l.what === 'grapple' && econ.account.grapple) {
+      econ.account.grapple = null;
+      cargoChanged();
+      say('The air tore the grapple off her nose', 8000);
+    } else if (l.what === 'legs') say('The air tore her landing legs off: a yard\'s repairs fit new ones', 8000);
+  }
+  ship.keelGear = !!econ.account.gear;
+}
+
+/**
+ * window.space.air: for the console and test scripts. pass() and entry()
+ * put her (the flown ship) on an orbit a minute or two short of a body's
+ * air: a Mars aerobraking pass, or an entry from low orbit.
+ */
+const airApi = {
+  state: () => {
+    const a = ship.airNow, air = airOf(ship.parent.def);
+    return {
+      body: ship.parent.def.id, top: air ? air.top : null, inAir: !!a, trim: ship.airTrim, shield: ship.shield?.id ?? null,
+      height: a?.h, q: a?.q, mach: a?.mach, rho: a?.rho, alpha: a ? (a.alpha * 180) / Math.PI : undefined, heat: a ? { ...a.heat } : undefined,
+      gAxial: a?.gAxial, gLateral: a?.gLateral, skin: { T: { ...ship.skin.T }, Q: { ...ship.skin.Q }, abl: ship.skin.abl },
+      peak: { ...ship.airPeak }, hull: ship.hull, mass: ship.airMass, legsLost: ship.legsLost, next: ship.nextEvent.kind,
+    };
+  },
+  /** Hold a trim in air: 'tail' | 'broadside' | 'belly' | 'nose', or null to hold her by hand. Bank and alpha in degrees. */
+  trim: (mode: AirTrim['mode'] | null, bankDeg = 0, alphaDeg = 50) => {
+    ship.setTrim(mode ? { mode, bank: (bankDeg * Math.PI) / 180, alpha: (alphaDeg * Math.PI) / 180 } : null);
+    trajectoryKey = '';
+    return mode ? `Holding ${mode}${mode === 'belly' ? ` ${alphaDeg}°` : ''}, bank ${bankDeg}°` : 'No trim: as she is held';
+  },
+  shields: () => HEAT_SHIELDS.map((x) => ({ id: x.id, name: x.name, face: x.face, material: x.material, mass: x.mass, price: x.price })),
+  /** Fit a heat shield (free, for testing; yards do not sell them yet), or none. */
+  shield: (id: string | null) => {
+    const sh = shieldById(id);
+    if (id && !sh) return `No shield ${id}: ${HEAT_SHIELDS.map((x) => x.id).join(', ')}`;
+    ship.fitShield(sh);
+    trajectoryKey = '';
+    return sh ? `${sh.name} fitted` : 'Shield removed';
+  },
+  /** An aerobraking pass: an orbit apoKm x periKm (vacuum periapsis) round a body, a couple of minutes short of its air. Default: Mars, 20,000 x 65 km, broadside. */
+  pass: (bodyId = 'mars', periKm = 65, apoKm = 20000, mode: AirTrim['mode'] | null = 'broadside', polar = true) => {
+    const air = airOf(sys.get(bodyId).def);
+    if (!air) return `${bodyId} has no air`;
+    const msg = toOrbit(bodyId, air.top / 1e3 + 50, 0);
+    if (!msg.startsWith('In a')) return msg;
+    const b = sys.get(bodyId), e = entryState(b, { apo: apoKm * 1e3, peri: periKm * 1e3, t: state.t, lead: 120, polar });
+    ship.place(b, e.r, e.v, state.t);
+    ship.setTrim(mode ? { mode, bank: 0 } : null);
+    trajectoryKey = '';
+    placeShip();
+    return `Two minutes short of ${b.def.name}'s air (top ${(air.top / 1e3).toFixed(0)} km), on a ${apoKm} x ${periKm} km orbit, ${mode ?? 'untrimmed'}`;
+  },
+  /** An entry from just above the air, the periapsis lowered to periKm. Default: Earth, 20 km, tail-first (she burns up without a shield). */
+  entry: (bodyId = 'earth', periKm = 20, mode: AirTrim['mode'] | null = 'tail') => {
+    const air = airOf(sys.get(bodyId).def);
+    if (!air) return `${bodyId} has no air`;
+    return airApi.pass(bodyId, periKm, air.top / 1e3 + 30, mode, false).replace('Two minutes short', 'Entry: two minutes short');
+  },
+};
+
 /** window.space.grapple: for the console and test scripts. */
 const grappleApi = {
   state: () => {
@@ -4158,6 +4254,7 @@ renderer.setAnimationLoop(() => {
     fly();
     ship.advance(state.t);
   }
+  airTick(); // fittings the air has torn off
   grappleTick(); // a rock clamped or let go, or pushed: drive, tanks and the rock's orbit
   fleetTick(); // the other ships move on; a pinnace may meet a cradle
   // Structure is solid: check the ship against any station it shares an orbit with.
@@ -4465,6 +4562,7 @@ renderer.setAnimationLoop(() => {
     lines.push(`fuel    ${(ship.propellant * 100).toFixed(1)}%   Δv left ${fmtSpeed(ship.dvLeft)}`);
     if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
     surfaceHud(lines); // landed, or low over the ground
+    airHud(lines); // in air: pressure, heating, skin, loads
     ramaHud(lines); // inside Rama
     fleetHud(lines); // which ship; a pinnace's cradle
     const ss = cross.ship;
@@ -4482,12 +4580,13 @@ renderer.setAnimationLoop(() => {
     else if (docking) lines.push(`<b>AUTO DOCKING</b>   ${docking.status.replace(/^Docking (at|on) [^:]*: /, '')}   (g: cancel)`);
     else if (flight.on) lines.push(`<b>HAND CONTROL</b>   thrusters ${ship.controls.fine ? 'fine' : 'coarse'}   hold ${ship.controls.hold ? 'on' : 'off'}`);
     if (ship.hull < 1 && !ship.crashed) lines.push(`hull    <b>${(ship.hull * 100).toFixed(0)}%</b>   (repairs at a station's yard: b when docked)`);
-    if (ship.crashed) lines.push(ship.wreckedOn ? `<b>WRECKED</b> in collision with ${ship.wreckedOn}` : `<b>IMPACT</b> on ${ship.parent.def.name}${ship.touchdown?.kind === 'crash' ? `: ${ship.touchdown.reason}` : ''}`);
+    if (ship.crashed) lines.push(ship.wreckedOn ? (isAirWreck(ship.wreckedOn) ? `<b>LOST</b>: ${ship.wreckedOn}` : `<b>WRECKED</b> in collision with ${ship.wreckedOn}`) : `<b>IMPACT</b> on ${ship.parent.def.name}${ship.touchdown?.kind === 'crash' ? `: ${ship.touchdown.reason}` : ''}`);
     else if (ship.landed || (ship.free && sread)) { /* landing: on the ground, or low in free flight, the rails' events do not apply */ }
     else if (ship.burn) lines.push(`<b>BURNING</b>   ${fmtSpeed(ship.burn.remaining)} to go`);
     else if (ev.kind === 'enter') lines.push(`next    ${ev.body!.def.name} encounter in ${fmtDuration(ev.t - state.t)}`);
     else if (ev.kind === 'exit') lines.push(`next    leaves ${ship.parent.def.name} in ${fmtDuration(ev.t - state.t)}`);
     else if (ev.kind === 'impact') lines.push(`next    <b>hits ${ship.parent.def.name}</b> in ${fmtDuration(ev.t - state.t)}`);
+    else if (ev.kind === 'air' && !ship.airNow) lines.push(`next    into the air of ${ship.parent.def.name} in ${fmtDuration(ev.t - state.t)}`);
   }
   if (cross.ship && rides(f)) {
     shipFromSol(gapV);
@@ -4502,7 +4601,7 @@ renderer.setAnimationLoop(() => {
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, fleet: fleetApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, fleet: fleetApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 /** window.space.rings: Saturn's rings (sim/rings.ts, render/rings.ts). view('lit'|'unlit'|'shadow'|'ringshadow'|'edge', km) puts the camera there. */
 (window as unknown as { space: Record<string, unknown> }).space.rings = {

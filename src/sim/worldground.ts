@@ -978,6 +978,24 @@ const ROCK_IDS = new Set(['phobos', 'deimos', 'amalthea', 'hyperion', 'proteus',
 export const isLumpy = (def: BodyDef) => ROCK_IDS.has(def.id) || def.kind === 'asteroid' || def.kind === 'comet' || (def.kind === 'moon' && def.radius < 220e3);
 
 /**
+ * Which kind of air a solid body has: Sol's from what is known (SOL_AIR,
+ * SOL_PHOTO); a generated world's from its painted type and escape speed
+ * (temperate and ocean worlds have clouds; any other non-airless world with
+ * an escape speed over 7 km/s keeps a thick atmosphere; Mars is 5.0, Earth
+ * 11.2). Giants and things without ground: 'none' here (aero.ts gives the
+ * giants their hydrogen air).
+ */
+export function airClassOf(def: BodyDef): 'none' | 'thin' | 'thick' {
+  if (def.kind === 'star' || def.kind === 'station' || def.kind === 'ship' || def.kind === 'visitor' || isLumpy(def)) return 'none';
+  const photo = SOL_PHOTO[def.id];
+  const type = paintedTypeOf(def)?.type ?? photo?.type ?? null;
+  if (type === null || type === 'gas' || type === 'icegiant') return 'none';
+  const escape = Math.sqrt((2 * def.mu) / Math.max(def.radius, 1));
+  return SOL_AIR[def.id] ?? photo?.air ??
+    (type === 'temperate' || type === 'ocean' ? 'thick' : type !== 'airless' && escape > 7000 ? 'thick' : 'none');
+}
+
+/**
  * Can a ship land on this body now?
  *   never:  stars, stations, ships; gas and ice giants (no surface); the lumpy
  *           small bodies of rocks.ts (out of scope: not spheres);
@@ -987,8 +1005,8 @@ export const isLumpy = (def: BodyDef) => ROCK_IDS.has(def.id) || def.kind === 'a
  *           atmosphere; Mars is 5.0, Earth 11.2);
  *   no:     ground hotter than 700 K (molten or near it), or gravity over
  *           0.7 of the ship's full thrust (no hover margin, `accel`);
- *   yes:    everything else, airless or with thin air ignored (Mars, Pluto,
- *           Triton, flagged thinAir).
+ *   yes:    everything else, airless or with thin air (Mars, Pluto, Triton,
+ *           flagged thinAir: its drag and heating are flown, aero.ts).
  */
 export function landability(def: BodyDef, opts: { accel?: number } = {}): Landability {
   const accel = opts.accel ?? 9.81;
@@ -1003,13 +1021,14 @@ export function landability(def: BodyDef, opts: { accel?: number } = {}): Landab
   const type = painted?.type ?? photo?.type ?? null;
   if (type === 'gas' || type === 'icegiant' || type === null) return { ...base, landable: false, reason: 'no solid surface', type };
   const temp = painted?.temp ?? photo?.temp ?? 100;
-  const air: 'none' | 'thin' | 'thick' = SOL_AIR[def.id] ?? photo?.air ??
-    (type === 'temperate' || type === 'ocean' ? 'thick' : type !== 'airless' && escape > 7000 ? 'thick' : 'none');
+  const air = airClassOf(def);
   const heightMap = def.id === 'moon';
-  if (air === 'thick') return { ...base, heightMap, landable: false, needsAtmosphere: true, reason: 'atmosphere (entry and drag not modelled yet)', type };
+  // Entry and drag are modelled (aero.ts): ships can now dip into thick air, aerobrake by hand or burn up,
+  // but nothing lands there yet. That is for landers (docs/atmospheres.md stage D).
+  if (air === 'thick') return { ...base, heightMap, landable: false, needsAtmosphere: true, reason: 'thick air: landing there takes a lander built for entry (not yet available)', type };
   if (temp > 700) return { ...base, heightMap, landable: false, reason: `surface too hot (${temp.toFixed(0)} K)`, type };
   if (g > 0.7 * accel) return { ...base, heightMap, landable: false, reason: `gravity ${(g / 9.81).toFixed(2)} g: no margin to hover`, type };
-  return { ...base, heightMap, thinAir: air === 'thin', landable: true, autopilot: g <= 0.5 * accel, reason: heightMap ? 'airless; real height map' : air === 'thin' ? 'thin air, ignored' : 'airless', type };
+  return { ...base, heightMap, thinAir: air === 'thin', landable: true, autopilot: g <= 0.5 * accel, reason: heightMap ? 'airless; real height map' : air === 'thin' ? 'thin air' : 'airless', type };
 }
 
 /**

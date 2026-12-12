@@ -38,10 +38,11 @@ import {
   noseOf, padLatLon, planAscent, pointFrame, rangeBearing, surfaceReadout, toLocal,
   type Aim, type AscentPhase, type AscentPlan, type DescentPhase, type DescentPlan, type Ground, type Pad, type SurfaceSite, type TerrainRange,
 } from './surface';
-import { anchorsHold, descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
+import { airLimits, anchorsHold, descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
 import { guideHover, type HoverPhase, type HoverPlan } from './rockpilot';
 import { heritageRefusal } from './apollo11';
 import { clampRefusal } from './grapple';
+import { AIR_RULES } from './aero';
 
 // ---------- what stands where ----------
 
@@ -56,7 +57,7 @@ export const terrainOf = (b: Body): TerrainRange => terrainOfDef(b.def);
 export function autopilotRefusal(body: Body, accel: number): string | null {
   const rule = landingRule(body.def, accel);
   const name = body.def.name;
-  if (rule.needsAtmosphere) return `${name} has thick air: entry, drag and heating are not modelled yet (atmosphere stage A), so no ship lands there yet, not even a lighter`;
+  if (rule.needsAtmosphere) return `${name} has a thick atmosphere: landing there needs the lighter's entry guidance (atmosphere stage D), still to come`;
   if (!rule.landable) return `No landing on ${name}: ${rule.reason}`;
   if (!rule.autopilot) return `${name} pulls ${(rule.gravity / 9.81).toFixed(2)} g, too much for the landing autopilot: fly her down by hand (r)`;
   return null;
@@ -321,7 +322,8 @@ export class SurfacePilot {
       p.begin();
       return p;
     }
-    const h = Math.max(height, minSafeOrbitHeight(body, terrainOf(body)) + 10e3);
+    // Up above the peaks, and above any air (landings.ts airLimits: an orbit inside it decays).
+    const h = Math.max(height, minSafeOrbitHeight(body, terrainOf(body)) + 10e3, airLimits(body.def)?.orbit ?? 0);
     let lat: number, lon: number, groundRadius: number, azimuth = 90, phase: SurfacePhase = 'rise';
     if (ship.landed) {
       ({ lat, lon, groundRadius } = ship.landed);
@@ -338,7 +340,7 @@ export class SurfacePilot {
       ship.setFree(true);
     }
     const p = new SurfacePilot(ship, body, 'ascend', null, phase);
-    p.ascent = planAscent(body, lat, lon, groundRadius, ship.t, azimuth, h, ship.accel);
+    p.ascent = { ...planAscent(body, lat, lon, groundRadius, ship.t, azimuth, h, ship.accel), airFloor: airLimits(body.def)?.periapsis };
     p.name = `orbit ${(h / 1e3).toFixed(0)} km`;
     if (ship.landed) {
       ship.controls.main = 1;
@@ -378,7 +380,7 @@ export class SurfacePilot {
       p.makeDescent(s.periapsis);
     } else {
       if (!s.ascent) throw new Error('ascent with no plan');
-      p.ascent = { body, normal: { ...s.ascent.normal }, radius: s.ascent.radius, accel: s.ascent.accel, groundRadius: s.ascent.groundRadius };
+      p.ascent = { body, normal: { ...s.ascent.normal }, radius: s.ascent.radius, accel: s.ascent.accel, groundRadius: s.ascent.groundRadius, airFloor: airLimits(body.def)?.periapsis };
       p.name = `orbit ${((s.ascent.radius - body.def.radius) / 1e3).toFixed(0)} km`;
     }
     p.begin();
@@ -406,7 +408,7 @@ export class SurfacePilot {
     const aim = this.aim!;
     const opt = descentFor(this.body, aim.groundRadius, this.ship.accel);
     // The guidance measures the descent to the legs' feet: the legs go down on the way.
-    this.descent = { body: this.body, aim, accel: this.ship.accel, gear: this.ship.legs ?? this.ship.belly, periapsis: periapsis ?? opt.periapsis, share: opt.share };
+    this.descent = { body: this.body, aim, accel: this.ship.accel, gear: this.ship.legs ?? this.ship.belly, periapsis: periapsis ?? opt.periapsis, share: opt.share, airFloor: airLimits(this.body.def)?.periapsis };
   }
 
   /**
@@ -450,8 +452,9 @@ export class SurfacePilot {
       if (this.mode === 'land') {
         cmd = guideDescent(this.descent!, this.phase as DescentPhase, s, this.tf);
         this.tf = cmd.tf;
-        // Legs out for the braking burn; they must be down before the ground is.
-        if (cmd.phase === 'braking' || cmd.phase === 'terminal') ship.gear = true;
+        // Legs out for the braking burn; they must be down before the ground is. In air, kept in
+        // while the air presses on her hard enough to tear them off (aero.ts AIR_RULES.tearQ).
+        if (cmd.phase === 'braking' || cmd.phase === 'terminal') ship.gear = !((ship.airNow?.q ?? 0) > 0.5 * AIR_RULES.tearQ);
       } else {
         cmd = guideAscent(this.ascent!, this.phase as AscentPhase, s);
         if (cmd.phase === 'coast' || cmd.phase === 'circularise') ship.gear = false;

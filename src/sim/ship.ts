@@ -20,6 +20,14 @@ import {
 import { RAMA_FLOOR, attitudeInBody, carriedBy, inShipAxes, isVisitor, spinVector, toBody, visitorBasis } from './rama';
 import { PACKET_DRY_KG, PACKET_PROP_KG, HAB_STEP, HAB_STEP_LOW, apparentG, axial, floorContact, habStep, within, type FloorContact } from './spinhab';
 import { classifyTouchdown } from './surface';
+import {
+  AIR_RULES, FACES, PACKET_AERO, airOf, airTopRadius, density, shieldById,
+  type AeroShape, type AirTrim, type Face, type HeatShield, type Material,
+} from './aero';
+import {
+  NO_PUSH, airGridStep, coldSkin, coolTo, copySample, flyAir, newSample, quatOf, sampleAt, skinStepAll,
+  type AirCtx, type AirSample, type Attitude, type Push, type Skin,
+} from './airflight';
 
 /** A planned burn: a time, and a delta-v in the orbit's own frame, m/s. */
 export interface ManeuverNode {
@@ -58,7 +66,8 @@ export interface ManeuverNode {
  */
 export interface PushBurn { dir: Vec3; remaining: number; window?: number; from?: number; last?: boolean }
 
-type EventKind = 'orbit' | 'exit' | 'enter' | 'impact';
+/** 'air': she falls through her parent's air top (aero.ts), and is flown through the air from there. */
+type EventKind = 'orbit' | 'exit' | 'enter' | 'impact' | 'air';
 interface Event {
   t: number;
   kind: EventKind;
@@ -76,8 +85,12 @@ export interface Patch {
    * planned burn. 'burn' marks a leg flown under thrust, which has a path
    * instead of an orbit.
    */
-  end: EventKind | 'node' | 'burn';
-  /** For 'burn' legs: points along the way, xyz triples relative to parent. */
+  end: EventKind | 'node' | 'burn' | 'aero';
+  /**
+   * For 'burn' and 'aero' legs (an 'aero' leg is flown through air: drag,
+   * lift, heating; see airflight.ts): points along the way, xyz triples
+   * relative to parent.
+   */
   path?: Float32Array;
   /** The body whose SOI comes next, for 'exit' and 'enter'. */
   next: Body | null;
@@ -138,13 +151,22 @@ function firstEncounter(parent: Body, el: Elements, c: Body, t0: number, tMax: n
   return null;
 }
 
-/** What happens next to something coasting on this orbit. */
-export function findEvent(parent: Body, el: Elements, t0: number): Event {
+/**
+ * What happens next to something coasting on this orbit. `air`: falling
+ * through the parent's air top is an event too ('air'): a ship is flown
+ * through the air from there (the autopilot's planning leaves it out).
+ */
+export function findEvent(parent: Body, el: Elements, t0: number, air = false): Event {
   const mu = parent.def.mu;
   let best: Event = { t: t0 + (el.e < 1 ? period(el.a, mu) : 20 * YEAR), kind: 'orbit', body: null };
   if (periapsis(el) < parent.def.radius) {
     const t = timeAtRadius(el, mu, parent.def.radius, t0, true);
     if (t !== null && t < best.t) best = { t, kind: 'impact', body: null };
+  }
+  const top = air ? airTopRadius(parent.def) : 0;
+  if (top > 0 && periapsis(el) < top) {
+    const t = timeAtRadius(el, mu, top, t0, true);
+    if (t !== null && t <= best.t) best = { t, kind: 'air', body: null };
   }
   if (apoapsis(el) > parent.soi) {
     const t = timeAtRadius(el, mu, parent.soi, t0, false);
@@ -253,6 +275,9 @@ function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: numb
 }
 
 const rcsDir = vec3(1, 0, 0), noseAxis = vec3(1, 0, 0), noseDir = vec3(), pushDir = vec3();
+const TAIL_FIRST: AirTrim = { mode: 'tail', bank: 0 };
+const airTmp = newSample(), airS0 = newSample(), airS1 = newSample();
+const airDensity = (ctx: AirCtx, h: number) => density(ctx.air, h);
 const habC = { r: vec3(), v: vec3() };
 /** Attitude hold swinging the nose to an aim: rad/s per rad of error, and at most, rad/s. */
 const AIM_GAIN = 0.4, AIM_RATE = 0.05;
@@ -287,6 +312,8 @@ export interface ShipSnapshot {
   /** Inside a spinning habitat's air (its id), and standing on its floor (centre and attitude in its body axes). */
   habitat?: string | null;
   habLanded?: { pos: Vec3; q: Quat } | null;
+  /** Her skin and her flying in air (aero.ts; absent in older saves: cold, untrimmed). */
+  air?: { skin: Skin; trim: AirTrim | null; shield: string | null; legsLost: boolean };
 }
 
 /** With the legs stowed she comes down on her drive bell's rim, 56.25 m aft of her origin. */
@@ -518,6 +545,33 @@ export class Ship {
   pushFiring = false;
   /** Why the drive last refused to push a clamped rock (for the HUD), and when. */
   pushNote: { t: number; reason: string } | null = null;
+  // ----- in air (aero.ts, airflight.ts) -----
+  /** Her shape for drag, lift and heating (shipclass.ts fitClass sets it; the default is the Packet's). */
+  aero: AeroShape = PACKET_AERO;
+  /** Cargo and fittings aboard, kg (shipclass.ts keeps it with her load): counted in her mass in air. */
+  loadKg = 0;
+  /**
+   * Her attitude in air: a trim held against the flow (tail-first,
+   * broadside, belly-first at an angle and bank); null: as the pilot holds
+   * her, except that above AIR_RULES.holdQ with the drive unlit she swings
+   * tail-first (her stable attitude: the thrusters alone cannot hold her;
+   * the drive's gimbal can).
+   */
+  airTrim: AirTrim | null = null;
+  /** A heat shield fitted (aero.ts HEAT_SHIELDS). */
+  shield: HeatShield | null = null;
+  /** Her skin: each face's temperature, the heat it has taken, ablator left. */
+  skin: Skin = coldSkin(0);
+  /** Her landing legs were torn off in the air (a yard's repair puts them back). */
+  legsLost = false;
+  /** The mining gear is fitted under her keel (main.ts sets it): the air can tear it off. */
+  keelGear = false;
+  /** Fittings lost to the air since main.ts last looked (it takes them off her account). */
+  airLosses: { what: 'legs' | 'gear' | 'grapple'; t: number }[] = [];
+  /** In air: what the air is doing to her now (for the HUD); null out of it. */
+  airNow: (AirSample & { hottest: Face; near: number; swung: boolean }) | null = null;
+  /** Peaks since she last came into the air: dynamic pressure, Pa; heating, W/m^2; load, g. */
+  airPeak = { q: 0, heat: 0, g: 0 };
   /** Bumps whenever a pushed rock's orbit is rewritten, so views know to redraw its orbit line. */
   rockVersion = 0;
   /** While pushing a rock: the pair's state round the rock's parent (the rock's centre), integrated under the drive. */
@@ -554,7 +608,7 @@ export class Ship {
 
   /** What she would stand on: her legs, or with them stowed her drive bell. */
   get gearNow(): Gear {
-    return this.gear && this.legs ? this.legs : this.belly;
+    return this.gear && this.legs && !this.legsLost ? this.legs : this.belly;
   }
 
   /**
@@ -579,8 +633,9 @@ export class Ship {
     this.wreckedOn = null;
     this.w.x = this.w.y = this.w.z = 0;
     this.controls.main = 0;
+    this.airNow = null;
     this.setOrbitFromState();
-    this.event = findEvent(this.parent, this.el, this.t);
+    this.event = findEvent(this.parent, this.el, this.t, true);
   }
 
   /**
@@ -619,7 +674,7 @@ export class Ship {
       this.el = { ...se, M0: se.M0 - behind / se.a };
     }
     stateAt(this.el, this.parent.def.mu, this.t, this.r, this.v);
-    this.event = findEvent(this.parent, this.el, this.t);
+    this.event = findEvent(this.parent, this.el, this.t, true);
     this.version++;
   }
 
@@ -1050,7 +1105,7 @@ export class Ship {
     this.free = true;
     this.w.x = this.w.y = this.w.z = 0;
     this.setOrbitFromState();
-    this.event = findEvent(this.parent, this.el, this.t);
+    this.event = findEvent(this.parent, this.el, this.t, true);
   }
 
   /**
@@ -1110,7 +1165,7 @@ export class Ship {
     this.free = on;
     if (!on) {
       this.setOrbitFromState();
-      this.event = findEvent(this.parent, this.el, this.t);
+      this.event = findEvent(this.parent, this.el, this.t, true);
     }
   }
 
@@ -1204,6 +1259,11 @@ export class Ship {
         this.habDrift(tTarget - this.t);
         continue;
       }
+      if (this.inAirNow()) {
+        this.airAdvance(tTarget - this.t);
+        continue;
+      }
+      if (this.airNow) this.leaveAir();
       if (this.burn) {
         this.thrust(tTarget - this.t);
         continue;
@@ -1220,8 +1280,192 @@ export class Ship {
       else if (tNext === this.event.t) this.transition();
     }
     // Under thrust the orbit changes continuously; keep the instantaneous one for readouts.
-    if (this.burn || this.free || this.landed || this.habLanded) this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
-    if (this.burn) this.setOrbitFromState();
+    if (this.burn || this.free || this.landed || this.habLanded || this.airNow) this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
+    if (this.burn && !this.airNow) this.setOrbitFromState();
+  }
+
+  // ----- in air -----
+
+  /** Her mass in air, kg: dry, load and the propellant aboard. */
+  get airMass(): number {
+    return this.dryKg + this.loadKg + this.propKg * this.propellant;
+  }
+
+  /** Is she in her parent's air now (below its air top, flying)? */
+  inAirNow(): boolean {
+    if (this.docked || this.landed || this.habitat || this.habLanded || this.crashed) return false;
+    const top = airTopRadius(this.parent.def);
+    return top > 0 && Math.hypot(this.r.x, this.r.y, this.r.z) < top + 1;
+  }
+
+  /** Each face's skin: a fitted shield's on its face (an ablator burnt through is bare hull again), the class's own, or bare hull. */
+  skinOf(face: Face): Material {
+    if (this.shield && this.shield.face === face) return this.shield.material === 'ablator' && !(this.skin.abl > 0) ? 'hull' : this.shield.material;
+    return this.aero.built?.[face] ?? 'hull';
+  }
+
+  /** The figures a step through her parent's air needs, now. */
+  airCtx(): AirCtx {
+    const b = this.parent;
+    const skin = {} as Record<Face, Material>;
+    for (const f of FACES) skin[f] = this.skinOf(f);
+    return { mu: b.def.mu, R: b.def.radius, air: airOf(b.def)!, w: bodyFrame(b, this.t).w, shape: this.aero, mass: this.airMass, skin };
+  }
+
+  /** Fit (or take off, null) a heat shield; an ablator comes new. */
+  fitShield(s: HeatShield | null): void {
+    this.shield = s;
+    this.skin.abl = s?.material === 'ablator' ? s.areal ?? 0 : 0;
+  }
+
+  /** Set (or clear) the trim she holds in air. */
+  setTrim(trim: AirTrim | null): void {
+    this.airTrim = trim ? { ...trim } : null;
+    this.version++;
+  }
+
+  /** Out of the air again (or never in it): the HUD's figures go; on rails if she is not being hand-flown. */
+  private leaveAir(): void {
+    this.airNow = null;
+    if (!this.free && !this.burn && !this.crashed && !this.landed && !this.docked) {
+      this.setOrbitFromState();
+      this.event = findEvent(this.parent, this.el, this.t, true);
+    }
+  }
+
+  /** Her attitude for a step in air, and her push. Sets q to it where the air (or a trim, or a burn) decides it. */
+  private airControls(ctx: AirCtx): { att: Attitude; push: Push; main: number; rcs: number; swung: boolean } {
+    const up = vec3(this.r.x, this.r.y, this.r.z);
+    if (this.burn) {
+      // A planned burn: her nose along it.
+      const d = this.burn.dir;
+      let zx = up.x - d.x * (up.x * d.x + up.y * d.y + up.z * d.z), zy = up.y - d.y * (up.x * d.x + up.y * d.y + up.z * d.z), zz = up.z - d.z * (up.x * d.x + up.y * d.y + up.z * d.z);
+      const zm = Math.hypot(zx, zy, zz);
+      if (zm > 1e-9) { zx /= zm; zy /= zm; zz /= zm; } else { const a = qrotate(this.q, vec3(0, 0, 1), vec3()); zx = a.x; zy = a.y; zz = a.z; }
+      this.q = quatOf(d, vec3(zx, zy, zz));
+      this.w.x = this.w.y = this.w.z = 0;
+      const a = Math.min(this.accel, this.dvLeft > 0 ? this.accel : 0);
+      return { att: { trim: null, q: this.q }, push: { a: vec3(d.x * a, d.y * a, d.z * a), drive: a / this.accel }, main: a, rcs: 0, swung: false };
+    }
+    let trim = this.airTrim, swung = false;
+    // The drive lit (by hand or the landing autopilot): its gimbal holds her where she is pointed.
+    const powered = this.free && this.controls.main > 0;
+    if (!trim && !powered) {
+      // Above what the thrusters can hold, she swings tail-first.
+      const h = Math.hypot(this.r.x, this.r.y, this.r.z) - ctx.R;
+      const w = ctx.w, r = this.r;
+      const vx = this.v.x - (w.y * r.z - w.z * r.y), vy = this.v.y - (w.z * r.x - w.x * r.z), vz = this.v.z - (w.x * r.y - w.y * r.x);
+      const q = 0.5 * airDensity(ctx, h) * (vx * vx + vy * vy + vz * vz);
+      if (q > AIR_RULES.holdQ) { trim = TAIL_FIRST; swung = true; }
+    }
+    if (trim) {
+      const s = sampleAt(ctx, { trim, q: this.q }, NO_PUSH, this.r, this.v, airTmp);
+      this.q = quatOf(s.nose, s.z);
+      this.w.x = this.w.y = this.w.z = 0;
+    }
+    let push = NO_PUSH, main = 0, rcs = 0;
+    if (this.free) {
+      const p = this.pushNow();
+      main = p.main; rcs = p.rcs;
+      if (p.a > 0) push = { a: vec3(pushDir.x * p.a, pushDir.y * p.a, pushDir.z * p.a), drive: p.main / this.accel };
+    }
+    return { att: { trim, q: this.q }, push, main, rcs, swung };
+  }
+
+  /**
+   * One step in air (airflight.ts): gravity, drag, lift and her own push
+   * (a planned burn, or the hand controls in free flight), on the fixed
+   * step grid; then her skin, the hull it costs, what the air tears off,
+   * and the ground, the burn's end, or the way back out to her rails.
+   */
+  private airAdvance(dtMax: number): void {
+    if (!this.airNow) {
+      // Into the air: her skin has been cooling since she was last in it.
+      coolTo(this.skin, this.t);
+      this.skin.t = this.t;
+      for (const f of FACES) this.skin.Q[f] = 0;
+      this.airPeak = { q: 0, heat: 0, g: 0 };
+    }
+    // An armed burn falling due in the air is lit when its time comes.
+    if (!this.burn && this.armed && this.node && this.burnStart() <= this.t) this.startBurn();
+    const ctx = this.airCtx();
+    const c = this.airControls(ctx);
+    const s0 = sampleAt(ctx, c.att, c.push, this.r, this.v, airS0);
+    let tMax = this.t + dtMax;
+    if (this.burn) tMax = Math.min(tMax, this.t + Math.max(1e-6, Math.min(this.burn.remaining, this.dvLeft) / this.accel));
+    else if (this.armed && this.node) tMax = Math.min(tMax, Math.max(this.t + 1e-6, this.burnStart()));
+    const ground = this.ground;
+    const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
+    const clearance = rm - this.parent.def.radius > GROUND_CEILING ? null : ground ? this.groundClearance(ground) : rm - this.parent.def.radius;
+    const t0 = this.t;
+    const dt = airGridStep(ctx, c.att, c.push, this.r, this.v, this.t, tMax, s0, { clearance, powered: this.free && (c.main > 0 || c.rcs > 0) });
+    this.t = t0 + dt;
+    if (this.burn) {
+      const dv = c.main * dt;
+      this.burn.remaining -= dv;
+      this.dvSpent += dv;
+    } else this.dvSpent += (c.main + c.rcs) * dt;
+    const s1 = sampleAt(ctx, c.att, c.push, this.r, this.v, airS1);
+    if (c.att.trim) this.q = quatOf(s1.nose, s1.z);
+    const d = skinStepAll(ctx, this.skin, s0, s1, dt);
+    this.hull = Math.max(0, this.hull - d.heat - d.load);
+    const hot = Math.max(s1.heat.tail, s1.heat.nose, s1.heat.belly, s1.heat.side);
+    this.airPeak.q = Math.max(this.airPeak.q, s1.q);
+    this.airPeak.heat = Math.max(this.airPeak.heat, hot);
+    this.airPeak.g = Math.max(this.airPeak.g, Math.hypot(s1.gAxial, s1.gLateral));
+    this.airNow = Object.assign(copySample(s1, this.airNow ?? undefined), { hottest: d.hottest, near: d.nearLimit, swung: c.swung });
+    this.airTears(s1, c.push.drive);
+    if ((d.broken || this.hull <= 0) && !this.crashed) {
+      if (AIR_RULES.wreck) {
+        this.wreck(`${d.broken ? 'broke up' : 'burnt up'} in the air of ${this.parent.def.name}`);
+        return;
+      }
+      this.hull = Math.max(this.hull, 0.01);
+    }
+    if (this.burn && (this.burn.remaining <= 1e-9 || this.dvLeft <= 1e-9)) {
+      const dry = this.dvLeft <= 1e-9;
+      this.burn = null;
+      if (dry) this.nodes = [];
+      else this.nodes.shift();
+      this.armed = this.armed && this.nodes.length > 0;
+      this.version++;
+    }
+    if (ground) {
+      this.checkGround(ground);
+      if (this.crashed || this.landed) { this.airNow = null; return; }
+    } else if (Math.hypot(this.r.x, this.r.y, this.r.z) < this.parent.def.radius) {
+      this.burn = null;
+      this.nodes = [];
+      this.armed = false;
+      this.crashed = true;
+      this.free = false;
+      this.airNow = null;
+      this.version++;
+      return;
+    }
+    if (!this.inAirNow() && s1.vUp > 0) this.leaveAir();
+  }
+
+  /** What the air tears off her: deployed legs and the keel's mining gear above AIR_RULES.tearQ (unless the drive's plume shelters her tail end), the grapple when her nose leads. */
+  private airTears(s: AirSample, drive: number): void {
+    const over = s.q > AIR_RULES.tearQ;
+    if (!over) return;
+    const sheltered = drive >= AIR_RULES.retroThrottle && s.wind.tail > 0.9;
+    if (this.gear && this.legs && !this.legsLost && !sheltered) {
+      // Torn off at their roots: some hull goes with them (a yard's full repair fits new ones).
+      this.legsLost = true;
+      this.gear = false;
+      this.hull = Math.max(0, this.hull - 0.05);
+      this.airLosses.push({ what: 'legs', t: this.t });
+    }
+    if (this.keelGear && !sheltered) {
+      this.keelGear = false;
+      this.airLosses.push({ what: 'gear', t: this.t });
+    }
+    if (this.grapple && s.wind.nose > 0.5) {
+      this.grapple = null;
+      this.airLosses.push({ what: 'grapple', t: this.t });
+    }
   }
 
   private startBurn(): void {
@@ -1508,7 +1752,7 @@ export class Ship {
       else this.nodes.shift();
       this.armed = this.armed && this.nodes.length > 0;
       this.setOrbitFromState();
-      this.event = findEvent(this.parent, this.el, this.t);
+      this.event = findEvent(this.parent, this.el, this.t, true);
     }
   }
 
@@ -1529,6 +1773,10 @@ export class Ship {
       gear: this.gear,
       habitat: this.habitat?.def.id ?? null,
       habLanded: this.habLanded ? { pos: c(this.habLanded.pos), q: [...this.habLanded.q] as Quat } : null,
+      air: {
+        skin: { T: { ...this.skin.T }, Q: { ...this.skin.Q }, abl: this.skin.abl, t: this.skin.t },
+        trim: this.airTrim ? { ...this.airTrim } : null, shield: this.shield?.id ?? null, legsLost: this.legsLost,
+      },
     };
   }
 
@@ -1571,7 +1819,14 @@ export class Ship {
     this.habLanded = this.habitat && s.habLanded ? { pos: { ...s.habLanded.pos }, q: [s.habLanded.q[0], s.habLanded.q[1], s.habLanded.q[2], s.habLanded.q[3]] } : null;
     if (this.habLanded) this.carryHab();
     this.pair = null;
-    this.event = findEvent(this.parent, this.el, this.t);
+    const a = s.air;
+    this.skin = a ? { T: { ...a.skin.T }, Q: { ...a.skin.Q }, abl: a.skin.abl, t: a.skin.t } : coldSkin(s.t);
+    this.airTrim = a?.trim ? { ...a.trim } : null;
+    this.shield = a?.shield ? shieldById(a.shield) : null;
+    this.legsLost = a?.legsLost ?? false;
+    this.airNow = null;
+    this.airLosses = [];
+    this.event = findEvent(this.parent, this.el, this.t, true);
     this.version++;
   }
 
@@ -1597,8 +1852,10 @@ export class Ship {
       this.parent = ev.body!;
       this.setOrbitFromState();
     }
+    // 'air': she is at the air top; the next step finds her in it (advance: inAirNow).
+    if (ev.kind === 'air') return;
     // 'orbit': nothing changed, but a full revolution has passed, so look again for encounters.
-    this.event = findEvent(this.parent, this.el, this.t);
+    this.event = findEvent(this.parent, this.el, this.t, true);
   }
 }
 
@@ -1611,6 +1868,7 @@ export function predictFrom(
   nodeList: readonly ManeuverNode[],
   accel: number,
   maxPatches = 12,
+  air?: AirPredict,
 ): Patch[] {
   const patches: Patch[] = [];
   let { parent, el, t } = start;
@@ -1619,7 +1877,7 @@ export function predictFrom(
   const r = vec3(), v = vec3();
 
   while (patches.length < maxPatches) {
-    const ev = findEvent(parent, el, t);
+    const ev = findEvent(parent, el, t, !!air);
     const node = nodes[0];
     if (node) {
       const tIgnite = Math.max(ignitionTime(node, accel), t);
@@ -1648,6 +1906,18 @@ export function predictFrom(
     patches.push({ parent, el, t0: t, t1, end: ev.kind, next: ev.body, planned });
     if (ev.kind === 'orbit' || ev.kind === 'impact') break;
     stateAt(el, parent.def.mu, ev.t, r, v);
+    if (ev.kind === 'air') {
+      // Through the air, flown as the ship would fly it (coarser steps), to where she comes back out, or does not.
+      const leg = airLeg(parent, r, v, ev.t, air!, planned);
+      patches.push(leg.patch);
+      if (leg.end !== 'out') {
+        patches.push({ ...leg.patch, t0: leg.patch.t1, path: undefined, end: 'impact' });
+        break;
+      }
+      el = leg.patch.el;
+      t = leg.patch.t1;
+      continue;
+    }
     if (ev.kind === 'exit') {
       exitFrame(parent, r, v, ev.t);
       parent = parent.parent!;
@@ -1769,15 +2039,56 @@ export function predictPair(ship: Ship, maxPatches = 12): Patch[] {
   return patches;
 }
 
+/** What the prediction needs to fly her through air: her shape, mass, skins, attitude, skin and hull now. */
+export interface AirPredict {
+  shape: AeroShape;
+  mass: number;
+  skin: Record<Face, Material>;
+  trim: AirTrim | null;
+  q: Quat;
+  now: Skin;
+  hull: number;
+}
+
+/** A leg through air from (r, v) at t: the path, and how it ends (airflight.ts flyAir, coarse steps). */
+function airLeg(parent: Body, r: Vec3, v: Vec3, t: number, a: AirPredict, planned: boolean): { patch: Patch; end: string } {
+  const ctx: AirCtx = { mu: parent.def.mu, R: parent.def.radius, air: airOf(parent.def)!, w: bodyFrame(parent, t).w, shape: a.shape, mass: a.mass, skin: a.skin };
+  const res = flyAir(ctx, { trim: a.trim, q: a.q }, r, v, t, { coarse: true, every: 2, skin: a.now, hull: a.hull, maxSteps: 30000, tMax: t + 3 * 86400, swing: true });
+  let pts = res.path;
+  if (pts.length > 3 * 1500) {
+    // Thin a long descent's points for drawing.
+    const k = Math.ceil(pts.length / 3 / 1500), thin: number[] = [];
+    for (let i = 0; i < pts.length / 3; i += k) thin.push(pts[3 * i], pts[3 * i + 1], pts[3 * i + 2]);
+    thin.push(...pts.slice(-3));
+    pts = thin;
+  }
+  const el = elementsFromState(res.r, res.v, parent.def.mu, res.t);
+  return { patch: { parent, el, t0: t, t1: res.t, end: 'aero', next: null, planned, path: new Float32Array(pts) }, end: res.end };
+}
+
+/** Her figures for predicting a flight through air. */
+export function airPredictOf(ship: Ship): AirPredict {
+  const skin = {} as Record<Face, Material>;
+  for (const f of FACES) skin[f] = ship.skinOf(f);
+  return { shape: ship.aero, mass: ship.airMass, skin, trim: ship.airTrim, q: [...ship.q] as Quat, now: ship.skin, hull: ship.hull };
+}
+
 /** The ship's own trajectory, including its planned burns. */
 export function predict(ship: Ship): Patch[] {
   if (ship.clampedTo?.parent && ship.clampedTo.def.elements) return predictPair(ship);
-  if (!ship.burn) return predictFrom(ship, ship.nodes, ship.accel);
+  const air = airTopRadius(ship.parent.def) > 0 ? airPredictOf(ship) : undefined;
+  if (air && !ship.burn && ship.inAirNow()) {
+    // In the air now: fly the rest of this pass first, then the plan from where she comes out.
+    const leg = airLeg(ship.parent, ship.r, ship.v, ship.t, air, false);
+    if (leg.end !== 'out') return [leg.patch, { ...leg.patch, t0: leg.patch.t1, path: undefined, end: 'impact' }];
+    return [leg.patch, ...predictFrom({ parent: ship.parent, el: leg.patch.el, t: leg.patch.t1 }, ship.nodes, ship.accel, 11, air)];
+  }
+  if (!ship.burn) return predictFrom(ship, ship.nodes, ship.accel, 12, air);
   // Mid-burn: fly out the rest of the burn in progress, then the remaining plan.
   const b = ship.burn;
   const rest: ManeuverNode = {
     t: ship.t, prograde: 0, normal: 0, radial: 0,
     inertial: vec3(b.dir.x * b.remaining, b.dir.y * b.remaining, b.dir.z * b.remaining),
   };
-  return predictFrom(ship, [rest, ...ship.nodes.slice(1)], ship.accel);
+  return predictFrom(ship, [rest, ...ship.nodes.slice(1)], ship.accel, 12, air);
 }

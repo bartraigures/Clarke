@@ -28,6 +28,7 @@
 //    maps to one Jupiter mass.
 import type { Elements } from './kepler';
 import { AU, DAY, type BodyDef } from './sol';
+import { airTopRadius } from './aero';
 import { describeSpectral, starLabel, starTemperature, systemOf, temperatureColour, type Catalogue, type Star, type StarPlanet } from './stars';
 
 const GM_SUN = 1.32712440018e20;
@@ -42,6 +43,18 @@ const TAU = 2 * Math.PI;
 const STATION_COLOR = 0xe4dccb;
 
 /** Sphere of influence exactly as System computes it (0 when it would barely clear the surface). */
+/**
+ * A station's or parking orbit's radius round `host`, kept above its air
+ * (aero.ts: the height where drag stops mattering; the same margin as
+ * autopilot.ts parkingRadius) and, if the air reaches that far, no further
+ * out than `cap` (half the sphere of influence).
+ */
+function overAir(host: BodyDef, a: number, cap: number): number {
+  const top = airTopRadius(host); // from the centre
+  if (!top) return a;
+  return Math.min(Math.max(a, top + Math.max(50e3, 0.02 * host.radius) + 100e3), Math.max(a, cap));
+}
+
 function soiOf(a: number, mu: number, parentMu: number, radius: number): number {
   const soi = a * Math.pow(mu / parentMu, 0.4);
   return soi > 1.5 * radius ? soi : 0;
@@ -363,7 +376,9 @@ export function buildStarSystem(cat: Catalogue, star: Star): BodyDef[] {
     let elements: Elements;
     if (host) {
       const pe = host.def.elements!;
-      elements = { a: host.def.radius * (1.15 + 0.15 * r()), e: 0.001, i: pe.i, lan: pe.lan, argp: 0, M0: r() * TAU, epoch: 0 };
+      const a0 = host.def.radius * (1.15 + 0.15 * r());
+      const a = overAir(host.def, a0, 0.5 * soiOf(pe.a, host.def.mu, starMu, host.def.radius));
+      elements = { a, e: 0.001, i: pe.i, lan: pe.lan, argp: 0, M0: r() * TAU, epoch: 0 };
     } else {
       elements = { a: AU * Math.sqrt(est.lum), e: 0.001, i: 0, lan: 0, argp: 0, M0: r() * TAU, epoch: 0 };
     }
@@ -403,5 +418,5 @@ export function parkingOrbit(defs: BodyDef[]): { parentId: string; a: number } {
   }
   const host = defs.find((d) => d.id === st.parent)!;
   const soi = soiOf(host.elements!.a, host.mu, star.mu, host.radius);
-  return { parentId: host.id, a: Math.min(10 * host.radius, 0.5 * soi) };
+  return { parentId: host.id, a: overAir(host, Math.min(10 * host.radius, 0.5 * soi), 0.5 * soi) };
 }

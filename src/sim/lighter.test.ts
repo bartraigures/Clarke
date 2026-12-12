@@ -216,14 +216,14 @@ describe('the lighter, flown by the landing autopilot', () => {
     expect(periapsis(ship.el) - mars.def.radius).toBeGreaterThan(terrainOf(mars.def).max + 5000);
   }, 240000);
 
-  it('refuses Earth and Venus until entry is modelled (atmosphere stage A), saying so', () => {
+  it('refuses Earth and Venus until entry guidance exists (atmosphere stage D), saying so', () => {
     const sys = new System(SOL);
     sys.update(T0);
     for (const id of ['earth', 'venus']) {
       const b = sys.get(id);
-      expect(autopilotRefusal(b, L.accel)).toMatch(/thick air.*atmosphere stage A.*not even a lighter/);
+      expect(autopilotRefusal(b, L.accel)).toMatch(/thick atmosphere.*atmosphere stage D/);
       const { ship } = lighterOver(sys, b, 0, 0, 300e3, -1, T0);
-      expect(() => SurfacePilot.land(ship, b, { kind: 'point', lat: 0, lon: 0 })).toThrow(/stage A/);
+      expect(() => SurfacePilot.land(ship, b, { kind: 'point', lat: 0, lon: 0 })).toThrow(/stage D/);
     }
   });
 });

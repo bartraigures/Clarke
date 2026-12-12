@@ -21,6 +21,7 @@ import { SHIP_PORT } from './docking';
 import { PACKET_DRY_MASS, PACKET_HOLD_TONNES, PACKET_TANK, dvSpentAt, fullPropellant, tankFraction, type Tank } from './trade';
 import { TUG, TUG_LAYOUT, towShipParams } from './tug';
 import { grapplePush } from './grapple';
+import { aeroShapeOf } from './aero';
 
 export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter';
 
@@ -285,6 +286,8 @@ export function classFigures(c: ShipClass, loadTonnes: number, rockTonnes = 0): 
 export interface ClassLoadable extends Tank {
   accel: number;
   clampMass: number;
+  /** Her load, kg (counted in her mass in air). */
+  loadKg?: number;
 }
 
 /** Her load (or rock) has changed: new drive and capacity, the same propellant aboard. */
@@ -293,6 +296,7 @@ export function applyClassLoad(s: ClassLoadable, c: ShipClass, loadTonnes: numbe
   const L = classFigures(c, loadTonnes, rockKg / 1000);
   s.accel = L.accel;
   s.clampMass = rockKg;
+  s.loadKg = Math.max(0, loadTonnes) * 1000;
   if (L.dvCapacity === s.dvCapacity && s.exhaustVelocity === c.tank.exhaustVelocity) return;
   s.exhaustVelocity = c.tank.exhaustVelocity;
   s.dvCapacity = L.dvCapacity;
@@ -304,6 +308,7 @@ export function setClassLoaded(s: ClassLoadable, c: ShipClass, loadTonnes: numbe
   const L = classFigures(c, loadTonnes, rockKg / 1000);
   s.accel = L.accel;
   s.clampMass = rockKg;
+  s.loadKg = Math.max(0, loadTonnes) * 1000;
   s.exhaustVelocity = c.tank.exhaustVelocity;
   s.dvCapacity = L.dvCapacity;
 }
@@ -318,6 +323,8 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): voi
   s.rcsAngular = c.rcsAngular;
   s.dryKg = c.dryTonnes * 1000;
   s.propKg = propellantOf(c) * 1000;
+  // Shape for drag, lift and heating: the class's own figures if it has them (aero.ts aeroShapeOf).
+  s.aero = aeroShapeOf(c as unknown as { id: string; length: number } & Record<string, unknown>);
   if (!c.legs) s.gear = false;
   setClassLoaded(s, c, loadTonnes, rockKg);
 }

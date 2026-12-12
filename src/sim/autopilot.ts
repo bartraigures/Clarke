@@ -13,6 +13,7 @@ import {
   type Elements, type Vec3,
 } from './kepler';
 import { lambert } from './lambert';
+import { airTopRadius } from './aero';
 import {
   exitFrame, flyBurn, nodeFromDeltaV, nodeMagnitude, predictFrom, simulateBurn,
   type FlightState, type ManeuverNode, type Ship,
@@ -44,8 +45,17 @@ const ROUND_E = 0.02;
 /** Close and slow enough to a station to hold position beside it: m, m/s. */
 const HOLD_GAP = 10e3, HOLD_SPEED = 2;
 
-/** Radius of the low parking orbit the autopilot aims for around a body. */
-export const parkingRadius = (b: Body) => Math.min(b.def.radius * 1.1 + 100e3, Math.max(0.3 * b.soi, 1.06 * b.def.radius));
+/**
+ * Radius of the low parking orbit the autopilot aims for around a body:
+ * 1.1 R + 100 km (closer in for a body with a small sphere of influence),
+ * and always above its air (aero.ts air top, plus 50 km or 2% of the radius):
+ * Titan's parking orbit was 357 km up, deep in its air; Pluto's 219 km.
+ */
+export const parkingRadius = (b: Body) => {
+  const top = airTopRadius(b.def);
+  const base = Math.min(b.def.radius * 1.1 + 100e3, Math.max(0.3 * b.soi, 1.06 * b.def.radius));
+  return top > 0 ? Math.max(base, top + Math.max(50e3, 0.02 * b.def.radius)) : base;
+};
 
 /** How the player wants to end up at the destination. */
 export interface Arrival {

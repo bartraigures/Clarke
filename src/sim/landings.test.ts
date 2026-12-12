@@ -8,6 +8,7 @@ import { fleetOfOne } from './fleet';
 import { describe, expect, it } from 'vitest';
 import { apoapsis, elementsFromState, periapsis, vec3, type Vec3 } from './kepler';
 import { qFromAxes } from './quat';
+import { airOf } from './aero';
 import { Ship } from './ship';
 import { AU, SOL, type BodyDef } from './sol';
 import { buildStarSystem } from './starsystem';
@@ -158,7 +159,7 @@ describe('the landing autopilot on generated worlds, flying the real Ship', () =
     expect(periapsis(ship.el) - body.def.radius).toBeGreaterThan(terrainOf(body.def).max + 5000);
   }, 240000);
 
-  it('Mars: lat 0 base, from a 50 km+ equatorial orbit, thin air ignored', () => {
+  it('Mars: lat 0 base, from an equatorial orbit above the air, its thin air flown', () => {
     const sys = new System(SOL);
     const t = 4.2e8;
     sys.update(t);
@@ -167,8 +168,14 @@ describe('the landing autopilot on generated worlds, flying the real Ship', () =
     expect(landability(body.def).thinAir).toBe(true);
     const site = sitesOn('mars')[0] as GeneratedSite;
     const ground = generatedGround(body.def)!;
-    const ship = packetOver(body, site.lat, site.lon, descentFor(body, site.groundRadius, 9.81).orbit, 2.4, t, ground);
+    const opt = descentFor(body, site.groundRadius, 9.81);
+    // Waiting above the air, coasting no lower than her bare tail can take, braking high (aero.ts, landings.ts airLimits).
+    expect(opt.orbit).toBeGreaterThan(airOf(body.def)!.top);
+    expect(opt.periapsis).toBeGreaterThan(50e3);
+    const ship = packetOver(body, site.lat, site.lon, opt.orbit, 2.4, t, ground);
     downAndUp(ship, body, site, ground, 'Mars');
+    expect(ship.hull).toBeGreaterThan(0.99);
+    expect(ship.legsLost).toBe(false);
   }, 240000);
 
   it('"land here" on generated ground: down on open ground, judged by the ground\'s slope', () => {

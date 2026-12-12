@@ -226,7 +226,10 @@ export function createTradeUi(hooks: TradeHooks) {
       const plus = id === 'trade-rep10';
       const q = buyRepair(econ, at.id, t, ship.hull, hullTarget(plus));
       const m = repairLine(q, plus ? 'Repaired' : 'Repaired in full');
-      if (q.ok && q.percent > 0) ship.hull = q.hull;
+      if (q.ok && q.percent > 0) {
+        ship.hull = q.hull;
+        if (q.hull >= 1) ship.legsLost = false; // a full repair fits new legs where the air tore them off
+      }
       last = m;
     }
     refresh();

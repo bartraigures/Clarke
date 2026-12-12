@@ -23,6 +23,7 @@ import {
 import type { Body } from './system';
 import { rockGround, rockRange } from './rockground';
 import { withSite } from './apollo11';
+import { SUTTON_GRAVES, airOf, density, steadyLimit, suttonGraves } from './aero';
 import { attachHeightMap, descentOptions, groundFor, isLumpy, judgeTouchdown, landability, surfaceAt, terrainRangeOf, type Landability, type SurfaceInfo } from './worldground';
 
 /** Bodies whose ground is a measured height map (main.ts fetches it): their bases and terrain are set here by hand. */
@@ -152,7 +153,27 @@ export function descentFor(body: Body, aimGroundRadius: number, accel: number): 
     const vp = Math.sqrt(def.mu / (aimGroundRadius + periapsis));
     return { orbit: Math.max(50e3, safe + 10e3), periapsis, share: Math.max(0.03, Math.min(0.6, (vp * vp) / (2 * accel * 4 * periapsis))) };
   }
-  return descentOptions(def, aimGroundRadius, accel);
+  const o = descentOptions(def, aimGroundRadius, accel);
+  const air = airLimits(def);
+  return air ? { ...o, orbit: Math.max(o.orbit, air.orbit), periapsis: Math.max(o.periapsis, air.periapsis + def.radius - aimGroundRadius) } : o;
+}
+
+/**
+ * A body with air (aero.ts): the landing's waiting orbit goes above its air
+ * top (30 km over it, so drag on the way up leaves her above it), and the descent orbit's low point no lower than where
+ * a bare tail (10 m nose radius) passing at circular speed heats at 80% of
+ * what bare hull takes steadily, so the braking burn, whose plume then
+ * shields her tail, starts high (docs/atmospheres.md 2.5: at Mars about
+ * 60 km, against 15 km when the air was ignored). Null for airless bodies;
+ * at Pluto and Triton (slow, thin) only the waiting orbit moves.
+ */
+export function airLimits(def: BodyDef): { orbit: number; periapsis: number } | null {
+  const air = airOf(def);
+  if (!air) return null;
+  const v = Math.sqrt(def.mu / def.radius), lim = 0.8 * steadyLimit('hull');
+  let h = air.top;
+  while (h > 0 && suttonGraves(SUTTON_GRAVES[air.gas], density(air, h - 1000), 10, v) < lim) h -= 1000;
+  return { orbit: air.top + 30e3, periapsis: h };
 }
 
 // ---------- small rocks ----------
