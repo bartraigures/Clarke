@@ -1,12 +1,15 @@
 // Docking: where the ports are, how an approach is measured, and what counts
-// as a good contact. Stations do not turn (yet), so a station's own axes are
-// the system's axes.
+// as a good contact. Stations do not turn, so a station's own axes are the
+// system's axes. A spinning visitor (Rama) does: its ports are given in its
+// body axes and move with it (portNow), and an approach is measured against
+// the port as it moves, turning included.
 import { stateAt, vec3, type Vec3 } from './kepler';
 import { qFromAxes, qrotate, type Quat } from './quat';
 import type { Ship } from './ship';
 import type { Body } from './system';
 import { SCRAPE, WRECK, fromStation, layout } from './collision';
 import { carrier, isCarrier } from './carrier';
+import { RAMA_PORTS, fromBody, isVisitor, spinVector, spinVelocity } from './rama';
 
 /** A docking port: where it is from its owner's centre, and the direction it faces. A ship's is in ship axes; a station's in system axes. */
 export interface Port {
@@ -32,6 +35,8 @@ const portCache = new WeakMap<Body, Port[]>();
  *         straight out from the spine (01 to 20 at one end, 21 to 40 at the other).
  */
 export function stationPorts(station: Body): Port[] {
+  // A visitor's ports are in its own turning body axes: see portNow.
+  if (isVisitor(station)) return RAMA_PORTS;
   let ports = portCache.get(station);
   if (ports) return ports;
   ports = [];
@@ -70,7 +75,30 @@ export const CAPTURE = {
   speed: 0.4,
   /** Greatest angle between the two port axes, degrees. */
   angle: 6,
+  /** At a spinning body: greatest difference between her turn and its spin, deg/s (the latches cannot take a twist). */
+  turn: 0.5,
 };
+
+/**
+ * Where a station's port is at time t, from the station's centre in system
+ * axes: its position, the way it faces, and how it moves (relative to the
+ * centre). Still for a station; turning with a visitor.
+ */
+export function portNow(station: Body, port: Port, t: number): { pos: Vec3; axis: Vec3; vel: Vec3 } {
+  if (!isVisitor(station)) return { pos: port.pos, axis: port.axis, vel: vec3() };
+  const d = station.def;
+  const pos = fromBody(d, port.pos.x, port.pos.y, port.pos.z, t);
+  return { pos, axis: fromBody(d, port.axis.x, port.axis.y, port.axis.z, t), vel: spinVelocity(d, pos) };
+}
+
+const len3 = (v: Vec3) => Math.hypot(v.x, v.y, v.z);
+
+/** How far her turn is from a spinning station's spin (deg/s); 0 at a still station that she is not turning against. */
+export function turnMismatch(ship: Ship, station: Body): number {
+  const w = qrotate(ship.q, ship.w, vec3());
+  const s = isVisitor(station) ? spinVector(station.def) : vec3();
+  return (Math.hypot(w.x - s.x, w.y - s.y, w.z - s.z) * 180) / Math.PI;
+}
 
 /** How the ship's port sits and moves relative to a station port. */
 export interface Approach {
@@ -103,6 +131,17 @@ export interface Approach {
   rel: Vec3;
   /** The ship's velocity relative to the station (its turning left out), system axes, m/s. */
   relVel: Vec3;
+  /**
+   * At a spinning station: the velocity of its turning frame at the ship's port (omega x r),
+   * which relVel must equal to keep pace with it there; zero at a still one. System axes, m/s.
+   */
+  frameVel: Vec3;
+  /** The velocity of the ship's port (her turning included) relative to the station's centre, system axes, m/s. */
+  portVel: Vec3;
+  /** At a spinning station: how far her turn is from its spin, deg/s. */
+  turnError: number;
+  /** How fast the station turns, deg/s (0 for a still one). */
+  spin: number;
 }
 
 const sr = vec3(), sv = vec3(), a = vec3(), b = vec3(), c = vec3();
@@ -127,15 +166,21 @@ export function approach(ship: Ship, station: Body, only?: Port): Approach {
   qrotate(ship.q, SHIP_PORT.pos, a);
   const px = ship.r.x - sr.x + a.x, py = ship.r.y - sr.y + a.y, pz = ship.r.z - sr.z + a.z;
   qrotate(ship.q, vec3(ship.w.y * SHIP_PORT.pos.z - ship.w.z * SHIP_PORT.pos.y, ship.w.z * SHIP_PORT.pos.x - ship.w.x * SHIP_PORT.pos.z, ship.w.x * SHIP_PORT.pos.y - ship.w.y * SHIP_PORT.pos.x), b);
-  const vx = ship.v.x - sv.x + b.x, vy = ship.v.y - sv.y + b.y, vz = ship.v.z - sv.z + b.z;
+  const vx0 = ship.v.x - sv.x + b.x, vy0 = ship.v.y - sv.y + b.y, vz0 = ship.v.z - sv.z + b.z;
   qrotate(ship.q, SHIP_PORT.axis, c);
 
   let best: Approach | null = null;
+  const spinning = isVisitor(station);
+  const frameVel = spinning ? spinVelocity(station.def, vec3(px, py, pz)) : vec3();
+  const turnError = spinning ? turnMismatch(ship, station) : 0;
   for (const port of only ? [only] : stationPorts(station)) {
-    const dx = px - port.pos.x, dy = py - port.pos.y, dz = pz - port.pos.z;
+    const now = portNow(station, port, ship.t);
+    const dx = px - now.pos.x, dy = py - now.pos.y, dz = pz - now.pos.z;
     const range = Math.hypot(dx, dy, dz);
     if (best && range >= best.range) continue;
-    const n = port.axis, { x, y } = crossAxes(n);
+    // Velocities against the port itself, which on a spinning body is moving.
+    const vx = vx0 - now.vel.x, vy = vy0 - now.vel.y, vz = vz0 - now.vel.z;
+    const n = now.axis, { x, y } = crossAxes(n);
     // To line up, the ship's port must face straight back down the station port's axis.
     const facing = -(c.x * n.x + c.y * n.y + c.z * n.z);
     // The direction the nose should point, seen in the ship's own axes.
@@ -157,6 +202,7 @@ export function approach(ship: Ship, station: Body, only?: Port): Approach {
       targetVel: qrotate(inv, vec3(-vx, -vy, -vz), vec3()),
       rel: vec3(dx, dy, dz),
       relVel: vec3(ship.v.x - sv.x, ship.v.y - sv.y, ship.v.z - sv.z),
+      frameVel, turnError, spin: spinning ? (len3(spinVector(station.def)) * 180) / Math.PI : 0, portVel: vec3(vx0, vy0, vz0),
     };
   }
   return best!;
@@ -173,9 +219,10 @@ export function contact(ship: Ship, station: Body, only?: Port): Contact {
   const ap = approach(ship, station, only);
   if (ap.range > CAPTURE.reach) return null;
   if (ap.closing < -0.02) return null; // backing away: just undocked, or already rebounding
-  if (ap.speed <= CAPTURE.speed && ap.angle <= CAPTURE.angle) {
+  const now = portNow(station, ap.port, ship.t);
+  if (ap.speed <= CAPTURE.speed && ap.angle <= CAPTURE.angle && ap.turnError <= CAPTURE.turn) {
     // Latches pull the two faces square and together.
-    const n = ap.port.axis;
+    const n = now.axis;
     const nose = vec3(-n.x, -n.y, -n.z);
     // Keep the ship's present roll as nearly as the new nose direction allows.
     const up0 = qrotate(ship.q, vec3(0, 0, 1), vec3());
@@ -186,13 +233,13 @@ export function contact(ship: Ship, station: Body, only?: Port): Contact {
     const side = vec3(up.y * nose.z - up.z * nose.y, up.z * nose.x - up.x * nose.z, up.x * nose.y - up.y * nose.x);
     ship.q = qFromAxes(nose, side, up);
     const tip = qrotate(ship.q, SHIP_PORT.pos, vec3());
-    ship.dock(station, vec3(ap.port.pos.x - tip.x, ap.port.pos.y - tip.y, ap.port.pos.z - tip.z));
+    ship.dock(station, vec3(now.pos.x - tip.x, now.pos.y - tip.y, now.pos.z - tip.z));
     return 'docked';
   }
-  // Too fast or too crooked: the ship rebounds, keeping a third of its speed.
+  // Too fast, too crooked or turning against it: the ship rebounds, keeping a third of its speed.
   stateAt(station.def.elements!, station.orbitMu, ship.t, sr, sv);
-  const n = ap.port.axis;
-  const rel = vec3(ship.v.x - sv.x, ship.v.y - sv.y, ship.v.z - sv.z);
+  const n = now.axis;
+  const rel = vec3(ship.v.x - sv.x - now.vel.x, ship.v.y - sv.y - now.vel.y, ship.v.z - sv.z - now.vel.z);
   const into = -(rel.x * n.x + rel.y * n.y + rel.z * n.z);
   if (into > 0) {
     const k = 1.35 * into;

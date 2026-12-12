@@ -22,7 +22,8 @@ import { abs, atan, clamp, dot, float, floor, fract, fwidth, length, mix, positi
 import { fbm, rng } from './hullkit';
 import {
   RAMA_CAP_WALL, RAMA_COLLAR_H, RAMA_COLLAR_R, RAMA_DOME_A0, RAMA_DOME_R, RAMA_DOME_RHO, RAMA_FLOOR, RAMA_HALF, RAMA_HUB_H, RAMA_HUB_R, RAMA_HULL, RAMA_LENGTH,
-  RAMA_OPENING, RAMA_RIDGE_H, RAMA_RIDGE_W, RAMA_SOUTH_H, RAMA_SOUTH_R, spinAngle, visitorBasis,
+  RAMA_FLANGE_IN, RAMA_FLANGE_T, RAMA_OPENING, RAMA_PORTS, RAMA_RIDGE_H, RAMA_RIDGE_W, RAMA_SOUTH_H, RAMA_SOUTH_R, RAMA_TERRACES, RAMA_TERRACE_STEP, RAMA_TOP,
+  spinAngle, visitorBasis,
 } from '../sim/rama';
 import type { BodyDef } from '../sim/sol';
 
@@ -201,6 +202,18 @@ export function buildRama(): THREE.Group {
   add(annulusAt(RAMA_OPENING, collar, top + collarH, true, 96, 3), mats.hub);
   // The passage itself, seen from outside as a dark well down the axis.
   add(wallG(RAMA_OPENING, RAMA_HALF - RAMA_CAP_WALL, top + collarH, 64), mats.dark, 'passage');
+  // The docking flange across the passage mouth, with its three port collars (sim/rama.ts RAMA_PORTS).
+  add(annulusAt(RAMA_FLANGE_IN, RAMA_OPENING, RAMA_TOP, true, 96, 3), mats.hub, 'flange');
+  add(annulusAt(RAMA_FLANGE_IN, RAMA_OPENING, RAMA_TOP - RAMA_FLANGE_T, false, 96, 3), mats.hub);
+  add(wallG(RAMA_FLANGE_IN, RAMA_TOP - RAMA_FLANGE_T, RAMA_TOP, 48), mats.hub);
+  for (const port of RAMA_PORTS) {
+    const collar = wallG(3.2, RAMA_TOP, port.pos.z, 24);
+    collar.translate(port.pos.x, port.pos.y, 0);
+    add(collar, mats.dome, `port-${port.name}`);
+    const face = annulusAt(2, 3.2, port.pos.z, true, 24, 1);
+    face.translate(port.pos.x, port.pos.y, 0);
+    add(face, mats.dome);
+  }
 
   // Three low domes at 120 degrees, joined to the hub by ridges.
   for (let k = 0; k < 3; k++) {
@@ -320,8 +333,8 @@ function troughMaterial(): THREE.MeshBasicNodeMaterial {
 function innerCap(inside: THREE.Group, north: boolean, mat: THREE.Material, dark: THREE.Material): void {
   const dir = north ? 1 : -1, faceUp = !north; // the face looks back into the cavity
   const hubR = north ? RAMA_OPENING : 1200;
-  const edges = [hubR, 2200, 4200, 6200, 8200, RAMA_FLOOR];
-  const zOf = (k: number) => dir * (IN_HALF - k * 120);
+  const edges = [hubR, ...RAMA_TERRACES, RAMA_FLOOR]; // the collision shape has the same steps (sim/rama.ts)
+  const zOf = (k: number) => dir * (IN_HALF - k * RAMA_TERRACE_STEP);
   for (let k = 0; k < edges.length - 1; k++) {
     inside.add(new THREE.Mesh(annulusAt(edges[k], edges[k + 1], zOf(k), faceUp, 192, 4), mat));
     if (k > 0) {

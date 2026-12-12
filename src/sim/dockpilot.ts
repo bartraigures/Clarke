@@ -5,8 +5,15 @@
 //   1. turn the nose to face straight into the port;
 //   2. fly to a point on the port's axis, a little way out;
 //   3. creep down the axis, holding the line, until the latches take.
+//
+// At a spinning visitor (Rama) the ports turn with it, 100 m off its axis: the
+// pilot first gets above its north end (out from its side, along, then in),
+// then tracks the moving point over the port on the port's line, matching its
+// motion (thrusting toward the axis to keep pace round the circle) and, with
+// attitude hold set to match the spin, its roll; then comes straight down.
 import { vec3, type Vec3 } from './kepler';
-import { CAPTURE, approach, contact, stationPorts, type Approach, type Port } from './docking';
+import { CAPTURE, approach, contact, portNow, stationPorts, type Approach, type Port } from './docking';
+import { RAMA_HULL, RAMA_OMEGA, RAMA_TOP, isVisitor, spinVector, visitorBasis } from './rama';
 import { qrotate, type Quat } from './quat';
 import { carrier, isCarrier } from './carrier';
 import { alongRings, collide, fromRings, fromStation, layout, toStation } from './collision';
@@ -60,6 +67,7 @@ export class DockPilot {
 
   /** Hand the controls back, thrusters off. */
   letGo(): void {
+    if (this.phase !== 'docked') this.ship.matchSpin = null;
     const c = this.ship.controls;
     c.thrust.x = c.thrust.y = c.thrust.z = 0;
     c.torque.x = c.torque.y = c.torque.z = 0;
@@ -69,6 +77,7 @@ export class DockPilot {
     const ship = this.ship;
     const ap = approach(ship, this.station, this.port);
     this.steer(ap);
+    if (isVisitor(this.station)) return this.decideSpinning(ap);
 
     const n = this.port.axis;
     const along = ap.along;
@@ -167,6 +176,72 @@ export class DockPilot {
     this.push(vec3(want.x - ap.relVel.x, want.y - ap.relVel.y, want.z - ap.relVel.z));
   }
 
+  /** At a spinning visitor: see the notes at the top. Velocities here are relative to its centre. */
+  private decideSpinning(ap: Approach): void {
+    const ship = this.ship, st = this.station, name = st.def.name;
+    const now = portNow(st, this.port, ship.t);
+    const n = now.axis, P = now.pos;
+    // Match its roll once roughly lined up (attitude hold keeps her turning with it).
+    ship.matchSpin = ap.angle < 10 ? spinVector(st.def) : null;
+    // The ship's port from the visitor's centre, and in its still axes.
+    const q = vec3(P.x + ap.rel.x, P.y + ap.rel.y, P.z + ap.rel.z);
+    const { ex, ey, ez } = visitorBasis(st.def);
+    const Z = q.x * ez.x + q.y * ez.y + q.z * ez.z;
+    const X = q.x * ex.x + q.y * ex.y + q.z * ex.z, Y = q.x * ey.x + q.y * ey.y + q.z * ey.z;
+    const rho = Math.hypot(X, Y);
+    const along = ap.along;
+    const lat = vec3(ap.rel.x - along * n.x, ap.rel.y - along * n.y, ap.rel.z - along * n.z);
+    const off = Math.hypot(lat.x, lat.y, lat.z);
+    // The port's motion round the axis, and the push needed to keep pace with it (omega^2 r toward the axis).
+    const w2 = RAMA_OMEGA * RAMA_OMEGA;
+    const pz = P.x * ez.x + P.y * ez.y + P.z * ez.z;
+    const keepPace = vec3(-w2 * (P.x - pz * ez.x), -w2 * (P.y - pz * ez.y), -w2 * (P.z - pz * ez.z));
+    let want = vec3(), ff = vec3();
+
+    if (this.phase === 'final' && (off > 3 || along < -0.5)) this.phase = 'transit';
+    if (this.phase === 'transit') {
+      let goal: Vec3, track = false, atGate = false;
+      const above = Z > RAMA_TOP + 30; // over the north end: the cone down onto the port
+      const out = rho > RAMA_HULL + 1500; // clear of the hull's side
+      const dirX = rho > 1 ? X / rho : 1, dirY = rho > 1 ? Y / rho : 0;
+      const still = (r: number, z: number) => vec3(
+        ex.x * dirX * r + ey.x * dirY * r + ez.x * z, ex.y * dirX * r + ey.y * dirY * r + ez.y * z, ex.z * dirX * r + ey.z * dirY * r + ez.z * z);
+      if (!above && !out) goal = still(RAMA_HULL + 2500, Z); // beside the hull: straight out from it first
+      else if (!above) goal = still(rho, RAMA_TOP + 1500); // then along, past the north end
+      else {
+        // Above the north end: down a cone onto the point over the port, which moves with it.
+        const h = Math.max(GATE, off);
+        goal = vec3(P.x + n.x * h, P.y + n.y * h, P.z + n.z * h);
+        track = true;
+        atGate = off <= GATE;
+      }
+      const dx = goal.x - q.x, dy = goal.y - q.y, dz = goal.z - q.z;
+      const d = Math.hypot(dx, dy, dz);
+      const gv = track ? now.vel : vec3();
+      const rv = vec3(ap.portVel.x - gv.x, ap.portVel.y - gv.y, ap.portVel.z - gv.z);
+      if (atGate && d < 1.5 && Math.hypot(rv.x, rv.y, rv.z) < 0.08 && ap.angle < 2 && ap.turnError < CAPTURE.turn / 2) this.phase = 'final';
+      const limit = clamp(0.02 * ap.range, 0.5, 25);
+      const v = Math.min(limit, Math.sqrt(0.6 * ship.rcsAccel * d), 0.15 * d + 0.3 * (atGate ? 0 : 1));
+      if (d > 1e-6) want = vec3((dx / d) * v, (dy / d) * v, (dz / d) * v);
+      want = vec3(want.x + gv.x, want.y + gv.y, want.z + gv.z);
+      if (track) ff = keepPace;
+      this.status = ap.range > 150
+        ? `Docking at ${name}, port ${this.port.name}: ${above ? 'over the hub' : 'round to the north end'}, ${ap.range < 1000 ? `${ap.range.toFixed(0)} m` : `${(ap.range / 1e3).toFixed(1)} km`} out`
+        : `Docking at ${name}, port ${this.port.name}: lining up, matching its roll`;
+    }
+    if (this.phase === 'final') {
+      const k = Math.min(0.3, 0.3 / Math.max(off, 1e-6));
+      want = vec3(now.vel.x - lat.x * k, now.vel.y - lat.y * k, now.vel.z - lat.z * k);
+      const steady = ap.angle < CAPTURE.angle / 2 && off < Math.max(0.25, 0.02 * along) && ap.turnError < CAPTURE.turn;
+      const closing = steady ? clamp(0.05 * along, 0.15, 0.3) : 0;
+      want.x -= n.x * closing; want.y -= n.y * closing; want.z -= n.z * closing;
+      ff = keepPace;
+      this.status = `Docking at ${name}, port ${this.port.name}: final approach, ${Math.max(0, along).toFixed(1)} m`;
+    }
+    // Velocity error, plus the push the moving port needs held (as a velocity error taken out in a second).
+    this.push(vec3(want.x - ap.portVel.x + ff.x, want.y - ap.portVel.y + ff.y, want.z - ap.portVel.z + ff.z));
+  }
+
   /** Fire the translation thrusters to take out a velocity error (system axes). */
   private push(err: Vec3): void {
     const ship = this.ship, c = ship.controls;
@@ -200,4 +275,4 @@ export class DockPilot {
 }
 
 /** True if the station has docking ports at all. */
-export const canDock = (b: Body) => b.def.kind === 'station' && stationPorts(b).length > 0;
+export const canDock = (b: Body) => (b.def.kind === 'station' || isVisitor(b)) && stationPorts(b).length > 0;

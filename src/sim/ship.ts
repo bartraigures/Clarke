@@ -7,13 +7,16 @@ import {
   type Elements, type Vec3,
 } from './kepler';
 import type { Body } from './system';
-import { qrotate, qturn, type Quat } from './quat';
+import { qFromAxes, qrotate, qturn, type Quat } from './quat';
 import {
   PACKET_GEAR, bodyFrame, contactState, fromFixedAxes, groundNormal, latLon, liftOff, landedState, noseOf, settle, settleNose, settleSquare, spinRate, toFixedAxes,
   type Contact, type Gear, type Ground, type Landed, type Touchdown,
 } from './surface';
 import { judgeLanding } from './landings';
 import { clampRefusal, judgeClamp, moveRock, pushRule, rockMass, type Grapple, type PushReport } from './grapple';
+import { RAMA_FLOOR, attitudeInBody, carriedBy, inShipAxes, isVisitor, spinVector, toBody, visitorBasis } from './rama';
+import { PACKET_DRY_KG, PACKET_PROP_KG, HAB_STEP, HAB_STEP_LOW, apparentG, axial, floorContact, habStep, within, type FloorContact } from './spinhab';
+import { classifyTouchdown } from './surface';
 
 /** A planned burn: a time, and a delta-v in the orbit's own frame, m/s. */
 export interface ManeuverNode {
@@ -233,6 +236,7 @@ function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: numb
 }
 
 const rcsDir = vec3(1, 0, 0), noseAxis = vec3(1, 0, 0), noseDir = vec3(), pushDir = vec3();
+const habC = { r: vec3(), v: vec3() };
 
 /** A Ship's state as plain data (see Ship.snapshot). */
 export interface ShipSnapshot {
@@ -249,7 +253,8 @@ export interface ShipSnapshot {
   crashed: boolean;
   wreckedOn: string | null;
   free: boolean;
-  docked: { station: string; offset: Vec3 } | null;
+  /** offset: system axes from the station's centre; for a spinning visitor, its body axes, with q her attitude in them. */
+  docked: { station: string; offset: Vec3; q?: Quat } | null;
   nodes: ManeuverNode[];
   armed: boolean;
   burn: { dir: Vec3; remaining: number } | null;
@@ -259,6 +264,9 @@ export interface ShipSnapshot {
   landed?: Landed | null;
   /** Landing legs deployed (save version 2). */
   gear?: boolean;
+  /** Inside a spinning habitat's air (its id), and standing on its floor (centre and attitude in its body axes). */
+  habitat?: string | null;
+  habLanded?: { pos: Vec3; q: Quat } | null;
 }
 
 /** With the legs stowed she comes down on her drive bell's rim, 56.25 m aft of her origin. */
@@ -422,8 +430,24 @@ export class Ship {
    * of millimetres a second matter. Limited to modest time warp.
    */
   free = false;
-  /** Set while docked: the ship is carried by the station, at this position (system axes, from the station's centre). */
-  docked: { station: Body; offset: Vec3 } | null = null;
+  /**
+   * Set while docked: the ship is carried by the station, at this position (system axes, from the station's centre).
+   * At a spinning visitor (Rama) the offset is in its turning body axes, and q is her attitude in them: she turns with it.
+   */
+  docked: { station: Body; offset: Vec3; q?: Quat } | null = null;
+  /**
+   * Attitude hold matching a spin (rad/s, system axes): with hold on, the thrusters bring her turn to
+   * this instead of to a stop, so she keeps her attitude in a turning body's frame (Rama's roll). Null: stop.
+   */
+  matchSpin: Vec3 | null = null;
+  /**
+   * Inside a spinning habitat (Rama): free flight there is integrated in its non-rotating frame,
+   * with thrust and drag from its turning air and nothing else (spinhab.ts). Set by enterHabitat;
+   * cleared when she flies out of it.
+   */
+  habitat: Body | null = null;
+  /** Standing on the habitat's floor, or wrecked on it: her centre and attitude in its turning body axes. */
+  habLanded: { pos: Vec3; q: Quat } | null = null;
   /** Set while standing on the ground: carried round by the turning body (src/sim/surface.ts). */
   landed: Landed | null = null;
   /** Landing legs deployed. Without them a touchdown is on the drive bell: damage at the least. */
@@ -496,6 +520,8 @@ export class Ship {
     Object.assign(this.v, v);
     this.docked = null;
     this.landed = null;
+    this.habitat = null;
+    this.habLanded = null;
     this.free = false;
     this.burn = null;
     this.nodes = [];
@@ -578,20 +604,23 @@ export class Ship {
   private turn(dt: number): void {
     const { torque, fine, hold } = this.controls;
     const w = this.w;
+    // The turn attitude hold works toward: none, or the spin being matched, in her own axes.
+    const goal = this.matchSpin ? inShipAxes(this.q, this.matchSpin) : null;
     if (dt > 30) {
       // Time is being skipped: any tumble would be a blur, so settle it.
-      if (hold) w.x = w.y = w.z = 0;
+      if (hold) Object.assign(w, goal ?? { x: 0, y: 0, z: 0 });
       return;
     }
     const authority = this.rcsAngular * (fine ? 0.1 : 1);
     for (let left = dt; left > 1e-9; ) {
       const h = Math.min(left, 0.02);
       for (const k of ['x', 'y', 'z'] as const) {
+        const aim = goal ? goal[k] : 0;
         if (torque[k] !== 0) w[k] += torque[k] * authority * h;
-        else if (hold && w[k] !== 0) {
-          // Counter-fire until the turn stops.
-          const cut = this.rcsAngular * h;
-          w[k] = Math.abs(w[k]) <= cut ? 0 : w[k] - Math.sign(w[k]) * cut;
+        else if (hold && w[k] !== aim) {
+          // Counter-fire until the turn stops (or matches the spin being held to).
+          const cut = this.rcsAngular * h, e = w[k] - aim;
+          w[k] = Math.abs(e) <= cut ? aim : w[k] - Math.sign(e) * cut;
         }
       }
       if (w.x !== 0 || w.y !== 0 || w.z !== 0) this.q = qturn(this.q, w.x * h, w.y * h, w.z * h);
@@ -600,6 +629,145 @@ export class Ship {
   }
 
   /** One step of free flight: gravity plus whatever the translation thrusters and the main drive are doing. */
+  /** Her own push now: pushDir (system axes) and its size, with the main drive's and thrusters' shares (m/s^2). */
+  private pushNow(): { a: number; main: number; rcs: number } {
+    const { thrust, fine } = this.controls;
+    const level = Math.hypot(thrust.x, thrust.y, thrust.z);
+    let rcs = 0;
+    rcsDir.x = rcsDir.y = rcsDir.z = 0;
+    if (level > 0 && this.dvLeft > 0) {
+      qrotate(this.q, thrust, rcsDir);
+      rcsDir.x /= level; rcsDir.y /= level; rcsDir.z /= level;
+      rcs = this.rcsAccel * Math.min(1, level) * (fine ? 0.1 : 1);
+    }
+    const main = this.dvLeft > 0 ? Math.min(1, Math.max(0, this.controls.main)) * this.accel : 0;
+    qrotate(this.q, noseAxis, noseDir);
+    const x = noseDir.x * main + rcsDir.x * rcs, y = noseDir.y * main + rcsDir.y * rcs, z = noseDir.z * main + rcsDir.z * rcs;
+    const a = Math.hypot(x, y, z);
+    if (a > 0) { pushDir.x = x / a; pushDir.y = y / a; pushDir.z = z / a; } else pushDir.x = pushDir.y = pushDir.z = 0;
+    return { a, main, rcs };
+  }
+
+  /** Mass for the air's drag, kg: dry, plus the propellant aboard (cargo left out). */
+  get dragMass(): number {
+    return PACKET_DRY_KG + PACKET_PROP_KG * this.propellant;
+  }
+
+  /** Fly into a spinning habitat's air (free flight only): from now on it is integrated in its frame. */
+  enterHabitat(b: Body): void {
+    if (this.docked || this.landed || this.habLanded || this.crashed) return;
+    if (!this.free) this.setFree(true);
+    this.burn = null;
+    this.habitat = b;
+  }
+
+  /** One step in a habitat's air: see spinhab.ts. */
+  private habDrift(dtMax: number): void {
+    const b = this.habitat!, d = b.def;
+    stateAt(d.elements!, b.orbitMu, this.t, habC.r, habC.v);
+    const p = vec3(this.r.x - habC.r.x, this.r.y - habC.r.y, this.r.z - habC.r.z);
+    const v = vec3(this.v.x - habC.v.x, this.v.y - habC.v.y, this.v.z - habC.v.z);
+    const low = RAMA_FLOOR - axial(d, p).r < 400;
+    const h = Math.min(dtMax, low ? HAB_STEP_LOW : HAB_STEP);
+    // Her push and nose at the start of the step and, turned through it, at the end.
+    const { a, main, rcs } = this.pushNow();
+    const push0 = vec3(pushDir.x * a, pushDir.y * a, pushDir.z * a), nose0 = { ...noseDir };
+    this.turn(h);
+    const e = this.pushNow();
+    habStep(d, p, v, push0, nose0, this.dragMass, h, vec3(pushDir.x * e.a, pushDir.y * e.a, pushDir.z * e.a), noseDir);
+    this.t += h;
+    this.dvSpent += (main + rcs) * h;
+    stateAt(d.elements!, b.orbitMu, this.t, habC.r, habC.v);
+    this.r.x = habC.r.x + p.x; this.r.y = habC.r.y + p.y; this.r.z = habC.r.z + p.z;
+    this.v.x = habC.v.x + v.x; this.v.y = habC.v.y + v.y; this.v.z = habC.v.z + v.z;
+    const fc = floorContact(d, p, v, this.q, this.w, this.gearNow, NOSE_TIP);
+    const lowest = Math.min(fc.height, fc.tipHeight);
+    if (lowest <= 0 && !(fc.down < 0 && lowest > -3)) this.habTouchdown(fc, p);
+    else if (!within(d, p)) this.habitat = null; // out through the passage: plain free flight again
+  }
+
+  /** Feet (or worse) on the habitat's floor: judged as on any ground, against the turning floor. */
+  private habTouchdown(fc: FloorContact, p: Vec3): void {
+    const b = this.habitat!, d = b.def, gear = this.gearNow;
+    let td: Touchdown;
+    if (fc.tipHeight < fc.height) {
+      td = { kind: 'crash', site: null, pad: null, damage: 1, impact: Math.hypot(Math.max(0, fc.down), 0.5 * fc.side), reason: 'came down nose first' };
+    } else {
+      td = classifyTouchdown(fc, d.id, gear, []);
+      if (!this.gear && td.kind !== 'crash') {
+        const damage = Math.min(1, td.damage + 0.5);
+        td = damage >= 1
+          ? { ...td, kind: 'crash', damage: 1, reason: 'came down on her drive bell with the legs stowed, and broke her back' }
+          : { ...td, kind: 'hard', damage, reason: 'came down on her drive bell with the legs stowed' };
+      }
+    }
+    if (td.kind !== 'crash' && this.hull - td.damage <= 0) td = { ...td, kind: 'crash', damage: 1, reason: `${td.reason}: the damaged hull gave way` };
+    if (td.kind === 'ground') td = { ...td, reason: `down on the floor of ${d.name}` };
+    this.touchdown = { ...td, t: this.t, down: fc.down, side: fc.side, tilt: fc.tilt, rate: fc.rate };
+    if (td.kind === 'crash') {
+      this.wreck(`the floor of ${d.name}`);
+      this.controls.main = 0;
+      // The wreck lies where she struck, carried round with it.
+      this.habLanded = { pos: toBody(d, p.x, p.y, p.z, this.t), q: attitudeInBody(d, this.q, this.t) };
+      return;
+    }
+    this.hull = Math.max(0, this.hull - td.damage);
+    // Stand her upright on her legs where her feet touched, keeping her heading.
+    const nose = noseOf(this.q);
+    const feet = vec3(p.x - nose.x * gear.foot, p.y - nose.y * gear.foot, p.z - nose.z * gear.foot);
+    const ax = axial(d, feet), up = vec3(-ax.out.x, -ax.out.y, -ax.out.z);
+    const { ez } = visitorBasis(d);
+    const foot = vec3(ez.x * ax.z + ax.out.x * RAMA_FLOOR, ez.y * ax.z + ax.out.y * RAMA_FLOOR, ez.z * ax.z + ax.out.z * RAMA_FLOOR);
+    const centre = vec3(foot.x + up.x * gear.foot, foot.y + up.y * gear.foot, foot.z + up.z * gear.foot);
+    const yb = qrotate(this.q, vec3(0, 1, 0), vec3());
+    const k = yb.x * up.x + yb.y * up.y + yb.z * up.z;
+    let y = vec3(yb.x - k * up.x, yb.y - k * up.y, yb.z - k * up.z);
+    const yl = Math.hypot(y.x, y.y, y.z);
+    y = yl > 1e-6 ? vec3(y.x / yl, y.y / yl, y.z / yl) : vec3(ez.x, ez.y, ez.z);
+    const z = vec3(up.y * y.z - up.z * y.y, up.z * y.x - up.x * y.z, up.x * y.y - up.y * y.x);
+    const q = qFromAxes(up, y, z);
+    this.habLanded = { pos: toBody(d, centre.x, centre.y, centre.z, this.t), q: attitudeInBody(d, q, this.t) };
+    this.free = false;
+    this.burn = null;
+    this.nodes = [];
+    this.armed = false;
+    this.controls.main = 0;
+    this.w.x = this.w.y = this.w.z = 0;
+    this.carryHab();
+    this.version++;
+  }
+
+  /** Standing on a habitat's floor: carried round by it. */
+  private carryHab(): void {
+    const b = this.habitat!, h = this.habLanded!;
+    stateAt(b.def.elements!, b.orbitMu, this.t, habC.r, habC.v);
+    const c = carriedBy(b.def, habC, h.pos, h.q, this.t);
+    Object.assign(this.r, c.r);
+    Object.assign(this.v, c.v);
+    this.q = c.q;
+  }
+
+  /** On a habitat's floor: is her push up (toward the axis) more than the floor's apparent gravity? */
+  private habLiftsOff(): boolean {
+    if (!this.habLanded || this.dvLeft <= 0) return false;
+    this.carryHab();
+    const d = this.habitat!.def, { a } = this.pushNow();
+    stateAt(d.elements!, this.habitat!.orbitMu, this.t, habC.r, habC.v);
+    const ax = axial(d, vec3(this.r.x - habC.r.x, this.r.y - habC.r.y, this.r.z - habC.r.z));
+    const along = -(pushDir.x * ax.out.x + pushDir.y * ax.out.y + pushDir.z * ax.out.z);
+    return a * along > apparentG(ax.r);
+  }
+
+  /** Leave the habitat's floor: free flight in its air, moving with the floor and turning with it. */
+  habLiftOff(): void {
+    if (!this.habLanded || this.crashed) return;
+    this.carryHab();
+    this.habLanded = null;
+    this.free = true;
+    Object.assign(this.w, inShipAxes(this.q, spinVector(this.habitat!.def)));
+    this.version++;
+  }
+
   private drift(dtMax: number): void {
     const { thrust, fine } = this.controls;
     const level = Math.hypot(thrust.x, thrust.y, thrust.z);
@@ -858,7 +1026,8 @@ export class Ship {
 
   /** Switch between riding an exact orbit and stepping under real forces. */
   setFree(on: boolean): void {
-    if (on === this.free || this.docked || this.crashed || this.landed) return;
+    if (on === this.free || this.docked || this.crashed || this.landed || this.habLanded) return;
+    if (!on && this.habitat) return; // in the air inside: always stepped
     if (!on && this.ground) {
       // Over known ground a ship on a path into the body stays in free flight, where the
       // true ground is felt: on rails only the mean radius is (and Midbay is 680 m below it).
@@ -874,7 +1043,9 @@ export class Ship {
 
   /** Fix the ship to a station at its present attitude, with the ship's origin at `offset` from the station's centre. */
   dock(station: Body, offset: Vec3): void {
-    this.docked = { station, offset: { ...offset } };
+    this.docked = isVisitor(station)
+      ? { station, offset: toBody(station.def, offset.x, offset.y, offset.z, this.t), q: attitudeInBody(station.def, this.q, this.t) }
+      : { station, offset: { ...offset } };
     this.free = false;
     this.w.x = this.w.y = this.w.z = 0;
     this.nodes = [];
@@ -886,16 +1057,26 @@ export class Ship {
   undock(push: Vec3): void {
     if (!this.docked) return;
     this.carry();
+    // Off a spinning body she keeps its turn (the pilot's attitude hold then stops it, or matches it).
+    const spin = isVisitor(this.docked.station) ? inShipAxes(this.q, spinVector(this.docked.station.def)) : null;
     this.docked = null;
     this.v.x += push.x; this.v.y += push.y; this.v.z += push.z;
+    if (spin) Object.assign(this.w, spin);
     this.free = true;
     this.setOrbitFromState();
   }
 
   /** While docked the station carries the ship. */
   private carry(): void {
-    const { station, offset } = this.docked!;
+    const { station, offset, q } = this.docked!;
     stateAt(station.def.elements!, station.orbitMu, this.t, this.r, this.v);
+    if (q) {
+      const c = carriedBy(station.def, { r: this.r, v: this.v }, offset, q, this.t);
+      Object.assign(this.r, c.r);
+      Object.assign(this.v, c.v);
+      this.q = c.q;
+      return;
+    }
     this.r.x += offset.x; this.r.y += offset.y; this.r.z += offset.z;
   }
 
@@ -911,6 +1092,16 @@ export class Ship {
       this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
       return;
     }
+    if (this.habLanded) {
+      // On the habitat's floor: its turning carries her, until the drive lifts her off it.
+      if (this.crashed || !this.habLiftsOff()) {
+        this.t = Math.max(this.t, tTarget);
+        this.carryHab();
+        this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
+        return;
+      }
+      this.habLiftOff();
+    }
     if (this.landed) {
       // Opening the throttle past her weight is lifting off: free flight takes over for the rest of the step.
       if (!this.liftsOff() || this.crashed) {
@@ -921,13 +1112,23 @@ export class Ship {
       }
       this.liftOffNow();
     }
-    if (tTarget > this.t) this.turn(tTarget - this.t);
+    // In a habitat's air she turns step by step with the flight (her push follows her nose round it).
+    if (tTarget > this.t && !(this.free && this.habitat)) this.turn(tTarget - this.t);
     for (let guard = 0; this.t < tTarget && !this.crashed && guard < 20000; guard++) {
       if (this.landed) {
         // Touched down during this step: the ground has her for the rest of it.
         this.t = tTarget;
         this.carryLanded();
         break;
+      }
+      if (this.habLanded) {
+        this.t = tTarget;
+        this.carryHab();
+        break;
+      }
+      if (this.free && this.habitat) {
+        this.habDrift(tTarget - this.t);
+        continue;
       }
       if (this.burn) {
         this.thrust(tTarget - this.t);
@@ -945,7 +1146,7 @@ export class Ship {
       else if (tNext === this.event.t) this.transition();
     }
     // Under thrust the orbit changes continuously; keep the instantaneous one for readouts.
-    if (this.burn || this.free || this.landed) this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
+    if (this.burn || this.free || this.landed || this.habLanded) this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
     if (this.burn) this.setOrbitFromState();
   }
 
@@ -1150,13 +1351,15 @@ export class Ship {
       q: [...this.q] as Quat, w: c(this.w),
       dvSpent: this.dvSpent, hull: this.hull, crashed: this.crashed, wreckedOn: this.wreckedOn,
       free: this.free,
-      docked: this.docked ? { station: this.docked.station.def.id, offset: c(this.docked.offset) } : null,
+      docked: this.docked ? { station: this.docked.station.def.id, offset: c(this.docked.offset), ...(this.docked.q ? { q: [...this.docked.q] as Quat } : {}) } : null,
       nodes: this.nodes.map((n) => ({ ...n, ...(n.inertial ? { inertial: c(n.inertial) } : {}) })),
       armed: this.armed,
       burn: this.burn ? { dir: c(this.burn.dir), remaining: this.burn.remaining } : null,
       hold: this.controls.hold, fine: this.controls.fine,
       landed: this.landed ? { ...this.landed, q: [...this.landed.q] as Quat } : null,
       gear: this.gear,
+      habitat: this.habitat?.def.id ?? null,
+      habLanded: this.habLanded ? { pos: c(this.habLanded.pos), q: [...this.habLanded.q] as Quat } : null,
     };
   }
 
@@ -1179,7 +1382,8 @@ export class Ship {
     this.crashed = s.crashed;
     this.wreckedOn = s.wreckedOn;
     this.free = s.free;
-    this.docked = station ? { station, offset: { ...s.docked!.offset } } : null;
+    this.docked = station ? { station, offset: { ...s.docked!.offset }, ...(s.docked!.q ? { q: [...s.docked!.q] as Quat } : {}) } : null;
+    if (this.docked) this.carry();
     this.nodes = s.nodes.map((n) => ({ ...n, ...(n.inertial ? { inertial: { ...n.inertial } } : {}) }));
     this.armed = s.armed;
     this.burn = s.burn ? { dir: { ...s.burn.dir }, remaining: s.burn.remaining } : null;
@@ -1192,6 +1396,9 @@ export class Ship {
     this.gear = s.gear ?? false;
     this.touchdown = null;
     if (this.landed) this.carryLanded();
+    this.habitat = s.habitat ? body(s.habitat) : null;
+    this.habLanded = this.habitat && s.habLanded ? { pos: { ...s.habLanded.pos }, q: [s.habLanded.q[0], s.habLanded.q[1], s.habLanded.q[2], s.habLanded.q[3]] } : null;
+    if (this.habLanded) this.carryHab();
     this.event = findEvent(this.parent, this.el, this.t);
     this.version++;
   }

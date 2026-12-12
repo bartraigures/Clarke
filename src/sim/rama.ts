@@ -10,6 +10,7 @@
 // So its velocity always lies across the axis, and a ship that holds station
 // behind it on its path waits beside the middle of its long side.
 import { stateAt, vec3, type Elements, type Vec3 } from './kepler';
+import { qFromAxes, qmul, qrotate, type Quat } from './quat';
 import { AU, DAY, SOL, type BodyDef } from './sol';
 import type { Body } from './system';
 
@@ -36,6 +37,24 @@ export const RAMA_OPENING = 300;
 export const RAMA_HUB_R = 1500, RAMA_HUB_H = 120;
 /** A narrower collar on top of the hub, round the passage: radius and height, m. */
 export const RAMA_COLLAR_R = 700, RAMA_COLLAR_H = 50;
+/** The top of the collar, where the passage opens to space, m along the axis. */
+export const RAMA_TOP = RAMA_HALF + RAMA_HUB_H + RAMA_COLLAR_H;
+/**
+ * The docking flange: a ring across the mouth of the passage, flush with the
+ * collar's top, narrowing the way in to RAMA_FLANGE_IN (140 m across, room
+ * enough for a 20 m ship). Its three ports face out along the axis at
+ * RAMA_PORT_R from it, where the flange moves at only omega r = 3.1 m/s and a
+ * ship keeping pace needs omega^2 r = 0.1 m/s^2 toward the axis: within a
+ * Packet's thrusters (0.25 m/s^2). Ports further out would not be.
+ */
+export const RAMA_FLANGE_IN = 70, RAMA_FLANGE_T = 20, RAMA_PORT_R = 100;
+/** How far a port's collar stands proud of the flange, m (as docking.ts COLLAR). */
+const PORT_COLLAR = 4;
+/**
+ * The inner end caps' terraces: rings whose inner edges are at these radii (m),
+ * each RAMA_TERRACE_STEP nearer the middle than the one inside it.
+ */
+export const RAMA_TERRACES = [2200, 4200, 6200, 8200], RAMA_TERRACE_STEP = 120;
 /** Three domes round the north hub: distance from the axis, radius, m; the first at this angle (body axes). */
 export const RAMA_DOME_RHO = 4000, RAMA_DOME_R = 350, RAMA_DOME_A0 = Math.PI / 2;
 /** Low ridges from the hub out to each dome: half-width and height, m. */
@@ -162,6 +181,16 @@ export function ramaBodyClearance(x: number, y: number, z: number): number {
   // The hub round the passage, and the low boss on the south cap.
   d = Math.min(d, Math.max(cappedCylinder(rho, z, RAMA_HUB_R, RAMA_HALF - 10, top), -hole));
   d = Math.min(d, Math.max(cappedCylinder(rho, z, RAMA_COLLAR_R, top - 10, top + RAMA_COLLAR_H), -hole));
+  // The docking flange across the passage mouth, and the port collars on it.
+  d = Math.min(d, Math.max(cappedCylinder(rho, z, RAMA_OPENING + 5, RAMA_TOP - RAMA_FLANGE_T, RAMA_TOP), RAMA_FLANGE_IN - rho));
+  // The terraces of the inner end caps (inside the cavity, standing in from each end wall).
+  const az = Math.abs(z), inEnd = RAMA_HALF - RAMA_CAP_WALL;
+  if (az > inEnd - RAMA_TERRACES.length * RAMA_TERRACE_STEP - 10 && rho < RAMA_FLOOR + 10) {
+    for (let k = 0; k < RAMA_TERRACES.length; k++) {
+      const step = cappedCylinder(rho, az, RAMA_FLOOR + 50, inEnd - (k + 1) * RAMA_TERRACE_STEP, inEnd + 10);
+      d = Math.min(d, Math.max(step, RAMA_TERRACES[k] - rho));
+    }
+  }
   d = Math.min(d, cappedCylinder(rho, z, RAMA_SOUTH_R, -RAMA_HALF - RAMA_SOUTH_H, -RAMA_HALF + 10));
   // Near the north cap only: the three domes and the ridges out to them.
   if (z > RAMA_HALF - RAMA_DOME_R && rho < RAMA_DOME_RHO + RAMA_DOME_R + 50) {
@@ -207,4 +236,54 @@ export function visitorClearance(def: BodyDef, sx: number, sy: number, sz: numbe
   }
   const p = toBody(def, sx, sy, sz, t);
   return ramaBodyClearance(p.x, p.y, p.z);
+}
+
+// ---------------------------------------------------------------- its ports, and riding with it
+
+export interface BodyPort { pos: Vec3; axis: Vec3; name: string }
+/** The three docking ports on the flange, in body axes: facing out along the axis, 120 degrees apart, beside the domes' bearings. */
+export const RAMA_PORTS: BodyPort[] = ['A', 'B', 'C'].map((name, k) => {
+  const a = RAMA_DOME_A0 + (k * 2 * Math.PI) / 3;
+  return { pos: vec3(RAMA_PORT_R * Math.cos(a), RAMA_PORT_R * Math.sin(a), RAMA_TOP + PORT_COLLAR), axis: vec3(0, 0, 1), name };
+});
+
+/** Its attitude at time t: turns body axes into system axes. */
+export function bodyQuat(def: BodyDef, t: number): Quat {
+  const { ex, ey, ez } = visitorBasis(def);
+  const a = spinAngle(t), c = Math.cos(a), s = Math.sin(a);
+  const x = vec3(ex.x * c + ey.x * s, ex.y * c + ey.y * s, ex.z * c + ey.z * s);
+  const y = vec3(-ex.x * s + ey.x * c, -ex.y * s + ey.y * c, -ex.z * s + ey.z * c);
+  return qFromAxes(x, y, ez);
+}
+
+/** omega x r: the velocity (system axes) of a point fixed to it at p (system axes, from its centre). */
+export function spinVelocity(def: BodyDef, p: Vec3): Vec3 {
+  const w = spinVector(def);
+  return vec3(w.y * p.z - w.z * p.y, w.z * p.x - w.x * p.z, w.x * p.y - w.y * p.x);
+}
+
+/**
+ * Something fixed to it (a docked or landed ship): its place relative to the
+ * visitor's parent, velocity and attitude at time t, from its place `pos` and
+ * attitude `q` in body axes. `centre` is the visitor's own state relative to its parent.
+ */
+export function carriedBy(def: BodyDef, centre: { r: Vec3; v: Vec3 }, pos: Vec3, q: Quat, t: number): { r: Vec3; v: Vec3; q: Quat } {
+  const p = fromBody(def, pos.x, pos.y, pos.z, t);
+  const u = spinVelocity(def, p);
+  return {
+    r: vec3(centre.r.x + p.x, centre.r.y + p.y, centre.r.z + p.z),
+    v: vec3(centre.v.x + u.x, centre.v.y + u.y, centre.v.z + u.z),
+    q: qmul(bodyQuat(def, t), q),
+  };
+}
+
+/** The reverse: an attitude in system axes, in body axes at time t. */
+export function attitudeInBody(def: BodyDef, q: Quat, t: number): Quat {
+  const b = bodyQuat(def, t);
+  return qmul([-b[0], -b[1], -b[2], b[3]], q);
+}
+
+/** A vector in system axes, in a ship's own axes (q its attitude). */
+export function inShipAxes(q: Quat, v: Vec3): Vec3 {
+  return qrotate([-q[0], -q[1], -q[2], q[3]], v, vec3());
 }
