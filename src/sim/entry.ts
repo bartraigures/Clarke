@@ -38,8 +38,9 @@
 // whatever the flight gives; nothing is fudged.
 import { elementsFromState, meanMotion, stateAt, vec3, type Vec3 } from './kepler';
 import type { Body } from './system';
-import { G0, airOf, density, type Air, type AirTrim } from './aero';
-import { NO_PUSH, airGridStep, newSample, sampleAt, type AirCtx, type AirSample, type Attitude } from './airflight';
+import { AIR_RULES, G0, airOf, density, scaleHeight, type Air, type AirTrim } from './aero';
+import { MILD_AIR_SPEED } from './worldground';
+import { NO_PUSH, airGridStep, flyAir, newSample, sampleAt, type AirCtx, type AirSample, type Attitude, type Skin } from './airflight';
 import { bodyFrame, pointFrame, type Aim, type Gear } from './surface';
 
 const D = Math.PI / 180;
@@ -115,6 +116,95 @@ export function modelAir(air: Air): Air {
   return out;
 }
 
+/**
+ * Deep, slow air (docs/atmospheres.md, "Deep air"): a world whose orbital
+ * speed at the ground is under MILD_AIR_SPEED (worldground.ts airSeverity
+ * 'mild': Titan, and generated low-gravity worlds with thick air). Its air
+ * reaches far up and she meets it slowly, so the flight down takes hours,
+ * not minutes: the deorbit aims for a periapsis the air surely captures
+ * (captureHeight), the predictions fly further ahead, and the bank is
+ * solved at a cadence set by the time left (DEEP). Everything else (the
+ * bank's predictor-corrector, the airbrake, the terminal descent) is the
+ * same guidance as Earth's.
+ */
+export const DEEP = {
+  /**
+   * The deorbit's vacuum periapsis goes no higher than where a grazing pass
+   * (her path through a column of air rho sqrt(2 pi r H)) meets this many
+   * times her ballistic coefficient of air: her speed falls by e at 1, so 3
+   * captures her with room for the bank to steer either way.
+   */
+  capture: 3,
+  /** Bank solved no more often than every (time to go) times this, s: hypersonic, and slow (ENTRY.vLate). */
+  everyShare: 1 / 600,
+  everyShareLate: 1 / 200,
+  /** While the air pushes her less than this, g, the bank is solved only every `quietEvery` s (nothing to steer with yet). */
+  quietG: 0.005,
+  quietEvery: 60,
+  /** The climb: no faster than this share of her terminal speed through the thick of the air (climbCap). */
+  climbCap: 1,
+  /** The climb's pitch-over is stretched to, and the burn takes over at, the height where the air thins to this, kg/m^3 (Titan about 150 km). */
+  climbRho: 3e-3,
+  /** On the coast up through the air, the apoapsis is topped up when drag has taken this much off it, m. */
+  apoSlack: 2000,
+  /** The glide (glideSteer) flies this many times the glide ratio the miss needs, to close it early. */
+  glideGain: 1.5,
+};
+
+/** Does this world have deep, slow air (see DEEP)? */
+export function deepAir(body: Body): boolean {
+  return !!airOf(body.def) && Math.sqrt(body.def.mu / body.def.radius) < MILD_AIR_SPEED;
+}
+
+/**
+ * Height over the mean radius, m, of the lowest vacuum periapsis a deorbit
+ * from a deep-air world's parking orbit aims for (DEEP.capture): where the
+ * air column of a grazing pass, rho sqrt(2 pi r H), is DEEP.capture times
+ * her ballistic coefficient (mass over hypersonic base-first drag area).
+ * Titan, the Lighter (840 kg/m^2): about 170 km.
+ */
+export function captureHeight(ctx: AirCtx): number {
+  const beta = ctx.mass / Math.max(1, ctx.shape.tail);
+  const col = (h: number) => density(ctx.air, h) * Math.sqrt(TAU * (ctx.R + h) * scaleHeight(ctx.air, h));
+  let lo = Math.max(0, ctx.air.h0), hi = ctx.air.top;
+  if (col(lo) < DEEP.capture * beta) return lo;
+  for (let i = 0; i < 50; i++) {
+    const mid = (lo + hi) / 2;
+    if (col(mid) > DEEP.capture * beta) lo = mid; else hi = mid;
+  }
+  return lo;
+}
+
+/** Retrograde delta-v at (r, v) to bring the vacuum periapsis down to radius rp, m/s (0 if it is already there). */
+export function periapsisDv(r: Vec3, v: Vec3, mu: number, rp: number): number {
+  const peri = (dv: number) => {
+    const vm = len(v), v1 = mul(v, (vm - dv) / vm);
+    const h = len(cross(r, v1)), E = dot(v1, v1) / 2 - mu / len(r);
+    const a = -mu / (2 * E), e = Math.sqrt(Math.max(0, 1 + (2 * E * h * h) / (mu * mu)));
+    return E < 0 ? a * (1 - e) : (h * h) / mu / (1 + e);
+  };
+  if (peri(0) <= rp) return 0;
+  let lo = 0, hi = len(v);
+  for (let k = 0; k < 60; k++) {
+    const m = (lo + hi) / 2;
+    if (peri(m) > rp) lo = m; else hi = m;
+  }
+  return (lo + hi) / 2;
+}
+
+/**
+ * The deorbit's retrograde delta-v from (r, v): to meet the entry interface
+ * at entryAngle; on a deep-air world, at least enough to bring the vacuum
+ * periapsis down to captureHeight (the entry angle at an interface 700 km up
+ * would only graze it).
+ */
+export function deorbitDvFor(body: Body, ctx: AirCtx, r: Vec3, v: Vec3): number {
+  const mu = body.def.mu;
+  const dv = deorbitDv(r, v, mu, body.def.radius + entryInterface(ctx.air), entryAngle(body));
+  if (!deepAir(body)) return dv;
+  return Math.max(dv, periapsisDv(r, v, mu, body.def.radius + captureHeight(ctx)));
+}
+
 /** A world's entry interface height over its mean radius, m. */
 export function entryInterface(air: Air): number {
   let h = air.top;
@@ -160,6 +250,14 @@ export function brakeHeight(fall: number, aD: number, b: number, gate = ENTRY.ga
   return gate + stop + 1.5 * fall; // 1.5 s for the nose to settle and the drive to come up
 }
 
+/** Half an orbit's period from (r, v), s (0 unbound): the longest coast down to the air from a parking orbit. */
+function coastTime(mu: number, r: Vec3, v: Vec3): number {
+  const E = dot(v, v) / 2 - mu / len(r);
+  if (!(E < 0)) return 0;
+  const a = -mu / (2 * E);
+  return Math.PI * Math.sqrt((a * a * a) / mu);
+}
+
 /**
  * Fly her ahead, unpowered, holding a lift vector `sigma` from up at `alpha`,
  * from (r, v, t) until she is down to where the airbrake would light (over
@@ -175,7 +273,7 @@ export function flyEntry(
   const att: Attitude = { trim: liftTrim(alpha, sigma), q: [0, 0, 0, 1] };
   const r = { ...r0 }, v = { ...v0 };
   let t = t0;
-  const tMax = o.tMax ?? t0 + 4 * 3600, maxSteps = o.maxSteps ?? 20000;
+  const tMax = o.tMax ?? t0 + 4 * 3600 + coastTime(ctx.mu, r0, v0), maxSteps = o.maxSteps ?? 20000;
   const s = newSample();
   sampleAt(ctx, att, NO_PUSH, r, v, s);
   const top = ctx.air.top, Rm = ctx.R;
@@ -304,6 +402,7 @@ export function planDeorbit(body: Body, aim: Aim, veh: EntryVehicle, s: { t: num
   const mu = body.def.mu, air = veh.ctx.air;
   const rEI = body.def.radius + entryInterface(air);
   const gamma = entryAngle(body);
+  const deep = deepAir(body);
   const el = elementsFromState(s.r, s.v, mu, s.t);
   const n = unit(cross(s.r, s.v));
   const w0 = el.e < 1 ? meanMotion(el.a, mu) : len(cross(s.r, s.v)) / dot(s.r, s.r);
@@ -315,7 +414,7 @@ export function planDeorbit(body: Body, aim: Aim, veh: EntryVehicle, s: { t: num
   for (let k = 0; k < 8; k++) {
     const r = vec3(), v = vec3();
     stateAt(el, mu, tb, r, v);
-    const dvm = deorbitDv(r, v, mu, rEI, gamma);
+    const dvm = deep ? deorbitDvFor(body, veh.ctx, r, v) : deorbitDv(r, v, mu, rEI, gamma);
     const dv = mul(unit(v), -dvm);
     const v1 = add(v, dv);
     const e = flyEntry(veh.ctx, veh.alpha, ENTRY.sigmaPlan, r, v1, tb, { aimRadius: aim.groundRadius, brakeAccel: veh.brakeAccel, feet: veh.feet, coarse: true });
@@ -353,6 +452,8 @@ export interface BankState {
   /** Predicted peaks, g and W/m^2. */
   peakG: number;
   peakHeat: number;
+  /** When the last prediction ended (the airbrake's ignition), s. */
+  tEnd?: number;
 }
 
 export const newBank = (sigma = ENTRY.sigmaPlan): BankState => ({ cmd: sigma, now: sigma, solved: -Infinity, reversed: -Infinity, reversals: 0, down: NaN, cross: NaN, end: '', peakG: 0, peakHeat: 0 });
@@ -372,7 +473,7 @@ export function solveBank(body: Body, aim: Aim, veh: EntryVehicle, s: { t: numbe
   const V = len(rel);
   b.solved = s.t;
   const record = (e: EntryEnd, m: { down: number; cross: number }) => {
-    b.down = m.down; b.cross = m.cross; b.end = e.end; b.peakG = e.peakG; b.peakHeat = e.peakHeat;
+    b.down = m.down; b.cross = m.cross; b.end = e.end; b.peakG = e.peakG; b.peakHeat = e.peakHeat; b.tEnd = e.t;
   };
   if (V < ENTRY.vLate) {
     // Slow: all round. The end's own drift (her ground speed there) carries her on while the airbrake works.
@@ -456,6 +557,75 @@ export function solveBank(body: Body, aim: Aim, veh: EntryVehicle, s: { t: numbe
   record(x.e, x.m);
 }
 
+/** The glide's command (glideSteer). */
+export interface GlideCommand {
+  /** Lift vector from up, rad (as BankState.cmd), and the trim angle that gives the lift wanted, rad. */
+  sigma: number;
+  alpha: number;
+  /** Time to the airbrake's height, s, and where she would come down drifting as she is: m east and north of the aim. */
+  tgo: number;
+  missE: number;
+  missN: number;
+}
+
+/**
+ * Slow, deep in the air (deep air, under ENTRY.vLate): she falls near her
+ * terminal speed, steeply, and her lift is a push across the ground in
+ * whatever way she rolls it. Across the ground, drag damps any drift in
+ * V / (drag) seconds (some 20 s on Titan near the ground), so her ground
+ * speed settles at her lift over drag times her fall: she glides at that
+ * ratio. So no predictor: an explicit glide law, every tick.
+ *   drift       where she would come down as she is going: her ground
+ *               speed carried on for its damping time;
+ *   lift        rolled to point the push at the aim (the bank, on the same
+ *               axes as aero.ts trimAxes), and only as strong as wanted:
+ *               the glide ratio that covers the drift's miss in the height
+ *               left (a little more, to close early), up to ldMax, as a
+ *               trim angle (trimAlpha);
+ *   time to go  the fall to the airbrake's height at the terminal speed,
+ *               which grows as the air thins with height (her fall now,
+ *               scaled by the square root of the density ratio): for the
+ *               readout.
+ * `drag` is the air's push now (system axes, m/s^2), `air` the guidance's
+ * model air, `stop` the height over the aim's ground where the glide ends.
+ */
+export function glideSteer(body: Body, aim: Aim, air: Air, s: { t: number; r: Vec3; v: Vec3 }, drag: Vec3, stop: number, ldMax = 0.3): GlideCommand {
+  const fr = pointFrame(body, aim.lat, aim.lon, aim.groundRadius, s.t);
+  const d = sub(s.r, fr.origin), rel = sub(s.v, cross(fr.w, s.r));
+  const pE = dot(d, fr.east), pN = dot(d, fr.north), hAim = dot(d, fr.up);
+  const uE = dot(rel, fr.east), uN = dot(rel, fr.north), fall = Math.max(1, -dot(rel, fr.up));
+  const V = len(rel), aD = Math.max(1e-6, len(drag));
+  // Time to go: the fall's speed scales as 1 / sqrt(density) (terminal), integrated down to `stop`.
+  const R = body.def.radius, ground = aim.groundRadius - R;
+  const h0 = len(s.r) - R, rho0 = density(air, h0);
+  let tgo = 0;
+  const n = 40, span = Math.max(1, hAim - stop);
+  for (let i = 0; i < n; i++) {
+    const h = ground + stop + (span * (i + 0.5)) / n;
+    tgo += span / n / (fall * Math.sqrt(rho0 / Math.max(1e-12, density(air, h))));
+  }
+  tgo = Math.max(tgo, 1);
+  // Her drift: the ground speed she has, damped by drag in V / aD.
+  const carry = Math.min(V / aD, tgo);
+  const missE = pE + uE * carry, missN = pN + uN * carry;
+  // The push across the ground wanted: toward the aim (system axes).
+  const want = add(mul(fr.east, -missE), mul(fr.north, -missN));
+  // Lift lies square to her motion through the air: the part of the push it can give, on trimAxes' axes.
+  const u = V > 1e-6 ? mul(rel, 1 / V) : mul(fr.up, -1);
+  const up = unit(s.r);
+  let l = sub(up, mul(u, dot(up, u)));
+  if (len(l) < 1e-9) {
+    const a = Math.abs(u.x) < 0.9 ? vec3(1, 0, 0) : vec3(0, 1, 0);
+    l = sub(a, mul(u, dot(a, u)));
+  }
+  l = unit(l);
+  const side = cross(u, l);
+  const wp = sub(want, mul(u, dot(want, u)));
+  const sigma = Math.atan2(dot(wp, side), dot(wp, l));
+  const ld = clamp((DEEP.glideGain * Math.hypot(missE, missN)) / span, 0, ldMax);
+  return { sigma, alpha: trimAlpha(ld), tgo, missE, missN };
+}
+
 /** Roll the flown bank toward the command at ENTRY.rollRate over dt (the short way round). */
 export function rollBank(b: BankState, dt: number): void {
   const d = wrapPi(b.cmd - b.now), step = ENTRY.rollRate * dt;
@@ -525,6 +695,107 @@ export interface AirAscentPlan {
    * is under qMax, W/m^2 (the skin's radiative equilibrium at its limit).
    */
   heat?: { air: Air; k: number; rn: number; qMax: number };
+  /**
+   * Deep air (DEEP; absent elsewhere): the climb through the thick of it at
+   * no more than `cap` times her terminal speed there (drag k rho V^2 equal
+   * to her weight: the speed at which gravity and drag losses together are
+   * least, the sum 2 g / V_t a metre), nose first; pitched over on a schedule
+   * stretched to the height `top` where the air thins to DEEP.climbRho, and
+   * handed to the burn there; on the coast to apoapsis through the upper
+   * air, the apoapsis topped up as drag wears it down.
+   */
+  deep?: { k: number; cap: number; top: number };
+}
+
+/** Her terminal speed nose first at height h, m/s (k: drag area over twice her mass, m^2/kg). */
+export function climbCap(p: AirAscentPlan, h: number, g: number): number {
+  const air = airOf(p.body.def);
+  if (!p.deep || !air) return Infinity;
+  return p.deep.cap * Math.sqrt(g / (p.deep.k * Math.max(1e-12, density(air, h))));
+}
+
+/**
+ * Delta-v a climb from the ground to a round orbit of radius `orbit` takes
+ * through deep air (DEEP), m/s, for a ship of drag area over twice her mass
+ * k (nose first, subsonic): her terminal-speed climb through the thick of
+ * it costs 2 g / V_t a metre (her weight and the drag, equal), summed up to
+ * where the burn takes over; then the orbit's speed there, the climb on to
+ * the orbit and the circularising, with a share for steering and the drag
+ * still met above (measured: Titan, the Lighter, about 5.5 km/s against 5.6
+ * estimated; deepair.test.ts).
+ */
+export function deepClimbNeed(body: Body, k: number, orbit: number): number {
+  const air = airOf(body.def);
+  if (!air) return 0;
+  const mu = body.def.mu, R = body.def.radius;
+  const top = heightOfDensity(air, DEEP.climbRho);
+  let loss = 0;
+  const dh = Math.max(100, top / 400);
+  for (let h = dh / 2; h < top; h += dh) {
+    const g = mu / ((R + h) * (R + h));
+    loss += (2 * g / (DEEP.climbCap * Math.sqrt(g / (k * density(air, h))))) * dh;
+  }
+  // From the top of the thick air: the speed of a transfer to the orbit's height, and the circularising there.
+  const r1 = R + top, a = (r1 + orbit) / 2;
+  const transfer = Math.sqrt(mu * (2 / r1 - 1 / a));
+  const circ = Math.sqrt(mu / orbit) - Math.sqrt(mu * (2 / orbit - 1 / a));
+  return 1.25 * (loss + transfer + circ) + 100;
+}
+
+/** What the air would do to her on the way down (entryCheck). */
+export interface EntryCheck {
+  /** Why the autopilot will not take her down, or null. */
+  refusal: string | null;
+  /** How the flight ahead ended, its length, s, peaks (g, W/m^2, Pa), her hull at the end and her speed at the ground, m/s. */
+  end: string;
+  duration: number;
+  peakG: number;
+  peakHeat: number;
+  peakQ: number;
+  hull: number;
+  ground: number;
+}
+
+/**
+ * Can she come down through this air at all? The physics, not a list: from
+ * her orbit (r, v at t), the deorbit the guidance would fly (deorbitDvFor),
+ * then the whole flight to the ground flown ahead at the plan's bank
+ * (ENTRY.sigmaPlan), her skin and hull followed as the ship takes them
+ * (airflight.ts flyAir: heating, ablation, load damage). Refused if she
+ * would be lost or hurt (heat or load), if the load passes her axial limit,
+ * if she would skip back out, or if she meets the ground faster than her
+ * drive can stop in the last of the air. Its figures are the flight's.
+ */
+export function entryCheck(body: Body, ctx: AirCtx, alpha: number, skin: Skin, s: { t: number; r: Vec3; v: Vec3 }, accel: number): EntryCheck {
+  const name = body.def.name;
+  const rm = len(s.r);
+  const inAir = rm - ctx.R < ctx.air.top;
+  const dv = inAir ? 0 : deorbitDvFor(body, ctx, s.r, s.v);
+  const v1 = mul(s.v, (len(s.v) - dv) / len(s.v));
+  const att: Attitude = { trim: liftTrim(alpha, ENTRY.sigmaPlan), q: [0, 0, 0, 1] };
+  const pass = flyAir(ctx, att, s.r, v1, s.t, { coarse: true, skin, hull: 1, tMax: s.t + 2 * (4 * 3600 + coastTime(ctx.mu, s.r, v1)) });
+  const V = len(sub(pass.v, cross(ctx.w, pass.r)));
+  const g = body.def.mu / (ctx.R * ctx.R);
+  const out: EntryCheck = { refusal: null, end: pass.end, duration: pass.t - s.t, peakG: pass.peak.g, peakHeat: pass.peak.heat, peakQ: pass.peak.q, hull: pass.hull, ground: V };
+  const kw = (pass.peak.heat / 1e3).toFixed(0), at = (pass.peak.heatAlt / 1e3).toFixed(0);
+  if (pass.end === 'wreck') out.refusal = `She would not survive ${name}'s air: ${kw} kW/m² at ${at} km and ${pass.peak.g.toFixed(1)} g on the way down would burn or break her up`;
+  else if (pass.hull < 0.98) out.refusal = `${name}'s air would hurt her: ${kw} kW/m² at ${at} km and ${pass.peak.g.toFixed(1)} g on the way down would cost ${((1 - pass.hull) * 100).toFixed(0)}% of her hull${skin.abl > 0 ? '' : ' (her ablative shield is worn through: a yard re-lines it)'}`;
+  else if (pass.peak.g > AIR_RULES.gAxial) out.refusal = `${name}'s air would brake her at ${pass.peak.g.toFixed(1)} g, more than the ${AIR_RULES.gAxial} g she is built for`;
+  else if (pass.end === 'out') out.refusal = `${name}'s air is too thin to hold her: she would skip back out of it`;
+  else if (pass.end !== 'ground') out.refusal = `${name}'s air is too thin to bring her down in time: still ${((len(pass.r) - ctx.R) / 1e3).toFixed(0)} km up after ${((pass.t - s.t) / 3600).toFixed(0)} h`;
+  else if (accel <= g || (V * V) / (2 * (accel - g)) > 30e3) out.refusal = `${name}'s air is too thin to slow her: she would meet the ground at ${V.toFixed(0)} m/s, more than her drive can stop`;
+  return out;
+}
+
+/** Height where a world's air thins to density rho, m (its top if it never does). */
+export function heightOfDensity(air: Air, rho: number): number {
+  let lo = air.h0, hi = air.top;
+  if (density(air, lo) <= rho) return lo;
+  for (let i = 0; i < 50; i++) {
+    const mid = (lo + hi) / 2;
+    if (density(air, mid) > rho) lo = mid; else hi = mid;
+  }
+  return hi;
 }
 
 /**
@@ -576,11 +847,38 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
   const apo = el.e < 1 ? el.a * (1 + el.e) : Infinity;
   const height = rm - p.groundRadius;
   // Throttle to the axial limit: her push plus the air's along her axis.
-  const lim = (thr: number) => Math.min(thr, Math.max(0.05, (p.gMax * G0 + Math.max(0, airAlong)) / accel));
+  const lim0 = (thr: number) => Math.min(thr, Math.max(0.05, (p.gMax * G0 + Math.max(0, airAlong)) / accel));
+  // Deep air: no faster through it than her terminal speed (climbCap), the drive holding the speed against gravity and drag.
+  const relV = sub(s.v, cross(bodyFrame(p.body, s.t).w, s.r));
+  const capV = p.deep ? climbCap(p, rm - p.body.def.radius, mu / (rm * rm)) : Infinity;
+  const lim = (thr: number, dir?: Vec3) => {
+    if (!Number.isFinite(capV)) return lim0(thr);
+    const V = len(relV), d = dir ?? (s.nose ?? unit(s.r));
+    const hold = (mu / (rm * rm)) * dot(unit(s.r), d) + Math.max(0, airAlong) + (capV - V) / 5;
+    return lim0(Math.min(thr, Math.max(0.02, hold / accel)));
+  };
   const aligned = (thr: number, dir: Vec3) => (s.nose ? thr * clamp((dot(dir, s.nose) - Math.cos(25 * D)) / (Math.cos(4 * D) - Math.cos(25 * D)), 0, 1) : thr);
+  if (p.deep && (phase === 'rise' || phase === 'kick' || phase === 'turn') && height <= p.deep.top) {
+    // Deep air: her velocity through the air steered to a climb at her terminal speed (capV),
+    // its path angle from upright at the ground down to 20 deg where the air thins (p.deep.top).
+    if (phase === 'rise' && height >= p.rise) phase = 'turn';
+    const x = phase === 'rise' ? 0 : clamp(height / p.deep.top, 0, 1);
+    const want = 90 * D - 70 * D * Math.sqrt(x);
+    const vn = dot(s.v, n);
+    const V = Math.min(capV, 3000);
+    const vd = add(mul(up, V * Math.sin(want)), mul(pro, V * Math.cos(want)));
+    const g = mu / (rm * rm);
+    const relU = len(relV) > 1 ? unit(relV) : up;
+    let a = add(add(mul(up, g), mul(relU, Math.max(0, airAlong))), mul(sub(vd, relV), 1 / 5));
+    a = add(a, mul(n, clamp(-vn / 20 - dot(s.r, n) / 4e5, -0.1 * g, 0.1 * g)));
+    const dir = unit(a);
+    const thr = lim0(Math.min(1, len(a) / accel));
+    const status = phase === 'rise' ? 'Lift-off' : `Climbing, ${(height / 1e3).toFixed(1)} km, ${(q / 1e3).toFixed(1)} kPa`;
+    return { dir, throttle: aligned(thr, dir), phase, status, wait: 0 };
+  }
   if (phase === 'rise') {
     if (height >= p.rise) return guideAirAscent(p, 'kick', s, accel, q, airAlong);
-    return { dir: up, throttle: aligned(lim(1), up), phase, status: 'Lift-off', wait: 0 };
+    return { dir: up, throttle: aligned(lim(1, up), up), phase, status: 'Lift-off', wait: 0 };
   }
   const vz = dot(rel, up), vh = dot(rel, pro);
   const tilt = Math.atan2(Math.max(0, vh), Math.max(1e-3, vz));
@@ -588,7 +886,7 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
     if (tilt >= p.kick) return guideAirAscent(p, 'turn', s, accel, q, airAlong);
     // Lean a little past the kick toward the orbit's way.
     const dir = unit(add(mul(up, Math.cos(p.kick + 2 * D)), mul(pro, Math.sin(p.kick + 2 * D))));
-    return { dir, throttle: aligned(lim(1), dir), phase, status: 'Pitching over', wait: 0 };
+    return { dir, throttle: aligned(lim(1, dir), dir), phase, status: 'Pitching over', wait: 0 };
   }
   if (phase === 'turn' || phase === 'burn') {
     if (apo >= p.radius) return guideAirAscent(p, 'coast', s, accel, q, airAlong);
@@ -599,15 +897,15 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
       // comes back down), the nose no more than a few degrees off her motion while the air is thick.
       const vhr = Math.max(0, dot(rel, pro)), vzr = dot(rel, up);
       const gam = Math.atan2(vzr, Math.max(1e-3, vhr));
-      const x = clamp(height / 50e3, 0, 1);
+      const x = clamp(height / (p.deep ? p.deep.top : 50e3), 0, 1);
       const want = 90 * D - (90 * D - 20 * D) * Math.sqrt(x);
       const room = q > 20e3 ? 4 * D : q > 5e3 ? 8 * D : 20 * D;
       const pitch = clamp(gam + 2 * (want - gam), gam - room, gam + room);
       let dir = unit(add(mul(up, Math.sin(pitch)), mul(pro, Math.cos(pitch))));
       dir = unit(add(dir, mul(n, clamp(-vn / 2000 - dot(s.r, n) / 4e6, -0.05, 0.05))));
-      const out = (q < 1000 && height > 30e3) || height > ENTRY.turnTop;
+      const out = p.deep ? height > p.deep.top : (q < 1000 && height > 30e3) || height > ENTRY.turnTop;
       if (out) return guideAirAscent(p, 'burn', s, accel, q, airAlong);
-      return { dir, throttle: aligned(lim(1), dir), phase, status: `Climbing, ${(height / 1e3).toFixed(1)} km, ${(q / 1e3).toFixed(1)} kPa`, wait: 0 };
+      return { dir, throttle: aligned(lim(1, dir), dir), phase, status: `Climbing, ${(height / 1e3).toFixed(1)} km, ${(q / 1e3).toFixed(1)} kPa`, wait: 0 };
     }
     // Above the thick of the air: as guideAscent's burn, inertial speed now.
     const vzi = dot(s.v, up), vhi = dot(s.v, pro);
@@ -625,7 +923,7 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
     const aH = Math.sqrt(Math.max(0, A * A - aZ * aZ - aN * aN));
     const dir = unit(add(add(mul(up, aZ), mul(pro, aH)), mul(n, aN)));
     const ease = clamp((p.radius - apo) / 20000, 0.02, 1);
-    return { dir, throttle: aligned(lim(ease), dir), phase, status: `Climbing, apoapsis ${((apo - p.body.def.radius) / 1e3).toFixed(1)} km`, wait: 0 };
+    return { dir, throttle: aligned(lim(ease, dir), dir), phase, status: `Climbing, apoapsis ${((apo - p.body.def.radius) / 1e3).toFixed(1)} km`, wait: 0 };
   }
   const vcHere = Math.sqrt(mu / rm);
   const want = mul(pro, vcHere);
@@ -637,6 +935,12 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
     const nm = meanMotion(el.a, mu);
     const tApo = ((((Math.PI - el.M0) % TAU) + TAU) % TAU) / nm;
     if (tApo <= burnTime / 2 + 0.5 || dot(s.v, up) <= 0) return guideAirAscent(p, 'circularise', s, accel, q, airAlong);
+    // Deep air: coasting up through its upper reaches, drag wears the apoapsis down: topped up.
+    const airTop = airOf(p.body.def)?.top ?? 0;
+    if (p.deep && apo < p.radius - DEEP.apoSlack && height < airTop) {
+      const dir = unit(s.v);
+      return { dir, throttle: aligned(lim(clamp((p.radius - apo) / 20000, 0.05, 1), dir), dir), phase, status: `Topping up apoapsis, ${((apo - p.body.def.radius) / 1e3).toFixed(1)} km`, wait: 0 };
+    }
     return { dir: unit(dv), throttle: 0, phase, status: `Coasting to apoapsis, ${tApo.toFixed(0)} s`, wait: Math.max(0, tApo - burnTime / 2 - 60) };
   }
   if (phase === 'circularise') {
@@ -660,13 +964,17 @@ export type EntryPhase = 'entry-plan' | 'entry' | 'airbrake';
  * (twice it, for the braking and the gravity during it), plus 150 m/s for
  * the hover and steering. Earth, a laden lighter: about 0.55 km/s.
  */
-export function entryNeed(body: Body, ship: { airMass: number; aero: { tailSub: number }; r: Vec3; v: Vec3 }): number {
+export function entryNeed(body: Body, ship: { airMass: number; aero: AirCtx['shape']; r: Vec3; v: Vec3 }): number {
   const air = airOf(body.def);
   if (!air) return 0;
   const R = body.def.radius, mu = body.def.mu;
   const rm = len(ship.r);
   const rEI = R + entryInterface(air);
-  const deorbit = rm > rEI ? deorbitDv(ship.r, ship.v, mu, rEI, entryAngle(body)) : 0;
+  let deorbit = rm > rEI ? deorbitDv(ship.r, ship.v, mu, rEI, entryAngle(body)) : 0;
+  if (deepAir(body)) {
+    const ctx = { air, R, mass: ship.airMass, shape: ship.aero } as AirCtx;
+    deorbit = Math.max(deorbit, periapsisDv(ship.r, ship.v, mu, R + captureHeight(ctx)));
+  }
   const g = mu / (R * R);
   const vt = Math.sqrt((2 * ship.airMass * g) / (density(air, 0) * ship.aero.tailSub));
   return deorbit + 2 * vt + 150;
