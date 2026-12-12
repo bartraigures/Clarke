@@ -15,13 +15,15 @@ import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
 import { buildRcs } from './render/ships/rcs';
 import { createFx } from './render/fx';
 import { attachExhaust, carrierDrive } from './render/plume';
-import { createPlanPanel, type ArrivalChoice, type Destination } from './ui/plan';
+import { createPlanPanel, shipDestinations, type ArrivalChoice, type Destination } from './ui/plan';
 import { createSky } from './render/sky';
 import { buildStation, spinStation } from './render/station';
 import { createDockingDisplay } from './ui/docking';
 import { SHIP_PORT, approach, contact, undock, type Approach } from './sim/docking';
 import { qFromAxes, qslerp } from './sim/quat';
 import { DockPilot, canDock } from './sim/dockpilot';
+import { CradlePilot, cradleApproachView } from './sim/cradlepilot';
+import { SHIP_STANDOFF, isShipBody, shipBody, shipGoal, shipIdOf, shipsToMeet, type ShipGoal } from './sim/rendezvous';
 import { HabPilot } from './sim/habpilot';
 import { ENTER, EYE_IN, HAB_WARP, axial, habReadout, hoverState, within } from './sim/spinhab';
 import { collide } from './sim/collision';
@@ -1296,6 +1298,17 @@ const auto = {
 
 function autopilotTick() {
   if (!auto.target || ship.burn || ship.nodes.length) return;
+  // One of your own ships, coasting: her stand-in body brought up to her orbit now (sim/rendezvous.ts).
+  if (isShipBody(auto.target)) {
+    const fs = fleet.byId(shipIdOf(auto.target)!);
+    const g = fs && fs !== fleet.current ? shipGoal(fleet, fs) : null;
+    if (!g || g.kind !== 'orbit') {
+      auto.status = `${auto.target.def.name} is no longer where she was: choose her again`;
+      auto.target = null;
+      return;
+    }
+    auto.target = g.body;
+  }
   if (auto.legs >= 16) {
     auto.status = `Gave up on ${auto.target.def.name} after ${auto.legs} legs`;
     auto.target = null;
@@ -1319,7 +1332,17 @@ function autopilotTick() {
       const gap = visitorClearance(auto.target.def, p.x - g.x, p.y - g.y, p.z - g.z, state.t);
       auto.status = `Holding station ${(gap / 1e3).toFixed(1)} km off ${auto.target.def.name}'s hull`;
     }
-    if (auto.arrival.dock && canDock(auto.target)) {
+    const meet = auto.arrival.ship ? fleet.byId(auto.arrival.ship) : undefined;
+    if (meet) {
+      // Beside one of your own ships (or the station she is docked at): a pinnace goes on to dock on the cradle if asked.
+      const host = shipGoal(fleet, meet).ship;
+      auto.status = `${auto.arrival.circle ? 'Circling' : 'Holding station'} ${(off / 1e3).toFixed(1)} km from ${auto.target.def.name}${host.ship.docked ? `, where ${host.name} is docked` : ''}${auto.arrival.dock ? '' : fleet.current.cls === 'lander' ? '. g: dock on her cradle' : ''}`;
+      if (auto.arrival.dock) {
+        auto.target = null;
+        startCradleDocking(host);
+        return;
+      }
+    } else if (auto.arrival.dock && canDock(auto.target)) {
       const station = auto.target;
       auto.target = null;
       startDocking(station);
@@ -1332,6 +1355,7 @@ function autopilotTick() {
     auto.legs++;
   } else {
     const land = leg.status === 'arrived' ? auto.arrival.land : undefined;
+    const landBeside = leg.status === 'arrived' ? auto.arrival.landAt : undefined;
     // No transfer could be planned to another world's neighbourhood (too far for the tanks at full burn, or the
     // coasting search found nothing): fly there directly instead, burning, coasting and braking within what the
     // tanks allow, as a ship coming in from between the stars does, and let the autopilot finish the job there.
@@ -1349,6 +1373,7 @@ function autopilotTick() {
     auto.target = null;
     // Surface: in the low orbit asked for, go on down to a free pad of the site (src/sim/surfacepilot.ts).
     if (land) landAtPad(land);
+    else if (landBeside) landAt(landBeside.lat, landBeside.lon); // beside one of your ships, standing on the ground
   }
 }
 
@@ -1461,8 +1486,13 @@ function destinationList(): Destination[] {
     label: o.label, station: false, ports: false, defaultAltitudeKm: 0, star: true, surface: false,
     group: n < 2 ? 'Between the stars' : 'Stars within 25 light-years (by carrier)', rank: n < 2 ? 30 : 31, pos: n, text: o.label.replace(/^✦ /, ''),
   }));
+  // Your own ships, last in the list (first in the menu, under their own heading): where she is, and whether a pinnace can dock on her.
+  meetable = shipsToMeet(fleet, (b) => sysOf(b) === here());
+  list.push(...shipDestinations(meetable));
   return list;
 }
+/** The ships listed in the Go to menu, after the bodies, sites and star orders (sim/rendezvous.ts shipsToMeet). */
+let meetable: ReturnType<typeof shipsToMeet> = [];
 /** The ship is round a different star: the autopilot's places and the stations within reach are that star's. */
 function listDestinations() {
   const H = here();
@@ -1478,6 +1508,11 @@ const plan = createPlanPanel(ship, {
   setCourse: (index, mode, arrival) => {
     // Stars, and orders for a carrier: Fast is flat out; the others hold to half light speed.
     const sites = landingSites(); // surface sites come after the bodies
+    const nShips = destinations.length + sites.length + starOrders.length; // then your own ships
+    if (index >= nShips) {
+      const m = meetable[index - nShips];
+      return void (m && goToShip(m.i, mode, arrival));
+    }
     if (index >= destinations.length + sites.length) return orderCarrier(starOrders[index - destinations.length - sites.length].order, mode === 'fast' ? 1 : 0.5);
     if (index >= destinations.length) return goToSite(sites[index - destinations.length], mode);
     if (ship.clampedTo) return say('Clamped to a rock: the autopilot cannot fly the pair. Plan pushes with New node (n): the Push way menu has the ways her turning nose can reach; u lets go', 9000);
@@ -1672,8 +1707,8 @@ const say = (text: string, ms = 4000) => {
   flight.noteUntil = performance.now() + ms;
 };
 
-/** The docking autopilot, while it has the ship. */
-let docking: DockPilot | null = null;
+/** The docking autopilot, while it has the ship: into a station's port, or a pinnace onto her host's cradle (sim/cradlepilot.ts). */
+let docking: DockPilot | CradlePilot | null = null;
 
 function startDocking(station: Body) {
   if (ship.burn || ship.crashed || ship.docked) return;
@@ -1774,6 +1809,9 @@ addEventListener('keydown', (e) => {
   if (key === 'g') {
     if (docking) return stopDocking(), setFlight(true), say('Docking cancelled: you have control');
     if (ship.habitat) return say(`Inside ${ship.habitat.def.name}: fly out up the axis through the north passage first`);
+    // A pinnace within a few km of a free cradle of the fleet docks on it (before any station's port).
+    const cr = fleet.current.cls === 'lander' && !ship.docked && !ship.landed ? fleet.cradleApproach(CRADLE_REACH) : null;
+    if (cr) return void startCradleDocking(cr.host);
     const ap = nearStation();
     if (!ap || ap.range > 20e3) return say('No station within 20 km');
     return startDocking(ap.station);
@@ -2075,6 +2113,7 @@ function landedMarket() {
 function stopSurface() {
   surface?.letGo();
   surface = null;
+  afterClimb = null;
 }
 
 /** Hand the ship to the landing autopilot. Returns what it says (or why it will not). */
@@ -2208,7 +2247,14 @@ function surfaceTick(): void {
   if (surface.flyTo(state.t)) {
     say(surface.failed ? `Landing autopilot: ${surface.status}` : surface.status, 8000);
     state.warp = 0;
+    const next = surface.mode === 'ascend' && !surface.failed ? afterClimb : null;
     surface = null;
+    afterClimb = null;
+    // In orbit after a climb asked for by Go to one of your ships: on to her.
+    if (next) {
+      const i = fleet.indexOf(next.id);
+      if (i >= 0) goToShip(i, next.mode, next.arrival);
+    }
   }
 }
 
@@ -3342,6 +3388,105 @@ function launchLander(i?: number): string {
   return `Launched: ${m}. Hand control; drifting off at 0.3 m/s`;
 }
 
+// ---------- back to your own ships ----------
+// "Go to" lists the fleet's other ships (sim/rendezvous.ts): the autopilot
+// meets one coasting on her rails as it meets a station (a stand-in body on
+// her orbit, a berth a few hundred metres behind or ahead of her, clear of
+// her), or goes where she is: her station, beside her on the ground, her host.
+// A landed ship climbs to orbit first (key 3's autopilot), then carries on.
+// A pinnace near a free cradle docks on it with g (sim/cradlepilot.ts), or
+// by itself on arrival if "Dock, from" was chosen.
+
+/** How near a free cradle a pinnace must be for g to dock on it, m. */
+const CRADLE_REACH = 5000;
+/** A course to one of your ships waiting for the climb to orbit to finish. */
+let afterClimb: { id: string; mode: PlanMode; arrival: ArrivalChoice } | null = null;
+/** The pinnace the cradle autopilot is taking in, by name (for the news when she latches). */
+let cradlePin = '';
+
+/** The cradle docking autopilot: the flown pinnace onto host's cradle. Returns what it says, or why not. */
+function startCradleDocking(host: FleetShip): string {
+  if (fleet.current.cls !== 'lander') return say('Only a pinnace rides a cradle'), 'Not a pinnace';
+  if (SHIP_CLASSES[host.cls].cradles <= fleet.carried(host).length) return say(`${host.name}'s cradle is taken`), 'Cradle taken';
+  if (ship.burn || ship.crashed || ship.docked || ship.landed) return say('She must be flying free'), 'Not free';
+  host.ship.advance(ship.t);
+  const ap = fleet.cradleApproach(CRADLE_REACH);
+  if (!ap || ap.host !== host) return say(`${host.name} is more than ${CRADLE_REACH / 1e3} km away: Go to her first`), 'Too far';
+  let pilot: CradlePilot;
+  try {
+    pilot = new CradlePilot(ship, host.ship, host.name, () => fleet.cradleContact());
+  } catch (e) {
+    const m = (e as Error).message;
+    return say(m, 7000), m;
+  }
+  auto.target = null;
+  afterClimb = null;
+  ship.nodes = [];
+  ship.armed = false;
+  flight.on = false;
+  held.clear();
+  flight.lights = true;
+  docking = pilot;
+  cradlePin = fleet.current.name;
+  return say(`Docking on ${host.name}'s cradle. g: cancel`), pilot.status || 'Docking';
+}
+
+/** Send the flown ship to fleet ship i: by the autopilot, by the landing autopilot, after a climb to orbit if she is standing on the ground. */
+function goToShip(i: number, mode: PlanMode = 'now', arrival: ArrivalChoice = {}): string {
+  const fs = fleet.ships[i];
+  if (!fs) return 'No such ship';
+  if (fs === fleet.current) return say('That is the ship you are aboard'), 'Aboard her';
+  const g: ShipGoal = shipGoal(fleet, fs);
+  if (g.kind === 'none') return say(g.reason), g.reason;
+  if (g.ship === fleet.current) return say(`${fs.name} is on your own cradle`), 'On your cradle';
+  if (away()) return say('Between the stars: come in to an orbit first'), 'Away';
+  if (sysOf(fs.ship.parent) !== here()) return say(`${fs.name} is round another star`), 'Another star';
+  if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
+  if (ship.burn) return say('Burning: wait for the burn to finish'), 'Burning';
+  const standoff = arrival.standoff ?? SHIP_STANDOFF;
+  // Dock on arrival only where a flown pinnace can: a free cradle on a ship in space or at a station.
+  const cradle = fleet.current.cls === 'lander' && (g.kind === 'orbit' || g.kind === 'station') && SHIP_CLASSES[g.ship.cls].cradles > fleet.carried(g.ship).length;
+  const go = { ...arrival, standoff, ship: fs.id, dock: !!arrival.dock && cradle };
+  if (ship.landed) {
+    // On the ground: the climb to orbit first, then on to her.
+    const m = climbToOrbit();
+    if (!surface) return m;
+    afterClimb = { id: fs.id, mode, arrival: go };
+    return say(`Climbing to orbit, then on to ${fs.name}`, 6000), m;
+  }
+  if (g.kind === 'ground' && ship.parent === g.body) {
+    // Already round the body she stands on: straight down beside her.
+    return landAt(g.lat, g.lon);
+  }
+  if (ship.docked) undock(ship);
+  stopDocking();
+  stopSurface();
+  flight.on = false;
+  ship.setFree(false);
+  if (ship.free) return say('On a path into the ground: climb to orbit first (3)'), 'Into the ground';
+  ship.nodes = [];
+  ship.armed = false;
+  let target: Body, a: ArrivalChoice;
+  if (g.kind === 'orbit') {
+    target = g.body;
+    a = go;
+  } else if (g.kind === 'station') {
+    // Her station: hold well off its rings (at least a kilometre), then the cradle pilot finds its way round it.
+    target = g.body;
+    a = { ...go, standoff: Math.max(1000, standoff) };
+  } else if (g.kind === 'ground') {
+    target = g.body;
+    const ground = fs.ship.landed!.groundRadius || g.body.def.radius;
+    a = { altitude: descentFor(g.body, ground, ship.accel).orbit, landAt: { lat: g.lat, lon: g.lon }, ship: fs.id };
+  } else {
+    target = g.body;
+    a = { ...go, dock: false };
+  }
+  Object.assign(auto, { target, mode, legs: 0, status: 'Plotting…', arrival: a });
+  const m = `Autopilot: to ${fs.name}${g.kind === 'station' ? ` at ${g.body.def.name}` : g.kind === 'ground' ? `, down beside her on ${g.body.def.name}` : ''}`;
+  return say(m), m;
+}
+
 function fleetRows(): FleetRow[] {
   // Any ship on a cradle offers "launch"; if her host is docked or landed, the button says why not (fleet.launch).
   return fleet.list().map((r) => ({ ...r, launch: !!r.carried }));
@@ -3396,6 +3541,16 @@ const fleetApi = {
   view: (i: number) => viewShip(i),
   /** The flown pinnace's port against the nearest free cradle. */
   cradle: () => fleet.cradleApproach(),
+  /** Send the flown ship to ship i by the autopilot (on arrival a pinnace docks on the cradle unless dock is false). */
+  goto: (i: number, opts: { dock?: boolean; mode?: PlanMode; standoffKm?: number; circle?: boolean } = {}) =>
+    goToShip(i, opts.mode ?? 'now', { dock: opts.dock ?? true, circle: opts.circle, standoff: opts.standoffKm === undefined ? undefined : opts.standoffKm * 1e3 }),
+  /** The cradle docking autopilot (g): the flown pinnace onto the nearest free cradle within 5 km. */
+  dockCradle: () => {
+    const cr = fleet.current.cls === 'lander' && !ship.docked && !ship.landed ? fleet.cradleApproach(CRADLE_REACH) : null;
+    return cr ? startCradleDocking(cr.host) : 'No free cradle within 5 km (fly a pinnace)';
+  },
+  /** The ships the Go to menu lists. */
+  meetable: () => shipsToMeet(fleet, (b) => sysOf(b) === here()),
   panel: () => fleetPanel.toggle(),
   /** Testing: dock the flown ship outright at a free port of a station in her system (default High Dock). */
   dockAt: (id = 'highdock') => {
@@ -3718,8 +3873,8 @@ function snapshotGame(): Snapshot {
     carriers: placesOf(sys.bodies.filter(isCarrier)),
     berths: kept,
     cross: c,
-    auto: auto.target ? { target: auto.target.def.id, mode: auto.mode, legs: auto.legs, arrival: { ...auto.arrival } } : null,
-    docking: docking ? docking.station.def.id : null,
+    auto: auto.target ? { target: isShipBody(auto.target) ? auto.target.parent!.def.id : auto.target.def.id, mode: auto.mode, legs: auto.legs, arrival: { ...auto.arrival } } : null,
+    docking: docking instanceof DockPilot ? docking.station.def.id : null, // (a cradle docking is not kept: g again on load)
     surface: surface ? surface.snapshot() : null,
     visitors: sys.bodies.filter(isVisitor).map((b) => ({ id: b.def.id, name: b.def.name, el: { ...b.def.elements! }, axis: { ...b.def.spinAxis! } })),
     moved: movedRocks(sys.bodies),
@@ -3796,6 +3951,12 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
   Object.assign(auto, s.auto
     ? { target: get(s.auto.target), mode: s.auto.mode, legs: s.auto.legs, arrival: { ...s.auto.arrival }, status: 'Plotting…' }
     : { target: null, legs: 0, status: 'No destination set' });
+  // Bound for one of your own ships coasting on her rails: her stand-in again (saved as the body she orbits).
+  const meetId = s.auto?.arrival.ship, meetFs = meetId ? fleet.byId(meetId) : undefined;
+  if (auto.target && meetFs) {
+    const g = shipGoal(fleet, meetFs);
+    if (g.kind === 'orbit' && g.body.parent === auto.target) auto.target = g.body;
+  }
   listDestinations();
   const st = s.docking ? get(s.docking) : null;
   // The landing autopilot carries on where it was (or, failing that, the pilot has her).
@@ -3969,9 +4130,15 @@ renderer.setAnimationLoop(() => {
   if (docking) {
     if (docking.flyTo(state.t)) {
       state.warp = 0;
-      say(dockedNote());
+      if (docking instanceof CradlePilot) {
+        // Latched: the fleet flies her host now, the pinnace aboard (sim/fleet.ts cradleContact).
+        const pin = cradlePin;
+        docking = null;
+        afterSwitch();
+        say(`${pin} latched onto ${fleet.current.name}'s cradle: aboard ${fleet.current.name}`, 7000);
+      } else say(dockedNote());
     }
-    if (docking.phase === 'docked' || ship.crashed) docking = null;
+    if (docking?.phase === 'docked' || ship.crashed) docking = null;
   } else if (surface) {
     surfaceTick(); // the landing autopilot has her
   } else if (habPilot) {
@@ -4032,7 +4199,8 @@ renderer.setAnimationLoop(() => {
   {
     let t = ship.parent;
     while (t.parent && t.parent.def.kind !== 'star') t = t.parent;
-    const key = `${here().name}/${t.def.id}/${cross.ship ? 1 : 0}`;
+    // (and when one of your ships moves, comes or goes, or her cradle fills or empties: her line in the menu says where she is)
+    const key = `${here().name}/${t.def.id}/${cross.ship ? 1 : 0}/${fleet.active}:${fleet.ships.map((fs) => `${fs.id} ${fs.name} ${fleet.where(fs)} ${fs.carriedBy ?? ''}`).join('|')}`;
     if (key !== menuFor) {
       menuFor = key;
       listDestinations();
@@ -4187,10 +4355,13 @@ renderer.setAnimationLoop(() => {
   plume.update(dt, ship.burn ? 1 : (ship.free || ship.clampedTo) && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
   rcs.update(ship, performance.now() / 1000);
 
-  const showDock = !!near && !ship.habitat && (near.range < 20e3 || !!ship.docked);
+  // A flown pinnace near a free cradle: the docking display shows the cradle, if it is nearer than any station's port.
+  const crAp = fleet.current.cls === 'lander' && ship.free && !ship.habitat ? fleet.cradleApproach(CRADLE_REACH) : null;
+  const dockAp = crAp && (!near || ship.docked || crAp.range < near.range) ? cradleApproachView(ship, crAp.host.ship, shipBody(crAp.host)) : near;
+  const showDock = !!dockAp && !ship.habitat && (dockAp.range < 20e3 || !!ship.docked);
   dockDisplay.show(showDock);
   if (showDock) {
-    dockDisplay.draw(near!, {
+    dockDisplay.draw(dockAp!, {
       fine: ship.controls.fine, hold: ship.controls.hold, docked: !!ship.docked, matchRoll: !!ship.matchSpin,
       note: performance.now() < flight.noteUntil ? flight.note : '',
     });
@@ -4301,7 +4472,7 @@ renderer.setAnimationLoop(() => {
       }
     }
     if (clockLag > 1) lines.push(`clock   ship's clock is <b>${fmtDuration(clockLag)}</b> behind home`);
-    else if (docking) lines.push(`<b>AUTO DOCKING</b>   ${docking.status.replace(/^Docking at [^:]*: /, '')}   (g: cancel)`);
+    else if (docking) lines.push(`<b>AUTO DOCKING</b>   ${docking.status.replace(/^Docking (at|on) [^:]*: /, '')}   (g: cancel)`);
     else if (flight.on) lines.push(`<b>HAND CONTROL</b>   thrusters ${ship.controls.fine ? 'fine' : 'coarse'}   hold ${ship.controls.hold ? 'on' : 'off'}`);
     if (ship.hull < 1 && !ship.crashed) lines.push(`hull    <b>${(ship.hull * 100).toFixed(0)}%</b>   (repairs at a station's yard: b when docked)`);
     if (ship.crashed) lines.push(ship.wreckedOn ? `<b>WRECKED</b> in collision with ${ship.wreckedOn}` : `<b>IMPACT</b> on ${ship.parent.def.name}${ship.touchdown?.kind === 'crash' ? `: ${ship.touchdown.reason}` : ''}`);

@@ -91,13 +91,36 @@ export function shipGoal(fleet: Fleet, fs: FleetShip, depth = 0): ShipGoal {
   return { kind: 'orbit', ship: fs, body: shipBody(fs) };
 }
 
-/** Where she is to be met, in words, for the Go to menu. */
-export function goalWords(g: ShipGoal): string {
-  switch (g.kind) {
-    case 'orbit': return `beside her, ${g.body.parent!.def.name}'s sphere`;
-    case 'station': return `at ${g.body.def.name}`;
-    case 'ground': return `down beside her on ${g.body.def.name}`;
-    case 'body': return `at ${g.body.def.name}`;
-    default: return g.reason;
-  }
+/** A ship the flown one can be sent to, for the Go to menu. */
+export interface ShipToMeet {
+  /** Her place in the fleet. */
+  i: number;
+  id: string;
+  name: string;
+  /** Her class's name. */
+  cls: string;
+  /** Where she is, in words (Fleet.where). */
+  where: string;
+  /** On arrival the flown pinnace can go on to dock on this ship's cradle (hers, or her host's). */
+  cradle: boolean;
+}
+
+/**
+ * The fleet's other ships that the flown one can be sent to: all but herself
+ * and any riding her own cradle, in this star system (`inSystem` says which
+ * bodies are), and not wrecked.
+ */
+export function shipsToMeet(fleet: Fleet, inSystem: (b: Body) => boolean): ShipToMeet[] {
+  const me = fleet.current;
+  const out: ShipToMeet[] = [];
+  fleet.ships.forEach((fs, i) => {
+    if (fs === me || fs.carriedBy === me.id) return;
+    const g = shipGoal(fleet, fs);
+    if (g.kind === 'none' || !inSystem(fs.ship.parent)) return;
+    const host = g.ship;
+    const cradle = me.cls === 'lander' && g.kind !== 'ground' && g.kind !== 'body'
+      && SHIP_CLASSES[host.cls].cradles > fleet.carried(host).length;
+    out.push({ i, id: fs.id, name: fs.name, cls: SHIP_CLASSES[fs.cls].name, where: fleet.where(fs), cradle });
+  });
+  return out;
 }

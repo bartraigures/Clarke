@@ -14,7 +14,8 @@ import { Fleet, type FleetShip } from './fleet';
 import { SHIP_CLASSES, fitClass } from './shipclass';
 import { CradlePilot, cradleFix, sweptClearance } from './cradlepilot';
 import { berthBehind, planLeg, standoffFor } from './autopilot';
-import { SHIP_STANDOFF, shipBody, shipGoal, shipReach } from './rendezvous';
+import { SHIP_STANDOFF, shipBody, shipGoal, shipReach, shipsToMeet } from './rendezvous';
+import { menuHtml, shipDestinations } from '../ui/plan';
 import { MIDBAY, levelledFor, siteFrame, terrainGround, type HeightMap } from './surface';
 import { SurfacePilot, choosePad, parkedAt } from './surfacepilot';
 
@@ -188,6 +189,31 @@ describe('the autopilot to one of your own ships', () => {
   });
 });
 
+
+describe('the Go to menu', () => {
+  it('lists your other ships by name, class and where they are, under their own heading', () => {
+    const moon = new System(SOL).get('moon');
+    const f = pair('moon', { a: moon.def.radius + 100e3, e: 0.001, i: 0.4, lan: 1, argp: 0, M0: 0.3 });
+    f.host.name = 'Patience <&>';
+    const all = () => true;
+    const list = shipsToMeet(f.fleet, all);
+    expect(list).toEqual([{ i: 1, id: 's2', name: 'Patience <&>', cls: 'Packet', where: 'orbiting Moon', cradle: true }]);
+    const html = menuHtml(shipDestinations(list));
+    expect(html).toContain('<optgroup label="Your ships">');
+    expect(html).toContain('Patience &lt;&amp;>, Packet: orbiting Moon');
+    // Not round this star: not listed. Her cradle taken: listed, but no docking on it.
+    expect(shipsToMeet(f.fleet, () => false)).toEqual([]);
+    const other: FleetShip = { ...f.fleet.ships[0], id: 's3', name: 'Pinnace 2', ship: new Ship(f.P, { ...f.packet.el }, T0), carriedBy: 's2' };
+    f.fleet.ships.push(other);
+    const two = shipsToMeet(f.fleet, all);
+    expect(two.map((m) => [m.name, m.cradle, m.where])).toEqual([['Patience <&>', false, 'orbiting Moon'], ['Pinnace 2', false, "on Patience <&>'s cradle"]]);
+    // Flying the Packet: the pinnace on her own cradle is not listed (it goes where she goes).
+    f.fleet.ships.pop();
+    f.fleet.ships[0].carriedBy = 's2';
+    f.fleet.active = 1;
+    expect(shipsToMeet(f.fleet, all)).toEqual([]);
+  });
+});
 
 describe('from the ground in one go', () => {
   it('a pinnace landed at Midbay Hard climbs to orbit, meets the Packet orbiting the Moon, and docks back on her cradle', () => {

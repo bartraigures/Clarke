@@ -15,7 +15,7 @@
 // docked at a station; it is measured afresh at every decision.
 import { vec3, stateAt, type Vec3 } from './kepler';
 import { qrotate, type Quat } from './quat';
-import { CAPTURE, portOf } from './docking';
+import { CAPTURE, portOf, type Approach } from './docking';
 import { DOCK_TICK, GATE, thrustToward, turnToward } from './dockpilot';
 import { alongRings, collide, layout, stationClearance, toStation } from './collision';
 import { isCarrier } from './carrier';
@@ -72,6 +72,28 @@ export function cradleFix(pin: Ship, host: Ship): CradleFix {
     angle: (Math.acos(clamp(facing, -1, 1)) * 180) / Math.PI,
     pitch: (Math.atan2(-want.z, want.x) * 180) / Math.PI,
     yaw: (Math.atan2(want.y, want.x) * 180) / Math.PI,
+  };
+}
+
+/**
+ * The cradle as an Approach, for the docking display (ui/docking.ts): the
+ * target cross and figures a pilot flies by, the cradle in place of a station's
+ * port. `named` gives the name shown (the host's stand-in body, sim/rendezvous.ts).
+ */
+export function cradleApproachView(pin: Ship, host: Ship, named: Body): Approach {
+  const fx = cradleFix(pin, host), n = fx.n;
+  const ref = Math.abs(n.z) > 0.9 ? vec3(1, 0, 0) : vec3(0, 0, 1);
+  const y = crossV(n, ref), ym = len(y);
+  y.x /= ym; y.y /= ym; y.z /= ym;
+  const x = crossV(y, n);
+  const iq = inv(pin.q);
+  return {
+    station: named, port: { pos: CRADLE.pos, axis: CRADLE.axis, name: 'cradle' },
+    range: fx.range, along: fx.along, offX: dot(fx.rel, x), offY: dot(fx.rel, y),
+    closing: -dot(fx.relVel, n), driftX: dot(fx.relVel, x), driftY: dot(fx.relVel, y), speed: len(fx.relVel),
+    angle: fx.angle, pitch: fx.pitch, yaw: fx.yaw,
+    target: qrotate(iq, mul(fx.rel, -1), vec3()), targetVel: qrotate(iq, mul(fx.relVel, -1), vec3()),
+    rel: fx.rel, relVel: sub(pin.v, host.v), frameVel: vec3(), portVel: fx.relVel, turnError: 0, spin: 0,
   };
 }
 
