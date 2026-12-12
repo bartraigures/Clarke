@@ -434,22 +434,24 @@ export function pushGate(body: Body, landed: Landed, t: number, d: Vec3, window 
 /**
  * Where her turning nose stands against a push's window at time t, for a
  * planned push flown in whole windows (Ship.pushStep): whether the window is
- * open now and, if so, how long until it closes (s); and `yield(th)`, the Δv
+ * open now and, if so, how long until it closes (s), if not, how long until
+ * it opens (s); and `yield(th)`, the Δv
  * along d one whole window of half-angle th delivers per m/s2 of push,
  * (n_k d_k 2 th + sin(cone) d_p 2 sin th) / spin rate. `always`: no window
  * (pole, a d along the axis, or a rock that does not turn).
  */
-export function pushPhase(body: Body, landed: Landed, t: number, d: Vec3, window: number): { always: boolean; open: boolean; closes: number; yield: (th: number) => number } {
+export function pushPhase(body: Body, landed: Landed, t: number, d: Vec3, window: number): { always: boolean; open: boolean; closes: number; opens: number; yield: (th: number) => number } {
   const g = pushGeometry(body, landed, t, d);
   const w = Math.abs(spinRate(body, t));
-  if (g.always) return { always: true, open: true, closes: Infinity, yield: () => Infinity };
+  if (g.always) return { always: true, open: true, closes: Infinity, opens: 0, yield: () => Infinity };
   const th = Math.min(Math.PI, Math.max(1e-6, window));
   const psi = wrapPi(g.psi0), sg = Math.sign(spinRate(body, t));
   const open = Math.abs(psi) < th;
   // The bearing runs forwards for a rock turning the usual way, backwards for one turning the other.
   const closes = open ? (sg >= 0 ? th - psi : th + psi) / w : 0;
+  const TAU = 2 * Math.PI, opens = open ? 0 : ((((sg >= 0 ? -th - psi : psi - th) % TAU) + TAU) % TAU) / w;
   const dk = d.x * g.k.x + d.y * g.k.y + d.z * g.k.z, dp = Math.sqrt(Math.max(0, 1 - dk * dk));
-  return { always: false, open, closes, yield: (a: number) => (g.nk * dk * 2 * a + g.rho * dp * 2 * Math.sin(a)) / w };
+  return { always: false, open, closes, opens, yield: (a: number) => (g.nk * dk * 2 * a + g.rho * dp * 2 * Math.sin(a)) / w };
 }
 
 /** What a planned push of `dv` along d costs, flown in whole windows (Ship.pushStep, shapePush). */

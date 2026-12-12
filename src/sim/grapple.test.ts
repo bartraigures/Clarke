@@ -1,4 +1,3 @@
-import { writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { elementsFromState, stateAt, vec3, type Vec3 } from './kepler';
 import { generatedGround } from './landings';
@@ -12,7 +11,7 @@ import { SurfacePilot } from './surfacepilot';
 import { PACKET_DRY_MASS, PACKET_TANK, createEconomy, fullPropellant, restore as restoreEconomy, snapshot as snapshotEconomy } from './trade';
 import {
   GRAPPLE, GRIP, PACKET_AXIS, PACKET_THRUST, PUSH_AXIS, PUSH_WINDOW, applyPairLoad, clampRefusal, equatorPoint, fitGrapple, gatedThrust, grapplePush,
-  judgeClamp, movedRocks, pairFigures, polePoint, pushGate, pushRule, removeGrapple, restoreMovedRocks, rockMass, setPairLoaded, type NoseContact,
+  judgeClamp, movedRocks, pairFigures, polePoint, pushGate, pushPhase, pushRule, removeGrapple, restoreMovedRocks, rockMass, setPairLoaded, type NoseContact,
 } from './grapple';
 import { qFromAxes } from './quat';
 import { MIGRATIONS, decode, encode, migrate, SAVE_VERSION } from '../save';
@@ -480,6 +479,18 @@ describe('pulsed pushing: clamped off the pole, the drive fires only in a window
     expect(g30.duty).toBeCloseTo(1 / 6, 12);
     expect(g30.efficiency).toBeGreaterThan(0.95 * Math.sin(g30.cone));
     expect(g30.efficiency).toBeLessThan(0.955);
+    // The HUD's cue: when the window opens and closes, as the rock turns.
+    for (let i = 0; i < 8; i++) {
+      const t = ship.t + i * 1234;
+      const ph = pushPhase(body, ship.landed!, t, d, 30 * D);
+      if (ph.open) {
+        expect(pushPhase(body, ship.landed!, t + ph.closes - 5, d, 30 * D).open).toBe(true);
+        expect(pushPhase(body, ship.landed!, t + ph.closes + 5, d, 30 * D).open).toBe(false);
+      } else {
+        expect(pushPhase(body, ship.landed!, t + ph.opens - 5, d, 30 * D).open).toBe(false);
+        expect(pushPhase(body, ship.landed!, t + ph.opens + 5, d, 30 * D).open).toBe(true);
+      }
+    }
     // The window is held to its range.
     expect(pushGate(body, ship.landed!, ship.t, d, 1 * D).window).toBeCloseTo(PUSH_WINDOW.min, 12);
     expect(pushGate(body, ship.landed!, ship.t, d, 90 * D).window).toBeCloseTo(PUSH_WINDOW.max, 12);
@@ -563,8 +574,7 @@ describe('pulsed pushing: clamped off the pole, the drive fires only in a window
       const want = (M / 1000 + PACKET_DRY_MASS + GRAPPLE.mass + P_FULL * m0) * -Math.expm1(-fired / VE);
       expect(used / want).toBeGreaterThan(0.98);
       expect(used / want).toBeLessThan(1.02);
-      (globalThis as Record<string, unknown>).pushFigures = `${(globalThis as Record<string, unknown>).pushFigures ?? ''}${id}: 1 m/s prograde from (${ship.landed!.lat.toFixed(1)}, ${ship.landed!.lon.toFixed(1)}): cone ${(g.cone / D).toFixed(1)} deg, window efficiency ${g.efficiency.toFixed(4)}, duty ${g.duty.toFixed(4)}, stretched ${(stretched / 3600).toFixed(2)} h; as flown ${cost.windows} windows, efficiency ${cost.efficiency.toFixed(4)}, duty ${cost.duty.toFixed(4)}, span ${(planned / 3600).toFixed(2)} h, flown ${((tEnd - t1) / 3600).toFixed(2)} h, delivered ${along.toFixed(4)} m/s along, ${across.toFixed(4)} across, propellant ${used.toFixed(2)} t (rocket equation ${want.toFixed(2)} t)\n`;
-      if (process.env.PUSH_FIGURES) (globalThis as Record<string, unknown>).fs = writeFileSync(process.env.PUSH_FIGURES, String((globalThis as Record<string, unknown>).pushFigures));
+      console.log(`${id}: 1 m/s prograde from (${ship.landed!.lat.toFixed(1)}, ${ship.landed!.lon.toFixed(1)}): cone ${(g.cone / D).toFixed(1)} deg, window efficiency ${g.efficiency.toFixed(4)}, duty ${g.duty.toFixed(4)}, stretched ${(stretched / 3600).toFixed(2)} h; as flown ${cost.windows} windows, efficiency ${cost.efficiency.toFixed(4)}, duty ${cost.duty.toFixed(4)}, span ${(planned / 3600).toFixed(2)} h, flown ${((tEnd - t1) / 3600).toFixed(2)} h, delivered ${along.toFixed(4)} m/s along, ${across.toFixed(4)} across, propellant ${used.toFixed(2)} t (rocket equation ${want.toFixed(2)} t)`);
     }, 120000);
   }
 
@@ -585,6 +595,7 @@ describe('pulsed pushing: clamped off the pole, the drive fires only in a window
     };
     const fine = run(20), warp = run(86400);
     expect(fine.done && warp.done).toBe(true);
+    console.log(`warp: 20 s frames vs 1-day frames: rock ${Math.hypot(fine.r.x - warp.r.x, fine.r.y - warp.r.y, fine.r.z - warp.r.z).toExponential(2)} m, ${Math.hypot(fine.v.x - warp.v.x, fine.v.y - warp.v.y, fine.v.z - warp.v.z).toExponential(2)} m/s apart; propellant ${Math.abs(fine.prop - warp.prop).toExponential(2)} of the tanks`);
     expect(Math.hypot(fine.r.x - warp.r.x, fine.r.y - warp.r.y, fine.r.z - warp.r.z)).toBeLessThan(1);
     expect(Math.hypot(fine.v.x - warp.v.x, fine.v.y - warp.v.y, fine.v.z - warp.v.z)).toBeLessThan(1e-5);
     expect(Math.abs(fine.prop - warp.prop)).toBeLessThan(1e-9);

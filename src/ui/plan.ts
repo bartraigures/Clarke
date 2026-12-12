@@ -2,6 +2,8 @@
 // off where it takes you, then arm it and let the ship fly the burn.
 import { apoapsis, periapsis, period, timeAtMeanAnomaly } from '../sim/kepler';
 import { nodeMagnitude, type ManeuverNode, type Patch, type Ship } from '../sim/ship';
+import { PUSH_DIRS, PUSH_WINDOW, isPushDirName, pushWindow, type PushDirName } from '../sim/grapple';
+import { PACKET_TANK, fullPropellant } from '../sim/trade';
 import { fmtDist, fmtDuration, fmtSpeed } from './format';
 
 type Axis = 'prograde' | 'normal' | 'radial';
@@ -87,8 +89,8 @@ export interface PlanPanelHooks {
   landing?: (what: 'pad' | 'here' | 'climb') => void;
   /** Near a small rock with the grapple fitted: offer to clamp on ('clamp'), or let go ('release'); null for neither. */
   grapple?: () => 'clamp' | 'release' | null;
-  /** Clamp on at the nearer pole (the clamping autopilot), or let go. */
-  grappleAct?: (what: 'clamp' | 'release') => void;
+  /** Clamp on at the nearer pole or near the equator (the clamping autopilot), or let go. */
+  grappleAct?: (what: 'clamp' | 'clampeq' | 'release') => void;
 }
 
 export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
@@ -134,6 +136,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     </div>
     <div class="row" data-for="grapple"><label>Rock</label>
       <button data-act="clampgo" id="plan-clamp" title="Come down nose first beside the nearer pole and clamp on with the grapple, to push the rock along its spin axis (5)">Clamp at pole</button>
+      <button data-act="clampeq" id="plan-clampeq" title="Come down nose first near the equator and clamp on, to push the rock across its spin axis (prograde, retrograde, radial) in pulses as it turns">Clamp at equator</button>
       <button data-act="clamprel" id="plan-release" title="Back the screws out and drift off the rock along her axis (u)">Let go</button>
     </div>
     <div class="out" id="plan-status"></div>
@@ -146,9 +149,15 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
         <button data-t="5">+5s</button><button data-t="60">+1m</button><button data-t="600">+10m</button>
         <button data-act="pe">At Pe</button><button data-act="ap">At Ap</button>
       </div>
-      <div class="row" id="plan-push" title="Clamped to a rock, the pair can only be pushed one way: along her axis, which at a pole is the rock's spin axis. Set the Δv here; the buttons step by a share of the Δv the pair has left"><label>Push</label>
+      <div class="row" data-pushrow="1" title="Clamped to a rock, her drive pushes along her axis, which turns with the rock: it sweeps a cone round the spin axis (the equatorial plane, clamped at the equator; the axis itself, at a pole). The drive fires only while her nose is within the window of the way chosen. Each way shows the share of her thrust that goes that way while firing, and the share of the time she fires"><label>Push way</label>
+        <select id="plan-pushdir"></select>
+      </div>
+      <div class="row" data-pushrow="1" title="The drive fires while her nose is within this many degrees of the way chosen, as the rock turns: narrower spends less propellant across the way, wider gets there sooner"><label>Window</label>
+        ±<input type="number" min="${PUSH_WINDOW.min * 180 / Math.PI}" max="${PUSH_WINDOW.max * 180 / Math.PI}" step="5" id="plan-pushwin" value="${PUSH_WINDOW.def * 180 / Math.PI}"> °
+      </div>
+      <div class="row" id="plan-push" data-pushrow="1" title="The Δv the pair gets along the way chosen. The buttons step by a share of the Δv the pair has left"><label>Push</label>
         <button data-push="-0.1">−10%</button><button data-push="-0.01">−1%</button>
-        <input type="number" min="0" step="any" id="plan-pushdv" value="0"> m/s
+        <input type="number" min="0" step="any" id="plan-pushdv" value="1"> m/s
         <button data-push="0.01">+1%</button><button data-push="0.1">+10%</button>
       </div>
       ${AXES.map(([ax, name]) => `
@@ -232,28 +241,86 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     hooks.burn(Number(dest.value), way, Math.max(0, Number(el.querySelector<HTMLInputElement>('#plan-burndv')!.value) || 0));
   });
 
-  const pushRow = el.querySelector<HTMLElement>('#plan-push')!;
+  const pushRows = [...el.querySelectorAll<HTMLElement>('[data-pushrow]')];
   const pushIn = el.querySelector<HTMLInputElement>('#plan-pushdv')!;
+  const pushDir = el.querySelector<HTMLSelectElement>('#plan-pushdir')!;
+  const pushWin = el.querySelector<HTMLInputElement>('#plan-pushwin')!;
   const axRows = [...el.querySelectorAll<HTMLElement>('[data-axrow]')];
-  /** A push node's Δv: along the pair's push axis (src/sim/grapple.ts pushRule), never negative. */
+  const DEG = Math.PI / 180;
+  /**
+   * A push node's Δv: the fixed direction its aim has on the pair's orbit at
+   * the node's time (src/sim/grapple.ts pushDirection), times the Δv to give
+   * the pair along it, never negative.
+   */
   const setPush = (node: ManeuverNode, dv: number) => {
-    const a = ship.pushReport()?.axis;
-    if (!a) return;
+    const d = ship.pushTarget(node.aim ?? 'auto', node.t);
+    if (!d) return;
     const m = Math.max(0, dv);
-    node.inertial = { x: a.x * m, y: a.y * m, z: a.z * m };
+    node.inertial = { x: d.x * m, y: d.y * m, z: d.z * m };
+  };
+  /** The default way to push from where she is clamped: along the axis at a pole, else prograde. */
+  const defaultAim = (): PushDirName => {
+    const a = ship.pushAim.dir;
+    if (isPushDirName(a)) return a;
+    return ship.pushReport()?.polar ? 'axis' : 'prograde';
   };
   const newNode = () => {
     if (ship.burn || ship.crashed || (ship.landed && !ship.clampedTo)) return;
-    // Clamped to a rock: a push along her axis, all that the pair can do.
-    ship.nodes = [ship.clampedTo ? { t: now() + 600, prograde: 0, normal: 0, radial: 0, inertial: { x: 0, y: 0, z: 0 }, push: true } : { t: now() + 600, prograde: 0, normal: 0, radial: 0 }];
+    // Clamped to a rock: a push of 1 m/s the way last chosen (or the natural one from where she is clamped).
+    const t = now() + 600;
+    if (ship.clampedTo) {
+      const node: ManeuverNode = { t, prograde: 0, normal: 0, radial: 0, inertial: { x: 0, y: 0, z: 0 }, push: true, aim: defaultAim(), window: pushWindow(ship.pushAim.window) };
+      setPush(node, 1);
+      ship.nodes = [node];
+    } else ship.nodes = [{ t, prograde: 0, normal: 0, radial: 0 }];
     ship.armed = false;
   };
+  /** Propellant for `dvThrust` of thrust from the tanks as they stand, t: the rocket equation on the pair as it is now. */
+  const tonnesFor = (dvThrust: number) => {
+    const left = ship.propellant * fullPropellant(PACKET_TANK), ve = ship.exhaustVelocity;
+    const share = -Math.expm1(-ship.dvLeft / ve);
+    return share > 0 ? (left * -Math.expm1(-dvThrust / ve)) / share : Infinity;
+  };
+  let pushOptions = '';
+  /** The way-to-push menu: each way with the share of thrust it gets from where she is clamped (or out of reach). */
+  const syncPushDirs = (node: ManeuverNode) => {
+    const polar = !!ship.pushReport()?.polar;
+    const win = pushWindow(node.window);
+    let html = '';
+    for (const [key, name] of PUSH_DIRS) {
+      if (key === 'axis' && !polar && node.aim !== 'axis') continue;
+      const d = ship.pushTarget(key, node.t);
+      const g = d ? ship.pushPlan({ ...node, aim: key, window: win, inertial: d }) : null;
+      const note = !g ? '' : !g.ok ? ' (out of reach)' : g.always ? `: ${Math.round(g.efficiency * 100)}%, firing throughout` : `: ${Math.round(g.efficiency * 100)}% for ${Math.round(g.duty * 100)}% of the turn`;
+      html += `<option value="${key}">${name}${note}</option>`;
+    }
+    if (html !== pushOptions) {
+      pushOptions = html;
+      pushDir.innerHTML = html;
+    }
+    if (document.activeElement !== pushDir) pushDir.value = node.aim ?? defaultAim();
+    if (document.activeElement !== pushWin) pushWin.value = String(Math.round(win / DEG));
+  };
+  pushDir.addEventListener('change', () => {
+    const node = ship.node;
+    if (!isPushDirName(pushDir.value)) return;
+    ship.pushAim = { ...ship.pushAim, dir: pushDir.value }; // the hand throttle follows the row
+    if (!node?.push || ship.burn) return;
+    node.aim = pushDir.value;
+    setPush(node, nodeMagnitude(node));
+  });
+  pushWin.addEventListener('change', () => {
+    const w = pushWindow((Number(pushWin.value) || PUSH_WINDOW.def / DEG) * DEG);
+    ship.pushAim = { ...ship.pushAim, window: w };
+    const node = ship.node;
+    if (node?.push && !ship.burn) node.window = w;
+  });
 
   el.addEventListener('click', (e) => {
     const b = (e.target as HTMLElement).closest('button');
     if (!b || ship.burn) return;
     const d = b.dataset;
-    if (d.act === 'clampgo' || d.act === 'clamprel') return hooks.grappleAct?.(d.act === 'clampgo' ? 'clamp' : 'release');
+    if (d.act === 'clampgo' || d.act === 'clampeq' || d.act === 'clamprel') return hooks.grappleAct?.(d.act === 'clampgo' ? 'clamp' : d.act === 'clampeq' ? 'clampeq' : 'release');
     if (d.act === 'landpad' || d.act === 'landhere' || d.act === 'climb') {
       return hooks.landing?.(d.act === 'landpad' ? 'pad' : d.act === 'landhere' ? 'here' : 'climb');
     }
@@ -275,7 +342,9 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     // Fixed-direction torch burns are the autopilot's; they are not hand-editable (a push on a rock is, in size and time).
     if (node.inertial && !node.push && (d.t || d.ax || d.act === 'pe' || d.act === 'ap')) return;
     if (d.push && node.push) {
-      setPush(node, nodeMagnitude(node) + Number(d.push) * ship.dvLeft);
+      // (a share of what the tanks can give along this way: the thrust left times the share that goes along it, less the thrusters')
+      const g = ship.pushPlan(node), over = ship.pushReport()?.overhead ?? 0;
+      setPush(node, nodeMagnitude(node) + Number(d.push) * ship.dvLeft * Math.max(0, g?.efficiency ?? 1) / (1 + over));
     } else if (d.t) {
       node.t = Math.max(now() + 5, node.t + Number(d.t));
     } else if (d.act === 'pe' || d.act === 'ap') {
@@ -319,6 +388,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       show('landing', !!hooks.nearSurface?.() && g !== 'release');
       show('grapple', !!g);
       (el.querySelector('#plan-clamp') as HTMLElement).style.display = g === 'clamp' ? '' : 'none';
+      (el.querySelector('#plan-clampeq') as HTMLElement).style.display = g === 'clamp' ? '' : 'none';
       (el.querySelector('#plan-release') as HTMLElement).style.display = g === 'release' ? '' : 'none';
       const node: ManeuverNode | null = ship.node;
       body.style.display = node ? '' : 'none';
@@ -332,12 +402,23 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       for (const input of inputs) {
         if (document.activeElement !== input) input.value = String(Math.round(node[input.dataset.ax as Axis] * 10) / 10);
       }
-      pushRow.style.display = node.push ? '' : 'none';
+      for (const r of pushRows) r.style.display = node.push ? '' : 'none';
       for (const r of axRows) r.style.display = node.push ? 'none' : '';
-      if (node.push && document.activeElement !== pushIn) pushIn.value = String(+nodeMagnitude(node).toPrecision(4));
+      let pushLine = '';
+      if (node.push) {
+        // Its direction follows its aim on the pair's orbit, at the node's time, until it lights.
+        if (!ship.burn && node.aim) setPush(node, nodeMagnitude(node));
+        syncPushDirs(node);
+        if (document.activeElement !== pushIn) pushIn.value = String(+nodeMagnitude(node).toPrecision(4));
+        const why = ship.burn ? null : ship.pushRefusal() ?? (() => { const g = ship.pushPlan(node); return g && !g.ok ? g.reason : null; })();
+        const cost = why || ship.burn ? null : ship.pushCost(node);
+        const over = ship.pushReport()?.overhead ?? 0;
+        pushLine = `Push on the rock; the pair has ${fmtSpeed(ship.dvLeft)} left` + (why ? `\nCannot push: ${why}`
+          : cost ? `\n${cost.windows ? `${cost.windows} window${cost.windows > 1 ? 's' : ''}, ` : 'firing throughout, '}${Math.round(cost.efficiency * 100)}% of the thrust along it, firing ${Math.round(cost.duty * 100)}% of the time\nburn ${fmtDuration(cost.span)}${cost.windows ? ` (after up to ${fmtDuration(cost.turn)} for a window)` : ''}   propellant ${tonnesFor(cost.firing * (1 + over)).toFixed(1)} t`
+          : '') + '\n';
+      }
       const dv = ship.burn ? ship.burn.remaining : nodeMagnitude(node);
-      const why = node.push && !ship.burn ? ship.pushRefusal() : null;
-      dvOut.textContent = (node.push ? `Push on the rock along her axis; the pair has ${fmtSpeed(ship.dvLeft)} left${why ? `\nCannot push: ${why}` : ''}\n` : '') + (ship.burn
+      dvOut.textContent = pushLine + (ship.burn
         ? `Δv remaining ${fmtSpeed(dv)}`
         : `Δv ${fmtSpeed(dv)}   burn ${fmtDuration(ship.burnDuration())}   ignition in ${fmtDuration(ship.burnStart() - t)}` +
           (ship.nodes.length > 1 ? `\nthen ${ship.nodes.length - 1} more burn${ship.nodes.length > 2 ? 's' : ''}, ${fmtSpeed(ship.nodes.slice(1).reduce((a, n) => a + nodeMagnitude(n), 0))}` : ''));

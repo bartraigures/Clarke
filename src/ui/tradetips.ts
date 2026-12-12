@@ -87,7 +87,7 @@ Its 45 t counts against acceleration and Δv like cargo, whether digging or not.
   gearoff: 'Remove the gear\nThe yard takes it back at half price and the ship is 45 t lighter.',
   grapple: `Rock grapple
 Four lattice arms at the nose with 4 m thrust pads and ground screws. With it she can come down nose first on a small rock (Bennu, Eros, Phobos and the like; not one with a base or station) and clamp on (key 5 flies her to a pole), then push the whole rock with her drive, pointing out into space, and change its orbit.
-Its 60 t counts like cargo. It sits at the nose and the mining gear under the keel, so both can be fitted. Clamped, the rock's mass joins hers: Bennu's 73 million t leaves the pair about 300 m/s on full tanks and 0.14 mm/s² of push (the pads bear 10 MN); weeks of thrust. Push only from near a pole, along the rock's spin axis.`,
+Its 60 t counts like cargo. It sits at the nose and the mining gear under the keel, so both can be fitted. Clamped, the rock's mass joins hers: Bennu's 73 million t leaves the pair about 300 m/s on full tanks and 0.14 mm/s² of push (the pads bear 10 MN); weeks of thrust. Clamped at a pole she pushes along the rock's spin axis; clamped near the equator ("Clamp at equator") she pushes prograde, retrograde or radially in pulses, firing only while the turning rock brings her nose round to face the way asked: about a sixth of the time, 95% of the thrust going that way.`,
   grapplefit: 'Fit the rock grapple\nBuy and fit it here. Point at it for the price.',
   grappleoff: 'Remove the grapple\nThe yard takes it back at half price and the ship is 60 t lighter.',
   close: 'Close (b)\nb opens it again while docked, or landed on a pad.',
