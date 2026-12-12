@@ -672,21 +672,49 @@ export function settle(body: Body, t: number, r: Vec3, q: Quat, ground: Ground, 
 }
 
 /**
- * Settle square to the ground: as settle, but standing along the ground's
- * normal instead of the vertical. For a small rock, where anchors hold her
- * feet and her weight is far too small to tip her (landings.ts anchorsHold).
+ * Settle square to the ground: as settle, but standing on her four feet where
+ * they meet the ground instead of on the vertical. For a small rock, where
+ * anchors hold her feet and her weight is far too small to tip her
+ * (landings.ts anchorsHold). The ground under each foot (legs at 45, 135, 225
+ * and 315 degrees round her, `span` out) sets the tilt: the plane through the
+ * two diagonals; she rides high enough that no foot is below the ground, so on
+ * uneven rock she rocks onto three and the fourth hangs a little.
  */
 export function settleSquare(body: Body, t: number, r: Vec3, q: Quat, ground: Ground, gear: Gear = PACKET_GEAR): Landed {
   const base = settle(body, t, r, q, ground, gear);
   const l = enu(base.lat, base.lon);
-  const nf = groundNormal(ground, base.lat, base.lon);
-  const nL = vec3(dot(nf, l.east), dot(nf, l.north), dot(nf, l.up)); // the normal in local axes
+  const toF = (v: Vec3) => add(add(mul(l.east, v.x), mul(l.north, v.y)), mul(l.up, v.z)); // local -> fixed
+  const toL = (v: Vec3) => vec3(dot(v, l.east), dot(v, l.north), dot(v, l.up)); // fixed -> local
+  const centre = mul(fixedDir(base.lat, base.lon), base.groundRadius);
+  const onGround = (pF: Vec3) => { const ll = latLon(pF); return mul(fixedDir(ll.lat, ll.lon), ground(ll.lat, ll.lon)); };
   const roof0 = qrotate(base.q, vec3(0, 0, 1), vec3());
-  let roofL = sub(roof0, mul(nL, dot(roof0, nL)));
+  // Start from the slope over the feet's own spread, then refine on the feet themselves.
+  const step = Math.max(1e-4, (gear.span / base.groundRadius) / D);
+  let nL = toL(groundNormal(ground, base.lat, base.lon, step));
+  let roofL = vec3(0, 1, 0), portL = vec3(1, 0, 0), lift = 0;
+  for (let k = 0; k < 4; k++) {
+    roofL = sub(roof0, mul(nL, dot(roof0, nL)));
+    if (len(roofL) < 1e-6) roofL = sub(vec3(0, 1, 0), mul(nL, nL.y));
+    roofL = unit(roofL);
+    portL = cross(roofL, nL);
+    const feet = [0, 1, 2, 3].map((i) => {
+      const a = Math.PI / 4 + (i * Math.PI) / 2;
+      const off = add(mul(portL, Math.cos(a) * gear.span), mul(roofL, Math.sin(a) * gear.span));
+      return toL(sub(onGround(add(centre, toF(off))), centre)); // the ground under that foot, local, from the centre point
+    });
+    let n = unit(cross(sub(feet[2], feet[0]), sub(feet[3], feet[1])));
+    if (!Number.isFinite(n.x)) break;
+    if (n.z < 0) n = mul(n, -1);
+    nL = n;
+    lift = Math.max(...feet.map((g) => dot(g, nL)));
+  }
+  roofL = sub(roof0, mul(nL, dot(roof0, nL)));
   if (len(roofL) < 1e-6) roofL = sub(vec3(0, 1, 0), mul(nL, nL.y));
   roofL = unit(roofL);
-  const portL = cross(roofL, nL);
-  return { ...base, q: qFromAxes(nL, portL, roofL), up: nL };
+  portL = cross(roofL, nL);
+  // Over a hump the feet may stand lower than the ground under her middle, as far as the drive bell allows
+  // (its rim is 2.25 m above the feet: PACKET_GEAR); keep it 0.25 m clear.
+  return { ...base, height: gear.foot + Math.max(-2, lift), q: qFromAxes(nL, portL, roofL), up: nL };
 }
 
 /** Where a landed ship is at time t: position and velocity relative to the body's centre (system axes) and attitude. */

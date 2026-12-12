@@ -86,3 +86,52 @@ describe('touching down on a small rock', () => {
   });
 
 });
+
+describe('standing on a lumpy rock', () => {
+  it('rests on its four feet: none below the rock, at least one on it', async () => {
+    const { settleSquare, landedState, bodyFrame, toFixedAxes, latLon, PACKET_GEAR } = await import('./surface');
+    const { qrotate } = await import('./quat');
+    const body = sys.get('bennu');
+    const g = rockGround(body.def.id, body.def.radius);
+    const t = 1e6;
+    const f = bodyFrame(body, t);
+    const gear = PACKET_GEAR;
+    let worstTilt = 0;
+    for (const [lat, lon] of [[10, 60], [-25, 140], [40, -70], [0, 0], [-50, -150]]) {
+      // A ship hanging upright over the spot: nose along the local vertical, origin gear.foot above the ground.
+      const up = fixedDir(lat, lon);
+      const rF = { x: up.x * (g(lat, lon) + gear.foot), y: up.y * (g(lat, lon) + gear.foot), z: up.z * (g(lat, lon) + gear.foot) };
+      const r = { x: f.x.x * rF.x + f.y.x * rF.y + f.z.x * rF.z, y: f.x.y * rF.x + f.y.y * rF.y + f.z.y * rF.z, z: f.x.z * rF.x + f.y.z * rF.y + f.z.z * rF.z };
+      const nose = r, n = Math.hypot(nose.x, nose.y, nose.z);
+      // attitude: nose (+x ship) along r
+      const { qFromAxes } = await import('./quat');
+      const noseU = { x: nose.x / n, y: nose.y / n, z: nose.z / n };
+      const any = Math.abs(noseU.z) < 0.9 ? { x: 0, y: 0, z: 1 } : { x: 1, y: 0, z: 0 };
+      const port = (() => { const c = { x: any.y * noseU.z - any.z * noseU.y, y: any.z * noseU.x - any.x * noseU.z, z: any.x * noseU.y - any.y * noseU.x }; const m = Math.hypot(c.x, c.y, c.z); return { x: c.x / m, y: c.y / m, z: c.z / m }; })();
+      const roof = { x: noseU.y * port.z - noseU.z * port.y, y: noseU.z * port.x - noseU.x * port.z, z: noseU.x * port.y - noseU.y * port.x };
+      const q = qFromAxes(noseU as never, port as never, roof as never);
+      const L = settleSquare(body, t, r as never, q, g, gear);
+      const s = landedState(body, L, t);
+      const nz = qrotate(s.q, { x: 1, y: 0, z: 0 } as never, { x: 0, y: 0, z: 0 } as never);
+      const py = qrotate(s.q, { x: 0, y: 1, z: 0 } as never, { x: 0, y: 0, z: 0 } as never);
+      const pz = qrotate(s.q, { x: 0, y: 0, z: 1 } as never, { x: 0, y: 0, z: 0 } as never);
+      const clear: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        const a = Math.PI / 4 + (i * Math.PI) / 2;
+        const foot = {
+          x: s.r.x - nz.x * gear.foot + (py.x * Math.cos(a) + pz.x * Math.sin(a)) * gear.span,
+          y: s.r.y - nz.y * gear.foot + (py.y * Math.cos(a) + pz.y * Math.sin(a)) * gear.span,
+          z: s.r.z - nz.z * gear.foot + (py.z * Math.cos(a) + pz.z * Math.sin(a)) * gear.span,
+        };
+        const ll = latLon(toFixedAxes(f, foot as never));
+        clear.push(ll.radius - g(ll.lat, ll.lon));
+      }
+      expect(Math.min(...clear), `${lat},${lon}: ${clear.map((c) => c.toFixed(2))}`).toBeGreaterThan(-0.3);
+      // A foot touches, unless a knob under her middle holds her up on the drive bell's 0.25 m margin.
+      const onBell = L.height <= gear.foot - 2 + 1e-9;
+      if (!onBell) expect(Math.min(...clear.map(Math.abs)), `${lat},${lon}: ${clear.map((c) => c.toFixed(2))}`).toBeLessThan(0.3);
+      worstTilt = Math.max(worstTilt, Math.acos(Math.min(1, (L.up?.z ?? 1))) / D);
+    }
+    expect(worstTilt).toBeGreaterThan(1); // the rock is lumpy: she does lean
+  });
+});
