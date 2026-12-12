@@ -34,6 +34,7 @@ import { collide } from './sim/collision';
 import { buildRock, isRock } from './render/rocks';
 import { buildRingDisc, loadRings, ringedGlobeMaterial } from './render/rings';
 import { regionAt, ringViewDirection, sunElevation, tauAt, type RingView } from './sim/rings';
+import { RingPilot, hasRings, planRingOrbit, ringPresets, ringState, type RingPlan } from './sim/ringorbit'; // Go to a ringed planet: the ring orbit
 import { RingNear, discFade } from './render/ringfield'; // the rings close up: pieces, sprites, haze (docs/rings.md R2)
 import { RingField, pieceId, ringBasis, type RingQuality } from './sim/ringfield';
 import { CAPTURE_MIN, RingRecord, pieceBodyDef, pieceById, pieceMass } from './sim/ringpieces'; // ring pieces taken or knocked out (docs/rings.md R3)
@@ -1645,7 +1646,7 @@ function autopilotTick() {
     // Beside her: the berth a few hundred metres off her hull as she moves now; then keep with her (npcHoldTick).
     if (leg.status === 'arrived') { auto.arrival.standoff = npcStandoff(auto.target, state.t); npcHold = { id: npcIdOf(auto.target)!, next: state.t + 600 }; }
   }
-  if (auto.mode === 'cheapest') auto.mode = 'now'; // only the first departure waits for a window
+  if (auto.mode === 'cheapest' && !leg.prelude) auto.mode = 'now'; // only the first departure waits for a window (a climb clear of the air first is not it)
   if (leg.status === 'arrived' && !(auto.target.soi > 0)) {
     // A station, or a body too small to orbit: share its orbit from here on,
     // this far from its surface.
@@ -1797,6 +1798,8 @@ function destinationList(): Destination[] {
       defaultAltitudeKm: Math.round((parkingRadius(b) - b.def.radius) / 1e4) * 10,
       star: false,
       surface: false,
+      // A ringed planet: the ring orbit and its named places (sim/ringorbit.ts).
+      rings: hasRings(b) && rings.get(b.def.id) ? ringPresets(rings.get(b.def.id)!) : undefined,
       ...heading(t),
       pos: place(b),
       text: `${b !== t ? '   ' : ''}${mark(b)}${b.def.name}${sub ? ` (${t.def.name})` : ''}`,
@@ -1853,6 +1856,7 @@ const plan = createPlanPanel(ship, {
       return comeInTo(destinations[index], mode, arrival);
     }
     if (ship.burn) return;
+    if (arrival.ring !== undefined) return void ringCourse(destinations[index], mode, arrival.ring); // into the rings (sim/ringorbit.ts)
     // The autopilot takes the ship back from hand control, letting go of the station first.
     if (ship.docked) undock(ship);
     stopDocking();
@@ -1876,13 +1880,15 @@ const plan = createPlanPanel(ship, {
     }
     if (auto.target || bgo.target) auto.status = 'Autopilot cancelled';
     if (pairPilot) stopPairPilot(), (auto.status = 'Autopilot cancelled: she stays clamped');
+    if (ringPilot) stopRingPilot(), (auto.status = 'Ring orbit autopilot cancelled');
     pairOffer = null;
+    ringOffer = null;
     auto.target = null;
     bgo.target = null;
     stopSurface(); // and the landing autopilot
   },
   starAdvice,
-  status: () => (cross.ship ? cross.status : surface ? surface.status : pairPilot ? pairPilot.status : auto.status),
+  status: () => (cross.ship ? cross.status : surface ? surface.status : pairPilot ? pairPilot.status : ringPilot ? ringPilot.status : auto.status),
   // The landing buttons: from any orbit low enough for the descent autopilot (600 km, sim/surfacepilot.ts), not only
   // once the surface readout comes on at 100 km. If the orbit is too lopsided, the pilot says what it needs.
   nearSurface: () => !!sread || !!ship.landed
@@ -2164,6 +2170,7 @@ function setFlight(on: boolean) {
   stopSurface();
   stopHabPilot();
   stopPairPilot();
+  stopRingPilot();
   if (takeOver && !on) on = true; // r during an automatic docking hands the ship to the pilot
   flight.on = on;
   held.clear();
@@ -3928,6 +3935,86 @@ const airApi = {
   },
 };
 
+// ---------- the ring orbit autopilot (src/sim/ringorbit.ts) ----------
+// Go to a ringed planet with "Ring orbit": the first press flies the whole trip
+// on a stand-in and says what it takes; the same again within a minute goes.
+// It flies her itself (RingPilot.flyTo), deciding at set times, so warp does not
+// change the trip. Not kept across a reload: choose it again.
+let ringPilot: RingPilot | null = null;
+let ringOffer: { key: string; plan: RingPlan; at: number } | null = null;
+function stopRingPilot(): void {
+  ringPilot?.cancel();
+  ringPilot = null;
+}
+/** The dry run's line: days, delta-v, tanks; the routes weighed at the planet. */
+function ringPlanLine(p: RingPlan): string {
+  const name = { H: 'plane changed far out', D: 'aimed into the plane', E: 'from orbit' };
+  const alt = p.routes.length > 1 ? ` (weighed: ${p.routes.map((r) => `${name[r.kind]} ${(r.dv / 1e3).toFixed(2)} km/s`).join(', ')})` : '';
+  return `${p.summary}; arriving ${dateOf(p.arrive)}${alt}`;
+}
+/** Go to a ringed planet, ring orbit at rT (m): offer the trip, or (the same again within a minute) fly it. */
+function ringCourse(target: Body, mode: PlanMode, rT: number): string {
+  if (!hasRings(target)) return say(`${target.def.name} has no rings`), `${target.def.name} has no rings`;
+  if (ship.landed || ship.docked) {
+    const why = ship.landed ? 'Standing on the ground: lift off first (3: climb to orbit)' : 'Docked: undock first (u)';
+    say(why);
+    return why;
+  }
+  const key = `${target.def.id}|${mode}|${Math.round(rT)}`;
+  const now = performance.now();
+  if (ringOffer && ringOffer.key === key && now - ringOffer.at < 60000) {
+    ringOffer = null;
+    return startRing(target, mode, rT);
+  }
+  const p = planRingOrbit(ship, target, rT, mode);
+  if (!p.ok) {
+    ringOffer = null;
+    const why = `Ring orbit at ${target.def.name}: cannot. ${p.reason}`;
+    auto.status = why;
+    say(why, 12000);
+    return why;
+  }
+  ringOffer = { key, plan: p, at: now };
+  const line = `${ringPlanLine(p)}. Press again within a minute to go`;
+  auto.status = line;
+  say(line, 15000);
+  return line;
+}
+function startRing(target: Body, mode: PlanMode, rT: number): string {
+  auto.target = null;
+  stopDocking();
+  stopSurface();
+  stopHabPilot();
+  stopPairPilot();
+  stopRingPilot();
+  flight.on = false;
+  held.clear();
+  ship.controls.main = 0;
+  ship.setFree(false);
+  ship.nodes = [];
+  ship.armed = false;
+  try {
+    ringPilot = new RingPilot(ship, target, rT, mode);
+  } catch (e) {
+    const why = `Ring orbit at ${target.def.name}: cannot. ${(e as Error).message}`;
+    say(why, 12000);
+    return why;
+  }
+  const line = `Autopilot: ring orbit at ${target.def.name}, ${Math.round(rT / 1e3).toLocaleString('en')} km. Cancel or r stops it`;
+  say(line, 8000);
+  return line;
+}
+/** Each frame while the ring orbit autopilot flies. */
+function ringTick(): void {
+  const p = ringPilot!;
+  if (!p.flyTo(state.t)) return;
+  ringPilot = null;
+  ship.advance(state.t); // (on to the frame's end)
+  state.warp = 0;
+  auto.status = p.failed ? `Ring orbit autopilot stopped: ${p.failed}` : p.status;
+  say(auto.status, 12000);
+}
+
 // ---------- the rock's autopilot (src/sim/pairpilot.ts) ----------
 // "Go to" while clamped: the first press plans the trip on a stand-in and says
 // what it will take; a second press of the same within a minute commits. The
@@ -5677,6 +5764,8 @@ renderer.setAnimationLoop(() => {
     surfaceTick(); // the landing autopilot has her
   } else if (pairPilot) {
     pairTick(); // the rock's autopilot has the pair
+  } else if (ringPilot) {
+    ringTick(); // the ring orbit autopilot has her
   } else if (habPilot) {
     if (habPilot.flyTo(state.t)) {
       state.warp = 0;
@@ -6281,6 +6370,14 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
     return h === null ? null : { ground: +h.toFixed(2), lit: +terrainShadows.litAt(e.x, e.y, h).toFixed(3), eyeHeight: +(e.z - h).toFixed(1) };
   },
 };
+/** The ringed planet a hook means: the one named, the one she is at, or Saturn. */
+const ringBody = (id?: string): Body => (id ? sys.get(id) : hasRings(ship.parent) ? ship.parent : sys.get('saturn'));
+/** A radius asked for, km, or the Cassini Division's middle (else the middle of the rings). */
+function ringKm(b: Body, km?: number): number {
+  if (km !== undefined) return km;
+  const R = rings.get(b.def.id), cd = R ? ringPresets(R).find((p) => /Cassini/.test(p.name)) : undefined;
+  return cd?.km ?? (b.def.rings!.inner + b.def.rings!.outer) / 2e3;
+}
 (window as unknown as { space: Record<string, unknown> }).space.rings = {
   info: () => {
     const b = sys.get('saturn'), z = bodyFrame(b, state.t).z, sun = sys.get('sun').pos;
@@ -6288,6 +6385,31 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
     return { sunElevationDeg: +(B * 180 / Math.PI).toFixed(3), litFace: B >= 0 ? 'north' : 'south', date: new Date((state.t + J2000_UNIX) * 1000).toISOString().slice(0, 10) };
   },
   tau: (km: number) => { const R = rings.get('saturn'); return R ? { tau: tauAt(R, km * 1e3), region: regionAt(R, km * 1e3)?.name ?? null } : null; },
+  /**
+   * Ring orbit (sim/ringorbit.ts): plan and go, to `km` from the centre (default the Cassini Division's middle)
+   * of `body` (default the planet she is at, if it has rings, else Saturn). mode 'now', 'cheapest' or 'fast'.
+   */
+  orbit: (km?: number, body?: string, mode: PlanMode = 'now') => {
+    const b = ringBody(body);
+    return startRing(b, mode, ringKm(b, km) * 1e3);
+  },
+  /** The dry run only: days, delta-v, tanks, the routes weighed; nothing is flown. */
+  orbitPlan: (km?: number, body?: string, mode: PlanMode = 'now') => {
+    const b = ringBody(body), p = planRingOrbit(ship, b, ringKm(b, km) * 1e3, mode);
+    return { ...p, burns: p.burns.map((x) => ({ ...x, dv: +x.dv.toFixed(2), when: dateOf(x.t) })), line: p.ok ? ringPlanLine(p) : p.reason };
+  },
+  /** The ring orbit autopilot now (null if off), and where she is against the ring. */
+  orbitState: () => {
+    const P = ship.parent;
+    const rs = hasRings(P) ? ringState(P, ship.r, ship.v) : null;
+    return {
+      pilot: ringPilot ? { status: ringPilot.status, burns: ringPilot.burns.length, dv: +ringPilot.dv.toFixed(1) } : null,
+      ring: rs && { km: +(rs.rho / 1e3).toFixed(3), heightM: +rs.height.toFixed(1), bobM: +rs.bob.toFixed(1), againstIceMs: +rs.rel.toFixed(4) },
+    };
+  },
+  /** The named places to go to in the rings. */
+  places: (body?: string) => { const R = rings.get(ringBody(body).def.id); return R ? ringPresets(R) : []; },
+
   /** Put the ship in the ring plane at `km` from Saturn's centre, `heightM` off it (positive: the sunlit face; negative: the unlit face), moving `relMs` faster than the local ring along it; `where`: 'day', 'shadow' (in Saturn's shadow) or degrees round from the Sun. */
   enter: (km = 130000, heightM = 30, relMs = 0, where: 'day' | 'shadow' | number = 'day', upMs = 0) => toRing(km, heightM, relMs, where, upMs),
   /**

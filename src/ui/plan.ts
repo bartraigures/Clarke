@@ -5,6 +5,7 @@ import { nodeMagnitude, type ManeuverNode, type Patch, type Ship } from '../sim/
 import { PUSH_DIRS, PUSH_WINDOW, isPushDirName, pushWindow, type PushDirName } from '../sim/grapple';
 import { PACKET_TANK, fullPropellant } from '../sim/trade';
 import { fmtDist, fmtDuration, fmtSpeed } from './format';
+import { airDip, airDipText } from '../sim/airsafe';
 
 type Axis = 'prograde' | 'normal' | 'radial';
 const AXES: [Axis, string][] = [['prograde', 'Prograde'], ['normal', 'Normal'], ['radial', 'Radial']];
@@ -52,6 +53,8 @@ export interface ArrivalChoice {
   landAt?: { lat: number; lon: number };
   /** Arrive by then at the latest, s (another ship, whose path leaves her orbit then: src/sim/npcmeet.ts). */
   by?: number;
+  /** At a ringed planet: a circular orbit in the ring plane, moving with the ring, this far from its centre, m (src/sim/ringorbit.ts). */
+  ring?: number;
 }
 
 /** One entry of the "Go to" menu. `label` is its full name; in the menu it shows as `text` under the heading `group`. */
@@ -63,6 +66,8 @@ export interface Destination {
   text?: string;
   /** One of your own ships: the stand-off offered (km), in place of a station's 2. */
   standoffKm?: number;
+  /** A ringed planet: the named places in its rings (radius from its centre, km), for the ring orbit. */
+  rings?: { name: string; km: number }[];
 }
 
 /** The Go to menu's entries for your own ships (sim/rendezvous.ts shipsToMeet), under their own heading. */
@@ -128,8 +133,12 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       <select id="plan-dest">${menuHtml(hooks.destinations)}</select>
     </div>
     <div class="row" data-for="orbit"><label>Orbit</label>
-      <select id="plan-shape"><option value="c">Circular</option><option value="e">Elliptical</option></select>
-      <input id="plan-alt" type="number" min="0" step="10" title="Height above the surface (the low point, if elliptical)"> km
+      <select id="plan-shape"><option value="c">Circular</option><option value="e">Elliptical</option><option value="r" title="A circular orbit in the ring plane, moving with the ring pieces, a few tens of metres from the plane: drift among them and take them with the grapple (5)">Ring orbit</option></select>
+      <span id="plan-altbox"><input id="plan-alt" type="number" min="0" step="10" title="Height above the surface (the low point, if elliptical)"> km</span>
+    </div>
+    <div class="row" data-for="ring"><label>In the rings</label>
+      <select id="plan-ringat" title="Where in the rings: the named places of the ring profile (the gaps hold only dust)"></select>
+      <input id="plan-ringkm" type="number" min="0" step="10" title="Distance from the planet's centre, km"> km
     </div>
     <div class="row" data-for="ellipse"><label>High point</label>
       <input id="plan-ap" type="number" min="0" step="100" title="Height of the orbit's high point above the surface"> km
@@ -214,6 +223,14 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
   const altIn = el.querySelector<HTMLInputElement>('#plan-alt')!;
   const apIn = el.querySelector<HTMLInputElement>('#plan-ap')!;
   const standoffIn = el.querySelector<HTMLInputElement>('#plan-standoff')!;
+  const ringAt = el.querySelector<HTMLSelectElement>('#plan-ringat')!;
+  const ringKm = el.querySelector<HTMLInputElement>('#plan-ringkm')!;
+  const ringOpt = shape.querySelector<HTMLOptionElement>('option[value="r"]')!;
+  ringAt.addEventListener('change', () => { if (ringAt.value) ringKm.value = ringAt.value; });
+  ringKm.addEventListener('input', () => {
+    const d = hooks.destinations[Number(dest.value)];
+    ringAt.value = d?.rings?.some((p) => String(p.km) === ringKm.value) ? ringKm.value : '';
+  });
   const holdSel = el.querySelector<HTMLSelectElement>('#plan-hold')!;
   const show = (name: string, on: boolean) =>
     (el.querySelector<HTMLElement>(`[data-for="${name}"]`)!.style.display = on ? '' : 'none');
@@ -238,6 +255,18 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       altIn.value = String(d.defaultAltitudeKm);
       apIn.value = String(d.defaultAltitudeKm * 10);
     }
+    // The ring orbit, offered only at a ringed planet.
+    ringOpt.hidden = ringOpt.disabled = !d.rings;
+    if (!d.rings && shape.value === 'r') shape.value = 'c';
+    if (reset && d.rings) {
+      ringAt.innerHTML = d.rings.map((p) => `<option value="${p.km}">${esc(p.name)} (${p.km.toLocaleString('en')} km)</option>`).join('') + '<option value="">as typed</option>';
+      const cd = d.rings.find((p) => /Cassini/.test(p.name)) ?? d.rings[Math.floor(d.rings.length / 2)];
+      ringAt.value = String(cd.km);
+      ringKm.value = String(cd.km);
+    }
+    const ringOn = !!d.rings && shape.value === 'r' && !d.station && !d.star && !d.surface;
+    show('ring', ringOn);
+    el.querySelector<HTMLElement>('#plan-altbox')!.style.display = ringOn ? 'none' : '';
     show('orbit', !d.station && !d.star && !d.surface);
     show('surface', !!d.surface);
     show('starburn', false);
@@ -265,6 +294,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
         dock: holdSel.value === 'd',
       };
     }
+    if (shape.value === 'r') return { ring: Math.max(0, Number(ringKm.value) || 0) * 1e3 };
     const altitude = Math.max(0, Number(altIn.value) || 0) * 1e3;
     return shape.value === 'e' ? { altitude, apoapsis: Math.max(altitude, (Number(apIn.value) || 0) * 1e3) } : { altitude };
   };
@@ -477,7 +507,10 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       if (wall - lastResult > 250) {
         lastResult = wall;
         const planned = patches.filter((p) => p.planned);
-        resultOut.innerHTML = planned.length ? describePatches(planned, t) : '';
+        // Any planned leg (the autopilot's or one dialled in by hand) that dips into a world's air: say so before it is flown.
+        const dip = planned.length ? airDip(planned) : null;
+        resultOut.innerHTML = (planned.length ? describePatches(planned, t) : '') +
+          (dip ? `\n<span class="warn">Warning: ${esc(airDipText(dip))}, in ${fmtDuration(Math.max(0, dip.t - t))}</span>` : '');
       }
       armBtn.textContent = ship.armed ? 'Disarm' : 'Arm auto-burn';
       armBtn.classList.toggle('on', ship.armed);
