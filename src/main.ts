@@ -35,8 +35,11 @@ import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
-import { addSites, carrierPassage, cargoMass, createEconomy, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
+import { PACKET_DRY_MASS, addSites, carrierPassage, cargoMass, createEconomy, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { applyCargo, setLoaded } from './sim/loading';
+import { MINING_GEAR, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
+import { createMiningPanel } from './ui/mining';
+import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
 import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
 // Surface landing (see the "surface" groups below).
@@ -857,7 +860,7 @@ function passageFare(order: StarOrder, cruise: number): { cost: number; carrier:
   const d = star ? star.pc! * PARSEC : 0;
   const from = shipFromSol(vec3());
   const dist = star ? Math.hypot(star.dir[0] * d - from.x, star.dir[1] * d - from.y, star.dir[2] * d - from.z) : Math.hypot(from.x, from.y, from.z);
-  const { cost } = carrierPassage(dist, cruise, cargoMass(econ.account));
+  const { cost } = carrierPassage(dist, cruise, cargoMass(econ.account), PACKET_DRY_MASS + fittedMass(econ.account)); // the gear rides as ship
   return { cost, carrier, to: star ? starLabel(star) : 'Sol', star: index };
 }
 
@@ -1682,6 +1685,7 @@ addEventListener('keydown', (e) => {
     return say('Undocked');
   }
   if (key === 'b') return void (tradeUi.toggle() || say('Station services: dock at a station, or land on a pad, first'));
+  if (key === '4') return void toggleMining(); // mining, while landed
   if (surfaceKey(key, e.shiftKey)) return e.preventDefault(); // landing: throttle, legs, lift-off, landing autopilot
   if (flight.on) {
     if (key === 't') return void (ship.controls.hold = !ship.controls.hold);
@@ -2363,7 +2367,7 @@ const surfaceApi = {
 
 // ---------- station services ----------
 /** Cargo has come aboard or gone ashore: drive and tanks follow it, with the same propellant aboard. */
-const cargoChanged = () => applyCargo(ship, cargoMass(econ.account), BASE_ACCEL);
+const cargoChanged = () => applyCargo(ship, shipLoad(econ.account), BASE_ACCEL); // (shipLoad: the hold and any mining gear)
 const tradeUi = createTradeUi({
   econ: () => econ,
   now: () => state.t,
@@ -2422,7 +2426,7 @@ registerSaveSection('trade', {
       const p = d.paidPassage;
       paidPassage = p && typeof p.carrier === 'string' && (p.star === null || Number.isInteger(p.star)) ? { carrier: p.carrier, star: p.star } : null;
       // The ship's dvSpent was saved with this cargo aboard: set the capacity to match, converting nothing.
-      setLoaded(ship, cargoMass(econ.account), BASE_ACCEL);
+      setLoaded(ship, shipLoad(econ.account), BASE_ACCEL);
     } catch (e) {
       resetTrade();
       throw e;
@@ -2430,11 +2434,103 @@ registerSaveSection('trade', {
   },
   reset: () => resetTrade(),
 });
+// ---------- mining ----------
+// Digging ore while landed, with mining gear fitted (src/sim/mining.ts; the
+// panel is src/ui/mining.ts). Key 4 starts and stops it; lifting off stops it.
+// The ore goes into the hold through an ore store, and its mass into the ship
+// through cargoChanged, a tonne at a time as the dig rate delivers it.
+let mining = newMining();
+const oreStores = [holdStore(() => econ)];
+const miningPanel = createMiningPanel(() => void toggleMining());
+/** The gear on the hull, shown when fitted; the boom swings out while digging. */
+const rig = buildMiningRig();
+shipView.object.add(rig);
+let rigDeploy = 0;
+let refineryCache = { at: -Infinity, key: '', best: null as { name: string; value: number } | null };
+function miningSite() {
+  const L = ship.landed, g = gearById(econ.account.gear);
+  return L && g ? siteAt(ship.parent.def, L.lat, L.lon, g) : null;
+}
+function startDig(): string {
+  if (!ship.landed) return say('Mining: land first'), 'Not landed';
+  if (!econ.account.gear) return say('Mining: no gear fitted (b: station services at a yard)'), 'No gear';
+  if (landedPad()) return say("Mining: not on a base's pad; land on open ground"), 'On a pad';
+  const site = miningSite();
+  if (!site) return say('Nothing here to dig'), 'Nothing to dig';
+  if (oreStores.every((s) => s.room() <= 0)) return say('Mining: the hold is full'), 'Hold full';
+  startMining(mining, site, state.t);
+  say(`Digging ${site.ore === 'metalore' ? 'metal' : site.ore === 'carbonore' ? 'carbon-rich' : 'stony'} ore: ${site.rate.toFixed(site.rate < 10 ? 2 : 0)} t/h at grade ${(site.grade * 100).toFixed(0)}%`);
+  return 'Digging';
+}
+function toggleMining(): string {
+  if (mining.on) return stopMining(mining), say('Mining stopped'), 'Stopped';
+  return startDig();
+}
+/** Each frame: the ore dug since last time, exactly, however fast time runs. */
+function miningTick(): void {
+  if (!mining.on) return;
+  const site = miningSite();
+  if (!ship.landed || !site || landedPad()) {
+    stopMining(mining);
+    return void say(ship.landed ? 'Mining stopped' : 'Mining stopped: lifted off');
+  }
+  const r = mineTo(mining, site, state.t, oreStores);
+  if (r.added) cargoChanged();
+  if (r.full) say('Hold full: mining stopped', 8000);
+}
+/** The mining panel, while landed. */
+function drawMining(dt: number): void {
+  rig.visible = !!econ.account.gear;
+  const want = mining.on ? 1 : 0;
+  if (rigDeploy !== want) setRigDeploy(rig, (rigDeploy = want > rigDeploy ? Math.min(1, rigDeploy + dt / 4) : Math.max(0, rigDeploy - dt / 4)));
+  const show = !!ship.landed && !starMap.open && !cross.ship;
+  miningPanel.show(show);
+  if (!show) return;
+  const site = miningSite(), H = here();
+  const ids = stations.filter((b) => sysOf(b) === H).map((b) => b.def.id);
+  const key = `${site?.ore}|${ids.join()}`;
+  if (site && (performance.now() - refineryCache.at > 1000 || refineryCache.key !== key)) {
+    refineryCache = { at: performance.now(), key, best: bestRefinery(econ, ids, site.ore, econ.account.holdCapacity, state.t) };
+  }
+  miningPanel.draw({
+    bodyName: ship.parent.def.name,
+    gear: !!econ.account.gear,
+    yards: stations.filter((b) => sysOf(b) === H && gearSoldAt(econ, b.def.id)).map((b) => b.def.name),
+    onPad: !!landedPad(),
+    site,
+    on: mining.on,
+    holdUsed: cargoMass(econ.account),
+    holdCapacity: econ.account.holdCapacity,
+    oreAboard: site ? econ.account.hold.find((l) => l.good === site.ore)?.units ?? 0 : 0,
+    refinery: site ? refineryCache.best : null,
+    note: '',
+  });
+}
+registerSaveSection('mining', {
+  save: () => snapshotMining(mining),
+  load: (d) => void (mining = restoreMining(d)),
+  reset: () => void (mining = newMining()),
+});
+/** window.space.mining: for the console and test scripts. */
+const miningApi = {
+  state: () => ({ ...mining, gear: econ.account.gear, load: shipLoad(econ.account), accel: ship.accel, dvCapacity: ship.dvCapacity }),
+  /** Fit the gear for nothing (testing). */
+  fit: () => ((econ.account.gear = MINING_GEAR.id), cargoChanged(), `${MINING_GEAR.name} fitted (${MINING_GEAR.mass} t)`),
+  unfit: () => ((econ.account.gear = null), stopMining(mining), cargoChanged(), 'Gear removed'),
+  start: () => startDig(),
+  stop: () => (stopMining(mining), 'Stopped'),
+  site: () => {
+    const s = miningSite() ?? (ship.landed ? siteAt(ship.parent.def, ship.landed.lat, ship.landed.lon) : null);
+    return s ? { rock: s.rock, ore: s.ore, grade: +s.grade.toFixed(3), rate: +s.rate.toFixed(3), energyKJ: +(s.energy / 1000).toFixed(1), key: s.key } : null;
+  },
+};
+
 function resetTrade() {
   econ = createEconomy();
   for (const s of tradeSites) addSites(econ, s);
   paidPassage = null;
   setLoaded(ship, 0, BASE_ACCEL);
+  mining = newMining();
 }
 
 // ---------- saved games ----------
@@ -2775,6 +2871,7 @@ renderer.setAnimationLoop(() => {
   wasFlying = flying;
   placeShip();
   updateSurface(dt); // landing figures, touchdown news, legs
+  miningTick(); // ore dug since last frame
   updatePatch(); // the close-up ground under a low ship
 
   // A lone node left unarmed until its time has passed moves on to the next
@@ -2884,6 +2981,7 @@ renderer.setAnimationLoop(() => {
     });
   }
   const showLand = drawLanding(showDock); // the landing display, low over known ground
+  drawMining(dt); // the mining panel, while landed
 
   if (starMap.open) {
     fx.plain();
@@ -3006,5 +3104,5 @@ renderer.setAnimationLoop(() => {
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings

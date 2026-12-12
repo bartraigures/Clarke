@@ -144,3 +144,21 @@ describe('hull kit', () => {
     expect(inwardFraction(inner, 'x')).toBe(1);
   });
 });
+
+describe('mining rig', () => {
+  test('builds whole; stowed clear of the ground under the feet, working its drum reaches it', async () => {
+    const { buildMiningRig, setRigDeploy } = await import('./miningrig');
+    const rig = buildMiningRig();
+    const g = new THREE.Group().add(rig); // design units, as on the ship
+    const r = inspect(g);
+    sane(r, 8);
+    let box = inspect(g).box;
+    expect(box.min.x).toBeGreaterThan(-23.4);
+    expect(box.max.x).toBeLessThan(0);
+    setRigDeploy(rig, 1);
+    box = inspect(g).box;
+    expect(box.min.x).toBeLessThan(-23.3);
+    expect(box.min.x).toBeGreaterThan(-24);
+    expect(box.min.z).toBeLessThan(-6);
+  });
+});
