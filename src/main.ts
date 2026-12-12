@@ -1471,7 +1471,11 @@ const plan = createPlanPanel(ship, {
   },
   starAdvice,
   status: () => (cross.ship ? cross.status : surface ? surface.status : auto.status),
-  nearSurface: () => !!sread || !!ship.landed,
+  // The landing buttons: from any orbit low enough for the descent autopilot (600 km, sim/surfacepilot.ts), not only
+  // once the surface readout comes on at 100 km. If the orbit is too lopsided, the pilot says what it needs.
+  nearSurface: () => !!sread || !!ship.landed
+    || (!cross.ship && !ship.docked && !ship.crashed && !!groundFor(ship.parent)
+      && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - ship.parent.def.radius < 600e3),
   landing: (what) => void (what === 'pad' ? landAtPad() : what === 'here' ? landHere() : climbToOrbit()),
 });
 
