@@ -3676,6 +3676,35 @@ function sellShip(i: number): string {
   cargoChanged();
   return fs.hire ? `Handed back ${fs.name}: ${fmtCr(-q.credits)} for the hire. Now ${fmtCr(econ.account.credits)}` : `Sold ${fs.name} for ${fmtCr(q.credits)}. Now ${fmtCr(econ.account.credits)}`;
 }
+/** Scrap wreck i by salvage contract at the yard the flown ship is docked at. */
+function scrapWreck(i: number): string {
+  const st = yardHere(), fs = fleet.ships[i];
+  if (!st) return say('Dock at a station with a shipyard first'), 'No yard here';
+  const q = fleet.scrap(i, st, true);
+  if (!q.ok) return say(q.reason!, 6000), q.reason!;
+  fleetChanged();
+  const m = `${st.def.name}'s salvage crew fetches ${fs.name} (${fmtDist(q.distance)} off): scrap ${fmtCr(q.value)} less ${fmtCr(q.fee)}, ${q.credits >= 0 ? `${fmtCr(q.credits)} to you` : `you pay ${fmtCr(-q.credits)}`}. Now ${fmtCr(econ.account.credits)}`;
+  return say(m, 8000), m;
+}
+/** Settle a wrecked hired ship's hire at the yard the flown ship is docked at. */
+function settleWreck(i: number): string {
+  const st = yardHere(), fs = fleet.ships[i];
+  if (!st) return say('Dock at a station with a shipyard first'), 'No yard here';
+  const q = fleet.settle(i, st, true);
+  if (!q.ok) return say(q.reason!, 6000), q.reason!;
+  fleetChanged();
+  const m = `Paid ${fmtCr(q.credits)} for the wrecked ${fs.name}: her hire is settled. Now ${fmtCr(econ.account.credits)}`;
+  return say(m, 8000), m;
+}
+/** Abandon wreck i where she lies. */
+function abandonWreck(i: number): string {
+  const fs = fleet.ships[i];
+  const no = fleet.abandon(i);
+  if (no) return say(no, 6000), no;
+  fleetChanged();
+  const m = `Abandoned the wreck of ${fs.name}`;
+  return say(m, 6000), m;
+}
 function renameShip(i: number, name: string): string {
   const no = fleet.rename(i, name);
   if (no) return no;
@@ -3833,8 +3862,18 @@ function yardView(): YardView | null {
       const q = fleet.hire(st, state.t, true, false, cls);
       return { cls, name: SHIP_CLASSES[cls].name, rate: SHIP_CLASSES[cls].hirePerDay!, ok: q.ok, reason: q.reason };
     }),
+    scrap: fleet.ships.flatMap((fs, i) => {
+      if (!fs.ship.crashed || fs.hire || i === fleet.active) return [];
+      const q = fleet.scrap(i, st, true, false);
+      return [{ i, name: fs.name, value: q.value, fee: q.fee, credits: q.credits, ok: q.ok, reason: q.reason }];
+    }),
+    settle: fleet.ships.flatMap((fs, i) => {
+      if (fleet.owed(fs) === null || i === fleet.active) return [];
+      const q = fleet.settle(i, st, true, false);
+      return [{ i, name: fs.name, charge: q.credits, ok: q.ok, reason: q.reason }];
+    }),
     sell: fleet.ships.flatMap((fs, i) => {
-      if (i === fleet.active || fleet.stationOf(fs) !== st) return [];
+      if (i === fleet.active || fleet.stationOf(fs) !== st || fs.ship.crashed) return [];
       const q = fleet.sell(i, st, state.t, true, false);
       return [{ i, name: fs.name, credits: q.ok ? q.credits : 0, ok: q.ok, reason: q.reason, hired: !!fs.hire }];
     }),
@@ -3849,6 +3888,9 @@ function fleetAct(act: string, i: number, cls: string): string {
   if (act === 'buy') return buyShip(cls);
   if (act === 'hire') return hireLander(cls || 'lander');
   if (act === 'sell') return sellShip(i);
+  if (act === 'scrap') return scrapWreck(i);
+  if (act === 'settle') return settleWreck(i);
+  if (act === 'abandon') return abandonWreck(i);
   if (act === 'rename') {
     const fs = fleet.ships[i];
     const n = fs ? prompt(`A new name for ${fs.name}`, fs.name) : null;
@@ -3907,6 +3949,10 @@ const fleetApi = {
   rename: (i: number, name: string) => renameShip(i, name),
   buy: (cls: string) => buyShip(cls),
   sell: (i: number) => sellShip(i),
+  /** Wrecks: scrap by salvage contract (docked at a yard), abandon anywhere, settle a hired one's charge (at a yard). */
+  scrap: (i: number) => scrapWreck(i),
+  abandon: (i: number) => abandonWreck(i),
+  settle: (i: number) => settleWreck(i),
   /** Hire a lander: 'lander' (a pinnace, the default) or 'lighter'. */
   hire: (cls?: string) => hireLander(cls),
   launch: (i?: number) => launchLander(i),
@@ -4649,6 +4695,10 @@ function newGame() {
 /** Each frame: autosave when it is time, or when something has just happened. */
 function saveTick() {
   const docked = !!ship.docked, isAway = !!cross.ship, landed = !!ship.landed;
+  if (docked && !wasDocked) { // just docked: what is owed for wrecked hired ships is taken here
+    const owed = fleet.settleAtDock(ship.docked!.station);
+    if (owed.length) { fleetChanged(); say(owed.join('. '), 10000); }
+  }
   if (docked !== wasDocked || isAway !== wasAway || landed !== wasLanded || performance.now() - lastAutosave > AUTOSAVE_MS) autosave();
   wasDocked = docked;
   wasLanded = landed;

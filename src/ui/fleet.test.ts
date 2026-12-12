@@ -23,6 +23,15 @@ describe('the fleet panel', () => {
     const more = fleetHtml([row({ i: 2, name: 'Pinnace 1', active: false, carried: 's1', launch: true, refuel: true, stow: true })], null);
     expect(more).toContain('data-act="refuel" data-i="2"');
     expect(more).toContain('data-act="stow" data-i="2"');
+    // A wreck: abandon; a hired one owing her charge: not.
+    expect(fleetHtml([row({ i: 3, active: false, wreck: true })], null)).toContain('data-act="abandon" data-i="3"');
+    expect(fleetHtml([row({ i: 3, active: false, wreck: true, owed: 22500 })], null)).not.toContain('abandon');
+    const yard = fleetHtml([row({})], { station: 'High Dock', buy: [], hire: [], sell: [],
+      scrap: [{ i: 3, name: 'Pinnace 1', value: 3150, fee: 2010, credits: 1140, ok: true }],
+      settle: [{ i: 4, name: 'Hired one', charge: 22500, ok: false, reason: 'too poor' }] });
+    expect(yard).toContain('data-act="scrap" data-i="3"');
+    expect(yard).toMatch(/salvage fee 2,010/);
+    expect(yard).toMatch(/data-act="settle" data-i="4" disabled/);
   });
   it('shows a yard\'s ships for sale, hire and what can be sold there', () => {
     const html = fleetHtml([row({})], {
