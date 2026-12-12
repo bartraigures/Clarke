@@ -281,6 +281,9 @@ Earth and Venus ascents are the hard cases, as expected. With the 10,000 km/s ex
 
 ### 4.2 Shape: two lander variants
 
+**Owner's design for the air lander (2026-12-12), which replaces the blunt-capsule proposal below:** "like a large rocket with a heat shield and little wings to guide it, and large engines for landing and taking off again vertically." So: a tall, slender rocket with a heat shield along one side, entering side-on with that shield facing the flow and steered by small wings or fins. Low over the ground it swings upright and lands tail-first on its main engines, and it lifts off again vertically. It has no parachutes. The figures in 4.1 (blunt 10 m shield) need redoing for this shape: drag area broadside, lift and control from the fins, the swing upright and its propellant, and thrust of at least 1.3 times its weight at Earth.
+
+
 - **Airless lander** (the existing model, `lander.ts`): foil-wrapped descent stage, four bells under it, legs. For the Moon, Mercury, Callisto, Ceres, generated airless worlds. No shield; may fly at Mars if it is given a small one (thin air, low heating) but its exposed tanks and legs argue against it.
 - **Air lander** (new model): the same 8.8 m crew and cargo module on a **10 m blunt shield**, tanks inside, legs stowed behind the shield, and **engines canted outward through the shield's shoulder** so they can fire through the flow and land without dropping the shield (reusable). A centre-of-mass offset trims it at about 20° for **L/D 0.3**; it steers by bank angle like any lifting capsule. Visible thruster quads (shape follows physics). It flies its own entry guidance (stage D) and lands on its legs.
 
