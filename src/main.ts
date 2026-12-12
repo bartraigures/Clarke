@@ -21,6 +21,9 @@ import { createFx } from './render/fx';
 import { createAirSky } from './render/airsky';
 import { globeHaze, hazeFigures, setHaze } from './render/groundcover';
 import { groundCover } from './sim/groundcover';
+import { materialColor, materialOpacity, vec4 } from 'three/tsl';
+import { TiledMap, slotsFor } from './render/planettiles';
+import type { TileInfo } from './render/tilemath';
 import { attachExhaust, carrierDrive } from './render/plume';
 import { createReentry, type ReentryInput } from './render/reentry';
 import { createPlanPanel, shipDestinations, type ArrivalChoice, type Destination } from './ui/plan';
@@ -378,8 +381,22 @@ interface Skin {
   terrainBusy?: boolean;
   normalBusy?: boolean;
   noTerrain?: boolean;
+  /** Its photograph in tiles (render/planettiles.ts): undefined until asked, null when it has none. */
+  tiles?: TiledMap | null;
+  tileAsk?: boolean;
+  /** Last frame's time, s (tiles fade by it). */
+  frameT?: number;
 }
 const skins: Skin[] = [];
+/**
+ * Photographs cut into tiles (tools/tiles/build.mjs, public/textures/tiles/<name>/): up close these
+ * show a 4096 base plus full-size tiles where they are on screen, in place of the whole 8k or 16k
+ * picture. `?tiles=0` (undocumented) turns them off, for comparing.
+ */
+const TILED = new Set(['earth', 'moon', 'pluto', 'earth_clouds', 'mercury', 'mars', 'io', 'europa', 'ganymede', 'callisto', 'charon']);
+const TILES_ON = !/[?&]tiles=0/.test(location.search);
+const TILE_SLOTS = slotsFor(mem.budget);
+const BYTES_4K = textureBytes(4096, 2048);
 /** Surface maps that exist only in black and white; these are tinted with the body's own colour. */
 const GREY_MAPS = new Set(['europa', 'ganymede', 'callisto', 'titan', 'charon']);
 /** Photographs that also come at 16k (public/textures/<name>_16k.jpg): the budget is asked for that much before one is fetched. */
@@ -389,6 +406,13 @@ const BYTES_16K = textureBytes(16384, 8192), BYTES_8K = textureBytes(8192, 4096)
 const SKIN_LOAD = 90, SKIN_DROP = 25;
 
 function showSkin(k: Skin, map: THREE.Texture) {
+  if (k.tiles) {
+    // Tiled: the picture is the shader's base (render/planettiles.ts); no recompile.
+    k.tiles.base.value = map;
+    if (k.slot === 'map') k.material.color.set(GREY_MAPS.has(k.name) ? k.body.def.color : 0xffffff);
+    k.mesh.visible = true;
+    return;
+  }
   (k.material as THREE.MeshStandardMaterial)[k.slot] = map;
   if (k.slot === 'map') k.material.color.set(GREY_MAPS.has(k.name) ? k.body.def.color : 0xffffff);
   k.material.needsUpdate = true;
@@ -400,6 +424,12 @@ function skinShow(k: Skin) {
   const t = k.hi ?? (k.loGone ? undefined : k.lo);
   if (t) return showSkin(k, t);
   const m = k.material as THREE.MeshStandardMaterial;
+  if (k.tiles) {
+    k.tiles.base.value = k.tiles.white;
+    if (k.slot === 'map') m.color.set(k.body.def.color);
+    else k.mesh.visible = false;
+    return;
+  }
   m[k.slot] = null;
   if (k.slot === 'map') m.color.set(k.body.def.color);
   else k.mesh.visible = false;
@@ -448,6 +478,21 @@ function wantFull(k: Skin): void {
   const now = performance.now() / 1000;
   if (now < (k.retry ?? 0)) return;
   const name = `map:${k.name}`;
+  if (TILES_ON && TILED.has(k.name) && k.tiles === undefined) {
+    // First time close: what tiles it has (tiles/<name>/info.json), then the tiled shader on its material.
+    if (!k.tileAsk) {
+      k.tileAsk = true;
+      fetch(`${TEXTURES}tiles/${k.name}/info.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null)
+        .then((info: TileInfo | null) => { k.tiles = info ? makeTiles(k, info) : null; });
+    }
+    return;
+  }
+  if (k.tiles) {
+    // The 4096 base; the tiles come as they are wanted (updateSkins).
+    if (mem.admit(name, BYTES_4K)) return loadFull(k, [`tiles/${k.name}/${k.tiles.info.base.file}`], BYTES_4K);
+    k.retry = now + 1;
+    return;
+  }
   if (MAX_TEXTURE >= 16384 && HAS_16K.has(k.name) && mem.admit(name, BYTES_16K)) return loadFull(k, [`${k.name}_16k.jpg`, `${k.name}.jpg`], BYTES_16K);
   if (mem.admit(name, BYTES_8K)) return loadFull(k, [`${k.name}.jpg`], BYTES_8K);
   k.retry = now + 1;
@@ -475,6 +520,34 @@ function loadFull(k: Skin, files: string[], bytes: number) {
   }
 }
 
+/** A skin's tiles (render/planettiles.ts): the tiled shader on its material, its atlas under the budget. */
+function makeTiles(k: Skin, info: TileInfo): TiledMap {
+  const name = `tiles:${k.name}`;
+  const t = new TiledMap(info, `${TEXTURES}tiles/${k.name}/`, k.slot === 'map', TILE_SLOTS, renderer, {
+    mayCreate: (bytes) => {
+      if (!mem.admit(name, bytes)) return false;
+      mem.loaded(name, bytes);
+      return true;
+    },
+    dropped: () => mem.dropped(name),
+  });
+  mem.register({ name, owner: k.body.def.id, kind: 'map', bytes: textureBytes(t.A, t.A, false), resident: false, loadAt: SKIN_LOAD, priority: () => k.pri ?? 0, evict: () => t.dropAll() });
+  const m = k.material as THREE.MeshStandardMaterial;
+  if (k.slot === 'map') {
+    const col = vec4(t.sample.rgb.mul(materialColor.rgb), 1);
+    // A globe under thick air has its haze on the colour (render/groundcover.ts globeHaze): kept, over the tiled colour.
+    if (m.colorNode) globeHaze(m, col);
+    else m.colorNode = col;
+  } else m.opacityNode = materialOpacity.mul(t.sample.g);
+  const shown = (m[k.slot] as THREE.Texture | null) ?? undefined;
+  m[k.slot] = null;
+  m.needsUpdate = true;
+  k.tiles = t;
+  if (shown) showSkin(k, shown);
+  else skinShow(k);
+  return t;
+}
+
 /** The full-size map goes (pressure): back to the small one. Fetched again from the file when wanted (it was released). */
 function evictFull(k: Skin) {
   k.hi?.dispose();
@@ -496,6 +569,7 @@ function dropNormal(k: Skin) {
 function dropFull(k: Skin) {
   k.hi?.dispose();
   k.hi = undefined;
+  k.tiles?.dropAll();
   skinShow(k);
   mem.dropped(`map:${k.name}`);
   if (k.terrain) {
@@ -863,6 +937,13 @@ function updateSkins(view: (b: Body) => THREE.Object3D) {
     }
     if (pri > SKIN_LOAD && !k.hi && !k.busy && !k.noHi) wantFull(k);
     else if (pri < SKIN_DROP && k.hi && !k.busy) dropFull(k);
+    // Tiles (render/planettiles.ts): the eye in the globe's own axes (radius 1; the clouds' shell is 1.004), device pixels a radian.
+    if (k.tiles && k.hi && !k.busy) {
+      k.mesh.updateWorldMatrix(true, false);
+      const e = k.mesh.worldToLocal(tileEye.set(0, 0, 0)).divideScalar(k.slot === 'alphaMap' ? 1.004 : 1);
+      k.tiles.update([e.x, e.y, e.z], pxPerRadian * renderer.getPixelRatio(), now, Math.min(0.1, now - (k.frameT ?? now)));
+    }
+    k.frameT = now;
     // Relief or normal map taken by the budget while the full map stayed: back when there is room.
     if (sample && k.terrain && k.hi && !k.busy) {
       if (!k.relief) void loadTerrain(k);
@@ -875,6 +956,8 @@ function updateSkins(view: (b: Body) => THREE.Object3D) {
     memTick();
   }
 }
+
+const tileEye = new THREE.Vector3();
 
 // ---------- the graphics memory budget (render/membudget.ts) ----------
 let memTickAt = 0, modelsAt = -Infinity;
@@ -6808,6 +6891,11 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
     })(),
   };
 };
+/** window.space.tiles(): the tiled photographs (render/planettiles.ts): per globe, its atlas, the tiles wanted (level/x_y and pixels a texel) and held (with fade). */
+(window as unknown as { space: Record<string, unknown> }).space.tiles = () => ({
+  on: TILES_ON, slots: TILE_SLOTS * TILE_SLOTS,
+  globes: skins.filter((k) => k.tiles).map((k) => ({ ...k.tiles!.report(), base: k.hi ? 'base' : k.lo && !k.loGone ? 'small' : 'none' })),
+});
 /** window.space.rings: Saturn's rings (sim/rings.ts, render/rings.ts). view('lit'|'unlit'|'shadow'|'ringshadow'|'edge', km) puts the camera there. */
 /** window.space.shadows: the flown ship's shadow on the ground (render/shadows.ts); the terrain's own (terrain*) and rocks', bases' and Tranquility's (casters*) (stage 2). */
 (window as unknown as { space: Record<string, unknown> }).space.shadows = {

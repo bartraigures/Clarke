@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   DESKTOP_MB, MB, MemBudget, SMALL_MB, budgetBytes, geometryBytes, memOverride, objectBytes, pixelsSoon, poolCaps, sphereBytes, textureBytes, type MemEntry,
 } from './membudget';
+import { slotsFor } from './planettiles';
 
 declare const process: { env: Record<string, string | undefined>; stderr: { write(s: string): void } };
 
@@ -244,7 +245,12 @@ const SCENES: Record<string, Record<string, number>> = {
 };
 const BASE = 140 * MB;
 
-function scene(where: string, small: boolean, budgeted: boolean) {
+/** Photographs in tiles (tools/tiles/build.mjs): a 4096 base, plus an atlas (render/planettiles.ts) when close. */
+const TILED = new Set(['earth', 'moon', 'pluto', 'earth_clouds', 'mercury', 'mars', 'io', 'europa', 'ganymede', 'callisto', 'charon']);
+
+/** 'before': whole maps, no budget (desktop 16k, phones 8k); 'budget': whole maps under the budget; 'tiles': the budget and tiled maps. */
+function scene(where: string, small: boolean, mode: 'before' | 'budget' | 'tiles') {
+  const budgeted = mode !== 'before';
   const c = clock();
   const pxPerRad = small ? 911 : 1072; // screen height / (2 tan 25 deg): 850 and 1000 CSS px
   const max16k = !small;
@@ -269,6 +275,18 @@ function scene(where: string, small: boolean, budgeted: boolean) {
     for (const s of [...SKINS].sort((a, b) => pri.get(b.name)! - pri.get(a.name)!)) {
       const px = pri.get(s.name)!;
       if (px <= 90 || m.entry(`map:${s.name}`)!.resident) continue;
+      if (mode === 'tiles' && TILED.has(s.name)) {
+        // The base, then the atlas (16 slots of 1032 on a desktop, 9 on a phone; no mips).
+        const atlas = textureBytes(1032 * slotsFor(m.budget), 1032 * slotsFor(m.budget), false);
+        if (!m.entry(`tiles:${s.name}`)) m.register({ name: `tiles:${s.name}`, owner: s.name, kind: 'map', bytes: atlas, resident: false, loadAt: 90, priority: () => px, evict: () => shown.set(s.name, 'base') });
+        if (m.admit(`map:${s.name}`, textureBytes(4096, 2048))) {
+          m.loaded(`map:${s.name}`, textureBytes(4096, 2048));
+          shown.set(s.name, 'base');
+          if (m.admit(`tiles:${s.name}`)) { m.loaded(`tiles:${s.name}`); shown.set(s.name, 'full tiles'); }
+        }
+        if (m.entry(`map:${s.name}`)!.resident) for (const k of ['relief', 'normal']) if (m.entry(`${k}:${s.name}`) && m.admit(`${k}:${s.name}`)) m.loaded(`${k}:${s.name}`);
+        continue;
+      }
       const big = textureBytes(s.full[0] * 2, s.full[1] * 2);
       if (max16k && s.has16k && m.admit(`map:${s.name}`, big)) { m.loaded(`map:${s.name}`, big); shown.set(s.name, 'full 16k'); }
       else if (m.admit(`map:${s.name}`, textureBytes(...s.full))) { m.loaded(`map:${s.name}`, textureBytes(...s.full)); shown.set(s.name, 'full 8k'); }
@@ -285,16 +303,21 @@ describe('scenarios: desktop and phone', () => {
   const rows: string[] = [];
   for (const where of Object.keys(SCENES)) {
     it(where, () => {
-      const deskBefore = scene(where, false, false), deskAfter = scene(where, false, true);
-      const phoneBefore = scene(where, true, false), phoneAfter = scene(where, true, true);
-      expect(deskAfter.used).toBeLessThanOrEqual(DESKTOP_MB);
-      expect(phoneAfter.used).toBeLessThanOrEqual(SMALL_MB);
-      // Desktop keeps what it had: the near globe's full map at full size.
+      const deskBefore = scene(where, false, 'before'), deskBudget = scene(where, false, 'budget'), deskAfter = scene(where, false, 'tiles');
+      const phoneBefore = scene(where, true, 'before'), phoneBudget = scene(where, true, 'budget'), phoneAfter = scene(where, true, 'tiles');
+      for (const r of [deskBudget, deskAfter]) expect(r.used).toBeLessThanOrEqual(DESKTOP_MB);
+      for (const r of [phoneBudget, phoneAfter]) expect(r.used).toBeLessThanOrEqual(SMALL_MB);
+      // Desktop keeps what it had under the budget alone: the near globe's full map at full size.
       const nearest = Object.entries(SCENES[where]).sort((a, b) => a[1] - b[1])[0][0];
-      expect(deskAfter.shown.get(nearest)).toBe(deskBefore.shown.get(nearest));
-      // The phone shows the near globe's full map (8k) too.
+      expect(deskBudget.shown.get(nearest)).toBe(deskBefore.shown.get(nearest));
+      // With tiles, both show the near globe in full (tiles at the full map's own resolution), and Earth's clouds too.
+      expect(deskAfter.shown.get(nearest)).toMatch(/^full/);
       expect(phoneAfter.shown.get(nearest)).toMatch(/^full/);
-      rows.push(`${where.padEnd(18)} desktop ${deskBefore.used.toFixed(0).padStart(5)} -> ${deskAfter.used.toFixed(0).padStart(5)} MB   phone ${phoneBefore.used.toFixed(0).padStart(5)} -> ${phoneAfter.used.toFixed(0).padStart(5)} MB   phone evicted: ${phoneAfter.report.evicted.map((e) => e.name).join(' ') || '-'}; phone holds: ${phoneAfter.report.resident.filter((r) => !r.name.startsWith('lo:')).map((r) => `${r.name} ${r.MB}`).join(', ')}; desktop holds: ${deskAfter.report.resident.filter((r) => !r.name.startsWith('lo:')).map((r) => `${r.name} ${r.MB}`).join(', ')}`);
+      if (nearest === 'earth') expect(phoneAfter.shown.get('earth_clouds')).toBe('full tiles');
+      const f = (n: number) => n.toFixed(0).padStart(5);
+      const held = (r: ReturnType<typeof scene>) => r.report.resident.filter((x) => !x.name.startsWith('lo:') && x.name !== 'base').map((x) => `${x.name} ${x.MB}`).join(', ');
+      rows.push(`${where.padEnd(18)} desktop ${f(deskBefore.used)} / ${f(deskBudget.used)} / ${f(deskAfter.used)} MB   phone ${f(phoneBefore.used)} / ${f(phoneBudget.used)} / ${f(phoneAfter.used)} MB` +
+        `\n    desktop holds: ${held(deskAfter)}\n    phone holds: ${held(phoneAfter)}; phone evicted: ${phoneAfter.report.evicted.map((e) => e.name).join(' ') || '-'}`);
       if (rows.length === Object.keys(SCENES).length && process.env.MEM_TABLE) process.stderr.write(rows.join("\n") + "\n");
     });
   }
