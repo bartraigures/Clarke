@@ -8,7 +8,7 @@
 // that the propellant aboard, a fraction of full tanks by mass, is unchanged:
 // nothing is created or destroyed, and ship.propellant (the gauge) reads the
 // same before and after.
-import { PACKET_TANK, buyFuel, dvSpentAt, fuelQuote, loadedPerformance, tankFraction, type Economy, type FuelQuote, type Tank } from './trade';
+import { PACKET_DRY_MASS, PACKET_TANK, buyFuel, dvSpentAt, fuelQuote, loadedPerformance, tankFraction, type Economy, type FuelQuote, type Tank } from './trade';
 
 /** The fields of a Ship that cargo changes. */
 export interface Loadable extends Tank {
@@ -42,19 +42,23 @@ export function setLoaded(s: Loadable, cargoTonnes: number, baseAccel: number): 
   s.dvCapacity = L.dvCapacity;
 }
 
+/** A hull's unladen tanks and dry mass, tonnes (the Packet's unless given: src/sim/shipclass.ts). */
+export interface HullTanks { tank: Tank; dryMass: number }
+const PACKET_HULL: HullTanks = { tank: PACKET_TANK, dryMass: PACKET_DRY_MASS };
+
 /**
  * fuelQuote / buyFuel for a ship that may be laden. The model prices fuel by
- * propellant mass for the unladen Packet's tanks, so the ship's tanks are put
+ * propellant mass for the hull's unladen tanks, so the ship's tanks are put
  * to it as the unladen tanks at the same fraction by mass, and the answer is
  * turned back into the laden ship's dvSpent (and delta-v restored).
  */
-export function shipFuel(econ: Economy, stationId: string, t: number, s: Tank, fill = 1, commit = false): FuelQuote {
-  const laden = s.dvCapacity !== PACKET_TANK.dvCapacity || s.exhaustVelocity !== PACKET_TANK.exhaustVelocity;
+export function shipFuel(econ: Economy, stationId: string, t: number, s: Tank, fill = 1, commit = false, hull: HullTanks = PACKET_HULL): FuelQuote {
+  const laden = s.dvCapacity !== hull.tank.dvCapacity || s.exhaustVelocity !== hull.tank.exhaustVelocity;
   const go = commit ? buyFuel : fuelQuote;
-  if (!laden) return go(econ, stationId, t, { dvCapacity: s.dvCapacity, dvSpent: s.dvSpent, exhaustVelocity: s.exhaustVelocity }, fill);
+  if (!laden) return go(econ, stationId, t, { dvCapacity: s.dvCapacity, dvSpent: s.dvSpent, exhaustVelocity: s.exhaustVelocity }, fill, hull.dryMass);
   const f = tankFraction(s);
-  const unladen: Tank = { ...PACKET_TANK, dvSpent: f >= 1 ? 0 : dvSpentAt(PACKET_TANK, f) };
-  const q = go(econ, stationId, t, unladen, fill);
+  const unladen: Tank = { ...hull.tank, dvSpent: f >= 1 ? 0 : dvSpentAt(hull.tank, f) };
+  const q = go(econ, stationId, t, unladen, fill, hull.dryMass);
   const dvSpent = q.to >= 1 ? 0 : Math.min(s.dvSpent, dvSpentAt(s, q.to));
   const dvRestored = Math.max(0, s.dvSpent - dvSpent);
   return { ...q, dvSpent, dvRestored, perKms: dvRestored > 0 ? q.cost / (dvRestored / 1000) : 0 };

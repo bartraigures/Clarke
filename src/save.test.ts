@@ -10,6 +10,7 @@ import { buildStarSystem, parkingOrbit } from './sim/starsystem';
 import type { Catalogue } from './sim/stars';
 import { System } from './sim/system';
 import { C } from './sim/voyage';
+import { fleetOfOne } from './sim/fleet';
 import {
   applyCore, decode, encode, memoryStore, migrate, placesOf, resolveSnapshot, SaveError, SaveStore, SAVE_VERSION,
   SectionRegistry, takeSnapshot, type Snapshot, type VisitorSnap,
@@ -53,7 +54,7 @@ function snap(w: ReturnType<typeof world>, ship: Ship, extra: Partial<Snapshot> 
   return takeSnapshot({
     t: ship.t, clockLag: 12.5, systems: [...w.made], ship: ship.snapshot(),
     carriers: placesOf(w.sys.bodies.filter((b) => b.def.design === 'truss' || b.def.design === 'needle')),
-    berths: [], cross: null, auto: null, docking: null, visitors: [], moved: [],
+    berths: [], cross: null, auto: null, docking: null, visitors: [], moved: [], fleet: fleetOfOne(),
     view: { focus: null, dist: 190, yaw: 0.3, pitch: 0.1, orbits: true },
     ...extra,
   }, registry, 1234);

@@ -142,6 +142,31 @@
       #plan #plan-result { height: 13.5em; overflow: hidden; }
       #plan #plan-status { min-height: 3em; }
       #plan .warn { color: #ff7a5a; }
+      /* The fleet panel (src/ui/fleet.ts, key 6) */
+      #fleet {
+        position: fixed; left: 50%; transform: translateX(-50%); top: 70px; width: 720px; max-height: calc(100vh - 140px); overflow-y: auto; padding: 10px 12px;
+        background: rgba(8, 14, 18, 0.9); border: 1px solid #24383a; border-radius: 3px; z-index: 5;
+      }
+      body.mapopen #fleet { display: none !important; }
+      #fleet .row { display: flex; align-items: center; gap: 4px; margin: 4px 0; }
+      #fleet .title, #fleet .sub { color: #ffcf8a; font-weight: 600; letter-spacing: 0.08em; }
+      #fleet .sub { margin: 10px 0 2px; }
+      #fleet .grow { flex: 1; }
+      #fleet .dim { color: #6f8a7e; }
+      #fleet .close { background: none !important; border: none !important; color: #9fb5ab; font-size: 16px; padding: 0 4px; }
+      #fleet b { color: #ffcf8a; font-weight: 600; }
+      #fleet table { border-collapse: collapse; width: 100%; }
+      #fleet th { color: #6f8a7e; font-weight: 400; text-align: right; padding: 1px 4px; border-bottom: 1px solid #24383a; }
+      #fleet td { text-align: right; padding: 1px 4px; white-space: nowrap; }
+      #fleet .name { text-align: left; }
+      #fleet tr.on td { color: #fff; }
+      #fleet button {
+        font: inherit; color: #b9d7c8; background: #12211f; border: 1px solid #2c4a45;
+        border-radius: 2px; padding: 0 5px; cursor: pointer;
+      }
+      #fleet button:hover { background: #1c3632; color: #fff; }
+      #fleet button:disabled { opacity: 0.4; cursor: default; }
+      #fleet #fleet-note { color: #b9d7c8; margin-top: 6px; min-height: 1.2em; white-space: pre-wrap; }
       /* Station services (src/ui/trade.ts) */
       #trade {
         position: fixed; left: 14px; top: 236px; width: 760px; max-height: calc(100vh - 280px); overflow-y: auto; padding: 10px 12px;

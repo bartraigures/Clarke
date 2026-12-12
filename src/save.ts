@@ -14,6 +14,8 @@ import type { PlanMode } from './sim/autopilot';
 import type { ArrivalChoice } from './ui/plan';
 import type { SurfacePilotSnap } from './sim/surfacepilot';
 import { restoreMovedRocks } from './sim/grapple';
+import { fleetOfOne, type FleetSnap } from './sim/fleet';
+import { isClassId } from './sim/shipclass';
 
 /**
  * Bump when the shape changes, and add a migration from the old number below.
@@ -24,8 +26,12 @@ import { restoreMovedRocks } from './sim/grapple';
  *   4: moved rocks. `moved`, small bodies pushed off their own orbits by a
  *      grappled ship (src/sim/grapple.ts): id, parent and the new orbit. Older
  *      saves have none; the surface autopilot may be in mode 'clamp'.
+ *   5: the fleet. `fleet`: every ship owned or hired (src/sim/fleet.ts), which one
+ *      is flown (she is `ship`, her hold the economy's), and each other one's
+ *      state, class, name, hold and fittings, cradle and hire. Older saves are a
+ *      fleet of one, the Packet.
  */
-export const SAVE_VERSION = 4;
+export const SAVE_VERSION = 5;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -92,6 +98,8 @@ export interface Snapshot {
   visitors: VisitorSnap[];
   /** Rocks pushed off their own orbits (src/sim/grapple.ts movedRocks). Version 4 on. */
   moved: BodyPlace[];
+  /** The fleet: the flown ship is `ship`; the others are here. Version 5 on. */
+  fleet: FleetSnap;
   /** Extra sections, by name (see registerSaveSection). */
   sections?: Record<string, unknown>;
 }
@@ -113,6 +121,8 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
   2: (s) => ({ ...s, version: 3, visitors: [] }),
   // Version 3 had no rocks moved off their orbits.
   3: (s) => ({ ...s, version: 4, moved: [] }),
+  // Version 4 had one ship, the Packet: a fleet of one.
+  4: (s) => ({ ...s, version: 5, fleet: fleetOfOne() }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */
@@ -171,46 +181,49 @@ const elements = (x: unknown, where: string) => {
 };
 const starRef = (x: unknown, where: string) => (x === null ? null : Number.isInteger(x) && (x as number) >= 0 ? x : fail(where));
 
+function checkShip(sh: any, w: string): void {
+  str(sh.parent, `${w}.parent`);
+  elements(sh.el, `${w}.el`);
+  num(sh.t, `${w}.t`);
+  vec(sh.r, `${w}.r`); vec(sh.v, `${w}.v`); vec(sh.w, `${w}.w`);
+  const q = arr(sh.q, `${w}.q`);
+  if (q.length !== 4) fail(`${w}.q`);
+  q.forEach((k) => num(k, `${w}.q`));
+  num(sh.dvSpent, `${w}.dvSpent`); num(sh.hull, `${w}.hull`);
+  bool(sh.crashed, `${w}.crashed`); bool(sh.free, `${w}.free`); bool(sh.armed, `${w}.armed`);
+  bool(sh.hold, `${w}.hold`); bool(sh.fine, `${w}.fine`);
+  if (sh.wreckedOn !== null && typeof sh.wreckedOn !== 'string') fail(`${w}.wreckedOn`);
+  if (sh.docked !== null) {
+    str(obj(sh.docked, `${w}.docked`).station, `${w}.docked.station`);
+    vec(sh.docked.offset, `${w}.docked.offset`);
+  }
+  for (const n of arr(sh.nodes, `${w}.nodes`)) {
+    obj(n, `${w}.nodes`);
+    for (const k of ['t', 'prograde', 'normal', 'radial']) num(n[k], `${w}.nodes`);
+    if (n.inertial !== undefined) vec(n.inertial, `${w}.nodes`);
+  }
+  if (sh.burn !== null) {
+    vec(obj(sh.burn, `${w}.burn`).dir, `${w}.burn`);
+    num(sh.burn.remaining, `${w}.burn`);
+  }
+  if (sh.landed !== undefined && sh.landed !== null) {
+    const L = obj(sh.landed, `${w}.landed`);
+    str(L.body, `${w}.landed.body`);
+    for (const k of ['lat', 'lon', 'groundRadius', 'height']) num(L[k], `${w}.landed.${k}`);
+    const lq = arr(L.q, `${w}.landed.q`);
+    if (lq.length !== 4) fail(`${w}.landed.q`);
+    lq.forEach((k) => num(k, `${w}.landed.q`));
+    if (L.body !== sh.parent) fail(`${w}.landed.body`);
+  }
+  if (sh.gear !== undefined) bool(sh.gear, `${w}.gear`);
+}
+
 function check(s: any): void {
   num(s.savedAt, 'savedAt');
   num(s.t, 't');
   num(s.clockLag, 'clockLag');
   arr(s.systems, 'systems').forEach((i) => starRef(i, 'systems'));
-  const sh = obj(s.ship, 'ship');
-  str(sh.parent, 'ship.parent');
-  elements(sh.el, 'ship.el');
-  num(sh.t, 'ship.t');
-  vec(sh.r, 'ship.r'); vec(sh.v, 'ship.v'); vec(sh.w, 'ship.w');
-  const q = arr(sh.q, 'ship.q');
-  if (q.length !== 4) fail('ship.q');
-  q.forEach((k) => num(k, 'ship.q'));
-  num(sh.dvSpent, 'ship.dvSpent'); num(sh.hull, 'ship.hull');
-  bool(sh.crashed, 'ship.crashed'); bool(sh.free, 'ship.free'); bool(sh.armed, 'ship.armed');
-  bool(sh.hold, 'ship.hold'); bool(sh.fine, 'ship.fine');
-  if (sh.wreckedOn !== null && typeof sh.wreckedOn !== 'string') fail('ship.wreckedOn');
-  if (sh.docked !== null) {
-    str(obj(sh.docked, 'ship.docked').station, 'ship.docked.station');
-    vec(sh.docked.offset, 'ship.docked.offset');
-  }
-  for (const n of arr(sh.nodes, 'ship.nodes')) {
-    obj(n, 'ship.nodes');
-    for (const k of ['t', 'prograde', 'normal', 'radial']) num(n[k], 'ship.nodes');
-    if (n.inertial !== undefined) vec(n.inertial, 'ship.nodes');
-  }
-  if (sh.burn !== null) {
-    vec(obj(sh.burn, 'ship.burn').dir, 'ship.burn');
-    num(sh.burn.remaining, 'ship.burn');
-  }
-  if (sh.landed !== undefined && sh.landed !== null) {
-    const L = obj(sh.landed, 'ship.landed');
-    str(L.body, 'ship.landed.body');
-    for (const k of ['lat', 'lon', 'groundRadius', 'height']) num(L[k], `ship.landed.${k}`);
-    const lq = arr(L.q, 'ship.landed.q');
-    if (lq.length !== 4) fail('ship.landed.q');
-    lq.forEach((k) => num(k, 'ship.landed.q'));
-    if (L.body !== sh.parent) fail('ship.landed.body');
-  }
-  if (sh.gear !== undefined) bool(sh.gear, 'ship.gear');
+  checkShip(obj(s.ship, 'ship'), 'ship');
   for (const c of arr(s.carriers, 'carriers')) {
     str(obj(c, 'carriers').id, 'carriers'); str(c.parent, 'carriers'); elements(c.el, 'carriers');
   }
@@ -274,6 +287,31 @@ function check(s: any): void {
   for (const m of arr(s.moved, 'moved')) {
     str(obj(m, 'moved').id, 'moved.id'); str(m.parent, 'moved.parent'); elements(m.el, 'moved.el');
   }
+  const f = obj(s.fleet, 'fleet');
+  const ships = arr(f.ships, 'fleet.ships');
+  if (!ships.length || !Number.isInteger(f.active) || f.active < 0 || f.active >= ships.length) fail('fleet.active');
+  num(f.seq, 'fleet.seq');
+  const ids = new Set<string>();
+  ships.forEach((x, i) => {
+    const w = `fleet.ships[${i}]`;
+    str(obj(x, w).id, `${w}.id`); str(x.name, `${w}.name`);
+    if (ids.has(x.id)) fail(`${w}.id`);
+    ids.add(x.id);
+    if (!isClassId(x.cls)) fail(`${w}.cls`);
+    if (i === f.active) {
+      if (x.ship !== null || x.stores !== null || x.carriedBy !== null) fail(w);
+    } else {
+      checkShip(obj(x.ship, `${w}.ship`), `${w}.ship`);
+      const st = obj(x.stores, `${w}.stores`);
+      num(st.holdCapacity, `${w}.stores`);
+      for (const l of arr(st.hold, `${w}.stores.hold`)) { str(obj(l, `${w}.stores.hold`).good, `${w}.stores.hold`); num(l.units, `${w}.stores.hold`); num(l.paid, `${w}.stores.hold`); }
+      if (st.gear !== null && typeof st.gear !== 'string') fail(`${w}.stores.gear`);
+      if (st.grapple !== null && typeof st.grapple !== 'string') fail(`${w}.stores.grapple`);
+    }
+    if (x.carriedBy !== null) str(x.carriedBy, `${w}.carriedBy`);
+    if (x.hire !== null) { str(obj(x.hire, `${w}.hire`).station, `${w}.hire`); num(x.hire.rate, `${w}.hire`); num(x.hire.since, `${w}.hire`); }
+  });
+  for (const x of ships) if (x.carriedBy !== null && (!ids.has(x.carriedBy) || x.carriedBy === x.id)) fail('fleet.carriedBy');
   if (s.sections !== undefined) obj(s.sections, 'sections');
 }
 
@@ -317,6 +355,13 @@ export function resolveSnapshot(s: Snapshot, world: SaveWorld): (id: string) => 
   if (s.surface) ids.add(s.surface.body);
   if (s.view.focus) ids.add(s.view.focus);
   for (const m of s.moved) ids.add(m.id).add(m.parent);
+  for (const f of s.fleet.ships) {
+    if (!f.ship) continue;
+    ids.add(f.ship.parent);
+    if (f.ship.docked) ids.add(f.ship.docked.station);
+    if (f.ship.habitat) ids.add(f.ship.habitat);
+  }
+  if (s.fleet.ships.some((f) => f.hire)) for (const f of s.fleet.ships) if (f.hire) ids.add(f.hire.station);
   const missing = [...ids].filter((id) => !world.find(id));
   if (missing.length) throw new SaveError(`save names bodies that do not exist: ${missing.join(', ')}`);
   return (id: string) => world.find(id)!;

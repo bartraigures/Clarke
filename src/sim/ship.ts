@@ -407,6 +407,19 @@ export class Ship {
   /** Bumps whenever the orbit changes, so views know to redraw. */
   version = 0;
 
+  // ----- her build (src/sim/shipclass.ts fitClass sets these for each class; the defaults are the Packet's) -----
+  /** Landing legs, deployed; null for a ship without any (the hoy). */
+  legs: Gear | null = PACKET_GEAR;
+  /** What she stands on with no legs out: her drive bell or engine cluster. */
+  belly: Gear = BELLY_GEAR;
+  /** Her nose tip, m forward of her origin. */
+  noseTip = NOSE_TIP;
+  /** Her docking port, ship axes; undefined: the Packet's (sim/docking.ts SHIP_PORT). */
+  port?: { pos: Vec3; axis: Vec3 };
+  /** Dry mass and full-tank propellant, kg (for drag in a habitat's air). */
+  dryKg = PACKET_DRY_KG;
+  propKg = PACKET_PROP_KG;
+
   // ----- attitude and manoeuvring thrusters -----
   /** Attitude: turns ship axes (x towards the nose, y to port, z up) into system axes. */
   q: Quat = [0, 0, 0, 1];
@@ -506,7 +519,7 @@ export class Ship {
 
   /** What she would stand on: her legs, or with them stowed her drive bell. */
   get gearNow(): Gear {
-    return this.gear ? PACKET_GEAR : BELLY_GEAR;
+    return this.gear && this.legs ? this.legs : this.belly;
   }
 
   /**
@@ -650,7 +663,7 @@ export class Ship {
 
   /** Mass for the air's drag, kg: dry, plus the propellant aboard (cargo left out). */
   get dragMass(): number {
-    return PACKET_DRY_KG + PACKET_PROP_KG * this.propellant;
+    return this.dryKg + this.propKg * this.propellant;
   }
 
   /** Fly into a spinning habitat's air (free flight only): from now on it is integrated in its frame. */
@@ -680,7 +693,7 @@ export class Ship {
     stateAt(d.elements!, b.orbitMu, this.t, habC.r, habC.v);
     this.r.x = habC.r.x + p.x; this.r.y = habC.r.y + p.y; this.r.z = habC.r.z + p.z;
     this.v.x = habC.v.x + v.x; this.v.y = habC.v.y + v.y; this.v.z = habC.v.z + v.z;
-    const fc = floorContact(d, p, v, this.q, this.w, this.gearNow, NOSE_TIP);
+    const fc = floorContact(d, p, v, this.q, this.w, this.gearNow, this.noseTip);
     const lowest = Math.min(fc.height, fc.tipHeight);
     if (lowest <= 0 && !(fc.down < 0 && lowest > -3)) this.habTouchdown(fc, p);
     else if (!within(d, p)) this.habitat = null; // out through the passage: plain free flight again
@@ -817,7 +830,7 @@ export class Ship {
 
   /** How far forward of her origin her foremost point is: the grapple's pads if fitted, else her nose tip, m. */
   get noseReach(): number {
-    return NOSE_TIP + (this.grapple?.reach ?? 0);
+    return this.noseTip + (this.grapple?.reach ?? 0);
   }
 
   /** In free flight or under a planned burn over known ground: has she met it? If so, judge the touchdown. */
@@ -1399,6 +1412,7 @@ export class Ship {
     this.habitat = s.habitat ? body(s.habitat) : null;
     this.habLanded = this.habitat && s.habLanded ? { pos: { ...s.habLanded.pos }, q: [s.habLanded.q[0], s.habLanded.q[1], s.habLanded.q[2], s.habLanded.q[3]] } : null;
     if (this.habLanded) this.carryHab();
+    this.pair = null;
     this.event = findEvent(this.parent, this.el, this.t);
     this.version++;
   }

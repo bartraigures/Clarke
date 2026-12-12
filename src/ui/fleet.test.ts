@@ -1,0 +1,33 @@
+import { describe, expect, it } from 'vitest';
+import { fleetHtml, type FleetRow } from './fleet';
+
+const row = (o: Partial<FleetRow>): FleetRow => ({ i: 0, name: 'Packet', cls: 'Packet', where: 'docked at High Dock', fuel: 1, cargo: 0, hold: 300, hull: 1, active: true, carried: null, hired: false, ...o });
+
+describe('the fleet panel', () => {
+  it('lists each ship with her figures and the buttons that apply', () => {
+    const html = fleetHtml([
+      row({}),
+      row({ i: 1, name: 'Patience <&>', cls: 'Hoy', where: 'orbiting Earth', fuel: 0.42, cargo: 4, hold: 10, hull: 0.8, active: false }),
+      row({ i: 2, name: 'Pinnace 1', cls: 'Pinnace', where: "on Packet's cradle", active: false, carried: 's1', hired: true, launch: true }),
+    ], null);
+    expect(html).toContain('Patience &lt;&amp;&gt;');
+    expect(html).toContain('42%');
+    expect(html).toContain('4.0/10 t');
+    expect(html).toContain('data-act="fly" data-i="1"');
+    expect(html).not.toContain('data-act="fly" data-i="2"'); // on a cradle: launch her instead
+    expect(html).toContain('data-act="launch" data-i="2"');
+    expect(html).toContain('(hired)');
+    expect(html).not.toContain('SHIPYARD');
+  });
+  it('shows a yard\'s ships for sale, hire and what can be sold there', () => {
+    const html = fleetHtml([row({})], {
+      station: 'High Dock',
+      buy: [{ cls: 'hoy', name: 'Hoy', price: 180000, blurb: 'tug', ok: false, reason: 'too dear' }],
+      hire: { rate: 150, ok: true },
+      sell: [{ i: 1, name: 'Pinnace 1', credits: -450, ok: true, hired: true }],
+    });
+    expect(html).toContain('SHIPYARD  High Dock');
+    expect(html).toMatch(/data-cls="hoy" disabled/);
+    expect(html).toContain('hand back');
+  });
+});
