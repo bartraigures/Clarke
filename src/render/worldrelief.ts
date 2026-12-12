@@ -125,23 +125,126 @@ export function* globeJob(def: BodyDef, sites: readonly SurfaceSite[] = [], segW
  * resolved in float32), the very test the patch's own material makes the
  * other way round (render/grounddetail.ts), so the two meet on one circle.
  */
-export function globeMask(material: THREE.MeshStandardMaterial) {
+export function globeMask(material: THREE.MeshStandardMaterial, mesh?: THREE.Mesh) {
   const dir = uniform(new THREE.Vector3(1, 0, 0));
   const tanAngle = uniform(-1); // < 0: nothing is discarded
   const p = normalize(positionGeometry);
   const along = dot(p, dir), across = length(cross(p, dir));
   material.maskNode = along.lessThanEqual(0).or(across.greaterThanEqual(along.mul(tanAngle)));
+  const hole = new GlobeHole();
+  let shown = '';
   return {
     /** Hole round (lat, lon), degrees, of `angle` rad. */
     show(lat: number, lon: number, angle: number) {
       const la = (lat * Math.PI) / 180, lo = (lon * Math.PI) / 180, cl = Math.cos(la);
       dir.value.set(cl * Math.cos(lo), Math.sin(la), -cl * Math.sin(lo)); // sphere-local (surface.ts)
       tanAngle.value = Math.tan(angle);
+      // The triangles wholly inside the hole are not drawn at all (a discard still shades the fragment: with a
+      // logarithmic depth buffer nothing is rejected early).
+      const key = `${lat}|${lon}|${angle}`;
+      if (mesh && (key !== shown || hole.geometry !== mesh.geometry)) {
+        hole.cut(mesh.geometry, lat, lon, angle);
+        shown = key;
+      }
     },
     hide() {
       tanAngle.value = -1;
+      hole.restore();
+      shown = '';
     },
+    /** Triangles not drawn now. */
+    cut: () => hole.count,
   };
+}
+
+/** Rows and columns of an indexed THREE.SphereGeometry (full sphere), from its vertex and index counts, or null. */
+export function sphereSegments(geo: THREE.BufferGeometry): { w: number; h: number } | null {
+  const V = geo.getAttribute('position')?.count ?? 0, I = geo.index?.count ?? 0;
+  for (let h = 2; h <= 8192; h++) {
+    const w = V / (h + 1) - 1;
+    if (Number.isInteger(w) && w >= 3 && I === 3 * w * (2 * h - 2)) return { w, h };
+  }
+  return null;
+}
+
+/**
+ * Takes the triangles of a globe's SphereGeometry that lie wholly inside a
+ * cone out of its index buffer (made degenerate: no fragments), uploading
+ * only the rows it touches, and puts them back. Works on three.js
+ * SphereGeometry's own index order (checked; otherwise it does nothing).
+ */
+export class GlobeHole {
+  geometry: THREE.BufferGeometry | null = null;
+  /** Index offsets and their original three entries. */
+  private saved: [number, number, number, number][] = [];
+  get count(): number {
+    return this.saved.length;
+  }
+
+  cut(geo: THREE.BufferGeometry, lat: number, lon: number, angle: number): void {
+    this.restore();
+    const seg = sphereSegments(geo), index = geo.index;
+    if (!seg || !index) return;
+    const { w, h } = seg, idx = index.array as Uint32Array | Uint16Array;
+    const off = (ix: number, iy: number) => (iy === 0 ? 3 * ix : 3 * (w + 2 * w * (iy - 1)) + (iy === h - 1 ? 3 : 6) * ix);
+    const vtx = (ix: number, iy: number) => iy * (w + 1) + ix;
+    // Check the layout where it matters (a middle row).
+    const ty = Math.min(h - 2, Math.max(1, Math.floor(h / 2)));
+    if (idx[off(1, ty)] !== vtx(2, ty) || idx[off(1, ty) + 1] !== vtx(1, ty) || idx[off(1, ty) + 2] !== vtx(2, ty + 1)) return;
+    this.geometry = geo;
+    const D = Math.PI / 180, cosA = Math.cos(angle);
+    const c = [Math.cos(lat * D) * Math.cos(lon * D), Math.cos(lat * D) * Math.sin(lon * D), Math.sin(lat * D)];
+    const inside = (ix: number, iy: number) => {
+      const la = (90 - (iy / h) * 180) * D, lo = ((ix / w) * 360 - 180) * D;
+      return Math.cos(la) * Math.cos(lo) * c[0] + Math.cos(la) * Math.sin(lo) * c[1] + Math.sin(la) * c[2] > cosA;
+    };
+    const aDeg = angle / D;
+    const iy0 = Math.max(0, Math.floor(((90 - (lat + aDeg)) / 180) * h) - 1), iy1 = Math.min(h - 1, Math.ceil(((90 - (lat - aDeg)) / 180) * h) + 1);
+    const cl = Math.cos(Math.min(89.9, Math.abs(lat) + aDeg) * D);
+    const span = Math.min(w, Math.ceil(((aDeg / Math.max(1e-3, cl)) / 360) * w) + 2);
+    const ic = Math.floor(((lon + 180) / 360) * w);
+    for (let iy = iy0; iy <= iy1; iy++) {
+      let runStart = -1, runEnd = -1;
+      for (let d = -span; d <= span; d++) {
+        if (2 * span + 1 > w && (d < 0 || d >= w)) continue;
+        const ix = (((ic + d) % w) + w) % w;
+        // A cell's triangles are inside if all four corners are (both triangles then are).
+        if (!(inside(ix, iy) && inside(ix + 1, iy) && inside(ix, iy + 1) && inside(ix + 1, iy + 1))) continue;
+        const o = off(ix, iy), n = iy === 0 || iy === h - 1 ? 3 : 6;
+        for (let t = o; t < o + n; t += 3) {
+          this.saved.push([t, idx[t], idx[t + 1], idx[t + 2]]);
+          idx[t + 1] = idx[t + 2] = idx[t];
+        }
+        if (runStart < 0 || o !== runEnd) {
+          if (runStart >= 0) index.addUpdateRange(runStart, runEnd - runStart);
+          runStart = o;
+        }
+        runEnd = o + n;
+      }
+      if (runStart >= 0) index.addUpdateRange(runStart, runEnd - runStart);
+    }
+    if (this.saved.length) index.needsUpdate = true;
+  }
+
+  restore(): void {
+    const geo = this.geometry, index = geo?.index;
+    if (index && this.saved.length) {
+      const idx = index.array as Uint32Array | Uint16Array;
+      let start = -1, end = -1;
+      for (const [t, a, b, c] of this.saved) {
+        idx[t] = a; idx[t + 1] = b; idx[t + 2] = c;
+        if (t !== end) {
+          if (start >= 0) index.addUpdateRange(start, end - start);
+          start = t;
+        }
+        end = t + 3;
+      }
+      if (start >= 0) index.addUpdateRange(start, end - start);
+      index.needsUpdate = true;
+    }
+    this.saved = [];
+    this.geometry = null;
+  }
 }
 
 /**

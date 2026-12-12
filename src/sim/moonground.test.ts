@@ -154,6 +154,18 @@ describe('the Moon\'s ground near the surface', () => {
     expect(big.length).toBeGreaterThan(10);
   });
 
+  it('is quick to ask (the landing readout asks it every frame)', () => {
+    let t = performance.now(), acc = 0;
+    for (let k = 0; k < 20000; k++) acc += GROUND(MIDBAY.lat + 0.3 + k * 1e-6, MIDBAY.lon + 0.2);
+    const us = ((performance.now() - t) / 20000) * 1000;
+    t = performance.now();
+    for (let k = 0; k < 20000; k++) acc += GROUND(-23.4 + ((k * 0.618) % 1) * 0.5, 141.7 + ((k * 0.7548) % 1) * 0.5);
+    const scattered = ((performance.now() - t) / 20000) * 1000;
+    say(`Moon ground: ${us.toFixed(2)} us a call near one place, ${scattered.toFixed(2)} us scattered over 15 km`);
+    expect(Number.isFinite(acc)).toBe(true);
+    expect(us).toBeLessThan(50);
+  });
+
   it('is built in time slices quick enough (Moon patch)', () => {
     const t = performance.now();
     const p = latticePatch(moon.def, -23.4, 141.7, { sites: SITES, detail: { lat: -23.4, lon: 141.7, period: 4096 } });

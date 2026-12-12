@@ -52,7 +52,7 @@ import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, 
 import { paintedTypeOf, siteMarket, systemSites, type GeneratedSite } from './sim/worldground';
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, type TerrainPatch } from './render/worldrelief';
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
-import { DETAIL_PERIOD, detailAnchor, detailAtlasBytes, detailAtlasJob, groundMaterial, groundStyle } from './render/grounddetail';
+import { DETAIL_PERIOD, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
 import { RockLayer } from './render/rockfield';
 import { HAZARD_SIZE, rocksNear } from './sim/rockfield';
 import { LANDER, buildLander, buildLandingLegs, setLegDeploy } from './render/ships/lander';
@@ -550,11 +550,11 @@ function makeView(target: Target): View {
       // A world a ship can land on with generated ground: a finer globe when close, and a hole for the terrain patch.
       if (landingRule(def).landable && !usesHeightMap(def)) {
         const m = material as THREE.MeshStandardMaterial;
-        reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m) });
+        reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m, sphere) });
       } else if (landingRule(def).landable && usesHeightMap(def)) {
         // The Moon: its relief is loadTerrain's; the close-up patch is drawn in a hole in it as on the generated worlds.
         const m = material as THREE.MeshStandardMaterial;
-        reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m), fixed: true });
+        reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m, sphere), fixed: true });
       }
     }
     if (def.id === 'earth') {
@@ -1809,10 +1809,6 @@ const closeUp = {
   /** The detail frame's anchor (render/grounddetail.ts detailAnchor) and its body. */
   anchor: null as { lat: number; lon: number } | null,
   anchorBody: null as Body | null,
-  /** The detail atlas: being made, then made. */
-  atlasJob: null as Generator<void, THREE.DataTexture[], void> | null,
-  atlas: null as THREE.DataTexture[] | null,
-  atlasMs: 0,
   /** Last patch build: wall time from start to swap (s), and the main-thread time it took (ms). */
   lastBuild: { ms: 0, wall: 0, vertices: 0, triangles: 0 },
   /** Debug: the eye a few metres over the ground beside the ship (space.surface.eye). */
@@ -1847,20 +1843,9 @@ function updatePatch(): void {
     closeUp.job = null;
     return;
   }
-  // The detail atlas, made once, a few milliseconds a frame, while there is ground to put it on.
-  if (!closeUp.atlas) {
-    closeUp.atlasJob ??= detailAtlasJob();
-    const t0 = performance.now();
-    while (performance.now() - t0 < 3) {
-      const step = closeUp.atlasJob.next();
-      if (!step.done) continue;
-      closeUp.atlas = step.value;
-      closeUp.atlasJob = null;
-      patchMat.atlas(step.value);
-      break;
-    }
-    closeUp.atlasMs += performance.now() - t0;
-  }
+  // The detail textures for this body's ground, a few milliseconds a frame, while there is ground to put them on (nothing once made).
+  patchMat.style(groundStyle(b.def));
+  patchMat.step(3);
   if (closeUp.anchorBody !== b) {
     closeUp.anchor = null;
     closeUp.anchorBody = b;
@@ -1898,7 +1883,6 @@ function updatePatch(): void {
     }
     closeUp.patch = step.value;
     closeUp.body = b;
-    patchMat.style(groundStyle(b.def));
     step.value.mesh.frustumCulled = false; // placed afresh each frame, camera-relative
     step.value.mesh.add(rockLayer.group);
     scene.add(step.value.mesh);
@@ -1920,6 +1904,7 @@ function placePatch(cx: number, cy: number, cz: number): void {
   p.mesh.position.set(b.pos.x + fr.origin.x - cx, b.pos.y + fr.origin.y - cy, b.pos.z + fr.origin.z - cz);
   p.mesh.quaternion.set(fr.q[0], fr.q[1], fr.q[2], fr.q[3]);
   p.mesh.visible = viewOfBody.get(b)?.object.visible ?? false;
+  p.mesh.material = patchMat.material; // the quality's (or the plain one, detail off)
   patchMat.set(k.material.map, k.material.color);
   patchMat.patch({ r0: p.r0, maskRadius: p.maskRadius, R: b.def.radius, detailAxes: p.detailAxes });
   rockLayer.setMap(k.material.map, k.material.color);
@@ -2332,12 +2317,14 @@ const surfaceApi = {
       body: closeUp.body?.def.id ?? null,
       patch: p ? { centre: { lat: p.lat, lon: p.lon }, maskRadius: Math.round(p.maskRadius), vertices: g!.getAttribute('position').count, triangles: g!.index!.count / 3 } : null,
       lastBuild: closeUp.lastBuild,
-      detail: { ready: !!closeUp.atlas, atlasMs: Math.round(closeUp.atlasMs), atlasMB: +(detailAtlasBytes() / 2 ** 20).toFixed(1), anchor: closeUp.anchor, style: closeUp.body ? groundStyle(closeUp.body.def) : null },
+      detail: { ...patchMat.info(), anchor: closeUp.anchor, style: closeUp.body ? groundStyle(closeUp.body.def) : null },
       rocks: { ...rockLayer.stats, enabled: rockLayer.enabled, triangles: rockLayer.triangles(), drawCalls: rockLayer.group.children.filter((m) => (m as THREE.InstancedMesh).count > 0).length },
     };
   },
   /** Close-range detail on the ground on or off (off: the globe's colours and the patch's own shading). */
   detail: (on = true) => (patchMat.detail(on), on),
+  /** Detail quality: 'low' | 'medium' (default) | 'high' (render/grounddetail.ts QUALITY; fetches per pixel in ground().detail). */
+  quality: (q: DetailQuality = 'medium') => (patchMat.quality(q), patchMat.info()),
   /** Grey ground: the detail's own shading and albedo without the globe's colours (to judge the detail). */
   grey: (on = true) => (patchMat.grey(on), on),
   /** Rocks on or off. */

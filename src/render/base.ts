@@ -349,7 +349,8 @@ export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Grou
       cg.globalCompositeOperation = 'source-over';
     }, (opts.seed ?? 1871) + 5);
     // Above the drawn ground (worldground.ts APRON_DROP: 0.15 m under the plane) and under the pads' faces (+0.02).
-    const decal = new THREE.MeshPhysicalMaterial({ map, transparent: true, depthWrite: false, roughness: 1, metalness: 0, specularIntensity: 0 });
+    // Lambert: the same diffuse light as the matte ground under it, at a fraction of the physical material's cost per pixel (it can cover half the screen).
+    const decal = new THREE.MeshLambertMaterial({ map, transparent: true, depthWrite: false });
     const apron = new THREE.Mesh(new THREE.CircleGeometry(A, 128), decal);
     apron.rotation.x = -Math.PI / 2;
     apron.renderOrder = 1;

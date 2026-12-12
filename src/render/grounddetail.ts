@@ -12,9 +12,8 @@
 //   globe's.
 //
 // THE DETAIL
-//   One small atlas, made here on the CPU at first use in time slices
-//   (detailAtlasJob, seeded, deterministic): three 512 x 512 RGBA half-float
-//   textures, each tileable, with their mip chains:
+//   Fields made once on the CPU in time slices (detailFieldsJob, seeded,
+//   deterministic), three 512 x 512 RGBA, tileable:
 //     tex0  slopes of a crater field (bowls and rims, sizes to the power law,
 //           most degraded, a few fresh) | slopes of pebbles and fine grit
 //     tex1  slopes of ripples (wind ripples and dunes, asymmetric) | slopes of
@@ -22,11 +21,16 @@
 //     tex2  slopes of ropy flow folds (pahoehoe lobes) | albedo variation
 //           (zero mean; fresh craters' bright halos) | the crater field's
 //           height, for shadows
+//   For a body they are premixed by its two ground families (premix) into
+//   two half-float textures with mip chains (5.3 MB), so a layer is ONE fetch:
+//   slope east, slope north, albedo, crater height. (groundMaterial.step.)
 //   Slopes, not heights, are stored (dh/dx, each field scaled to unit RMS),
 //   so the hardware's mip filtering averages them correctly and the normal
 //   needs one fetch. They are sampled in four layers, tiles of 2048 m, 256 m,
 //   32 m and 4 m (texels of 4 m, 0.5 m, 6 cm and 8 mm), each turned or
-//   mirrored differently so no two line up. Each layer is two copies of its
+//   mirrored differently so no two line up. Layers whose footprint fade is
+//   nil are skipped by real branches, and the work per pixel is set by a
+//   quality level (QUALITY, FETCHES; medium the default). Each layer is two copies of its
 //   tile at different offsets, chosen and blended by a slow index (stochastic
 //   tiling), so no tile is seen to repeat; and each fades out as the pixel's
 //   footprint on the ground grows past a few of its texels (screen-space
@@ -64,8 +68,8 @@
 // Units: metres.
 import * as THREE from 'three/webgpu';
 import {
-  attribute, dFdx, dFdy, dot, float, floor, fract, length, max, mix, normalize, normalLocal, positionLocal, saturate, sin, smoothstep, texture,
-  transformNormalToView, uniform, uv, vec2, vec3, vec4,
+  Fn, If, attribute, dFdx, dFdy, dot, float, floor, fract, length, max, mix, normalize, normalLocal, positionLocal, saturate, select, sin, smoothstep,
+  texture, transformNormalToView, uniform, uv, vec2, vec3, vec4,
 } from 'three/tsl';
 import type { BodyDef } from '../sim/sol';
 import { rangeBearing } from '../sim/surface';
@@ -99,17 +103,60 @@ export const SLOPE_SOFT = 0.25;
 export const SHADOW_MAX = 0.4;
 /** Light scattered back from the sunlit ground round about, as a share of the flat ground's own light: fills what the detail darkens. */
 export const FILL = 0.15;
-/** Shadow march taps, texels towards the sun. */
-export const SHADOW_TAPS = [3, 8, 16] as const;
-/** Stochastic tiling: the variant index is the albedo's mip `VARIANT_MIP`, read at 1/VARIANT_SPREAD of the layer's tile, times VARIANT_GAIN. */
-export const VARIANT_MIP = 5, VARIANT_SPREAD = 3.7, VARIANT_GAIN = 5;
-/** The offset (tiles) of variant i: as in the shader, sin(3 i), sin(7 i). */
+/** Shadows are marched only while the sun is lower than this (tangent of its elevation; 35 deg): higher, the bowls are lit. */
+export const SHADOW_TAN = Math.tan((35 * Math.PI) / 180);
+
+/**
+ * Quality levels, by what the shader does per pixel (every layer whose
+ * footprint fade is zero is skipped by a real branch):
+ *   high    both tile copies always, the second texture (secondary ground or
+ *           bare rock on steep slopes) where it is used, shadows in two
+ *           layers, 3 taps on both copies;
+ *   medium  (the default) both copies only where the copies blend (half the
+ *           ground), none on the finest layer; first texture only; shadows
+ *           2 taps on the copy that dominates, in the 32 m layer near and
+ *           the 256 m layer beyond it;
+ *   low     one copy, no anti-tiling, no shadows, first texture only.
+ * Detail off is its own material with no detail fetches at all.
+ */
+export type DetailQuality = 'low' | 'medium' | 'high';
+export const QUALITY: Record<DetailQuality, { copies: (n: number) => 0 | 1 | 2; second: boolean; taps: readonly number[]; shadowLayers: readonly number[]; bothShadows: boolean }> = {
+  // copies: 0 plain tile, 1 two copies only where they blend, 2 two copies always
+  high: { copies: () => 2, second: true, taps: [3, 8, 16], shadowLayers: [1, 2], bothShadows: true },
+  medium: { copies: (n) => (n < 3 ? 1 : 0), second: false, taps: [4, 12], shadowLayers: [1, 2], bothShadows: false },
+  low: { copies: () => 0, second: false, taps: [], shadowLayers: [], bothShadows: false },
+};
+/** Texture fetches per pixel, worst case and typical (open ground, both shadow layers' bands, half the ground in a blend), by level. */
+export const FETCHES: Record<DetailQuality, { worst: number; typical: number }> = {
+  high: { worst: 4 * 2 * 2 + 2 * 2 * 3, typical: 4 * 2 + 2 * 2 * 3 },
+  medium: { worst: 3 * 2 + 1 + 2 * 2, typical: 3 * 1.5 + 1 + 2 },
+  low: { worst: 4, typical: 4 },
+};
+
+/** Stochastic tiling: the copy index is a value noise at 1/VARIANT_SPREAD of the layer's tile (no texture fetch), times 2 x VARIANT_GAIN. */
+export const VARIANT_SPREAD = 3.7, VARIANT_GAIN = 5;
+/** The offset (tiles) of copy i: as in the shader, sin(3 i), sin(7 i). */
 export const variantOffset = (i: number): [number, number] => [Math.sin(3 * i), Math.sin(7 * i)];
 /** How much of a layer is left at a footprint (m per pixel, along the longer axis, halved for the anisotropic filter). */
 export const footprintFade = (T: number, fp: number) => 1 - smoothstepJs(T / 128, T / 24, 0.5 * fp);
 function smoothstepJs(a: number, b: number, x: number) {
   const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
   return t * t * (3 - 2 * t);
+}
+const fractJs = (x: number) => x - Math.floor(x);
+/** Hash without sine (as the shader): 0..1 for a lattice point. */
+export function hash2(x: number, y: number): number {
+  let a = fractJs(x * 0.1031), b = fractJs(y * 0.1031), c = fractJs(x * 0.1031);
+  const d = a * (b + 33.33) + b * (c + 33.33) + c * (a + 33.33);
+  a += d; b += d; c += d;
+  return fractJs((a + b) * c);
+}
+/** Value noise 0..1 (as the shader). */
+export function valueNoise(x: number, y: number): number {
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  const a = hash2(ix, iy), b = hash2(ix + 1, iy), c = hash2(ix, iy + 1), d = hash2(ix + 1, iy + 1);
+  return (a + (b - a) * ux) * (1 - uy) + (c + (d - c) * ux) * uy;
 }
 
 // =====================================================================
@@ -326,39 +373,43 @@ export function mipChain(data: Float32Array, size: number): { data: Float32Array
   return out;
 }
 
-/** The atlas as GPU textures (half float, own mip chains, repeating, trilinear and anisotropic). Made from detailFieldsJob, a slice at a time. */
-export function* detailAtlasJob(size = DETAIL_SIZE): Generator<void, THREE.DataTexture[], void> {
-  const fields: DetailFields = yield* detailFieldsJob(size);
-  const out: THREE.DataTexture[] = [];
-  for (const f of fields.tex) {
-    const chain = mipChain(f, fields.size);
-    yield;
-    const mips: { data: Uint16Array; width: number; height: number }[] = [];
-    for (const lv of chain) {
-      const h = new Uint16Array(lv.data.length);
-      for (let k = 0; k < h.length; k++) {
-        h[k] = THREE.DataUtils.toHalfFloat(Math.max(-60000, Math.min(60000, lv.data[k])));
-        if ((k & 65535) === 65535) yield;
-      }
-      mips.push({ data: h, width: lv.size, height: lv.size });
-      yield;
-    }
-    const t = new THREE.DataTexture(mips[0].data, fields.size, fields.size, THREE.RGBAFormat, THREE.HalfFloatType);
-    t.mipmaps = mips as unknown as THREE.DataTexture['mipmaps'];
-    t.wrapS = t.wrapT = THREE.RepeatWrapping;
-    t.magFilter = THREE.LinearFilter;
-    t.minFilter = THREE.LinearMipmapLinearFilter;
-    t.generateMipmaps = false;
-    t.anisotropy = 8;
-    t.colorSpace = THREE.NoColorSpace;
-    t.needsUpdate = true;
-    out.push(t);
+/**
+ * One ground family's detail premixed from the fields, so a layer is one
+ * fetch: RGBA = slope east, slope north (m/m at a layer strength of 1),
+ * albedo variation (times the family's contrast), crater height (tile units,
+ * times its crater weight, for the shadows).
+ */
+export function premix(fields: DetailFields, fam: GroundFamily): Float32Array {
+  const [w0, w1] = GROUND_FAMILIES[fam];
+  const [t0, t1, t2] = fields.tex, n = fields.size * fields.size, out = new Float32Array(n * 4);
+  for (let k = 0; k < n; k++) {
+    const o = 4 * k;
+    out[o] = t0[o] * w0[0] + t0[o + 2] * w0[1] + t1[o] * w0[2] + t1[o + 2] * w0[3] + t2[o] * w1[0];
+    out[o + 1] = t0[o + 1] * w0[0] + t0[o + 3] * w0[1] + t1[o + 1] * w0[2] + t1[o + 3] * w0[3] + t2[o + 1] * w1[0];
+    out[o + 2] = t2[o + 2] * w1[1];
+    out[o + 3] = t2[o + 3] * w0[0];
   }
   return out;
 }
 
-/** GPU memory of the atlas, bytes: 3 textures x 4 channels x 2 bytes x size^2 x 4/3 for the mips. */
-export const detailAtlasBytes = (size = DETAIL_SIZE) => Math.round(3 * 4 * 2 * size * size * (4 / 3));
+/** An RGBA float field's mip chain as half floats, a slice at a time. */
+export function* halfMips(f: Float32Array, size: number): Generator<void, { data: Uint16Array; width: number; height: number }[], void> {
+  const chain = mipChain(f, size);
+  yield;
+  const mips: { data: Uint16Array; width: number; height: number }[] = [];
+  for (const lv of chain) {
+    const h = new Uint16Array(lv.data.length);
+    for (let k = 0; k < h.length; k++) {
+      h[k] = THREE.DataUtils.toHalfFloat(Math.max(-60000, Math.min(60000, lv.data[k])));
+      if ((k & 65535) === 65535) yield;
+    }
+    mips.push({ data: h, width: lv.size, height: lv.size });
+  }
+  return mips;
+}
+
+/** GPU memory of the detail textures, bytes: 2 textures x 4 channels x 2 bytes x size^2 x 4/3 for the mips. */
+export const detailAtlasBytes = (size = DETAIL_SIZE) => Math.round(2 * 4 * 2 * size * size * (4 / 3));
 
 // =====================================================================
 // The shading, on the CPU (the shader below does the same; the tests judge
@@ -384,51 +435,68 @@ export interface CpuDetail {
   shadow: number;
   /** Light on the detailed ground over light on the flat ground, fill included (1: as the globe would show it). */
   light: number;
+  /** Texture fetches the shader makes here. */
+  fetches: number;
 }
 
 /**
- * The detail at (x, y) m in the detail frame, for a family mix [w0, w1], a
- * pixel footprint `fp` (m), a sun (unit, x east, y north, z up), on flat
- * ground. Mip levels of the fields (mipChain) are needed for the variant
- * index; level 0 is sampled for the rest (fine for small footprints).
+ * The detail at (x, y) m in the detail frame, from a premixed field (premix;
+ * level 0 sampled: fine for small footprints), at a pixel footprint `fp` (m),
+ * a sun (unit, x east, y north, z up), on flat ground, at a quality level:
+ * what the shader computes.
  */
 export function cpuDetail(
-  mips: { data: Float32Array; size: number }[][], w: [readonly number[], readonly number[]], x: number, y: number, fp: number,
-  sun: readonly [number, number, number], apron = 0, variants = true,
+  P: Float32Array, S: number, x: number, y: number, fp: number, sun: readonly [number, number, number], apron = 0, quality: DetailQuality = 'medium', antiTile = true,
 ): CpuDetail {
-  const S = mips[0][0].size, [w0, w1] = w;
-  let gu = 0, gv = 0, alb = 0, shadow = 0;
+  const Q = QUALITY[quality];
+  let gu = 0, gv = 0, alb = 0, shadow = 0, fetches = 0;
   const sunH = Math.max(1e-4, Math.hypot(sun[0], sun[1])), tanElev = sun[2] / sunH;
+  const fades = DETAIL_LAYERS.map((L, n) => footprintFade(L.T, fp) * (1 - (n < 2 ? 0.9 : 0.4) * apron));
   DETAIL_LAYERS.forEach((L, n) => {
-    const fade = footprintFade(L.T, fp) * (1 - (n < 2 ? 0.9 : 0.4) * apron);
-    if (fade <= 0) return;
+    const fade = fades[n];
+    if (fade <= 0.001) return;
     const qx0 = (x / L.T) * L.fx, qy0 = (y / L.T) * L.fy;
     const qx = (L.swap ? qy0 : qx0) + L.ox, qy = (L.swap ? qx0 : qy0) + L.oy;
-    const m5 = mips[2][VARIANT_MIP];
-    const k = variants ? sampleField(m5.data, m5.size, qx / VARIANT_SPREAD, qy / VARIANT_SPREAD, 2) * VARIANT_GAIN + 64 : 64;
-    const i = Math.floor(k), t = smoothstepJs(0.25, 0.75, k - i);
-    const s0 = (u: number, v: number) => [0, 1, 2].map((tx) => [0, 1, 2, 3].map((c) => sampleField(mips[tx][0].data, S, u, v, c)));
-    const oa = variantOffset(i), ob = variantOffset(i + 1);
-    const A = s0(qx + oa[0], qy + oa[1]), B = s0(qx + ob[0], qy + ob[1]);
-    const mixv = (tx: number, c: number) => A[tx][c] * (1 - t) + B[tx][c] * t;
-    const gx = mixv(0, 0) * w0[0] + mixv(0, 2) * w0[1] + mixv(1, 0) * w0[2] + mixv(1, 2) * w0[3] + mixv(2, 0) * w1[0];
-    const gy = mixv(0, 1) * w0[0] + mixv(0, 3) * w0[1] + mixv(1, 1) * w0[2] + mixv(1, 3) * w0[3] + mixv(2, 1) * w1[0];
+    const copies = antiTile ? Q.copies(n) : 0;
+    let t = 0, oa: [number, number] = [0, 0], ob: [number, number] = [0, 0];
+    if (copies > 0) {
+      const k = valueNoise(qx / VARIANT_SPREAD, qy / VARIANT_SPREAD) * 2 * VARIANT_GAIN + 64;
+      const i = Math.floor(k);
+      t = smoothstepJs(0.25, 0.75, k - i);
+      oa = variantOffset(i);
+      ob = variantOffset(i + 1);
+    }
+    const useA = copies === 2 || t < 0.999, useB = copies === 2 || (copies === 1 && t > 0.001);
+    const A = [0, 1, 2, 3].map((c) => (useA ? sampleField(P, S, qx + oa[0], qy + oa[1], c) : 0));
+    const B = [0, 1, 2, 3].map((c) => (useB ? sampleField(P, S, qx + ob[0], qy + ob[1], c) : 0));
+    fetches += (useA ? 1 : 0) + (useB ? 1 : 0);
+    const m = (c: number) => (copies === 0 ? A[c] : A[c] * (1 - t) + B[c] * t);
+    const gx = m(0), gy = m(1);
     const ux = (L.swap ? gy : gx) * L.fx, uy = (L.swap ? gx : gy) * L.fy;
     gu += ux * L.amp * fade;
     gv += uy * L.amp * fade;
-    alb += mixv(2, 2) * L.alb * fade;
-    if (L.shadow) {
-      const sx0 = (sun[0] / sunH) * L.fx, sy0 = (sun[1] / sunH) * L.fy;
-      const sx = L.swap ? sy0 : sx0, sy = L.swap ? sx0 : sy0;
-      const hk = L.amp * w0[0];
-      let occA = 0, occB = 0;
-      for (const st of SHADOW_TAPS) {
-        const d = st / S;
-        const ha = sampleField(mips[2][0].data, S, qx + oa[0] + sx * d, qy + oa[1] + sy * d, 3), hb = sampleField(mips[2][0].data, S, qx + ob[0] + sx * d, qy + ob[1] + sy * d, 3);
-        occA = Math.max(occA, smoothstepJs(0, 1.5 / S, (ha - A[2][3]) * hk - tanElev * d));
-        occB = Math.max(occB, smoothstepJs(0, 1.5 / S, (hb - B[2][3]) * hk - tanElev * d));
+    alb += m(2) * L.alb * fade;
+    if (Q.shadowLayers.includes(n) && tanElev < SHADOW_TAN) {
+      // As the shader: the 32 m layer while it shows, the 256 m one as it goes (weighted by what the 32 m one has left).
+      const weight = n === 1 && Q.shadowLayers.includes(2) ? 1 - fades[2] : 1;
+      if (weight > 0.001) {
+        const sx0 = (sun[0] / sunH) * L.fx, sy0 = (sun[1] / sunH) * L.fy;
+        const sx = L.swap ? sy0 : sx0, sy = L.swap ? sx0 : sy0;
+        const occ = (o: [number, number], h0: number) => {
+          let v = 0;
+          for (const st of Q.taps) {
+            const d = st / S;
+            const h = sampleField(P, S, qx + o[0] + sx * d, qy + o[1] + sy * d, 3);
+            fetches++;
+            v = Math.max(v, smoothstepJs(0, 1.5 / S, (h - h0) * L.amp - tanElev * d));
+          }
+          return v;
+        };
+        let o: number;
+        if (Q.bothShadows && copies > 0) o = occ(oa, A[3]) * (1 - t) + occ(ob, B[3]) * t;
+        else o = copies === 0 || t < 0.5 ? occ(oa, A[3]) : occ(ob, B[3]);
+        shadow = Math.max(shadow, o * fade * weight * (1 - apron));
       }
-      shadow = Math.max(shadow, (occA * (1 - t) + occB * t) * fade * (1 - apron));
     }
   });
   const g = Math.hypot(gu, gv), soft = 1 / Math.sqrt(1 + (g / SLOPE_SOFT) ** 2);
@@ -438,7 +506,7 @@ export function cpuDetail(
   const nl = Math.hypot(gu, gv, 1);
   const lit = Math.max(0, (-gu * sun[0] - gv * sun[1] + sun[2]) / nl) * (1 - shadow), flat = Math.max(1e-3, sun[2]);
   const r = lit / flat;
-  return { gx: gu, gy: gv, albedo: Math.min(1.9, Math.max(0.35, 1 + alb * w1[1])), shadow, light: r + FILL * Math.max(0, 1 - r) };
+  return { gx: gu, gy: gv, albedo: Math.min(1.9, Math.max(0.35, 1 + alb)), shadow, light: r + FILL * Math.max(0, 1 - r), fetches };
 }
 
 // =====================================================================
@@ -502,29 +570,33 @@ export function detailAnchor(R: number, lat: number, lon: number, current?: { la
 // =====================================================================
 
 export interface GroundMaterial {
-  material: THREE.MeshStandardMaterial;
+  /** The material to draw the patch with now (the quality's, or the plain one with the detail off). */
+  readonly material: THREE.MeshStandardMaterial;
   /** Follow the globe's map and tint. */
   set(tex: THREE.Texture | null, colour: THREE.Color): void;
   /** A new patch: its centre radius, mask, and detail axes. */
   patch(p: { r0: number; maskRadius: number; R: number; detailAxes: readonly number[] }): void;
-  /** The body's families. */
+  /** The body's families (its detail textures are remade for them, a slice at a time in step). */
   style(s: GroundStyle): void;
   /** The sun's direction in the patch's axes (x east, y north, z up), unit, and its light (three.js: intensity / pi). */
   sun(x: number, y: number, z: number, light?: number): void;
-  /** The atlas, when made (copied into the material's own textures). */
-  atlas(tex: THREE.DataTexture[]): void;
-  /** Detail on or off (off: the plain globe colour and the patch's own normals). */
+  /** Spend up to `ms` on making the detail textures (the fields once, then each body's mix). True while there is work left. */
+  step(ms: number): boolean;
+  /** Detail on or off (off: a material with no detail at all). */
   detail(on: boolean): void;
+  /** The quality level (QUALITY). */
+  quality(q: DetailQuality): void;
   /** Debug: show only the detail's albedo and shading (grey ground). */
   grey(on: boolean): void;
+  /** What it is doing. */
+  info(): { ready: boolean; quality: DetailQuality; detail: boolean; makingMs: number; bytes: number; fetches: { worst: number; typical: number } };
 }
 
 /**
  * A texture made for the material from the start, at its final size, format,
- * filtering and mip count (zeros until the atlas is copied in). The shader is
+ * filtering and mip count (zeros until the detail is copied in). The shader is
  * compiled against it: a 1 x 1 stand-in with three's default NearestFilter
- * made three compile plain texel loads (textureLoad: no filtering, no mips),
- * which drew the detail as big square texels and let it alias.
+ * makes three compile plain texel loads (no filtering, no mips).
  */
 function atlasTexture(size = DETAIL_SIZE): THREE.DataTexture {
   const mips: { data: Uint16Array; width: number; height: number }[] = [];
@@ -535,7 +607,7 @@ function atlasTexture(size = DETAIL_SIZE): THREE.DataTexture {
   t.magFilter = THREE.LinearFilter;
   t.minFilter = THREE.LinearMipmapLinearFilter;
   t.generateMipmaps = false;
-  t.anisotropy = 8;
+  t.anisotropy = 4;
   t.colorSpace = THREE.NoColorSpace;
   t.needsUpdate = true;
   return t;
@@ -552,110 +624,193 @@ export function blankMap(): THREE.DataTexture {
   return t;
 }
 
+/** The fields, made once for every body (by whichever material asks first). */
+let sharedFields: DetailFields | null = null;
+let fieldsJob: Generator<void, DetailFields, void> | null = null;
+
+type N = THREE.Node<'float'>;
+// Hash without sine, and value noise, as hash2 / valueNoise.
+const hashN = (p: THREE.Node<'vec2'>) => {
+  const p3 = fract(vec3(p.x, p.y, p.x).mul(0.1031)).toVar();
+  p3.addAssign(dot(p3, vec3(p3.y, p3.z, p3.x).add(33.33)));
+  return fract(p3.x.add(p3.y).mul(p3.z));
+};
+const noiseN = (p: THREE.Node<'vec2'>) => {
+  const i = floor(p), f = fract(p), u = f.mul(f).mul(f.mul(-2).add(3));
+  const a = hashN(i), b = hashN(i.add(vec2(1, 0))), c = hashN(i.add(vec2(0, 1))), d = hashN(i.add(vec2(1, 1)));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+};
+
 /**
- * The patch's material: the globe's map (u wrapped, so a patch across the
+ * The patch's materials: the globe's map (u wrapped, so a patch across the
  * 180 deg seam reads the map's other edge) times its tint, with the detail
- * above (as cpuDetail); discards itself outside the patch's mask cone (the
- * globe draws there; globeMask makes the same test the other way). Fully
- * matte: no specular lobe (MeshPhysicalMaterial with specularIntensity 0),
- * as the landable globes are drawn (main.ts). Compiled once: every change is
- * a uniform or a texture's contents.
+ * above (as cpuDetail) at the chosen quality; discards itself outside the
+ * patch's mask cone (the globe draws there; globeMask makes the same test the
+ * other way). Fully matte, as the landable globes. One material per quality
+ * (and a plain one), compiled when first used; all share their uniforms and
+ * textures, so every change is a uniform or a texture's contents.
  */
-export function groundMaterial(): GroundMaterial {
+export function groundMaterial(initial: DetailQuality = 'medium'): GroundMaterial {
   const blank = blankMap();
-  const map = texture(blank, vec2(fract(uv().x), uv().y));
+  const mapNode = texture(blank, vec2(fract(uv().x), uv().y));
   const tint = uniform(new THREE.Color(0xffffff));
-  const atlasTex = [atlasTexture(), atlasTexture(), atlasTexture()];
-  const fam = (f: GroundFamily) => [new THREE.Vector4(...GROUND_FAMILIES[f][0]), new THREE.Vector4(...GROUND_FAMILIES[f][1])];
-  const [p0, p1] = fam('regolith'), [s0, s1] = fam('rock'), [k0, k1] = fam('rock');
-  const uP0 = uniform(p0), uP1 = uniform(p1), uS0 = uniform(s0), uS1 = uniform(s1), uR0 = uniform(k0), uR1 = uniform(k1);
+  const texP = atlasTexture(), texS = atlasTexture();
+  const blueP = uniform(0), blueS = uniform(0);
   const axes = uniform(new THREE.Vector4(1, 0, 0, 1));
   const sunDir = uniform(new THREE.Vector3(0, 0, 1));
   const sunLight = uniform(1);
   const r0 = uniform(1), tanMask = uniform(1);
   const on = uniform(0), greyOn = uniform(0);
+  // Where the second texture is used: the secondary ground's share (bodies with one), else bare rock's on steep slopes.
+  const secondByMaterial = uniform(0);
 
-  const gnd = attribute('ground', 'vec4');
-  const dxy = attribute('detail', 'vec2');
-  // The pixel's footprint on the ground, m (the longer axis).
-  const fp = max(length(dFdx(dxy)), length(dFdy(dxy)));
-  // The mix for this point: first/second family, bare rock on slopes.
-  const w0 = mix(mix(vec4(uP0), vec4(uS0), gnd.x), vec4(uR0), gnd.y);
-  const w1 = mix(mix(vec4(uP1), vec4(uS1), gnd.x), vec4(uR1), gnd.y);
-  const apron = gnd.z;
-  // Sun across the detail frame (for the shadow march), and its height.
-  const sunH = length(vec2(sunDir.x, sunDir.y)).max(1e-4);
-  const sunUV = vec2(axes.x.mul(sunDir.x).add(axes.y.mul(sunDir.y)), axes.z.mul(sunDir.x).add(axes.w.mul(sunDir.y))).div(sunH);
-  const tanElev = sunDir.z.div(sunH);
-
-  type N = THREE.Node<'float'>;
-  let gu = float(0) as unknown as N, gv = float(0) as unknown as N, albedo = float(0) as unknown as N, shadow = float(0) as unknown as N;
-  DETAIL_LAYERS.forEach((L, n) => {
-    const q0 = dxy.div(L.T);
-    const qf = vec2(q0.x.mul(L.fx), q0.y.mul(L.fy));
-    const q = (L.swap ? vec2(qf.y, qf.x) : qf).add(vec2(L.ox, L.oy));
-    // Derivatives of the continuous coordinates: the variants' offsets jump, these do not (no seams of wrong mip levels).
-    const dqx = dFdx(q), dqy = dFdy(q);
-    // Stochastic tiling: two offset copies of the tile, chosen and blended by a slow index (the albedo's mip 5 at 1/8 scale).
-    const kk = texture(atlasTex[2], q.div(VARIANT_SPREAD)).level(float(VARIANT_MIP)).z.mul(VARIANT_GAIN).add(64);
-    const vi = floor(kk), vt = smoothstep(0.25, 0.75, fract(kk));
-    const qa = q.add(sin(vec2(3, 7).mul(vi))), qb = q.add(sin(vec2(3, 7).mul(vi.add(1))));
-    const get = (i: number, at: typeof q) => texture(atlasTex[i], at).grad(dqx, dqy);
-    const a = mix(get(0, qa), get(0, qb), vt), b = mix(get(1, qa), get(1, qb), vt);
-    const ca = get(2, qa), cb = get(2, qb), c = mix(ca, cb, vt);
-    const fade = float(1).sub(smoothstep(L.T / 128, L.T / 24, fp.mul(0.5))).mul(float(1).sub(apron.mul(n < 2 ? 0.9 : 0.4)));
-    const gx = a.x.mul(w0.x).add(a.z.mul(w0.y)).add(b.x.mul(w0.z)).add(b.z.mul(w0.w)).add(c.x.mul(w1.x));
-    const gy = a.y.mul(w0.x).add(a.w.mul(w0.y)).add(b.y.mul(w0.z)).add(b.w.mul(w0.w)).add(c.y.mul(w1.x));
-    // Back to the detail frame: undo the swap, then the mirror.
-    const ux = (L.swap ? gy : gx).mul(L.fx), uy = (L.swap ? gx : gy).mul(L.fy);
-    const k = fade.mul(L.amp);
-    gu = gu.add(ux.mul(k));
-    gv = gv.add(uy.mul(k));
-    albedo = albedo.add(c.z.mul(fade).mul(L.alb));
-    if (L.shadow) {
-      // Cast shadows: march the crater field's height towards the sun (tile units, at the same scale as the slopes), soft.
-      const sl = vec2(sunUV.x.mul(L.fx), sunUV.y.mul(L.fy));
-      const sv = L.swap ? vec2(sl.y, sl.x) : sl;
-      const hk = w0.x.mul(L.amp);
-      let occA = float(0) as unknown as N, occB = float(0) as unknown as N;
-      for (const st of SHADOW_TAPS) {
-        const d = st / DETAIL_SIZE;
-        const ha = texture(atlasTex[2], qa.add(sv.mul(d))).grad(dqx, dqy).w, hb = texture(atlasTex[2], qb.add(sv.mul(d))).grad(dqx, dqy).w;
-        occA = max(occA, smoothstep(0, 1.5 / DETAIL_SIZE, ha.sub(ca.w).mul(hk).sub(tanElev.mul(d))));
-        occB = max(occB, smoothstep(0, 1.5 / DETAIL_SIZE, hb.sub(cb.w).mul(hk).sub(tanElev.mul(d))));
-      }
-      shadow = max(shadow, mix(occA, occB, vt).mul(fade).mul(float(1).sub(apron)));
+  const build = (q: DetailQuality | 'off'): THREE.MeshStandardMaterial => {
+    const material = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0 });
+    // The mask first (three tests it before the rest of the shader's work is used).
+    const across = length(vec2(positionLocal.x, positionLocal.y));
+    material.maskNode = across.lessThan(positionLocal.z.add(r0).mul(tanMask));
+    const base = mix(mapNode.rgb.mul(tint), vec3(0.5), greyOn);
+    if (q === 'off') {
+      material.colorNode = vec4(base, float(1));
+      return material;
     }
-  });
-  const sunUp = smoothstep(-0.02, 0.05, sunDir.z);
-  // To the patch's axes, scaled, then eased below SLOPE_SOFT.
-  const gxL0 = gu.mul(axes.x).add(gv.mul(axes.z)).mul(on), gyL0 = gu.mul(axes.y).add(gv.mul(axes.w)).mul(on);
-  const soft = float(1).div(float(1).add(gxL0.mul(gxL0).add(gyL0.mul(gyL0)).div(SLOPE_SOFT * SLOPE_SOFT)).sqrt());
-  const gxL = gxL0.mul(soft), gyL = gyL0.mul(soft);
-  const nLocal = normalize(normalLocal.add(vec3(gxL.negate(), gyL.negate(), 0)));
-  const material = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0 });
-  material.normalNode = transformNormalToView(nLocal);
-  const base = mix(map.rgb.mul(tint), vec3(0.5), greyOn);
-  const albF = float(1).add(albedo.mul(w1.y).mul(on)).clamp(0.35, 1.9);
-  // Ice and snow: bluish where they turn from the sun.
-  const away = saturate(float(1).sub(dot(nLocal, sunDir).mul(3))).mul(w1.z).mul(on);
-  const blue = mix(vec3(1), vec3(0.85, 0.92, 1.08), away);
-  const shadowed = shadow.mul(SHADOW_MAX).mul(sunUp).mul(on);
-  const colour = base.mul(albF).mul(blue).mul(float(1).sub(shadowed));
-  material.colorNode = vec4(colour, float(1));
-  // The light the sunlit ground round about scatters back: fills what the detail darkens (never black), adds nothing to flat lit ground.
-  const flatL = max(dot(normalLocal, sunDir), 0);
-  const ratio = max(dot(nLocal, sunDir), 0).mul(float(1).sub(shadowed)).div(flatL.max(0.02));
-  material.emissiveNode = base.mul(albF).mul(sunLight).mul(flatL).mul(FILL).mul(saturate(float(1).sub(ratio))).mul(on);
-  // The patch is drawn inside the cone round its centre; the globe outside it (globeMask).
-  const across = length(vec2(positionLocal.x, positionLocal.y));
-  material.maskNode = across.lessThan(positionLocal.z.add(r0).mul(tanMask));
+    const Q = QUALITY[q];
+    const gnd = attribute('ground', 'vec4');
+    const dxy = attribute('detail', 'vec2');
+    const apron = gnd.z;
+    const wS = Q.second ? mix(gnd.y, gnd.x, secondByMaterial) : float(0);
+    const sunH = length(vec2(sunDir.x, sunDir.y)).max(1e-4);
+    const sunUV = vec2(axes.x.mul(sunDir.x).add(axes.y.mul(sunDir.y)), axes.z.mul(sunDir.x).add(axes.w.mul(sunDir.y))).div(sunH);
+    const tanElev = sunDir.z.div(sunH);
 
-  let ready = false, wanted = true;
+    // Everything the detail needs, once per pixel: slope east, slope north (detail frame), albedo, cast shadow.
+    const detailNode = Fn(() => {
+      const acc = vec4(0, 0, 0, 0).toVar();
+      const shadow = float(0).toVar();
+      const fp = max(length(dFdx(dxy)), length(dFdy(dxy))).toVar();
+      const fades = DETAIL_LAYERS.map((L, n) => float(1).sub(smoothstep(L.T / 128, L.T / 24, fp.mul(0.5))).mul(float(1).sub(apron.mul(n < 2 ? 0.9 : 0.4))).toVar());
+      // Derivatives outside the branches (sampling inside them uses these explicit gradients).
+      const qs = DETAIL_LAYERS.map((L) => {
+        const q0 = dxy.div(L.T);
+        const qf = vec2(q0.x.mul(L.fx), q0.y.mul(L.fy));
+        return (L.swap ? vec2(qf.y, qf.x) : qf).add(vec2(L.ox, L.oy)).toVar();
+      });
+      const dqs = qs.map((q) => [dFdx(q).toVar(), dFdy(q).toVar()] as const);
+      DETAIL_LAYERS.forEach((L, n) => {
+        const fade = fades[n], q = qs[n], [dqx, dqy] = dqs[n];
+        If(fade.greaterThan(0.001), () => {
+          const copies = Q.copies(n);
+          const sample = (t: THREE.DataTexture, at: THREE.Node<'vec2'>) => texture(t, at).grad(dqx, dqy);
+          const val = vec4(0, 0, 0, 0).toVar(), valS = vec4(0, 0, 0, 0).toVar();
+          let qa: THREE.Node<'vec2'> = q, qb: THREE.Node<'vec2'> = q, vt: N = float(0) as unknown as N;
+          if (copies === 0) {
+            val.assign(sample(texP, q));
+            if (Q.second) If(wS.greaterThan(0.001), () => valS.assign(sample(texS, q)));
+          } else {
+            const kk = noiseN(q.div(VARIANT_SPREAD)).mul(2 * VARIANT_GAIN).add(64);
+            const vi = floor(kk);
+            vt = smoothstep(0.25, 0.75, fract(kk)).toVar() as unknown as N;
+            qa = q.add(sin(vec2(3, 7).mul(vi))).toVar();
+            qb = q.add(sin(vec2(3, 7).mul(vi.add(1)))).toVar();
+            const ta = vt, tb = vt;
+            if (copies === 2) {
+              val.assign(mix(sample(texP, qa), sample(texP, qb), vt));
+              if (Q.second) If(wS.greaterThan(0.001), () => valS.assign(mix(sample(texS, qa), sample(texS, qb), vt)));
+            } else {
+              If(ta.lessThan(0.999), () => val.addAssign(sample(texP, qa).mul(float(1).sub(vt))));
+              If(tb.greaterThan(0.001), () => val.addAssign(sample(texP, qb).mul(vt)));
+            }
+          }
+          const v = Q.second ? mix(val, valS, wS) : val;
+          // Back to the detail frame: undo the swap, then the mirror.
+          const ux = (L.swap ? v.y : v.x).mul(L.fx), uy = (L.swap ? v.x : v.y).mul(L.fy);
+          acc.addAssign(vec4(ux.mul(L.amp), uy.mul(L.amp), v.z.mul(L.alb), 0).mul(fade));
+          if (Q.shadowLayers.includes(n)) {
+            const weight = n === 1 && Q.shadowLayers.includes(2) ? float(1).sub(fades[2]) : float(1);
+            If(tanElev.lessThan(SHADOW_TAN).and(weight.greaterThan(0.001)), () => {
+              const sl = vec2(sunUV.x.mul(L.fx), sunUV.y.mul(L.fy));
+              const sv = L.swap ? vec2(sl.y, sl.x) : sl;
+              const occ = (o: THREE.Node<'vec2'>, h0: N) => {
+                let m = float(0) as unknown as N;
+                for (const st of Q.taps) {
+                  const d = st / DETAIL_SIZE;
+                  m = max(m, smoothstep(0, 1.5 / DETAIL_SIZE, sample(texP, o.add(sv.mul(d))).w.sub(h0).mul(L.amp).sub(tanElev.mul(d))));
+                }
+                return m;
+              };
+              let o: N;
+              if (copies === 0) o = occ(q, val.w as unknown as N);
+              else if (Q.bothShadows) {
+                // val is the blend: the copies' own heights again (cached by the GPU).
+                o = mix(occ(qa, sample(texP, qa).w as unknown as N), occ(qb, sample(texP, qb).w as unknown as N), vt);
+              } else {
+                const dom = select(vt.lessThan(0.5), qa, qb);
+                o = occ(dom, sample(texP, dom).w as unknown as N);
+              }
+              shadow.assign(max(shadow, o.mul(fade).mul(weight).mul(float(1).sub(apron))));
+            });
+          }
+        });
+      });
+      return vec4(acc.x, acc.y, acc.z, shadow);
+    })().toVar();
+
+    const sunUp = smoothstep(-0.02, 0.05, sunDir.z);
+    const gu = detailNode.x, gv = detailNode.y, albedo = detailNode.z, shadow = detailNode.w;
+    // To the patch's axes, then eased below SLOPE_SOFT.
+    const gxL0 = gu.mul(axes.x).add(gv.mul(axes.z)).mul(on), gyL0 = gu.mul(axes.y).add(gv.mul(axes.w)).mul(on);
+    const soft = float(1).div(float(1).add(gxL0.mul(gxL0).add(gyL0.mul(gyL0)).div(SLOPE_SOFT * SLOPE_SOFT)).sqrt());
+    const nLocal = normalize(normalLocal.add(vec3(gxL0.mul(soft).negate(), gyL0.mul(soft).negate(), 0))).toVar();
+    material.normalNode = transformNormalToView(nLocal);
+    const albF = float(1).add(albedo.mul(on)).clamp(0.35, 1.9);
+    // Ice and snow: bluish where they turn from the sun.
+    const blueW = Q.second ? mix(blueP, blueS, wS) : blueP;
+    const away = saturate(float(1).sub(dot(nLocal, sunDir).mul(3))).mul(blueW).mul(on);
+    const blue = mix(vec3(1), vec3(0.85, 0.92, 1.08), away);
+    const shadowed = shadow.mul(SHADOW_MAX).mul(sunUp).mul(on);
+    material.colorNode = vec4(base.mul(albF).mul(blue).mul(float(1).sub(shadowed)), float(1));
+    // The light the sunlit ground round about scatters back: fills what the detail darkens (never black), adds nothing to flat lit ground.
+    const flatL = max(dot(normalLocal, sunDir), 0);
+    const ratio = max(dot(nLocal, sunDir), 0).mul(float(1).sub(shadowed)).div(flatL.max(0.02));
+    material.emissiveNode = base.mul(albF).mul(sunLight).mul(flatL).mul(FILL).mul(saturate(float(1).sub(ratio))).mul(on);
+    return material;
+  };
+
+  const materials = new Map<DetailQuality | 'off', THREE.MeshStandardMaterial>();
+  const get = (q: DetailQuality | 'off') => {
+    let m = materials.get(q);
+    if (!m) materials.set(q, (m = build(q)));
+    return m;
+  };
+  let quality: DetailQuality = initial, wanted = true, ready = false, makingMs = 0;
+  let want: GroundStyle | null = null, made = '', mixJob: Generator<void, void, void> | null = null;
+  const styleKey = (st: GroundStyle) => `${st.primary}|${st.secondaryMaterial ? st.secondary : 'rock'}`;
+  function* remix(fields: DetailFields, st: GroundStyle): Generator<void, void, void> {
+    const second: GroundFamily = st.secondaryMaterial ? st.secondary : 'rock';
+    const out: { data: Uint16Array }[][] = [];
+    for (const fam of [st.primary, second]) {
+      const f = premix(fields, fam);
+      yield;
+      out.push(yield* halfMips(f, fields.size));
+    }
+    [texP, texS].forEach((t, i) => {
+      const dst = t.mipmaps as unknown as { data: Uint16Array }[];
+      out[i].forEach((m, k) => dst[k].data.set(m.data));
+      t.needsUpdate = true;
+    });
+    blueP.value = GROUND_FAMILIES[st.primary][1][2];
+    blueS.value = GROUND_FAMILIES[second][1][2];
+    secondByMaterial.value = st.secondaryMaterial ? 1 : 0;
+    made = styleKey(st);
+    ready = true;
+    on.value = wanted ? 1 : 0;
+  }
   return {
-    material,
+    get material() {
+      return get(wanted ? quality : 'off');
+    },
     set(tex, colour) {
-      map.value = tex ?? blank;
+      mapNode.value = tex ?? blank;
       tint.value.copy(colour);
     },
     patch(p) {
@@ -664,28 +819,64 @@ export function groundMaterial(): GroundMaterial {
       axes.value.set(p.detailAxes[0], p.detailAxes[1], p.detailAxes[2], p.detailAxes[3]);
     },
     style(st) {
-      const [a, b] = fam(st.primary), [c, d] = fam(st.secondary);
-      uP0.value.copy(a); uP1.value.copy(b); uS0.value.copy(c); uS1.value.copy(d);
+      if (styleKey(st) === made && !mixJob) return;
+      if (want && styleKey(want) === styleKey(st)) return;
+      want = st;
+      mixJob = null;
     },
     sun(x, y, zz, light = 1) {
       sunDir.value.set(x, y, zz);
       sunLight.value = light;
     },
-    atlas(tex) {
-      tex.forEach((t, i) => {
-        const dst = atlasTex[i].mipmaps as unknown as { data: Uint16Array }[], src = t.mipmaps as unknown as { data: Uint16Array }[];
-        src.forEach((m, k) => dst[k].data.set(m.data));
-        atlasTex[i].needsUpdate = true;
-      });
-      ready = true;
-      on.value = wanted ? 1 : 0;
+    step(ms) {
+      const t0 = performance.now();
+      const busy = () => performance.now() - t0 < ms;
+      if (!sharedFields) {
+        fieldsJob ??= detailFieldsJob();
+        while (busy()) {
+          const r = fieldsJob.next();
+          if (r.done) {
+            sharedFields = r.value;
+            fieldsJob = null;
+            break;
+          }
+        }
+        makingMs += performance.now() - t0;
+        if (!sharedFields) return true;
+      }
+      if (want && !mixJob) {
+        if (styleKey(want) === made) want = null;
+        else {
+          // Until the new mix is in, no detail (the old body's would be wrong).
+          on.value = 0;
+          ready = false;
+          mixJob = remix(sharedFields, want);
+          want = null;
+        }
+      }
+      if (mixJob) {
+        while (busy()) {
+          if (mixJob.next().done) {
+            mixJob = null;
+            break;
+          }
+        }
+      }
+      makingMs += performance.now() - t0;
+      return !!mixJob || !!want;
     },
     detail(v) {
       wanted = v;
       on.value = v && ready ? 1 : 0;
     },
+    quality(q) {
+      quality = q;
+    },
     grey(v) {
       greyOn.value = v ? 1 : 0;
+    },
+    info() {
+      return { ready, quality, detail: wanted, makingMs: Math.round(makingMs), bytes: detailAtlasBytes(), fetches: FETCHES[quality] };
     },
   };
 }
