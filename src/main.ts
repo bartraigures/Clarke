@@ -3,11 +3,13 @@
 // sees a large coordinate.
 import { reachOf } from './sim/carrier';
 import * as THREE from 'three/webgpu';
-import { apoapsis, periapsis, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
-import { AU, J2000_UNIX, SOL, type BodyKind } from './sim/sol';
+import { apoapsis, hyperbolaSpan, periapsis, periapsisTime, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
+import { AU, J2000_UNIX, SOL, type BodyDef, type BodyKind } from './sim/sol';
 import { System, type Body } from './sim/system';
 import { Ship, findEvent, predict, type Patch } from './sim/ship';
-import { parkingRadius, planLeg, type PlanMode } from './sim/autopilot';
+import { parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
+import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_REACH, fromBody, isVisitor, makeRama, ramaDef, toBody, visitorClearance } from './sim/rama';
+import { FIRST_BAND_MID, buildRama, buildRamaInterior, spinRama } from './render/rama';
 import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
 import { buildRcs } from './render/ships/rcs';
 import { createFx } from './render/fx';
@@ -28,7 +30,7 @@ import { qrotate } from './sim/quat';
 import { isCarrier } from './sim/carrier';
 import { C, G0 } from './sim/voyage';
 import { Starship, type Goal } from './sim/starflight';
-import { applyCore, defaultSections, placesOf, registerSaveSection, resolveSnapshot, SaveError, SaveStore, takeSnapshot, memoryStore, type BerthSnap, type CrossSnap, type Slot, type Snapshot } from './save';
+import { applyCore, defaultSections, placesOf, registerSaveSection, resolveSnapshot, SaveError, SaveStore, takeSnapshot, memoryStore, type BerthSnap, type CrossSnap, type Slot, type Snapshot, type VisitorSnap } from './save';
 import { createSaveUi } from './ui/saves';
 import { buildStarSystem, estimateStar, parkingOrbit } from './sim/starsystem';
 import type { Elements } from './sim/kepler';
@@ -523,6 +525,16 @@ function updateSkins(view: (b: Body) => THREE.Object3D) {
   }
 }
 
+/** Points round a body's orbit for its line: the whole ellipse, or the stretch of an unbound one within 40 AU of its star. */
+function orbitPoints(b: Body): Float32Array {
+  const el = b.def.elements!;
+  if (el.e >= 1) {
+    const span = hyperbolaSpan(el, b.orbitMu, 40 * AU) ?? [el.epoch - 3.15e7, el.epoch + 3.15e7];
+    return samplePath(el, b.orbitMu, span[0], span[1], 2048);
+  }
+  return samplePath(el, b.orbitMu, 0, period(el.a, b.orbitMu), 2048);
+}
+
 function makeView(target: Target): View {
   let spin: THREE.Object3D | null = null;
   let object: THREE.Object3D;
@@ -532,6 +544,8 @@ function makeView(target: Target): View {
     object = buildPacket();
   } else if (body.def.kind === 'station') {
     object = buildStation(body);
+  } else if (body.def.kind === 'visitor') {
+    object = buildRama(); // render/rama.ts; turned each frame by spinRama
   } else {
     const { def } = body;
     const detail = def.kind === 'planet' || def.kind === 'star' ? 256 : 64;
@@ -595,9 +609,7 @@ function makeView(target: Target): View {
     }
   }
   if (body?.parent) {
-    const el = body.def.elements!;
-    const pts = samplePath(el, body.orbitMu, 0, period(el.a, body.orbitMu), 2048);
-    orbit = makeLine(pts, body.def.kind === 'planet' ? 0x3f6fa8 : 0x4d6b60, 0.6);
+    orbit = makeLine(orbitPoints(body), body.def.kind === 'planet' ? 0x3f6fa8 : body.def.kind === 'visitor' ? 0x8a8f96 : 0x4d6b60, 0.6);
     scene.add(orbit);
   }
   scene.add(object);
@@ -1119,8 +1131,7 @@ function remakeOrbit(b: Body) {
     scene.remove(v.orbit);
     v.orbit.geometry.dispose();
   }
-  const el = b.def.elements!;
-  v.orbit = makeLine(samplePath(el, b.orbitMu, 0, period(el.a, b.orbitMu), 2048), 0x4d6b60, 0.6);
+  v.orbit = makeLine(orbitPoints(b), 0x4d6b60, 0.6);
   scene.add(v.orbit);
 }
 
@@ -1283,9 +1294,16 @@ function autopilotTick() {
   if (leg.status === 'arrived' && !(auto.target.soi > 0)) {
     // A station, or a body too small to orbit: share its orbit from here on,
     // this far from its surface.
-    const off = auto.arrival.standoff ?? 2000;
+    const off = standoffFor(auto.target, auto.arrival.standoff);
     ship.holdStation(auto.target, reachOf(auto.target) + off, !!auto.arrival.circle);
     auto.status = `${auto.arrival.circle ? 'Circling' : 'Holding station'} ${(off / 1e3).toFixed(1)} km from ${auto.target.def.name}`;
+    if (isVisitor(auto.target)) {
+      // Behind it on its path: the gap is wider than asked while it moves faster than it will far out.
+      const g = auto.target.pos, p = shipTarget.pos;
+      placeShip();
+      const gap = visitorClearance(auto.target.def, p.x - g.x, p.y - g.y, p.z - g.z, state.t);
+      auto.status = `Holding station ${(gap / 1e3).toFixed(1)} km off ${auto.target.def.name}'s hull`;
+    }
     if (auto.arrival.dock && canDock(auto.target)) {
       const station = auto.target;
       auto.target = null;
@@ -1385,6 +1403,7 @@ function destinationList(): Destination[] {
   const heading = (t: Body): { group: string; rank: number } => {
     const k = t.def.kind;
     if (k === 'station' || k === 'ship') return { group: 'In orbit round the star', rank: 1 };
+    if (k === 'visitor') return { group: 'Visitors', rank: 2 };
     if (t === where && t.def.kind !== 'star') return { group: `${t.def.name}: where you are`, rank: 0 };
     if (k === 'planet') return kids.get(t) ? { group: t.def.name, rank: 10 + far(t) / 1e14 } : { group: 'Planets on their own', rank: 5 };
     if (k === 'dwarf') return { group: 'Dwarf planets', rank: 20 };
@@ -1431,6 +1450,7 @@ function listDestinations() {
   const H = here();
   destinations = sys.bodies.filter((b) => b.def.kind !== 'star' && sysOf(b) === H);
   stations = destinations.filter((b) => b.def.kind === 'station');
+  visitors = destinations.filter(isVisitor);
   plan.setDestinations(destinationList());
 }
 const plan = createPlanPanel(ship, {
@@ -1617,6 +1637,8 @@ for (const [type, what] of [['click', 'button'], ['change', 'select']]) {
 }
 // ---------- hand flying ----------
 let stations = sys.bodies.filter((b) => b.def.kind === 'station');
+/** Visitors on unbound orbits in this system (Rama): solid, so checked for collisions like the stations. */
+let visitors: Body[] = [];
 /** portAuto: the port view came on by itself (near a station), so it goes off by itself too. */
 const flight = { on: false, note: '', noteUntil: 0, portView: false, portAuto: false, lights: false };
 const held = new Set<string>();
@@ -2708,6 +2730,7 @@ const tradeUi = createTradeUi({
     const freight = cargoMass(econ.account) > 0 ? 'with freight for the hold' : 'cargo adds freight';
     return `Passage to ${fast.to}: ${fmtCr(fast.cost)} flat out, ${fmtCr(half.cost)} at half light speed (${freight}). A star's Set course button shows its fare.`;
   },
+  notices: () => (here() === SOLSYS && ramaBody() ? ['Observatories report a large object on an unbound orbit: Rama.'] : []),
 });
 
 // The economy in every save; generated systems' market sites are added again after a load.
@@ -2857,6 +2880,112 @@ const findBody = (id: string): Body | undefined => {
   }
 };
 
+// ---------- visitors: bodies passing through on unbound orbits (Rama: sim/rama.ts, render/rama.ts) ----------
+/** Bring a visitor into the home system: its body, model, label, orbit line and place in the Go to menu. */
+function addVisitor(def: BodyDef): Body {
+  if (findBody(def.id)) removeVisitor(def.id);
+  const [b] = sys.add([def]);
+  sys.update(state.t);
+  const target: Target = { name: def.name, kind: def.kind, radius: RAMA_REACH, pos: b.pos, body: b };
+  targets.push(target);
+  const v = makeView(target);
+  views.push(v);
+  viewOfBody.set(b, v);
+  listDestinations();
+  return b;
+}
+/** Take a visitor out of the game again, and everything that pointed at it. */
+function removeVisitor(id: string): void {
+  const b = findBody(id);
+  if (!b || !isVisitor(b)) return;
+  if (auto.target === b) Object.assign(auto, { target: null, status: 'No destination set' });
+  if (state.focus.body === b) setFocus(shipTarget);
+  if (ramaEye.on) ramaEye.on = false;
+  const v = viewOfBody.get(b);
+  if (v) {
+    scene.remove(v.object);
+    v.object.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
+    if (v.orbit) {
+      scene.remove(v.orbit);
+      v.orbit.geometry.dispose();
+    }
+    v.label.remove();
+    views.splice(views.indexOf(v), 1);
+    targets.splice(targets.indexOf(v.target), 1);
+    viewOfBody.delete(b);
+  }
+  sys.remove(id);
+  listDestinations();
+}
+/** On loading a save: the visitors become exactly those it lists. */
+function setVisitors(list: VisitorSnap[]): void {
+  for (const b of sys.bodies.filter(isVisitor)) removeVisitor(b.def.id);
+  for (const x of list) addVisitor({ ...ramaDef(x.el, x.name), id: x.id, spinAxis: { ...x.axis } });
+}
+/** Rama appears: perihelion `days` from now, coming in across the Earth's orbit. */
+function createRama(days = 120): string {
+  const b = addVisitor(makeRama(state.t, { daysToPerihelion: days }));
+  const r = Math.hypot(b.relPos.x, b.relPos.y, b.relPos.z);
+  return `Rama is ${(r / AU).toFixed(2)} AU from the Sun, closest to it (0.25 AU) in ${days} days`;
+}
+const ramaBody = () => findBody(RAMA_ID) ?? null;
+/** Debug: the eye inside Rama (space.rama.eyeInside): `along` m from its middle toward the north cap, `height` m over the floor. */
+const ramaEye = { on: false, along: -20000, height: 300 };
+const ramaApi = {
+  /** Bring Rama in (replacing any there is), its perihelion this many days from now. */
+  create: (daysToPerihelion = 120) => createRama(daysToPerihelion),
+  remove: () => (ramaBody() ? (removeVisitor(RAMA_ID), 'Rama removed') : 'No Rama'),
+  info: () => {
+    const b = ramaBody();
+    if (!b) return 'No Rama (space.rama.create())';
+    const p = shipTarget.pos, g = b.pos;
+    const sv = { x: ship.parent.vel.x + ship.v.x, y: ship.parent.vel.y + ship.v.y, z: ship.parent.vel.z + ship.v.z };
+    const tp = periapsisTime(b.def.elements!, b.orbitMu, state.t);
+    return {
+      fromShipKm: +(Math.hypot(p.x - g.x, p.y - g.y, p.z - g.z) / 1e3).toFixed(3),
+      hullClearanceKm: +(visitorClearance(b.def, p.x - g.x, p.y - g.y, p.z - g.z, state.t) / 1e3).toFixed(3),
+      relativeSpeed: +Math.hypot(sv.x - b.vel.x, sv.y - b.vel.y, sv.z - b.vel.z).toFixed(3),
+      sunAU: +(Math.hypot(b.relPos.x, b.relPos.y, b.relPos.z) / AU).toFixed(4),
+      speedKms: +(Math.hypot(b.relVel.x, b.relVel.y, b.relVel.z) / 1e3).toFixed(3),
+      perihelionInDays: +((tp - state.t) / 86400).toFixed(3),
+    };
+  },
+  /** Put the ship `km` off Rama's hull, beside the middle of its long side, matched with it and holding station; camera on the ship. */
+  toNear: (km = 100) => {
+    const b = ramaBody();
+    if (!b) return 'No Rama (space.rama.create())';
+    if (cross.ship) return 'In star flight';
+    if (here() !== SOLSYS) return 'Not in the home system';
+    stopSurface();
+    stopDocking();
+    auto.target = null;
+    flight.on = flight.portView = false;
+    held.clear();
+    if (ship.docked) undock(ship);
+    ship.place(b.parent!, { ...b.relPos }, { ...b.relVel }, state.t);
+    ship.holdStation(b, RAMA_HULL + km * 1e3);
+    attitudeSet = false;
+    trajectoryKey = '';
+    state.warp = 0;
+    placeShip();
+    listDestinations();
+    setFocus(shipTarget);
+    state.dist = 400;
+    return ramaApi.info();
+  },
+  /** Look from inside (visual only): `along` m from the middle toward the north cap, `height` m over the floor; null for the usual camera. */
+  eyeInside: (along: number | null = -20000, height = 300) => {
+    const b = ramaBody();
+    if (!b) return 'No Rama (space.rama.create())';
+    if (along === null) return (ramaEye.on = false), 'usual camera';
+    buildRamaInterior(viewOfBody.get(b)!.object, import.meta.env.BASE_URL);
+    Object.assign(ramaEye, { on: true, along: Math.max(-RAMA_HALF + 500, Math.min(RAMA_HALF - 500, along)), height: Math.max(2, Math.min(RAMA_FLOOR - 10, height)) });
+    return `Eye ${ramaEye.height} m over the floor, ${(ramaEye.along / 1e3).toFixed(1)} km from the middle, looking toward the ${ramaEye.along < 0 ? 'north' : 'south'} cap`;
+  },
+  /** Where a point (system axes, from Rama's centre) is in its turning body axes now. */
+  toBody: (x: number, y: number, z: number) => { const b = ramaBody(); return b ? toBody(b.def, x, y, z, state.t) : null; },
+};
+
 function snapshotGame(): Snapshot {
   const ss = cross.ship;
   let c: CrossSnap | null = null;
@@ -2884,6 +3013,7 @@ function snapshotGame(): Snapshot {
     auto: auto.target ? { target: auto.target.def.id, mode: auto.mode, legs: auto.legs, arrival: { ...auto.arrival } } : null,
     docking: docking ? docking.station.def.id : null,
     surface: surface ? surface.snapshot() : null,
+    visitors: sys.bodies.filter(isVisitor).map((b) => ({ id: b.def.id, name: b.def.name, el: { ...b.def.elements! }, axis: { ...b.def.spinAxis! } })),
     view: { focus: state.focus === shipTarget ? null : state.focus.body?.def.id ?? null, dist: state.dist, yaw: state.yaw, pitch: state.pitch, orbits: state.orbits },
   });
 }
@@ -2902,6 +3032,7 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
       ensureSystem(st);
     },
     find: findBody,
+    setVisitors,
   });
   mid.changing = true;
   stopDocking();
@@ -3096,6 +3227,18 @@ document.addEventListener('visibilitychange', () => document.visibilityState ===
   }
 }
 
+// The visitor: open the page with ?rama to bring Rama in from interstellar space (once; the address is tidied).
+{
+  const url = new URL(location.href);
+  if (url.searchParams.has('rama')) {
+    url.searchParams.delete('rama');
+    history.replaceState(null, '', url);
+    const note = createRama();
+    saveTo('auto');
+    say(`Observatories report a large object on an unbound orbit: Rama. ${note}. It is under Visitors in the Go to menu`, 15000);
+  }
+}
+
 renderer.setAnimationLoop(() => {
   const now = performance.now();
   const dt = Math.min(0.1, (now - last) / 1000);
@@ -3123,7 +3266,7 @@ renderer.setAnimationLoop(() => {
   }
   // Structure is solid: check the ship against any station it shares an orbit with.
   if (!ship.docked && !ship.crashed && !ship.landed && !docking) {
-    for (const st of stations) {
+    for (const st of visitors.length ? [...stations, ...visitors] : stations) {
       const hit = st.parent === ship.parent ? collide(ship, st) : null;
       if (!hit) continue;
       if (hit.wrecked) say(`WRECKED on ${st.def.name}`);
@@ -3193,6 +3336,15 @@ renderer.setAnimationLoop(() => {
     portEye.set(SHIP_PORT.pos.x + 0.6, SHIP_PORT.pos.y, SHIP_PORT.pos.z).applyQuaternion(camera.quaternion);
     cx = shipTarget.pos.x + portEye.x; cy = shipTarget.pos.y + portEye.y; cz = shipTarget.pos.z + portEye.z;
     camera.quaternion.multiply(PORT_LOOK);
+  } else if (ramaEye.on && ramaBody() && !cross.ship) {
+    // Debug (space.rama.eyeInside): inside Rama, turning with its floor, looking along the axis.
+    const b = ramaBody()!, a = FIRST_BAND_MID, rho = RAMA_FLOOR - ramaEye.height, t = state.t;
+    const at = fromBody(b.def, rho * Math.cos(a), rho * Math.sin(a), ramaEye.along, t);
+    const ahead = fromBody(b.def, (rho - 600) * Math.cos(a), (rho - 600) * Math.sin(a), ramaEye.along + (ramaEye.along < 0 ? 8000 : -8000), t);
+    const upv = fromBody(b.def, -Math.cos(a), -Math.sin(a), 0, t); // toward the axis
+    cx = b.pos.x + at.x; cy = b.pos.y + at.y; cz = b.pos.z + at.z;
+    camera.up.set(upv.x, upv.y, upv.z);
+    camera.lookAt(ahead.x - at.x, ahead.y - at.y, ahead.z - at.z);
   } else if (closeUp.eye && f === shipTarget && (ship.landed || sread)) {
     // Debug (space.surface.eye): a few metres over the ground beside the ship, looking at her.
     const b = ship.parent;
@@ -3232,6 +3384,10 @@ renderer.setAnimationLoop(() => {
     if (v.orbit) v.orbit.visible = state.orbits;
     if (b?.def.kind === 'station') {
       spinStation(v.object, b, state.t);
+    } else if (b?.def.kind === 'visitor') {
+      spinRama(v.object, b.def, state.t);
+      const inside = v.object.getObjectByName('interior');
+      if (inside) inside.visible = Math.hypot(b.pos.x - cx, b.pos.y - cy, b.pos.z - cz) < RAMA_REACH + 5000;
     }
   }
   placeWorld(cx, cy, cz);
@@ -3355,7 +3511,9 @@ renderer.setAnimationLoop(() => {
     const r = Math.hypot(b.relPos.x, b.relPos.y, b.relPos.z);
     const spd = Math.hypot(b.relVel.x, b.relVel.y, b.relVel.z);
     lines.push(
-      `orbit   ${b.parent!.def.name}   alt ${fmtDist(r - b.parent!.def.radius)}   ${fmtSpeed(spd)}   period ${fmtDuration(period(b.def.elements!.a, b.orbitMu))}`,
+      `orbit   ${b.parent!.def.name}   alt ${fmtDist(r - b.parent!.def.radius)}   ${fmtSpeed(spd)}   ` + (b.def.elements!.e < 1
+        ? `period ${fmtDuration(period(b.def.elements!.a, b.orbitMu))}`
+        : (() => { const tp = periapsisTime(b.def.elements!, b.orbitMu, state.t); return `unbound: ${tp > state.t ? `closest in ${fmtDuration(tp - state.t)}` : `closest ${fmtDuration(state.t - tp)} ago`}`; })()),
     );
   } else if (f === shipTarget) {
     const R = ship.parent.def.radius, el = ship.el;
@@ -3405,5 +3563,5 @@ renderer.setAnimationLoop(() => {
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, apollo: apolloApi } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, apollo: apolloApi, rama: ramaApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings

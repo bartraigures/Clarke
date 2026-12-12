@@ -17,6 +17,7 @@ import {
   exitFrame, flyBurn, nodeFromDeltaV, nodeMagnitude, predictFrom, simulateBurn,
   type FlightState, type ManeuverNode, type Ship,
 } from './ship';
+import { isUnbound, isVisitor, VISITOR_STANDOFF } from './rama';
 import type { Body } from './system';
 
 /**
@@ -32,7 +33,8 @@ export interface LegPlan {
   nodes: ManeuverNode[];
 }
 
-const YEAR = 365.25 * 86400;
+const DAY = 86400;
+const YEAR = 365.25 * DAY;
 /** Time allowed between plotting a course and the earliest ignition, s. */
 const LEAD = 600;
 /** Orbits rounder than this count as "in orbit" rather than "passing through". */
@@ -57,11 +59,16 @@ export interface Arrival {
 
 /** How far from a station's (or small moon's) surface the autopilot stops, m. It never aims at the thing itself. */
 let standoff = 2000;
-/** Where to stop beside G: the point this far behind it on its own orbit. */
+/** The stand-off the autopilot keeps from b when asked for `asked`: never under 200 m, nor under 5 km from a visitor's spinning hull. */
+export const standoffFor = (b: Body, asked = 2000) => Math.max(isVisitor(b) ? VISITOR_STANDOFF : 200, asked);
+/**
+ * Where to stop beside G: the point this far behind it on its own orbit. On an
+ * unbound orbit, that far behind at its speed far out (Ship.holdStation does the same).
+ */
 function berth(G: Body, t: number): { r: Vec3; v: Vec3 } {
   const e = G.def.elements!;
   const r = vec3(), v = vec3();
-  stateAt({ ...e, M0: e.M0 - (reachOf(G) + standoff) / e.a }, G.orbitMu, t, r, v);
+  stateAt({ ...e, M0: e.M0 - (reachOf(G) + standoff) / (e.e >= 1 ? Math.abs(e.a) : e.a) }, G.orbitMu, t, r, v);
   return { r, v };
 }
 
@@ -266,10 +273,19 @@ function planDirect(ship: Ship, G: Body): LegPlan {
   const P = ship.parent, mu = P.def.mu;
   const start: Start = { parent: P, el: ship.el, t: ship.t };
   const Ge = G.def.elements!;
-  const Ps = period(ship.el.a, mu), Pg = period(Ge.a, G.orbitMu);
-  const hohmann = Math.PI * Math.sqrt(((ship.el.a + Ge.a) / 2) ** 3 / mu);
-  const synodic = Math.abs(Ps - Pg) < 1e-6 * Ps ? Ps : 1 / Math.abs(1 / Ps - 1 / Pg);
-  const window = Math.min(synodic, 30 * Ps);
+  let window: number, tofOf: (j: number, NF: number) => number;
+  if (isUnbound(G) || ship.el.e >= 1) {
+    // Something passing through, or a ship not in orbit: no periods or windows to speak of.
+    // Leave within a month, on any flight from six hours to five months.
+    window = 30 * DAY;
+    tofOf = (j, NF) => 6 * 3600 * Math.pow(600, j / (NF - 1));
+  } else {
+    const Ps = period(ship.el.a, mu), Pg = period(Ge.a, G.orbitMu);
+    const hohmann = Math.PI * Math.sqrt(((ship.el.a + Ge.a) / 2) ** 3 / mu);
+    const synodic = Math.abs(Ps - Pg) < 1e-6 * Ps ? Ps : 1 / Math.abs(1 / Ps - 1 / Pg);
+    window = Math.min(synodic, 30 * Ps);
+    tofOf = (j, NF) => hohmann * (0.3 + (1.4 * j) / (NF - 1));
+  }
   const tMin = ship.t + LEAD;
   const now = stateOf(P, ship.el, ship.t);
   const h = unit(cross(now.r, now.v));
@@ -281,7 +297,7 @@ function planDirect(ship: Ship, G: Body): LegPlan {
     const t1 = tMin + (window * i) / NT;
     const s = stateOf(P, ship.el, t1);
     for (let j = 0; j < NF; j++) {
-      const tof = hohmann * (0.3 + (1.4 * j) / (NF - 1));
+      const tof = tofOf(j, NF);
       const g = bodyState(G, t1 + tof);
       const L = lambert(s.r, g.r, tof, mu, h);
       if (!L) continue;
@@ -356,10 +372,18 @@ function planViaParent(ship: Ship, G: Body, mode: PlanMode): LegPlan {
   const P = ship.parent, A = P.parent!, muA = A.def.mu;
   const start: Start = { parent: P, el: ship.el, t: ship.t };
   const Pe = P.def.elements!, Ge = G.def.elements!;
-  const hohmann = Math.PI * Math.sqrt(((Pe.a + Ge.a) / 2) ** 3 / muA);
-  const Pp = period(Pe.a, P.orbitMu), Pg = period(Ge.a, G.orbitMu);
-  const synodic = 1 / Math.abs(1 / Pp - 1 / Pg);
-  const window = mode === 'cheapest' ? Math.min(synodic, 3 * YEAR) : 0;
+  let window: number, tofOf: (j: number, NF: number) => number;
+  if (isUnbound(G)) {
+    // A visitor passing through: wait up to two months for the cheapest start, on any flight from three days to seven months.
+    window = mode === 'cheapest' ? 60 * DAY : 0;
+    tofOf = (j, NF) => 3 * DAY * Math.pow(70, j / (NF - 1));
+  } else {
+    const hohmann = Math.PI * Math.sqrt(((Pe.a + Ge.a) / 2) ** 3 / muA);
+    const Pp = period(Pe.a, P.orbitMu), Pg = period(Ge.a, G.orbitMu);
+    const synodic = 1 / Math.abs(1 / Pp - 1 / Pg);
+    window = mode === 'cheapest' ? Math.min(synodic, 3 * YEAR) : 0;
+    tofOf = (j, NF) => hohmann * (0.25 + (1.05 * j) / (NF - 1));
+  }
   const tMin = ship.t + LEAD;
   const p0 = bodyState(P, ship.t);
   const hP = unit(cross(p0.r, p0.v));
@@ -373,7 +397,7 @@ function planViaParent(ship: Ship, G: Body, mode: PlanMode): LegPlan {
     const t1 = tMin + (window * i) / NT;
     const p = bodyState(P, t1);
     for (let j = 0; j < NF; j++) {
-      const tof = hohmann * (0.25 + (1.05 * j) / (NF - 1));
+      const tof = tofOf(j, NF);
       const g = bodyState(G, t1 + tof);
       const L = lambert(p.r, g.r, tof, muA, hP);
       if (!L) continue;
@@ -565,8 +589,16 @@ function planFastAt(ship: Ship, B: Body, ts: number): LegPlan {
   const vc = Math.sqrt(B.def.mu / rp);
   const bRel = bodyState(B, ts);
   const hB = unit(cross(bRel.r, bRel.v));
-  /** The state to end in: on the near side of B, moving along a prograde circle. */
+  /**
+   * The state to end in: on the near side of B, moving along a prograde circle;
+   * or, for something with no gravity to orbit (a visitor), at its berth with its velocity.
+   */
   const target = (tf: number) => {
+    if (!(B.soi > 0)) {
+      const g = berth(B, tf);
+      toSystem(B.parent!, g.r, g.v, tf);
+      return g;
+    }
     const b = { r: vec3(), v: vec3() };
     toSystem(B, b.r, b.v, tf);
     const u = unit(sub(abs0.r, b.r));
@@ -651,13 +683,25 @@ function planClose(ship: Ship, G: Body): LegPlan {
   const t1 = ship.t + 90;
   const s = stateOf(P, ship.el, t1);
   const h = unit(cross(s.r, s.v));
-  for (const frac of [0.12, 0.2, 0.3]) {
-    const tof = frac * period(G.def.elements!.a, G.orbitMu);
+  const unbound = isUnbound(G);
+  // A visitor races round the Sun far too fast for a fraction of an orbit to mean anything: an hour or so, nearly straight.
+  const tofs = unbound ? [1800, 3600, 7200] : [0.12, 0.2, 0.3].map((f) => f * period(G.def.elements!.a, G.orbitMu));
+  for (const tof of tofs) {
     const t2 = t1 + tof;
     const g = berth(G, t2);
-    const L = lambert(s.r, g.r, tof, mu, h);
-    if (!L) continue;
-    const nodes = aimedTransfer(start, ship.accel, t1, sub(L.v1, s.v), t2, G, sub(L.v2, g.v), coastTo(P, t2), 20);
+    let dv: Vec3, vinf: Vec3;
+    if (unbound) {
+      // So short a hop against so wide an orbit is a straight line; the shooting adds the Sun's pull.
+      const hop = mul(sub(g.r, s.r), 1 / tof);
+      dv = sub(hop, s.v);
+      vinf = sub(hop, g.v);
+    } else {
+      const L = lambert(s.r, g.r, tof, mu, h);
+      if (!L) continue;
+      dv = sub(L.v1, s.v);
+      vinf = sub(L.v2, g.v);
+    }
+    const nodes = aimedTransfer(start, ship.accel, t1, dv, t2, G, vinf, coastTo(P, t2), 20);
     if (nodes) {
       return planned(
         `Closing on ${G.def.name}: ${fmtT(tof)}, ${fmtV(nodes.reduce((a, n) => a + nodeMagnitude(n), 0))}`,
@@ -700,7 +744,7 @@ function planReshape(ship: Ship, rpW: number, raW: number): LegPlan | null {
  */
 export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arrival?: Arrival): LegPlan {
   wanted = null;
-  standoff = Math.max(200, arrival?.standoff ?? 2000);
+  standoff = standoffFor(target, arrival?.standoff);
   if (arrival?.altitude !== undefined && target.soi > 0) {
     const R = target.def.radius;
     // Keep the whole orbit above the surface and well inside the body's sphere of influence.
@@ -717,6 +761,18 @@ export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arriva
 
 function planLegInner(ship: Ship, target: Body, mode: PlanMode): LegPlan {
   if (ship.crashed) return failed('Ship lost');
+  if (mode === 'fast' && !(target.soi > 0) && isUnbound(target)) {
+    // A visitor on its way through: torch straight to its berth and match its velocity there.
+    // Close in already, the ordinary legs finish the job.
+    const near = target.parent === ship.parent && len(sub(ship.r, berth(target, ship.t).r)) < 500e3;
+    if (!near) {
+      const fast = planFast(ship, target);
+      if (fast.status === 'planned') return fast;
+      const slow = planLegInner(ship, target, 'now');
+      return { ...slow, message: `${fast.message}. Economy instead. ${slow.message}` };
+    }
+    mode = 'now';
+  }
   if (mode === 'fast') {
     // Torch to the body the destination is at; a station there is reached by an ordinary leg afterwards.
     const B = target.soi > 0 ? target : target.parent!;
@@ -744,9 +800,11 @@ function planLegInner(ship: Ship, target: Body, mode: PlanMode): LegPlan {
       ? { status: 'arrived', message: `In orbit around ${P.def.name}`, nodes: [] }
       : round;
   }
-  if (!settled) return planCapture(ship);
-
   const k = chain.indexOf(P);
+  // Unsettled, the ship first gets into a proper orbit; except when chasing a visitor, whose own orbit is unbound.
+  const G0 = k > 0 ? chain[k - 1] : null;
+  if (!settled && !(G0 && isUnbound(G0))) return planCapture(ship);
+
   if (k > 0) {
     const G = chain[k - 1];
     if (G === target && !(G.soi > 0)) {

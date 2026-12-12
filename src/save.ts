@@ -18,8 +18,13 @@ import type { SurfacePilotSnap } from './sim/surfacepilot';
  * Bump when the shape changes, and add a migration from the old number below.
  *   2: surface landing. ship.landed (standing on the ground, or null), ship.gear
  *      (legs out), and `surface`, the landing autopilot's progress (or null).
+ *   3: visitors. `visitors`, bodies passing through on unbound orbits (Rama, from
+ *      ?rama): each one's id, name, orbit and spin axis. Older saves have none.
  */
-export const SAVE_VERSION = 2;
+export const SAVE_VERSION = 3;
+
+/** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
+export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
 
 /** Where a body that can move between stars (a carrier) is: its parent and orbit. */
 export interface BodyPlace { id: string; parent: string; el: Elements }
@@ -79,6 +84,8 @@ export interface Snapshot {
   /** The landing (or lift-off) autopilot's progress; it carries on from there on load. Version 2 on. */
   surface?: SurfacePilotSnap | null;
   view: ViewSnap;
+  /** Visitors on unbound orbits round Sol. Version 3 on. */
+  visitors: VisitorSnap[];
   /** Extra sections, by name (see registerSaveSection). */
   sections?: Record<string, unknown>;
 }
@@ -96,6 +103,8 @@ export class SaveError extends Error {}
 export const MIGRATIONS: Record<number, (s: any) => any> = {
   // Version 1 had no landing: nobody was on the ground, legs stowed, no landing autopilot.
   1: (s) => ({ ...s, version: 2, ship: { ...s.ship, landed: null, gear: false }, surface: null }),
+  // Version 2 had no visitors.
+  2: (s) => ({ ...s, version: 3, visitors: [] }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */
@@ -251,6 +260,9 @@ function check(s: any): void {
   const v = obj(s.view, 'view');
   if (v.focus !== null) str(v.focus, 'view.focus');
   num(v.dist, 'view.dist'); num(v.yaw, 'view.yaw'); num(v.pitch, 'view.pitch'); bool(v.orbits, 'view.orbits');
+  for (const x of arr(s.visitors, 'visitors')) {
+    str(obj(x, 'visitors').id, 'visitors.id'); str(x.name, 'visitors.name'); elements(x.el, 'visitors.el'); vec(x.axis, 'visitors.axis');
+  }
   if (s.sections !== undefined) obj(s.sections, 'sections');
 }
 
@@ -262,6 +274,8 @@ export interface SaveWorld {
   ensureStar(index: number): void;
   /** The body with this id, if there is one. */
   find(id: string): Body | undefined;
+  /** Make the visitors exactly those the save has (adding or removing). Called before any id is looked up. */
+  setVisitors?(v: VisitorSnap[]): void;
 }
 
 /**
@@ -280,6 +294,7 @@ export function resolveSnapshot(s: Snapshot, world: SaveWorld): (id: string) => 
       throw new SaveError(`cannot rebuild star system ${i}: ${(e as Error).message}`);
     }
   }
+  world.setVisitors?.(s.visitors);
   const ids = new Set<string>([s.ship.parent]);
   if (s.ship.docked) ids.add(s.ship.docked.station);
   for (const c of s.carriers) ids.add(c.id).add(c.parent);

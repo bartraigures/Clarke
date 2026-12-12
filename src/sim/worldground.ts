@@ -61,7 +61,7 @@ export { seedOf, surfaceTypeFor };
 
 /** What planettex paints a body as (its surfaceFor), or null where a photograph is used (or nothing is painted). */
 export function paintedTypeOf(def: BodyDef): { type: GroundType; temp: number } | null {
-  if (def.kind === 'star' || def.kind === 'station' || def.kind === 'ship') return null;
+  if (def.kind === 'star' || def.kind === 'station' || def.kind === 'ship' || def.kind === 'visitor') return null;
   const seed = seedOf(def.id);
   if (def.surface) {
     const roll = rng(seed ^ 0x5bd1e995)();
@@ -302,7 +302,7 @@ export function paintShapeOf(spec: { seed: number; type: GroundType; temp?: numb
 }
 
 function makeWorld(def: BodyDef): World | null {
-  if (def.kind === 'star' || def.kind === 'station' || def.kind === 'ship') return null;
+  if (def.kind === 'star' || def.kind === 'station' || def.kind === 'ship' || def.kind === 'visitor') return null;
   const painted = paintedTypeOf(def);
   const photo = !painted ? SOL_PHOTO[def.id] : undefined;
   const type: GroundType = painted?.type ?? photo?.type ?? 'airless';
@@ -994,7 +994,7 @@ export function landability(def: BodyDef, opts: { accel?: number } = {}): Landab
   const accel = opts.accel ?? 9.81;
   const g = def.mu / (def.radius * def.radius), escape = Math.sqrt((2 * def.mu) / Math.max(def.radius, 1));
   const base = { gravity: g, escape, thinAir: false, heightMap: false, needsAtmosphere: false, autopilot: false };
-  if (def.kind === 'star' || def.kind === 'station' || def.kind === 'ship') return { ...base, landable: false, reason: 'not a solid body', type: null };
+  if (def.kind === 'star' || def.kind === 'station' || def.kind === 'ship' || def.kind === 'visitor') return { ...base, landable: false, reason: 'not a solid body', type: null };
   // A lumpy small body: no air, the drawn rock is the ground (rockground.ts). On the smallest the
   // ship weighs next to nothing: the landing guidance hovers down to them (surfacepilot.ts).
   if (isLumpy(def)) return { ...base, landable: true, autopilot: g <= 0.5 * accel, reason: 'airless small body: the drawn rock is the ground', type: null };

@@ -6,14 +6,15 @@
 // circle in their planet's equatorial plane (as drawn, tilted about the x
 // axis), except the Moon, which has its real plane. Where a moon is along its
 // orbit at any date is NOT real, again except for the Moon.
-import type { Elements } from './kepler';
+import type { Elements, Vec3 } from './kepler';
 import { MINOR } from './minor';
 
 export const AU = 1.495978707e11;
 export const DAY = 86400;
 export const J2000_UNIX = 946728000;
 
-export type BodyKind = 'star' | 'planet' | 'dwarf' | 'asteroid' | 'moon' | 'station' | 'ship';
+/** visitor: something passing through on an unbound (hyperbolic) orbit, such as Rama (src/sim/rama.ts). */
+export type BodyKind = 'star' | 'planet' | 'dwarf' | 'asteroid' | 'moon' | 'station' | 'ship' | 'visitor';
 
 export interface BodyDef {
   id: string;
@@ -41,6 +42,8 @@ export interface BodyDef {
    * rockOf gives a default from what the body is.
    */
   rock?: 'C' | 'S' | 'M' | 'V';
+  /** A body that spins about a fixed direction in space (a visitor): that direction, a unit vector in system axes. */
+  spinAxis?: Vec3;
   /** For a catalogue planet: its kind words (stars.ts classify) and equilibrium temperature, K, for painting its surface. */
   surface?: { kind: string; temp: number | null };
 }

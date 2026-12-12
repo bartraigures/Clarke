@@ -245,3 +245,24 @@ export function samplePath(el: Elements, mu: number, t0: number, t1: number, n: 
   }
   return out;
 }
+
+/**
+ * The stretch of time a hyperbola spends within distance rMax of its focus:
+ * [inbound crossing, outbound crossing]. For drawing an unbound orbit, which
+ * would otherwise run off to infinity. Null for an ellipse, or if the orbit
+ * never comes that close.
+ */
+export function hyperbolaSpan(el: Elements, mu: number, rMax: number): [number, number] | null {
+  if (el.e < 1) return null;
+  const c = (1 - rMax / el.a) / el.e;
+  if (!(c >= 1)) return null;
+  const H = Math.acosh(c), n = meanMotion(el.a, mu);
+  const M = el.e * Math.sinh(H) - H;
+  const tPeri = el.epoch - el.M0 / n;
+  return [tPeri - M / n, tPeri + M / n];
+}
+
+/** Time of periapsis passage: the one for a hyperbola, the next after t0 for an ellipse. */
+export function periapsisTime(el: Elements, mu: number, t0: number): number {
+  return el.e < 1 ? timeAtMeanAnomaly(el, mu, 0, t0) : el.epoch - el.M0 / meanMotion(el.a, mu);
+}

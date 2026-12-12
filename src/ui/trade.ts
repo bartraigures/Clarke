@@ -42,6 +42,8 @@ export interface TradeHooks {
   cargoChanged(): void;
   /** Berthed on a carrier: a line about passage and fares, if any. */
   passage(): string | null;
+  /** News for any port (an observatory's report, say): lines shown above the trade hints. */
+  notices?(): string[];
 }
 
 type Side = 'buy' | 'sell';
@@ -227,6 +229,7 @@ export function createTradeUi(hooks: TradeHooks) {
     const ideas: RouteIdea[] = peers.flatMap((p) => bestTrades(econ, at.id, p.id, t, t + p.travel, { limit: 1 }).map((idea) => ({ to: p.name, travel: p.travel, idea })));
     lines.push(...tradeIdeaLines(ideas, 2));
     if (!lines.length) lines.push(peers.length ? 'No profitable cargo from here to the other stations, with this purse and hold.' : 'No other station in this system to trade with.');
+    lines.unshift(...(hooks.notices?.() ?? []));
     hintsOut.textContent = lines.join('\n');
   }
 
