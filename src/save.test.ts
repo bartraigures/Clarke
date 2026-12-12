@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { vec3, type Elements, type Vec3 } from './sim/kepler';
 import { Ship } from './sim/ship';
+import { makeRama, ramaDef, ramaElements } from './sim/rama';
 import { SOL } from './sim/sol';
 import { Starship, type Goal } from './sim/starflight';
 import { buildStarSystem, parkingOrbit } from './sim/starsystem';
@@ -11,7 +12,7 @@ import { System } from './sim/system';
 import { C } from './sim/voyage';
 import {
   applyCore, decode, encode, memoryStore, migrate, placesOf, resolveSnapshot, SaveError, SaveStore, SAVE_VERSION,
-  SectionRegistry, takeSnapshot, type Snapshot,
+  SectionRegistry, takeSnapshot, type Snapshot, type VisitorSnap,
 } from './save';
 
 const cat = JSON.parse(readFileSync('public/data/stars.json', 'utf8')) as Catalogue;
@@ -39,15 +40,20 @@ function world() {
       return undefined;
     }
   };
+  // As main.ts does: the visitors become exactly those the save lists.
+  const setVisitors = (list: VisitorSnap[]) => {
+    for (const b of sys.bodies.filter((b) => b.def.kind === 'visitor')) sys.remove(b.def.id);
+    for (const v of list) sys.add([{ ...ramaDef(v.el, v.name), id: v.id, spinAxis: { ...v.axis } }]);
+  };
   sys.update(T0);
-  return { sys, made, ensureStar, find };
+  return { sys, made, ensureStar, find, setVisitors };
 }
 
 function snap(w: ReturnType<typeof world>, ship: Ship, extra: Partial<Snapshot> = {}, registry = new SectionRegistry()): Snapshot {
   return takeSnapshot({
     t: ship.t, clockLag: 12.5, systems: [...w.made], ship: ship.snapshot(),
     carriers: placesOf(w.sys.bodies.filter((b) => b.def.design === 'truss' || b.def.design === 'needle')),
-    berths: [], cross: null, auto: null, docking: null,
+    berths: [], cross: null, auto: null, docking: null, visitors: [],
     view: { focus: null, dist: 190, yaw: 0.3, pitch: 0.1, orbits: true },
     ...extra,
   }, registry, 1234);
@@ -371,5 +377,43 @@ describe('landing (save version 2)', () => {
     const bad = JSON.parse(encode(snap(w, ship)));
     bad.ship.landed.lat = 'x';
     expect(() => migrate(bad)).toThrow(/ship\.landed/);
+  });
+});
+
+describe('visitors (save version 3)', () => {
+  it('a version 2 save loads with no visitors, and takes away one the game has', () => {
+    const w = world();
+    const ship = new Ship(w.sys.get('earth'), { a: 7e6, e: 0, i: 0, lan: 0, argp: 0, M0: 0, epoch: T0 }, T0);
+    const v2 = JSON.parse(encode(snap(w, ship)));
+    v2.version = 2;
+    delete v2.visitors;
+    const s = migrate(v2);
+    expect(s.version).toBe(SAVE_VERSION);
+    expect(s.visitors).toEqual([]);
+    w.setVisitors([{ id: 'rama', name: 'Rama', el: ramaElements(T0), axis: { x: 0, y: 0, z: 1 } }]);
+    expect(w.find('rama')).toBeDefined();
+    resolveSnapshot(s, w);
+    expect(w.find('rama')).toBeUndefined();
+  });
+
+  it('keeps Rama on its orbit, and a course set for it', () => {
+    const w = world();
+    const def = makeRama(T0);
+    w.sys.add([def]);
+    const rama = w.sys.get('rama');
+    const ship = new Ship(w.sys.get('earth'), { a: 7e6, e: 0, i: 0, lan: 0, argp: 0, M0: 0, epoch: T0 }, T0);
+    const s = snap(w, ship, {
+      visitors: [{ id: 'rama', name: 'Rama', el: { ...def.elements! }, axis: { ...def.spinAxis! } }],
+      auto: { target: 'rama', mode: 'fast', legs: 0, arrival: {} as never },
+    });
+    const back = decode(encode(s));
+    const w2 = world();
+    const get = resolveSnapshot(back, w2);
+    const copy = get('rama');
+    expect(copy.def.kind).toBe('visitor');
+    expect(copy.def.elements).toEqual(rama.def.elements);
+    expect(copy.def.spinAxis).toEqual(rama.def.spinAxis);
+    expect(copy.soi).toBe(0);
+    expect(() => migrate({ ...back, visitors: [{ id: 'rama', name: 'Rama', el: { a: 1 }, axis: { x: 0, y: 0, z: 1 } }] })).toThrow(SaveError);
   });
 });

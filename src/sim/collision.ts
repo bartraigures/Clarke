@@ -5,6 +5,7 @@
 import { stateAt, vec3, type Vec3 } from './kepler';
 import { carrier, carrierClearance, isCarrier } from './carrier';
 import { qrotate } from './quat';
+import { isVisitor, RAMA_REACH, spinVector, visitorClearance } from './rama';
 import type { Ship } from './ship';
 import type { Body } from './system';
 
@@ -74,6 +75,10 @@ let nearestTurns = 0;
 
 /** Distance from a point (system axes, from the station's centre, m) to the station's surface at time t; negative inside. */
 export function stationClearance(station: Body, sx: number, sy: number, sz: number, t = 0): number {
+  if (isVisitor(station)) {
+    nearestTurns = 0;
+    return visitorClearance(station.def, sx, sy, sz, t); // the whole of it turns (sim/rama.ts)
+  }
   const x = sz, y = sy, z = -sx; // into the station's own axes
   if (isCarrier(station)) {
     nearestTurns = 0;
@@ -161,7 +166,7 @@ export function collide(ship: Ship, station: Body): Hit | null {
   if (ship.docked || ship.crashed || ship.parent !== station.parent) return null;
   stateAt(station.def.elements!, station.orbitMu, ship.t, sr, sv);
   let cx = ship.r.x - sr.x, cy = ship.r.y - sr.y, cz = ship.r.z - sr.z;
-  const reach = (isCarrier(station) ? carrier(station).half : station.def.radius * (station.def.design === 'spine' ? 2.5 : 1.15)) + 200;
+  const reach = (isCarrier(station) ? carrier(station).half : isVisitor(station) ? RAMA_REACH : station.def.radius * (station.def.design === 'spine' ? 2.5 : 1.15)) + 200;
   const prev = last.get(ship);
   const before = prev && prev.station === station ? prev : null;
   last.set(ship, { station, t: ship.t, x: cx, y: cy, z: cz });
@@ -206,7 +211,8 @@ export function collide(ship: Ship, station: Body): Hit | null {
   // The ship's velocity relative to the surface it touched, which is moving if it is part of the wheel.
   stationClearance(station, a.x, a.y, a.z, t);
   const om = nearestTurns * wheelRate(station);
-  const ax = fromStation(fromRings(station, vec3(om, 0, 0))); // the turning ring's spin, as a vector in system axes
+  // The spin of the part touched, as a vector in system axes: a turning ring's, or a visitor's whole body.
+  const ax = isVisitor(station) ? spinVector(station.def) : fromStation(fromRings(station, vec3(om, 0, 0)));
   const vx = ship.v.x - sv.x - (ax.y * a.z - ax.z * a.y);
   const vy = ship.v.y - sv.y - (ax.z * a.x - ax.x * a.z);
   const vz = ship.v.z - sv.z - (ax.x * a.y - ax.y * a.x);

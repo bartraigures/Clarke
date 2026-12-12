@@ -27,6 +27,8 @@ export interface Body {
  * can only keep station or loop alongside.
  */
 function sphereOfInfluence(def: BodyDef, parentMu: number): number {
+  // Something passing through on an unbound orbit (a < 0) is never anyone's home: no sphere of its own.
+  if (!(def.elements!.a > 0) || !(def.elements!.e < 1)) return 0;
   const soi = def.elements!.a * Math.pow(def.mu / parentMu, 0.4);
   return soi > 1.5 * def.radius ? soi : 0;
 }
@@ -75,6 +77,20 @@ export class System {
     // Parents are placed before children each step, so she goes to the back of the line.
     this.bodies.splice(this.bodies.indexOf(body), 1);
     this.bodies.push(body);
+  }
+
+  /** Take a body out (one with no children, such as a visitor that has been and gone). */
+  remove(id: string): void {
+    const b = this.byId.get(id);
+    if (!b) return;
+    if (b.children.length) throw new Error(`${id}: has bodies round it`);
+    if (b.parent) b.parent.children.splice(b.parent.children.indexOf(b), 1);
+    this.bodies.splice(this.bodies.indexOf(b), 1);
+    this.byId.delete(id);
+  }
+
+  has(id: string): boolean {
+    return this.byId.has(id);
   }
 
   get(id: string): Body {

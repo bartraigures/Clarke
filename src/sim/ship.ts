@@ -503,10 +503,16 @@ export class Ship {
     const se: Elements = {
       ...base,
       a: base.a * Math.cbrt(mu / station.orbitMu),
-      M0: wrapPi(base.M0 + meanMotion(base.a, station.orbitMu) * (this.t - base.epoch)),
+      // (A hyperbola's mean anomaly does not come round again: it is not wrapped.)
+      M0: (base.e < 1 ? wrapPi : (x: number) => x)(base.M0 + meanMotion(base.a, station.orbitMu) * (this.t - base.epoch)),
       epoch: this.t,
     };
-    if (circle) {
+    if (se.e >= 1) {
+      // Something on an unbound orbit (a visitor): the same path, `behind` metres back at
+      // its speed far out. The gap is never less than that, and wider nearer the Sun, where
+      // both move faster. (Circling is for bound orbits; here the ship just waits alongside.)
+      this.el = { ...se, M0: se.M0 - behind / Math.abs(se.a) };
+    } else if (circle) {
       // Same period, but slightly more lopsided. Seen from the station the
       // ship then loops round it once per orbit, on an oval `behind` away at
       // its nearest and twice that at its farthest. No gravity from the
