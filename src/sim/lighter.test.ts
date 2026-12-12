@@ -12,7 +12,8 @@ import { SOL } from './sol';
 import { System, type Body } from './system';
 import { createEconomy, type Economy } from './trade';
 import { Fleet } from './fleet';
-import { LIGHTER, LIGHTER_AERO, LIGHTER_DRIVE, SHIP_CLASSES, applyClassLoad, classFigures, lighterDrive, propellantOf, type ShipClass } from './shipclass';
+import { LIGHTER, LIGHTER_ABLATOR_TONNES, LIGHTER_AERO, LIGHTER_DRIVE, SHIP_CLASSES, applyClassLoad, classFigures, fitClass, lighterDrive, propellantOf, type ShipClass } from './shipclass';
+import { entryState } from './airflight';
 import { PACKET_TANK, fuelQuote } from './trade';
 import { shipFuel } from './loading';
 import { fmtSpeed } from '../ui/format';
@@ -76,7 +77,7 @@ describe('the lighter\'s figures', () => {
     expect(E.flapArea).toBeCloseTo(6.72, 6);
     expect(E.liftToDrag).toBe(0.3);
     // In aero.ts's terms she enters tail first, on an ablative face, far draggier that way than nose first.
-    expect(LIGHTER_AERO.built).toEqual({ tail: 'ablator' });
+    expect(LIGHTER_AERO.built).toEqual({ tail: 'ablator', belly: 'ablator' });
     expect(LIGHTER_AERO.tail).toBeGreaterThan(5 * LIGHTER_AERO.nose);
     expect(LIGHTER_AERO.rn.tail).toBe(E.noseRadius);
     // Coming down light (dry, laden, 10 t of hydrogen left), a blunt capsule's ballistic coefficient.
@@ -314,5 +315,90 @@ describe('the landers\' reaction-mass drive', () => {
 
   it('the HUD reads her delta-v in km/s', () => {
     expect(fmtSpeed(SHIP_CLASSES.lander.tank.dvCapacity)).toBe('6.001 km/s');
+  });
+});
+
+describe('the lighter\'s built-in ablative shield', () => {
+  const NEW = (LIGHTER_ABLATOR_TONNES * 1000) / L.entry!.endOn;
+
+  it('comes new with her, at about 70 kg/m^2, and wears, keeps through a save, and is re-lined by a full repair', () => {
+    expect(NEW).toBeCloseTo(69.6, 1);
+    const f = atHighDock();
+    const q = f.fleet.buy('lighter', f.highdock, T0, true);
+    const lt = f.fleet.ships[q.index!];
+    expect(lt.ship.skin.abl).toBeCloseTo(NEW, 6);
+    expect(f.fleet.hire(f.highdock, T0, true, true, 'lighter').ok).toBe(true);
+    expect(f.fleet.ships[f.fleet.ships.length - 1].ship.skin.abl).toBeCloseTo(NEW, 6);
+    // Flown (her state handed to the cockpit), the shield goes with her.
+    expect(f.fleet.switchTo(q.index!)).toBeNull();
+    expect(f.ship.skin.abl).toBeCloseTo(NEW, 6);
+    // Worn, it stays worn: through a refit, and a save and load.
+    f.ship.skin.abl = 30;
+    f.fleet.refit(f.fleet.current);
+    expect(f.ship.skin.abl).toBe(30);
+    const snap = f.ship.snapshot();
+    const back = new Ship(f.ship.parent, f.ship.el, f.ship.t);
+    back.restore(snap, (id) => f.sys.get(id));
+    fitClass(back, L);
+    expect(back.skin.abl).toBe(30);
+    // A save from before the shield was tracked (no ablKept) gets a new one.
+    const old = new Ship(f.ship.parent, f.ship.el, f.ship.t);
+    old.restore({ ...snap, air: { ...snap.air!, skin: { ...snap.air!.skin, abl: 0 }, ablKept: undefined } }, (id) => f.sys.get(id));
+    fitClass(old, L);
+    expect(old.skin.abl).toBeCloseTo(NEW, 6);
+    // A yard's full repair re-lines it.
+    f.ship.renewBuiltShield();
+    expect(f.ship.skin.abl).toBeCloseTo(NEW, 6);
+    // A Packet has none.
+    const p = new Ship(f.ship.parent, f.ship.el, f.ship.t);
+    fitClass(p, SHIP_CLASSES.packet);
+    expect(p.skin.abl).toBe(0);
+  });
+
+  /** A lighter nearly dry (10 t of hydrogen left), 60 s before Earth's air from a 390 x 20 km orbit, in a lifting trim. */
+  function lighterEntering(): Ship {
+    const sys = new System(SOL);
+    sys.update(4.2e8);
+    const earth = sys.get('earth');
+    const s = entryState(earth, { apo: 390e3, peri: 20e3, t: 4.2e8, lead: 60 });
+    const ship = new Ship(earth, s.el, 4.2e8);
+    fitClass(ship, L);
+    ship.dvSpent = ship.dvCapacity - 1e4 * Math.log((L.dryTonnes + 10) / L.dryTonnes);
+    // Base first, tilted 20 deg, banked 180 deg: a capsule's lift, up.
+    ship.setTrim({ mode: 'belly', alpha: 0.35, bank: Math.PI });
+    return ship;
+  }
+  /** Fly her down to 10 km (entry guidance and the landing are stage D). */
+  function down(ship: Ship): number {
+    const R = ship.parent.def.radius;
+    let alt = Infinity;
+    while (!ship.crashed && !ship.landed && ship.t < 4.2e8 + 3 * 3600) {
+      ship.advance(ship.t + 5);
+      alt = Math.hypot(ship.r.x, ship.r.y, ship.r.z) - R;
+      if (alt < 10e3) break;
+    }
+    return alt;
+  }
+
+  it('takes her base first from low Earth orbit through the heating, nearly dry, at under 3 g', () => {
+    const ship = lighterEntering();
+    expect(ship.skin.abl).toBeCloseTo(NEW, 6);
+    expect(down(ship)).toBeLessThan(10e3);
+    expect(ship.crashed).toBe(false);
+    expect(ship.hull).toBeGreaterThan(0.99);
+    // The plan (docs/atmospheres.md 4.1) has 390 kW/m^2 and 2.9 g at 80 t; her wide dished face (19 m radius) runs cooler.
+    expect(ship.airPeak.heat).toBeGreaterThan(80e3);
+    expect(ship.airPeak.heat).toBeLessThan(450e3);
+    expect(ship.airPeak.g).toBeLessThan(3);
+    // Slowed to under 300 m/s through the air by 10 km.
+    expect(ship.airNow?.V ?? 0).toBeLessThan(300);
+  });
+
+  it('without its ablator her face is bare hull, and the same entry burns her up', () => {
+    const ship = lighterEntering();
+    ship.skin.abl = 0;
+    down(ship);
+    expect(ship.crashed).toBe(true);
+    expect(ship.wreckedOn).toMatch(/^burnt up in the air of Earth/);
   });
 });

@@ -68,6 +68,8 @@ export interface ShipClass {
   aero?: AeroShape;
   /** An air lander's entry figures (shield, flaps, lift over drag). */
   entry?: EntryShape;
+  /** A built-in ablative shield's ablator when new, kg/m^2 of its face (the air lander's). */
+  builtAblator?: number;
   /** New from a yard, credits. */
   price: number;
   /** Hired from a station, credits a day (null: not for hire). */
@@ -132,9 +134,10 @@ export interface EntryShape {
 //    up to the collar), and 2,780 m^3 between for the tanks, conformal ones
 //    inside the shield's cone and the capsule tanks in the two bays (81%
 //    filled).
-//  - Dry 76 t: tanks 16 (TANK_RATIO of 160 t), structure 24, ablative
-//    shield 14 (the 201 m^2 face at 35 kg/m^2, the 515 m^2 of cone and
-//    shoulder at 14), engines 9, legs 6, flaps 1.5, cabin and systems 5.5.
+//  - Dry 76 t: tanks 16 (TANK_RATIO of 160 t), structure 24 (with the
+//    thin ablative layer on the cone and shoulder), ablative shield 14 (for
+//    the heating, all of it on the 201 m^2 face: about 70 kg/m^2), engines
+//    9, legs 6, flaps 1.5, cabin and systems 5.5.
 //  - Thrust 3.8 MN from eight engines: 1.5 times her weight at Earth fully
 //    fuelled and laden (256 t), above the 1.3 docs 4.4 asks for lift-off.
 //  - Delta-v: 11.3 km/s empty, 9.8 km/s with 20 t aboard.
@@ -193,6 +196,9 @@ export const LIGHTER = {
   flap: { hinge: 3.8, length: 2.8, width: 2.4 },
 } as const;
 
+/** Her ablative shield, t: counted in her dry mass, spread over the face for entry heating. */
+export const LIGHTER_ABLATOR_TONNES = 14;
+
 /** The lighter's entry figures (see LIGHTER and the notes above; areas from her drawn profile). */
 export const LIGHTER_ENTRY: EntryShape = {
   broadside: 408,
@@ -216,8 +222,17 @@ export const LIGHTER_ENTRY: EntryShape = {
  *   area) plus her flat cabin top: about 30 m^2; 60 subsonic; 120 thin.
  * - cross: 1.2 on her 408 m^2 side-on silhouette; 1.0 subsonic; 2.2 thin.
  * - heating radii: the face's dish 19.2 m; the cabin top 1.6 m; flanks 8 m.
- * - built: the tail face is ablative. (Her lower cone is ablative too, but
- *   aero.ts's 'side' face is all four flanks, mostly white aluminium.)
+ * - built: the tail face is ablative, and so is her lower cone, which is
+ *   the flank that leads into the flow when she trims at an angle for lift
+ *   (aero.ts's 'belly' trim; the heat there is a fraction of the face's).
+ *   aero.ts's 'side' face is the other flanks, white aluminium.
+ * - shadow: base first, her flanks hide in the face's lee up to her cone's
+ *   10 deg half-angle, so tilted a little her force is mostly the face's,
+ *   square to it, and tilts with it: lift over drag about tan(alpha), 0.3
+ *   at 17 to 20 deg, as a capsule's.
+ * She flies a lifting entry as capsules do: 'belly' trim at about 20 deg
+ * off base-first, banked 180 deg (a blunt body's lift is opposite to a
+ * wing's).
  */
 export const LIGHTER_AERO: AeroShape = {
   length: LIGHTER.base + LIGHTER.port,
@@ -228,7 +243,9 @@ export const LIGHTER_AERO: AeroShape = {
   // C_f 0.002 on about 1,450 m^2 of wetted skin.
   friction: 2.9,
   rn: { tail: LIGHTER_ENTRY.noseRadius, nose: 1.6, belly: LIGHTER.radius, side: LIGHTER.radius },
-  built: { tail: 'ablator' },
+  built: { tail: 'ablator', belly: 'ablator' },
+  // Her shield's cone narrows at about 10 deg from the shoulder (8 m to 6.3 m radius over 10 m), the white hull above it at 7.
+  shadow: Math.atan2(LIGHTER.radius - 6.3, 10),
 };
 
 /** The lighter's tank and drive in a mode: full tanks, empty hold. */
@@ -338,6 +355,8 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     fits: { gear: false, grapple: false }, cradles: 0,
     cradleRefusal: `A lighter is ${LIGHTER.base + LIGHTER.port} m tall, ${2 * LIGHTER.radius} m across and ${LIGHTER.dryTonnes} t dry: the Packet's cradle takes a pinnace, not her. She is flown from a station`,
     aero: LIGHTER_AERO, entry: LIGHTER_ENTRY,
+    // Her ablative shield: 14 t over the 201 m^2 face, about 70 kg/m^2 when new; it wears, and a yard's full repair re-lines it.
+    builtAblator: LIGHTER_ABLATOR_TONNES * 1000 / LIGHTER_ENTRY.endOn,
     price: 120_000, hirePerDay: 400,
   },
 };
@@ -405,6 +424,12 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): voi
   s.propKg = propellantOf(c) * 1000;
   // Shape for drag, lift and heating: the class's own figures if it has them (aero.ts aeroShapeOf).
   s.aero = c.aero ?? aeroShapeOf(c as unknown as { id: string; length: number } & Record<string, unknown>);
+  // A built-in ablative shield: new on a new ship (or one from a save made before it was tracked); otherwise as worn.
+  s.builtAbl = c.builtAblator ?? 0;
+  if (s.ablPending) {
+    s.ablPending = false;
+    if (s.shield?.material !== 'ablator') s.skin.abl = s.builtAbl;
+  }
   if (!c.legs) s.gear = false;
   setClassLoaded(s, c, loadTonnes, rockKg);
 }
