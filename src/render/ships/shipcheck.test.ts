@@ -7,6 +7,9 @@ import * as THREE from 'three/webgpu';
 import { buildPacket, hullCentreZ, paintPacketAtlas, RCS_NOZZLES, RCS_QUADS, SCALE } from './packet';
 import { buildTug, setGrapple, TUG_ENGINE, TUG_GRAPPLE, TUG_PORT, TUG_RCS_QUADS } from './tug';
 import { buildLander, buildLandingLegs, LANDER, setLegDeploy } from './lander';
+import { buildAirLander, FIN_MAX, setFin, setFins, setLighterLegs } from './airlander';
+import { LIGHTER, LIGHTER_AERO, SHIP_CLASSES } from '../../sim/shipclass';
+import { shieldTile } from '../hullkit';
 import { inspect, inwardFraction, strays, type ShipReport } from './shipcheck';
 import { heightToNormal, machineryTile, platingTile, revolve, chamferBox } from '../hullkit';
 
@@ -115,9 +118,82 @@ describe('lander', () => {
   });
 });
 
+describe('lighter (air lander)', () => {
+  test('is whole, light on draw calls, and stands on its feet at the class figures', () => {
+    const l = buildAirLander();
+    setLighterLegs(l, 1);
+    const r = inspect(metres(l));
+    sane(r, 32);
+    expect(r.triangles).toBeLessThan(40000);
+    // Soles at LIGHTER.foot below the origin; the port face (and its guide petals) at the nose.
+    expect(r.box.min.x).toBeCloseTo(-LIGHTER.foot, 1);
+    expect(r.box.max.x).toBeGreaterThan(LIGHTER.port - 0.05);
+    expect(r.box.max.x).toBeLessThan(LIGHTER.port + 0.6);
+    expect(SHIP_CLASSES.lighter.port.pos.x).toBe(LIGHTER.port);
+    // 9 m hull; the aft fins reach out to the sides (Y), the legs to the diagonals.
+    const legs = l.getObjectByName('legs')!;
+    const lr = inspect(metres(legs.clone()));
+    expect(lr.box.min.x).toBeCloseTo(-LIGHTER.foot, 1);
+    // Feet on a LIGHTER.span circle at 45 degrees: each pad's centre about span / sqrt 2 out in y and z.
+    expect(lr.box.max.y).toBeGreaterThan(LIGHTER.span / Math.SQRT2);
+    expect(lr.box.max.y).toBeLessThan(LIGHTER.span / Math.SQRT2 + 1.4);
+    expect(r.box.max.y).toBeCloseTo(4.8 + LIGHTER.aftFin.span + 0.08, 1);
+    expect(LIGHTER_AERO.diameter).toBe(9);
+    const plume = l.getObjectByName('plume')!;
+    expect(plume.visible).toBe(false);
+  });
+
+  test('legs fold along the hull, clear of the engines, and swing down', () => {
+    const l = buildAirLander();
+    setLighterLegs(l, 0);
+    const up = inspect(metres(l.getObjectByName('legs')!.clone()));
+    expect(up.box.min.x).toBeGreaterThan(-15);
+    expect(up.box.max.x).toBeLessThan(-1.5);
+    setLighterLegs(l, 1);
+    expect(inspect(metres(l.getObjectByName('legs')!.clone())).box.min.x).toBeCloseTo(-LIGHTER.foot, 1);
+  });
+
+  test('the fins swing on named hinges towards the lee, and are whole at any swing', () => {
+    const l = buildAirLander();
+    for (const n of ['fin-fore-port', 'fin-fore-stbd', 'fin-aft-port', 'fin-aft-stbd']) expect(l.getObjectByName(n)).toBeTruthy();
+    const fin = l.getObjectByName('fin-aft-port')!;
+    const zOf = () => inspect(metres(fin.clone())).box;
+    setFins(l, 0, 0);
+    const flat = zOf();
+    expect(flat.max.z - flat.min.z).toBeLessThan(0.5); // flat out sideways: thin in z
+    setFin(l, 'fin-aft-port', FIN_MAX);
+    const swung = l.getObjectByName('fin-aft-port')!;
+    swung.updateMatrixWorld(true);
+    // Swung, the fin reaches towards +Z (the lee), not into the shield's side.
+    const g = new THREE.Group();
+    g.add(swung.clone());
+    expect(inspect(g).box.max.z).toBeGreaterThan(3);
+    expect(inspect(g).box.min.z).toBeGreaterThan(-0.5);
+    const stbd = l.getObjectByName('fin-fore-stbd')!;
+    setFin(l, 'fin-fore-stbd', FIN_MAX);
+    const h = new THREE.Group();
+    h.add(stbd.clone());
+    expect(inspect(h).box.max.z).toBeGreaterThan(2);
+    for (const s of [0, 0.5, FIN_MAX]) {
+      setFins(l, s, s);
+      sane(inspect(metres(l)), 32);
+    }
+  });
+
+  test('shares geometry and materials between copies', () => {
+    const a = buildAirLander(), b = buildAirLander();
+    const meshes = (o: THREE.Object3D) => { const m: THREE.Mesh[] = []; o.traverse((c) => { if ((c as THREE.Mesh).isMesh) m.push(c as THREE.Mesh); }); return m; };
+    expect(meshes(a)[0].geometry).toBe(meshes(b)[0].geometry);
+    // Each copy swings its own legs and fins.
+    setLighterLegs(a, 1);
+    setLighterLegs(b, 0);
+    expect(a.getObjectByName('legs')!.children[0].quaternion.equals(b.getObjectByName('legs')!.children[0].quaternion)).toBe(false);
+  });
+});
+
 describe('hull kit', () => {
   test('detail tiles wrap without a step at their edges', () => {
-    for (const t of [platingTile(5, 256), machineryTile(6, 128)]) {
+    for (const t of [platingTile(5, 256), machineryTile(6, 128), shieldTile(51, 256)]) {
       const n = heightToNormal(t);
       const S = t.size;
       let edge = 0, inner = 0;

@@ -394,7 +394,7 @@ export class Fleet {
     const no = (reason: string): Deal => ({ ok: false, reason, credits: c.price });
     if (!yard) return no(`No shipyard at ${station.def.name}`);
     if (c.price > a.credits) return no(`A ${c.name} costs ${cr(c.price)}; you have ${cr(a.credits)}`);
-    const host = c.cradles === 0 && cls === 'lander' ? this.freeCradleHere(station) : null;
+    const host = c.cradleRefusal === null ? this.freeCradleHere(station) : null;
     const port = host ? null : this.freePort(station);
     if (!host && !port) return no(`No free berth at ${station.def.name}`);
     if (!commit) return { ok: true, credits: c.price };
@@ -404,18 +404,23 @@ export class Fleet {
     return { ok: true, credits: c.price, index: this.ships.indexOf(fs) };
   }
 
-  /** Hire a lander from a station (paid by the day when she is handed back). */
-  hire(station: Body, t: number, yard: boolean, commit = true): Deal {
-    const c = SHIP_CLASSES.lander, a = this.account(), rate = c.hirePerDay!;
+  /**
+   * Hire a lander (a pinnace by default, or a lighter) from a station, paid by
+   * the day when she is handed back. A pinnace starts on the flown ship's free
+   * cradle if she is docked here; a lighter, too big for one, at a free port.
+   */
+  hire(station: Body, t: number, yard: boolean, commit = true, cls: ClassId = 'lander'): Deal {
+    const c = SHIP_CLASSES[cls], a = this.account(), rate = c?.hirePerDay ?? 0;
     const no = (reason: string): Deal => ({ ok: false, reason, credits: rate });
+    if (!c || c.hirePerDay === null) return no(`No ${c?.name ?? String(cls)} for hire anywhere: buy one`);
     if (!yard) return no(`No landers for hire at ${station.def.name}`);
     if (a.credits < 3 * rate) return no(`Hire is ${cr(rate)} a day, settled on return; the yard wants to see ${cr(3 * rate)}`);
-    const host = this.freeCradleHere(station);
+    const host = c.cradleRefusal === null ? this.freeCradleHere(station) : null;
     const port = host ? null : this.freePort(station);
     if (!host && !port) return no(`No free berth at ${station.def.name}`);
     if (!commit) return { ok: true, credits: rate };
-    const fs = this.add('lander', this.berth('lander', station, port ?? stationPorts(station)[0], t), { station: station.def.id, rate, since: t });
-    fs.name = `${station.def.name} pinnace`;
+    const fs = this.add(cls, this.berth(cls, station, port ?? stationPorts(station)[0], t), { station: station.def.id, rate, since: t });
+    fs.name = `${station.def.name} ${c.name.toLowerCase()}`;
     if (host) this.mount(fs, host);
     return { ok: true, credits: rate, index: this.ships.indexOf(fs) };
   }
@@ -475,12 +480,24 @@ export class Fleet {
 
   // ------------------------------------------------------------ cradles
 
-  /** Put a ship on a host's cradle (yard work, or a capture), counting her mass in the host's. */
-  mount(fs: FleetShip, host: FleetShip): void {
+  /** Why this ship cannot go on that host's cradle, or null if she can. */
+  mountRefusal(fs: FleetShip, host: FleetShip): string | null {
+    if (fs === host) return 'A ship cannot ride on herself';
+    const no = SHIP_CLASSES[fs.cls].cradleRefusal;
+    if (no) return no;
+    if (SHIP_CLASSES[host.cls].cradles <= this.carried(host).filter((c) => c !== fs).length) return `${host.name} has no free cradle`;
+    return null;
+  }
+
+  /** Put a ship on a host's cradle (yard work, or a capture), counting her mass in the host's. Returns why not, or null. */
+  mount(fs: FleetShip, host: FleetShip): string | null {
+    const no = this.mountRefusal(fs, host);
+    if (no) return no;
     fs.carriedBy = host.id;
     fs.ship.docked = null;
     this.ride(fs);
     this.reload(host);
+    return null;
   }
 
   /**
@@ -511,7 +528,7 @@ export class Fleet {
   /** The flown lander's port against the nearest free cradle of another ship of the fleet within `within` m, or null. */
   cradleApproach(within = 2000): CradleApproach | null {
     const me = this.current, s = me.ship;
-    if (me.cls !== 'lander' || s.docked || s.landed) return null;
+    if (SHIP_CLASSES[me.cls].cradleRefusal !== null || s.docked || s.landed) return null;
     const P = portOf(s);
     const p = qrotate(s.q, P.pos, vec3()), pa = qrotate(s.q, P.axis, vec3());
     const pv = qrotate(s.q, cross(s.w, P.pos), vec3());

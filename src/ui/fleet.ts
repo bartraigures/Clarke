@@ -7,7 +7,7 @@
 //
 // Element ids, for driving it from a script:
 //   #fleet (the panel), #fleet-close, #fleet-note (the last result)
-//   buttons carry data-act (fly, view, rename, launch, buy, hire, sell) and data-i or data-cls.
+//   buttons carry data-act (fly, view, rename, launch, buy, hire, sell) and data-i or data-cls (buy and hire).
 import { fmtCr } from './tradeview';
 
 export interface FleetRow {
@@ -31,7 +31,8 @@ export interface FleetRow {
 export interface YardView {
   station: string;
   buy: { cls: string; name: string; price: number; blurb: string; ok: boolean; reason?: string }[];
-  hire: { rate: number; ok: boolean; reason?: string } | null;
+  /** Landers for hire here, one row each (data-cls on the button). */
+  hire: { cls: string; name: string; rate: number; ok: boolean; reason?: string }[];
   sell: { i: number; name: string; credits: number; ok: boolean; reason?: string; hired: boolean }[];
 }
 
@@ -66,9 +67,8 @@ export function fleetHtml(rows: FleetRow[], yard: YardView | null): string {
     for (const b of yard.buy) {
       out.push(`<tr><td class="name" title="${esc(b.blurb)}">${esc(b.name)}</td><td>${fmtCr(b.price)}</td><td><button data-act="buy" data-cls="${b.cls}"${b.ok ? '' : ` disabled title="${esc(b.reason ?? '')}"`}>buy</button></td><td class="name dim">${b.ok ? '' : esc(b.reason ?? '')}</td></tr>`);
     }
-    if (yard.hire) {
-      const h = yard.hire;
-      out.push(`<tr><td class="name">Pinnace for hire</td><td>${fmtCr(h.rate)} a day</td><td><button data-act="hire"${h.ok ? '' : ' disabled'}>hire</button></td><td class="name dim">${h.ok ? 'settled when you hand her back at any yard' : esc(h.reason ?? '')}</td></tr>`);
+    for (const h of yard.hire) {
+      out.push(`<tr><td class="name">${esc(h.name)} for hire</td><td>${fmtCr(h.rate)} a day</td><td><button data-act="hire" data-cls="${h.cls}"${h.ok ? '' : ' disabled'}>hire</button></td><td class="name dim">${h.ok ? 'settled when you hand her back at any yard' : esc(h.reason ?? '')}</td></tr>`);
     }
     for (const s of yard.sell) {
       out.push(`<tr><td class="name">${esc(s.name)}</td><td>${s.hired ? `owes ${fmtCr(-s.credits)}` : fmtCr(s.credits)}</td><td><button data-act="sell" data-i="${s.i}"${s.ok ? '' : ' disabled'}>${s.hired ? 'hand back' : 'sell'}</button></td><td class="name dim">${s.ok ? '' : esc(s.reason ?? '')}</td></tr>`);

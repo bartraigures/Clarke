@@ -22,7 +22,7 @@ import { PACKET_DRY_MASS, PACKET_HOLD_TONNES, PACKET_TANK, dvSpentAt, fullPropel
 import { TUG, TUG_LAYOUT, towShipParams } from './tug';
 import { grapplePush } from './grapple';
 
-export type ClassId = 'packet' | 'hoy' | 'lander';
+export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter';
 
 export interface ShipClass {
   id: ClassId;
@@ -55,11 +55,141 @@ export interface ShipClass {
   fits: { gear: boolean; grapple: boolean };
   /** Cradles for carried landers. */
   cradles: number;
+  /** Null if she can ride a cradle (on a host's keel); else why not, for the pilot. */
+  cradleRefusal: string | null;
+  /** Outer shape for drag, lift and heating (atmospheric flight), where it has been worked out. */
+  aero?: AeroShape;
   /** New from a yard, credits. */
   price: number;
   /** Hired from a station, credits a day (null: not for hire). */
   hirePerDay: number | null;
 }
+
+/**
+ * Outer shape figures for the aerodynamics (sim/aero.ts, atmosphere stage A):
+ * plain numbers, metres and square metres, ship axes (+X the nose).
+ */
+export interface AeroShape {
+  /** Engine exits to the docking port face, m. */
+  length: number;
+  /** Hull diameter, m. */
+  diameter: number;
+  /** Silhouette side-on (the hull, nose and skirt, fins excluded), m^2. */
+  broadside: number;
+  /** Silhouette end-on (the hull's cross-section), m^2. */
+  endOn: number;
+  /** Tiled heat shield (the windward half of the hull and nose), m^2. */
+  shield: number;
+  /** Which way the shield faces, ship axes (unit). */
+  shieldNormal: Vec3;
+  /** Fins, planform area of each pair (one side of each fin), m^2, and where each pair's middle sits along the axis, m from her origin. */
+  foreFins: number;
+  aftFins: number;
+  foreFinX: number;
+  aftFinX: number;
+}
+
+// ------------------------------------------------------------ the lighter
+//
+// The air lander (docs/atmospheres.md 4.2, the owner's design): a tall rocket
+// with a tiled heat shield down one side and two pairs of small moving fins on
+// the shield's edges, that enters side-on, swings upright low down and lands
+// on its engines and four legs, and lifts off again vertically.
+//
+// Named a LIGHTER: the harbour craft that carried cargo and passengers
+// between ships lying in the roads and the shore. A lighter belonged to the
+// port, not to a ship, and so does this one: at 50 m and 225 t fuelled she is
+// far too big for the Packet's cradle (a pinnace's place), so she is bought or
+// hired at a station and flown from it.
+//
+// Sizing (worked for the reaction-mass mode of docs 4.1, because that is the
+// mode an air lander needs and it sets her bulk):
+//  - Job: low Earth orbit to the ground and back with 20 t of crew (up to
+//    eight) and cargo, single stage, no refuelling below: entry, the swing
+//    upright and landing (about 0.3 km/s), the ascent (9.4 km/s with losses),
+//    and 0.2 km/s reserve: 9.9 km/s, laden.
+//  - Reaction mass: hydrogen heated by caloric to 10 km/s (the lightest
+//    propellant gives the fastest exhaust from a hot drive). Mass ratio
+//    e^(9.9/10) = 2.69: with 90 t dry and laden, 155 t of hydrogen.
+//  - Hydrogen is light (71 kg/m^3): 155 t is 2,190 m^3, 36 m of a 8.8 m
+//    tank. With the engine bay (4 m), the crew and cargo deck (6 m) and the
+//    nose, that is the 50 m hull: her size is her tanks.
+//  - Dry 70 t: tanks and structure 34, tiles 12 (700 m^2 at 17 kg/m^2, fins
+//    included), engines 9, legs 5, fins and their actuators 4, crew deck and
+//    systems 6.
+//  - Thrust 3.6 MN from six engines: 1.5 times her weight at Earth fully
+//    fuelled and laden (245 t), above the 1.3 docs 4.4 asks for lift-off.
+//  - Entry: broadside she shows about 390 m^2 to the flow (LIGHTER_AERO), a
+//    cylinder across the flow at drag coefficient about 1.2. Coming down light
+//    (dry, laden, 10 t of hydrogen left: 100 t) that is a ballistic
+//    coefficient near 210 kg/m^2, against 550 for the blunt capsule of docs
+//    4.1 coming down light: a gentler entry, spread over 620 m^2 of tiles.
+//    The fins trim her angle and steer her.
+//
+// The game's caloric drive today is the torch's 10,000 km/s exhaust (as the
+// Packet and the pinnace have it), so for now she flies on that: the same
+// tanks, full, and the same engines (1.5 g laden, as the pinnace), only the
+// exhaust a thousand times faster, so her tanks hold far more delta-v than any
+// landing needs (like the pinnace's; the honest limit is thrust, not tanks).
+// Change LIGHTER_DRIVE to 'reaction' when the owner chooses the slow mode
+// (docs 4.1): nothing else changes.
+export const LIGHTER_DRIVES = {
+  /** The game's caloric torch, as the Packet and the pinnace have it. */
+  torch: { exhaustVelocity: 1e7, propellantTonnes: 155 },
+  /** Docs 4.1's high-thrust reaction-mass mode: hydrogen at 10 km/s. */
+  reaction: { exhaustVelocity: 1e4, propellantTonnes: 155 },
+} as const;
+export type LighterDrive = keyof typeof LIGHTER_DRIVES;
+/** Which mode the lighter flies on (the owner's decision is open). */
+export const LIGHTER_DRIVE: LighterDrive = 'torch';
+
+/** The lighter's fixed figures: masses, thrust, shape. */
+export const LIGHTER = {
+  dryTonnes: 70,
+  payloadTonnes: 20,
+  /** Main engines, N (six bells). */
+  thrust: 3.6e6,
+  /** Origin to the soles of the deployed feet, and the feet's circle, m (render/ships/airlander.ts draws exactly these). */
+  foot: 22,
+  span: 10,
+  /** Origin to the engine exits (what she stands on with the legs stowed), m. */
+  bells: 20.5,
+  /** Origin to the docking port face at the nose, m. */
+  port: 29.5,
+  /** Hull radius, and where the cylinder ends and the nose begins, m from the origin. */
+  radius: 4.5,
+  skirt: -17.5,
+  shoulder: 20,
+  /** Fins: [root start, root end] along x (m), tip chord's [start, end], span out from the hull (m). */
+  foreFin: { root: [15, 21.5], tip: [17, 20.5], span: 3 },
+  aftFin: { root: [-17, -6], tip: [-16.5, -10], span: 4.5 },
+} as const;
+
+const trapezoid = (f: { root: readonly number[]; tip: readonly number[]; span: number }) => f.span * ((f.root[1] - f.root[0]) + (f.tip[1] - f.tip[0])) / 2;
+
+/** The lighter's outer shape (see LIGHTER). The nose is a 9.5 m ogive, about 3 m mean radius. */
+export const LIGHTER_AERO: AeroShape = {
+  length: LIGHTER.port + LIGHTER.bells,
+  diameter: 2 * LIGHTER.radius,
+  broadside: 2 * LIGHTER.radius * (LIGHTER.shoulder - LIGHTER.skirt) + 2 * 3 * (LIGHTER.port - LIGHTER.shoulder),
+  endOn: Math.PI * LIGHTER.radius ** 2,
+  shield: Math.PI * LIGHTER.radius * (LIGHTER.shoulder - LIGHTER.skirt) + Math.PI * 3 * (LIGHTER.port - LIGHTER.shoulder),
+  shieldNormal: vec3(0, 0, -1),
+  foreFins: 2 * trapezoid(LIGHTER.foreFin),
+  aftFins: 2 * trapezoid(LIGHTER.aftFin),
+  foreFinX: (LIGHTER.foreFin.root[0] + LIGHTER.foreFin.root[1]) / 2,
+  aftFinX: (LIGHTER.aftFin.root[0] + LIGHTER.aftFin.root[1]) / 2,
+};
+
+/** The lighter's tank and drive in a mode: full tanks, empty hold. */
+export function lighterDrive(mode: LighterDrive = LIGHTER_DRIVE): { tank: Tank; accel: number } {
+  const d = LIGHTER_DRIVES[mode], D = LIGHTER.dryTonnes, P = d.propellantTonnes;
+  return {
+    tank: { dvCapacity: d.exhaustVelocity * Math.log((D + P) / D), dvSpent: 0, exhaustVelocity: d.exhaustVelocity },
+    accel: LIGHTER.thrust / ((D + P) * 1000),
+  };
+}
+const LIGHTER_NOW = lighterDrive();
 
 /** Hoy figures from her tug spec: full tanks, nothing clamped. */
 const HOY = towShipParams(0);
@@ -79,6 +209,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     rcsAccel: 0.25, rcsAngular: 0.06,
     legs: PACKET_GEAR, belly: BELLY_GEAR, noseTip: NOSE_TIP, port: SHIP_PORT,
     fits: { gear: true, grapple: true }, cradles: 1,
+    cradleRefusal: 'The Packet carries landers; she does not ride on a cradle',
     price: 1_500_000, hirePerDay: null,
   },
   hoy: {
@@ -92,6 +223,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     legs: null, belly: { foot: -TUG_LAYOUT.engine.x, span: 3 }, noseTip: TUG_LAYOUT.port.pos.x,
     port: { pos: vec3(TUG_LAYOUT.port.pos.x, 0, 0), axis: vec3(1, 0, 0) },
     fits: { gear: false, grapple: true }, cradles: 0,
+    cradleRefusal: 'A hoy is 41 m and 450 t fuelled: no cradle takes her',
     price: 180_000, hirePerDay: null,
   },
   lander: {
@@ -107,7 +239,26 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     legs: { foot: 11, span: 10.5 }, belly: { foot: 9.5, span: 3 }, noseTip: 17.4,
     port: { pos: vec3(17.4, 0, 0), axis: vec3(1, 0, 0) },
     fits: { gear: false, grapple: false }, cradles: 0,
+    cradleRefusal: null,
     price: 45_000, hirePerDay: 150,
+  },
+  lighter: {
+    // See LIGHTER above for the figures and the reasoning.
+    id: 'lighter', name: 'Lighter',
+    blurb: 'Air lander: 50 m tall, a tiled heat shield down one side and four moving fins, for worlds with air (once entry is modelled) as well as airless ones. ' +
+      '70 t dry, 20 t of crew and cargo, 155 t of hydrogen; six engines lift her at 1.5 g even off Earth fully fuelled and laden. Station-based: too big for a cradle.',
+    length: LIGHTER.foot + LIGHTER.port, radius: 30,
+    dryTonnes: LIGHTER.dryTonnes, holdTonnes: LIGHTER.payloadTonnes,
+    tank: LIGHTER_NOW.tank, accel: LIGHTER_NOW.accel,
+    // Thruster quads at the nose and the tail, 27 m apart, on a 225 t hull.
+    rcsAccel: 0.3, rcsAngular: 0.05,
+    legs: { foot: LIGHTER.foot, span: LIGHTER.span }, belly: { foot: LIGHTER.bells, span: 3 }, noseTip: LIGHTER.port,
+    port: { pos: vec3(LIGHTER.port, 0, 0), axis: vec3(1, 0, 0) },
+    // Nothing to fit: her heat shield is her hull (a refit slot for a heavier one may come with entry heating).
+    fits: { gear: false, grapple: false }, cradles: 0,
+    cradleRefusal: `A lighter is ${LIGHTER.foot + LIGHTER.port} m tall and ${LIGHTER.dryTonnes} t dry: the Packet's cradle takes a pinnace, not her. She is flown from a station`,
+    aero: LIGHTER_AERO,
+    price: 120_000, hirePerDay: 400,
   },
 };
 

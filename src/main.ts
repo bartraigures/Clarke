@@ -52,6 +52,7 @@ import { buildGrapple } from './render/ships/grapple';
 import { Fleet, cradleOrigin, type FleetShip } from './sim/fleet';
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
+import { setLighterLegs } from './render/ships/airlander';
 import { createFleetPanel, type FleetRow, type YardView } from './ui/fleet';
 import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
@@ -3195,6 +3196,7 @@ function syncFleet(): void {
     tg.home = s.parent;
     if (tg.name !== fs.name) fv.view.label.textContent = tg.name = fs.name;
     fv.view.object.quaternion.set(s.q[0], s.q[1], s.q[2], s.q[3]);
+    if (fs.cls === 'lighter') setLighterLegs(fv.view.object, s.gear || s.landed ? 1 : 0); // her legs fold and unfold on the model
   }
   const me = fleet.current;
   if (shipTarget.name !== me.name) shipView.label.textContent = shipTarget.name = me.name;
@@ -3242,6 +3244,7 @@ function dressActive(dt: number): void {
   }
   if (cls === 'packet') return;
   for (const c of packetParts) c.visible = false; // (the rig, grapple and legs are shown by their own code each frame)
+  if (cls === 'lighter') setLighterLegs(altModels.get(cls)!.model, legDeploy); // her own legs, swung as the Packet's are
   altModels.get(cls)!.plume.update(dt, ship.burn ? 1 : (ship.free || ship.clampedTo) && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
 }
 
@@ -3316,10 +3319,11 @@ function buyShip(cls: string): string {
   fleetChanged();
   return `Bought ${fs.name} for ${fmtCr(q.credits)}: ${fleet.where(fs)}. Now ${fmtCr(econ.account.credits)}`;
 }
-function hireLander(): string {
+function hireLander(cls: string = 'lander'): string {
+  if (!isClassId(cls)) return `No such class (${Object.keys(SHIP_CLASSES).join(', ')})`;
   const st = yardHere();
   if (!st) return 'Dock at a station with a shipyard first';
-  const q = fleet.hire(st, state.t, true);
+  const q = fleet.hire(st, state.t, true, true, cls);
   if (!q.ok) return q.reason ?? 'Not possible';
   const fs = fleet.ships[q.index!];
   fleetChanged();
@@ -3360,14 +3364,16 @@ function fleetRows(): FleetRow[] {
 function yardView(): YardView | null {
   const st = yardHere();
   if (!st) return null;
-  const hire = fleet.hire(st, state.t, true, false);
   return {
     station: st.def.name,
     buy: (Object.keys(SHIP_CLASSES) as ClassId[]).map((cls) => {
       const c = SHIP_CLASSES[cls], q = fleet.buy(cls, st, state.t, true, false);
       return { cls, name: c.name, price: c.price, blurb: c.blurb, ok: q.ok, reason: q.reason };
     }),
-    hire: { rate: SHIP_CLASSES.lander.hirePerDay!, ok: hire.ok, reason: hire.reason },
+    hire: (Object.keys(SHIP_CLASSES) as ClassId[]).filter((cls) => SHIP_CLASSES[cls].hirePerDay !== null).map((cls) => {
+      const q = fleet.hire(st, state.t, true, false, cls);
+      return { cls, name: SHIP_CLASSES[cls].name, rate: SHIP_CLASSES[cls].hirePerDay!, ok: q.ok, reason: q.reason };
+    }),
     sell: fleet.ships.flatMap((fs, i) => {
       if (i === fleet.active || fleet.stationOf(fs) !== st) return [];
       const q = fleet.sell(i, st, state.t, true, false);
@@ -3380,7 +3386,7 @@ function fleetAct(act: string, i: number, cls: string): string {
   if (act === 'view') return viewShip(i);
   if (act === 'launch') return launchLander(i);
   if (act === 'buy') return buyShip(cls);
-  if (act === 'hire') return hireLander();
+  if (act === 'hire') return hireLander(cls || 'lander');
   if (act === 'sell') return sellShip(i);
   if (act === 'rename') {
     const fs = fleet.ships[i];
@@ -3402,7 +3408,8 @@ const fleetApi = {
   rename: (i: number, name: string) => renameShip(i, name),
   buy: (cls: string) => buyShip(cls),
   sell: (i: number) => sellShip(i),
-  hire: () => hireLander(),
+  /** Hire a lander: 'lander' (a pinnace, the default) or 'lighter'. */
+  hire: (cls?: string) => hireLander(cls),
   launch: (i?: number) => launchLander(i),
   view: (i: number) => viewShip(i),
   /** The flown pinnace's port against the nearest free cradle. */
