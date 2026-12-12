@@ -41,6 +41,10 @@ export interface ArrivalChoice {
   dock?: boolean;
   /** Go on down to a free pad of this surface site (src/sim/surface.ts SITES), from the orbit asked for. */
   land?: string;
+  /** Going to one of your own ships: her fleet id (src/sim/rendezvous.ts). The destination is where she is. */
+  ship?: string;
+  /** Go on down to this point, degrees (beside one of your ships standing on the ground), from the orbit asked for. */
+  landAt?: { lat: number; lon: number };
 }
 
 /** One entry of the "Go to" menu. `label` is its full name; in the menu it shows as `text` under the heading `group`. */
@@ -50,6 +54,16 @@ export interface Destination {
   group?: string; rank?: number; pos?: number;
   /** What to show in the menu (the heading already says where it is). */
   text?: string;
+  /** One of your own ships: the stand-off offered (km), in place of a station's 2. */
+  standoffKm?: number;
+}
+
+/** The Go to menu's entries for your own ships (sim/rendezvous.ts shipsToMeet), under their own heading. */
+export function shipDestinations(ships: { name: string; cls: string; where: string; cradle: boolean }[]): Destination[] {
+  return ships.map((s, k) => ({
+    label: `${s.name} (your ${s.cls})`, station: true, ports: s.cradle, defaultAltitudeKm: 0, star: false, surface: false,
+    group: 'Your ships', rank: 0.5, pos: k, text: `◆ ${s.name}, ${s.cls}: ${s.where}`, standoffKm: 0.3,
+  }));
 }
 const esc = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 /** The menu's options, gathered under headings. Each option's value is still its place in the list. */
@@ -110,9 +124,9 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       <input id="plan-ap" type="number" min="0" step="100" title="Height of the orbit's high point above the surface"> km
     </div>
     <div class="row" data-for="station"><label>On arrival</label>
-      <select id="plan-hold" title="Dock: arrive this far off, then dock automatically. Hold: sit beside it, sharing its orbit. Circle: loop round it once per orbit, coming this close at the nearest and twice as far at the farthest">
+      <select id="plan-hold" title="Dock: arrive this far off, then dock automatically (at one of your ships: a pinnace onto her cradle). Hold: sit beside it, sharing its orbit. Circle: loop round it once per orbit, coming this close at the nearest and twice as far at the farthest">
         <option value="d">Dock, from</option><option value="h">Hold at</option><option value="c">Circle at</option></select>
-      <input id="plan-standoff" type="number" min="0.2" step="0.5" value="2" title="Distance from its surface"> km
+      <input id="plan-standoff" type="number" min="0.2" step="0.1" value="2" title="Distance from its surface (from her hull, for one of your ships)"> km
     </div>
     <div class="row" data-for="surface"><label>On arrival</label>
       <span title="The autopilot flies to a 50 km orbit over the equator, then down on a free pad">50 km orbit, then down on a free pad</span>
@@ -198,9 +212,13 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     el.querySelector<HTMLElement>('#plan-go-row')!.style.display = a.canGo ? '' : 'none';
     show('starburn', a.burn);
   };
+  /** The stand-off box was last set for one of your own ships (0.3 km), not a station (2 km). */
+  let shipStandoff = false;
   /** Show the arrival options that suit the chosen destination. */
   const syncArrival = (reset: boolean) => {
     const d = hooks.destinations[Number(dest.value)];
+    if (reset && (d.standoffKm !== undefined || shipStandoff)) standoffIn.value = String(d.standoffKm ?? 2);
+    if (reset) shipStandoff = d.standoffKm !== undefined;
     if (reset && !d.station) {
       altIn.value = String(d.defaultAltitudeKm);
       apIn.value = String(d.defaultAltitudeKm * 10);

@@ -25,7 +25,7 @@ export type DockPhase = 'transit' | 'final' | 'docked';
 /** Seconds between control decisions. */
 export const DOCK_TICK = 0.25;
 /** How far out along the port's axis the final approach begins, m. */
-const GATE = 40;
+export const GATE = 40;
 /** Fastest the ship is allowed to turn, rad/s. */
 const MAX_TURN = 0.05;
 
@@ -244,34 +244,47 @@ export class DockPilot {
 
   /** Fire the translation thrusters to take out a velocity error (system axes). */
   private push(err: Vec3): void {
-    const ship = this.ship, c = ship.controls;
-    const m = Math.hypot(err.x, err.y, err.z);
-    if (m < 0.003) {
-      c.thrust.x = c.thrust.y = c.thrust.z = 0;
-      return;
-    }
-    // Ask for the error to be gone in about a second, up to full thrust.
-    const level = Math.min(1, m / (ship.rcsAccel * 1.0));
-    const inv: Quat = [-ship.q[0], -ship.q[1], -ship.q[2], ship.q[3]];
-    qrotate(inv, vec3((err.x / m) * level, (err.y / m) * level, (err.z / m) * level), c.thrust);
+    thrustToward(this.ship, err);
   }
 
   /** Turn the nose to face straight into the port. */
   private steer(ap: Approach): void {
-    const ship = this.ship, c = ship.controls;
-    const axis = (errDeg: number, rate: number): number => {
-      const e = (errDeg * Math.PI) / 180;
-      if (Math.abs(e) < 2e-4 && Math.abs(rate) < 2e-4) return 0; // near enough: let attitude hold keep it
-      // Turn rate that can still be stopped in time, easing off close to the mark.
-      const wWant = Math.sign(e) * Math.min(MAX_TURN, 0.6 * Math.abs(e), Math.sqrt(1.2 * ship.rcsAngular * Math.abs(e)));
-      return clamp((wWant - rate) / (ship.rcsAngular * 0.5), -1, 1);
-    };
-    // Facing nearly backwards the two errors are ill-defined; a plain yaw brings the port round.
-    const behind = ap.angle > 150;
-    c.torque.x = 0; // attitude hold stops any roll
-    c.torque.y = behind ? 0 : axis(ap.pitch, ship.w.y);
-    c.torque.z = behind ? clamp((MAX_TURN - ship.w.z) / (ship.rcsAngular * 0.5), -1, 1) : axis(ap.yaw, ship.w.z);
+    turnToward(this.ship, ap.angle, ap.pitch, ap.yaw);
   }
+}
+
+/** Fire the translation thrusters to take out a velocity error (system axes) in about a second. Shared with the cradle pilot. */
+export function thrustToward(ship: Ship, err: Vec3): void {
+  const c = ship.controls;
+  const m = Math.hypot(err.x, err.y, err.z);
+  if (m < 0.003) {
+    c.thrust.x = c.thrust.y = c.thrust.z = 0;
+    return;
+  }
+  // Ask for the error to be gone in about a second, up to full thrust.
+  const level = Math.min(1, m / (ship.rcsAccel * 1.0));
+  const inv: Quat = [-ship.q[0], -ship.q[1], -ship.q[2], ship.q[3]];
+  qrotate(inv, vec3((err.x / m) * level, (err.y / m) * level, (err.z / m) * level), c.thrust);
+}
+
+/**
+ * Turn the nose (her port's axis) to face straight into a port: `angle` off it
+ * in all, split into her own pitch and yaw errors, degrees. Shared with the cradle pilot.
+ */
+export function turnToward(ship: Ship, angle: number, pitch: number, yaw: number): void {
+  const c = ship.controls;
+  const axis = (errDeg: number, rate: number): number => {
+    const e = (errDeg * Math.PI) / 180;
+    if (Math.abs(e) < 2e-4 && Math.abs(rate) < 2e-4) return 0; // near enough: let attitude hold keep it
+    // Turn rate that can still be stopped in time, easing off close to the mark.
+    const wWant = Math.sign(e) * Math.min(MAX_TURN, 0.6 * Math.abs(e), Math.sqrt(1.2 * ship.rcsAngular * Math.abs(e)));
+    return clamp((wWant - rate) / (ship.rcsAngular * 0.5), -1, 1);
+  };
+  // Facing nearly backwards the two errors are ill-defined; a plain yaw brings the port round.
+  const behind = angle > 150;
+  c.torque.x = 0; // attitude hold stops any roll
+  c.torque.y = behind ? 0 : axis(pitch, ship.w.y);
+  c.torque.z = behind ? clamp((MAX_TURN - ship.w.z) / (ship.rcsAngular * 0.5), -1, 1) : axis(yaw, ship.w.z);
 }
 
 /** True if the station has docking ports at all. */
