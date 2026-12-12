@@ -110,6 +110,7 @@ import { contactList, type ContactFilter, type Observer } from './sim/contacts';
 import { stateIn } from './sim/legestimate';
 import { createContactsPanel } from './ui/contacts';
 import { createControlsUi } from './ui/controls';
+import { createCredits } from './ui/credits';
 import { detectTouch, type ControlContext } from './ui/controlsdata';
 import { createTouchUi } from './ui/touch';
 import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, arrivalWhy, isNpcBody, npcGoal, npcIdOf, npcStandoff, type NpcGoal } from './sim/npcmeet';
@@ -2055,6 +2056,8 @@ canvas.addEventListener(
 // The controls popup (? or the Controls button) and, on touch screens, the button bar (ui/controls.ts, ui/touch.ts).
 const touchOn = detectTouch(navigator.userAgent, navigator.platform, navigator.maxTouchPoints ?? 0, location.search);
 const controlsUi = createControlsUi({ touch: touchOn });
+const creditsUi = createCredits();
+void creditsUi;
 const touchUi = touchOn
   ? createTouchUi({
       press: (key, shift) => void pressKey(key, shift),
