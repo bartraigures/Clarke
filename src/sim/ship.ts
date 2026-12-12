@@ -13,6 +13,7 @@ import {
   type Contact, type Gear, type Ground, type Landed, type Touchdown,
 } from './surface';
 import { judgeLanding } from './landings';
+import { attitudeInBody, carriedBy, inShipAxes, isVisitor, spinVector, toBody } from './rama';
 
 /** A planned burn: a time, and a delta-v in the orbit's own frame, m/s. */
 export interface ManeuverNode {
@@ -243,7 +244,8 @@ export interface ShipSnapshot {
   crashed: boolean;
   wreckedOn: string | null;
   free: boolean;
-  docked: { station: string; offset: Vec3 } | null;
+  /** offset: system axes from the station's centre; for a spinning visitor, its body axes, with q her attitude in them. */
+  docked: { station: string; offset: Vec3; q?: Quat } | null;
   nodes: ManeuverNode[];
   armed: boolean;
   burn: { dir: Vec3; remaining: number } | null;
@@ -416,8 +418,16 @@ export class Ship {
    * of millimetres a second matter. Limited to modest time warp.
    */
   free = false;
-  /** Set while docked: the ship is carried by the station, at this position (system axes, from the station's centre). */
-  docked: { station: Body; offset: Vec3 } | null = null;
+  /**
+   * Set while docked: the ship is carried by the station, at this position (system axes, from the station's centre).
+   * At a spinning visitor (Rama) the offset is in its turning body axes, and q is her attitude in them: she turns with it.
+   */
+  docked: { station: Body; offset: Vec3; q?: Quat } | null = null;
+  /**
+   * Attitude hold matching a spin (rad/s, system axes): with hold on, the thrusters bring her turn to
+   * this instead of to a stop, so she keeps her attitude in a turning body's frame (Rama's roll). Null: stop.
+   */
+  matchSpin: Vec3 | null = null;
   /** Set while standing on the ground: carried round by the turning body (src/sim/surface.ts). */
   landed: Landed | null = null;
   /** Landing legs deployed. Without them a touchdown is on the drive bell: damage at the least. */
@@ -557,20 +567,23 @@ export class Ship {
   private turn(dt: number): void {
     const { torque, fine, hold } = this.controls;
     const w = this.w;
+    // The turn attitude hold works toward: none, or the spin being matched, in her own axes.
+    const goal = this.matchSpin ? inShipAxes(this.q, this.matchSpin) : null;
     if (dt > 30) {
       // Time is being skipped: any tumble would be a blur, so settle it.
-      if (hold) w.x = w.y = w.z = 0;
+      if (hold) Object.assign(w, goal ?? { x: 0, y: 0, z: 0 });
       return;
     }
     const authority = this.rcsAngular * (fine ? 0.1 : 1);
     for (let left = dt; left > 1e-9; ) {
       const h = Math.min(left, 0.02);
       for (const k of ['x', 'y', 'z'] as const) {
+        const aim = goal ? goal[k] : 0;
         if (torque[k] !== 0) w[k] += torque[k] * authority * h;
-        else if (hold && w[k] !== 0) {
-          // Counter-fire until the turn stops.
-          const cut = this.rcsAngular * h;
-          w[k] = Math.abs(w[k]) <= cut ? 0 : w[k] - Math.sign(w[k]) * cut;
+        else if (hold && w[k] !== aim) {
+          // Counter-fire until the turn stops (or matches the spin being held to).
+          const cut = this.rcsAngular * h, e = w[k] - aim;
+          w[k] = Math.abs(e) <= cut ? aim : w[k] - Math.sign(e) * cut;
         }
       }
       if (w.x !== 0 || w.y !== 0 || w.z !== 0) this.q = qturn(this.q, w.x * h, w.y * h, w.z * h);
@@ -791,7 +804,9 @@ export class Ship {
 
   /** Fix the ship to a station at its present attitude, with the ship's origin at `offset` from the station's centre. */
   dock(station: Body, offset: Vec3): void {
-    this.docked = { station, offset: { ...offset } };
+    this.docked = isVisitor(station)
+      ? { station, offset: toBody(station.def, offset.x, offset.y, offset.z, this.t), q: attitudeInBody(station.def, this.q, this.t) }
+      : { station, offset: { ...offset } };
     this.free = false;
     this.w.x = this.w.y = this.w.z = 0;
     this.nodes = [];
@@ -803,16 +818,26 @@ export class Ship {
   undock(push: Vec3): void {
     if (!this.docked) return;
     this.carry();
+    // Off a spinning body she keeps its turn (the pilot's attitude hold then stops it, or matches it).
+    const spin = isVisitor(this.docked.station) ? inShipAxes(this.q, spinVector(this.docked.station.def)) : null;
     this.docked = null;
     this.v.x += push.x; this.v.y += push.y; this.v.z += push.z;
+    if (spin) Object.assign(this.w, spin);
     this.free = true;
     this.setOrbitFromState();
   }
 
   /** While docked the station carries the ship. */
   private carry(): void {
-    const { station, offset } = this.docked!;
+    const { station, offset, q } = this.docked!;
     stateAt(station.def.elements!, station.orbitMu, this.t, this.r, this.v);
+    if (q) {
+      const c = carriedBy(station.def, { r: this.r, v: this.v }, offset, q, this.t);
+      Object.assign(this.r, c.r);
+      Object.assign(this.v, c.v);
+      this.q = c.q;
+      return;
+    }
     this.r.x += offset.x; this.r.y += offset.y; this.r.z += offset.z;
   }
 
@@ -911,7 +936,7 @@ export class Ship {
       q: [...this.q] as Quat, w: c(this.w),
       dvSpent: this.dvSpent, hull: this.hull, crashed: this.crashed, wreckedOn: this.wreckedOn,
       free: this.free,
-      docked: this.docked ? { station: this.docked.station.def.id, offset: c(this.docked.offset) } : null,
+      docked: this.docked ? { station: this.docked.station.def.id, offset: c(this.docked.offset), ...(this.docked.q ? { q: [...this.docked.q] as Quat } : {}) } : null,
       nodes: this.nodes.map((n) => ({ ...n, ...(n.inertial ? { inertial: c(n.inertial) } : {}) })),
       armed: this.armed,
       burn: this.burn ? { dir: c(this.burn.dir), remaining: this.burn.remaining } : null,
@@ -940,7 +965,8 @@ export class Ship {
     this.crashed = s.crashed;
     this.wreckedOn = s.wreckedOn;
     this.free = s.free;
-    this.docked = station ? { station, offset: { ...s.docked!.offset } } : null;
+    this.docked = station ? { station, offset: { ...s.docked!.offset }, ...(s.docked!.q ? { q: [...s.docked!.q] as Quat } : {}) } : null;
+    if (this.docked) this.carry();
     this.nodes = s.nodes.map((n) => ({ ...n, ...(n.inertial ? { inertial: { ...n.inertial } } : {}) }));
     this.armed = s.armed;
     this.burn = s.burn ? { dir: { ...s.burn.dir }, remaining: s.burn.remaining } : null;

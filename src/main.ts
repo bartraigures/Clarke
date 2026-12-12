@@ -8,7 +8,7 @@ import { AU, J2000_UNIX, SOL, type BodyDef, type BodyKind } from './sim/sol';
 import { System, type Body } from './sim/system';
 import { Ship, findEvent, predict, type Patch } from './sim/ship';
 import { parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
-import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_REACH, fromBody, isVisitor, makeRama, ramaDef, toBody, visitorClearance } from './sim/rama';
+import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_REACH, RAMA_TOP, fromBody, inShipAxes, isVisitor, makeRama, ramaDef, spinVector, toBody, visitorBasis, visitorClearance } from './sim/rama';
 import { FIRST_BAND_MID, buildRama, buildRamaInterior, spinRama } from './render/rama';
 import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
 import { buildRcs } from './render/ships/rcs';
@@ -1664,6 +1664,12 @@ function startDocking(station: Body) {
   docking = new DockPilot(ship, station);
 }
 
+function dockedNote(): string {
+  const st = ship.docked?.station;
+  if (st && isVisitor(st)) return `Docked at ${st.def.name}, turning with it. u: undock`;
+  return `Docked at ${st?.def.name ?? 'the station'}. Station services: b`;
+}
+
 function stopDocking() {
   docking?.letGo();
   docking = null;
@@ -1694,7 +1700,7 @@ function setFlight(on: boolean) {
 /** The station nearest the ship, if they orbit the same body. */
 function nearStation(): Approach | null {
   let best: Approach | null = null;
-  for (const st of stations) {
+  for (const st of visitors.length ? [...stations, ...visitors] : stations) {
     if (st.parent !== ship.parent) continue;
     const ap = approach(ship, st);
     if (!best || ap.range < best.range) best = ap;
@@ -1741,7 +1747,10 @@ addEventListener('keydown', (e) => {
     flight.on = true;
     return say('Undocked');
   }
-  if (key === 'b') return void (tradeUi.toggle() || say('Station services: dock at a station, or land on a pad, first'));
+  if (key === 'b') {
+    if (ship.docked && isVisitor(ship.docked.station)) return say('No one answers', 5000);
+    return void (tradeUi.toggle() || say('Station services: dock at a station, or land on a pad, first'));
+  }
   if (key === '4') return void toggleMining(); // mining, while landed
   if (surfaceKey(key, e.shiftKey)) return e.preventDefault(); // landing: throttle, legs, lift-off, landing autopilot
   if (flight.on) {
@@ -2692,6 +2701,7 @@ const tradeUi = createTradeUi({
   dockedAt: () => {
     const st = ship.docked?.station;
     if (!st) return landedMarket(); // or landed on a base's pad
+    if (isVisitor(st)) return null; // no market, no yard: no one at all
 
     return {
       id: st.def.id, name: st.def.name,
@@ -2972,6 +2982,38 @@ const ramaApi = {
     setFocus(shipTarget);
     state.dist = 400;
     return ramaApi.info();
+  },
+  /**
+   * Put the ship `height` m over the north passage mouth (the docking flange), on the axis, matched with Rama,
+   * nose down the axis toward it, turning with it, under hand control with attitude hold (which matches its roll).
+   * g docks; or fly in by hand through the 140 m hole in the flange.
+   */
+  toPassage: (height = 600) => {
+    const b = ramaBody();
+    if (!b) return 'No Rama (space.rama.create())';
+    if (cross.ship) return 'In star flight';
+    if (here() !== SOLSYS) return 'Not in the home system';
+    stopSurface();
+    stopDocking();
+    auto.target = null;
+    held.clear();
+    if (ship.docked) undock(ship);
+    const { ex, ey, ez } = visitorBasis(b.def);
+    const h = RAMA_TOP + height + 57; // her nose is 57 m ahead of her middle
+    ship.place(b.parent!, { x: b.relPos.x + ez.x * h, y: b.relPos.y + ez.y * h, z: b.relPos.z + ez.z * h }, { ...b.relVel }, state.t);
+    ship.q = qFromAxes(vec3(-ez.x, -ez.y, -ez.z), ey, ex);
+    Object.assign(ship.w, inShipAxes(ship.q, spinVector(b.def)));
+    ship.matchSpin = spinVector(b.def);
+    attitudeSet = true;
+    trajectoryKey = '';
+    state.warp = 0;
+    setFlight(true);
+    ship.controls.hold = true;
+    placeShip();
+    listDestinations();
+    setFocus(shipTarget);
+    state.dist = 400;
+    return `${height} m over the passage mouth, on the axis, turning with it. g: dock; or fly in by hand`;
   },
   /** Look from inside (visual only): `along` m from the middle toward the north cap, `height` m over the floor; null for the usual camera. */
   eyeInside: (along: number | null = -20000, height = 300) => {
@@ -3255,7 +3297,7 @@ renderer.setAnimationLoop(() => {
   if (docking) {
     if (docking.flyTo(state.t)) {
       state.warp = 0;
-      say(`Docked at ${ship.docked?.station.def.name ?? 'the station'}. Station services: b`);
+      say(dockedNote());
     }
     if (docking.phase === 'docked' || ship.crashed) docking = null;
   } else if (surface) {
@@ -3282,8 +3324,10 @@ renderer.setAnimationLoop(() => {
   const near = ship.free || ship.docked ? nearStation() : null;
   if (near && ship.free && !docking && near.range < 50) {
     const hit = contact(ship, near.station);
-    if (hit === 'docked') say(`Docked at ${near.station.def.name}. Station services: b`); else if (hit === 'bumped') say('HARD CONTACT');
+    if (hit === 'docked') say(dockedNote()); else if (hit === 'bumped') say(near.turnError > 0.5 ? 'HARD CONTACT: not turning with it (t: attitude hold matches its roll)' : 'HARD CONTACT');
   }
+  // Attitude hold near a spinning body matches its roll (hold attitude in its turning frame), so the ports stay lined up.
+  if (!docking) ship.matchSpin = near && !ship.docked && isVisitor(near.station) && near.range < 20e3 ? spinVector(near.station.def) : null;
   // The port view is for the approach: it goes off on latching, and, if it came on by itself, on drawing away from the station
   // or when the pilot is no longer flying her.
   if (flight.portView) {
@@ -3435,7 +3479,7 @@ renderer.setAnimationLoop(() => {
   dockDisplay.show(showDock);
   if (showDock) {
     dockDisplay.draw(near!, {
-      fine: ship.controls.fine, hold: ship.controls.hold, docked: !!ship.docked,
+      fine: ship.controls.fine, hold: ship.controls.hold, docked: !!ship.docked, matchRoll: !!ship.matchSpin,
       note: performance.now() < flight.noteUntil ? flight.note : '',
     });
   }

@@ -11,7 +11,7 @@ export function createDockingDisplay() {
   const g = canvas.getContext('2d')!;
   const S = 440, C = S / 2, R = 200;
 
-  function draw(ap: Approach, flags: { fine: boolean; hold: boolean; docked: boolean; note: string }) {
+  function draw(ap: Approach, flags: { fine: boolean; hold: boolean; docked: boolean; note: string; matchRoll?: boolean }) {
     g.clearRect(0, 0, S, S);
     g.lineWidth = 2;
     g.strokeStyle = '#2c6a5c';
@@ -65,8 +65,9 @@ export function createDockingDisplay() {
           `<b>${ap.station.def.name}</b>  port ${ap.port.name ?? ''}  ${ap.range < 1000 ? `${ap.range.toFixed(1)} m` : `${(ap.range / 1000).toFixed(2)} km`}`,
           `closing ${ok(ap.range > 30 || Math.abs(ap.closing) <= CAPTURE.speed, `${ap.closing.toFixed(2)} m/s`)}   drift ${ok(ap.range > 30 || drift <= CAPTURE.speed / 2, `${drift.toFixed(2)} m/s`)}`,
           `off line ${miss.toFixed(1)} m   out of true ${ok(ap.angle <= CAPTURE.angle, `${ap.angle.toFixed(1)}°`)}`,
-          `latches take ${CAPTURE.speed} m/s, ${CAPTURE.angle}°`,
-          `${flags.fine ? '<b>FINE</b>' : 'coarse'}   hold ${flags.hold ? 'on' : '<b>OFF</b>'}${flags.note ? `   <b>${flags.note}</b>` : ''}`,
+          `latches take ${CAPTURE.speed} m/s, ${CAPTURE.angle}°${flags.matchRoll ? `, ${CAPTURE.turn}°/s of twist` : ''}`,
+          ...(flags.matchRoll ? [`turning with it: ${ok(ap.turnError <= CAPTURE.turn, `${ap.turnError.toFixed(2)}°/s off`)}   (it rolls ${ap.spin.toFixed(1)}°/s)`] : []),
+          `${flags.fine ? '<b>FINE</b>' : 'coarse'}   hold ${flags.hold ? (flags.matchRoll ? 'on, <b>matching its roll</b>' : 'on') : '<b>OFF</b>'}${flags.note ? `   <b>${flags.note}</b>` : ''}`,
         ].join('\n');
   }
 
