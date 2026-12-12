@@ -22,6 +22,7 @@ import { PACKET_DRY_MASS, PACKET_HOLD_TONNES, PACKET_TANK, dvSpentAt, fullPropel
 import { TUG, TUG_LAYOUT, towShipParams } from './tug';
 import { grapplePush } from './grapple';
 import { aeroShapeOf, type AeroShape } from './aero';
+import type { AirRating } from './worldground';
 
 export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter';
 
@@ -66,6 +67,8 @@ export interface ShipClass {
   cradleRefusal: string | null;
   /** Outer shape for drag, lift and heating (atmospheric flight), where it has been worked out. */
   aero?: AeroShape;
+  /** The hardest air she is rated to come down through and climb back out of (worldground.ts AirRating). */
+  airRating: AirRating;
   /** An air lander's entry figures (shield, flaps, lift over drag). */
   entry?: EntryShape;
   /** A built-in ablative shield's ablator when new, kg/m^2 of its face (the air lander's). */
@@ -303,6 +306,8 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     rcsAccel: 0.25, rcsAngular: 0.06,
     legs: PACKET_GEAR, belly: BELLY_GEAR, noseTip: NOSE_TIP, port: SHIP_PORT,
     fits: { gear: true, grapple: true }, cradles: 1,
+    // Titan's slow, deep air: she enters tail first on her bare hull (docs/atmospheres.md 2.5); never Earth (1 g in 1 g).
+    airRating: 'mild',
     cradleRefusal: 'The Packet carries landers; she does not ride on a cradle',
     price: 1_500_000, hirePerDay: null,
   },
@@ -316,7 +321,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     // No legs: set down she stands on her engine cluster (exits 20 m aft of her origin).
     legs: null, belly: { foot: -TUG_LAYOUT.engine.x, span: 3 }, noseTip: TUG_LAYOUT.port.pos.x,
     port: { pos: vec3(TUG_LAYOUT.port.pos.x, 0, 0), axis: vec3(1, 0, 0) },
-    fits: { gear: false, grapple: true }, cradles: 0,
+    fits: { gear: false, grapple: true }, cradles: 0, airRating: 'thin',
     cradleRefusal: 'A hoy is 41 m and 450 t fuelled: no cradle takes her',
     price: 180_000, hirePerDay: null,
   },
@@ -334,7 +339,8 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     // render/ships/lander.ts LANDER: feet 11 m below the origin on a 10.5 m circle; port at the crown 17.4 m up.
     legs: { foot: 11, span: 10.5 }, belly: { foot: 9.5, span: 3 }, noseTip: 17.4,
     port: { pos: vec3(17.4, 0, 0), axis: vec3(1, 0, 0) },
-    fits: { gear: false, grapple: false }, cradles: 0,
+    // Foil, bare tanks and legs: thin air under power only.
+    fits: { gear: false, grapple: false }, cradles: 0, airRating: 'thin',
     cradleRefusal: null,
     price: 45_000, hirePerDay: 150,
   },
@@ -353,6 +359,8 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     port: { pos: vec3(LIGHTER.port, 0, 0), axis: vec3(1, 0, 0) },
     // Nothing to fit: her heat shield is her hull (a refit slot for a heavier one may come with entry heating).
     fits: { gear: false, grapple: false }, cradles: 0,
+    // Built for it: an ablative shield, base first, lifting entry guidance (sim/entry.ts).
+    airRating: 'thick',
     cradleRefusal: `A lighter is ${LIGHTER.base + LIGHTER.port} m tall, ${2 * LIGHTER.radius} m across and ${LIGHTER.dryTonnes} t dry: the Packet's cradle takes a pinnace, not her. She is flown from a station`,
     aero: LIGHTER_AERO, entry: LIGHTER_ENTRY,
     // Her ablative shield: 14 t over the 201 m^2 face, about 70 kg/m^2 when new; it wears, and a yard's full repair re-lines it.
@@ -424,6 +432,7 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): voi
   s.propKg = propellantOf(c) * 1000;
   // Shape for drag, lift and heating: the class's own figures if it has them (aero.ts aeroShapeOf).
   s.aero = c.aero ?? aeroShapeOf(c as unknown as { id: string; length: number } & Record<string, unknown>);
+  s.airRating = c.airRating;
   // A built-in ablative shield: new on a new ship (or one from a save made before it was tracked); otherwise as worn.
   s.builtAbl = c.builtAblator ?? 0;
   if (s.ablPending) {

@@ -459,8 +459,8 @@ describe('generated surface bases', () => {
     ...SYSTEMS.map((s) => ({ system: s.star.name || s.star.des, defs: s.defs, sites: s.sites, star: { index: s.star.index, pc: s.star.pc } })),
   ];
 
-  it('Sol gets Mars, Ceres and Callisto; two generated systems get one or two each', () => {
-    expect(all[0].sites.map((s) => s.body)).toEqual(['mars', 'ceres', 'callisto']);
+  it('Sol gets Mars, Ceres, Callisto, two Earth bases (for air landers) and Titan; two generated systems get one or two each', () => {
+    expect(all[0].sites.map((s) => s.body)).toEqual(['mars', 'ceres', 'callisto', 'earth', 'earth', 'titan']);
     expect(SYSTEMS.length).toBe(2);
     for (const s of SYSTEMS) expect(s.sites.length).toBeGreaterThanOrEqual(1);
     expect(SYSTEMS.some((s) => s.sites.length === 2)).toBe(true);

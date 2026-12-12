@@ -954,11 +954,39 @@ const ranges = new Map<string, TerrainRange>();
 // 4. Who can land where
 // =====================================================================
 
+/**
+ * The hardest air a ship is rated to come down through (shipclass.ts):
+ *   thin   Mars, Pluto, Triton: drag and heat she meets under power (every lander);
+ *   mild   thick but slow air: Titan's (orbital speed under 3 km/s; entry heating a few
+ *          kW/m^2): any ship whose drive and hull can take the fall (the Packet);
+ *   thick  a fast entry into thick air (Earth, thick generated worlds): an entry
+ *          vehicle with a heat shield and entry guidance (the lighter).
+ */
+export type AirRating = 'thin' | 'mild' | 'thick';
+const RATING_ORDER: Record<AirRating, number> = { thin: 0, mild: 1, thick: 2 };
+/** Orbital speed at the ground under which a world's thick air counts as 'mild', m/s. */
+export const MILD_AIR_SPEED = 3000;
+
+/** How hard a world's air is to come down through (null: no air to speak of, or no ground). */
+export function airSeverity(def: BodyDef): AirRating | null {
+  const air = airClassOf(def);
+  if (air === 'none') return null;
+  if (air === 'thin') return 'thin';
+  return Math.sqrt(def.mu / def.radius) < MILD_AIR_SPEED ? 'mild' : 'thick';
+}
+
 export interface Landability {
-  /** A ship can put down here now (airless or thin air the guidance ignores). */
+  /** A ship (of the rating asked about) can put down here now. */
   landable: boolean;
-  /** Has a real atmosphere: excluded until entry and drag are modelled; its ground is still defined. */
+  /**
+   * Has air thicker than the ship is rated for (see AirRating): its ground
+   * is defined, but this ship cannot come down through it.
+   */
   needsAtmosphere: boolean;
+  /** The world has solid ground some ship can land on (with the right rating): ground models, terrain patches and bases. */
+  ground: boolean;
+  /** The air's severity (null: airless). */
+  air: AirRating | null;
   /** Has thin air that is ignored (Mars, Pluto, Triton): landable, but say so. */
   thinAir: boolean;
   /** Uses surface.ts's real height map rather than this file. */
@@ -996,39 +1024,55 @@ export function airClassOf(def: BodyDef): 'none' | 'thin' | 'thick' {
 }
 
 /**
- * Can a ship land on this body now?
- *   never:  stars, stations, ships; gas and ice giants (no surface); the lumpy
- *           small bodies of rocks.ts (out of scope: not spheres);
- *   later:  real atmospheres (needsAtmosphere): Venus, Earth, Titan; painted
- *           temperate and ocean worlds (they have clouds); and a desert, ice,
- *           or lava world whose escape speed is over 7 km/s (it keeps an
- *           atmosphere; Mars is 5.0, Earth 11.2);
- *   no:     ground hotter than 700 K (molten or near it), or gravity over
- *           0.7 of the ship's full thrust (no hover margin, `accel`);
- *   yes:    everything else, airless or with thin air (Mars, Pluto, Triton,
- *           flagged thinAir: its drag and heating are flown, aero.ts).
+ * Can a ship of thrust `accel` and air rating `rating` (default 'thin': any
+ * lander) land on this body?
+ *   never:  stars, stations, ships; gas and ice giants (no surface); ground
+ *           hotter than 700 K (Venus, molten worlds); thick air over ground
+ *           above 600 K (the generated runaway-greenhouse worlds, 10 to 100
+ *           bar): crushing;
+ *   rated:  air thicker than her rating (needsAtmosphere; see AirRating):
+ *           Titan ('mild') for the Packet and the lighter; Earth and the
+ *           thick generated worlds (temperate and ocean worlds, which have
+ *           clouds, and desert, ice or lava worlds with an escape speed over
+ *           7 km/s, which keep an atmosphere) for the lighter only. `ground`
+ *           is true for these whatever the rating: the ground exists;
+ *   no:     gravity over 0.7 of the ship's full thrust (no hover margin);
+ *   yes:    everything else: airless, thin air (Mars, Pluto, Triton,
+ *           flagged thinAir) or air she is rated for; drag and heating are
+ *           flown (aero.ts), entries guided (entry.ts).
  */
-export function landability(def: BodyDef, opts: { accel?: number } = {}): Landability {
-  const accel = opts.accel ?? 9.81;
+export function landability(def: BodyDef, opts: { accel?: number; rating?: AirRating } = {}): Landability {
+  const accel = opts.accel ?? 9.81, rating = opts.rating ?? 'thin';
   const g = def.mu / (def.radius * def.radius), escape = Math.sqrt((2 * def.mu) / Math.max(def.radius, 1));
-  const base = { gravity: g, escape, thinAir: false, heightMap: false, needsAtmosphere: false, autopilot: false };
+  const base = { gravity: g, escape, thinAir: false, heightMap: false, needsAtmosphere: false, autopilot: false, ground: false, air: null };
   if (def.kind === 'star' || def.kind === 'station' || def.kind === 'ship' || def.kind === 'visitor') return { ...base, landable: false, reason: 'not a solid body', type: null };
   // A lumpy small body: no air, the drawn rock is the ground (rockground.ts). On the smallest the
   // ship weighs next to nothing: the landing guidance hovers down to them (surfacepilot.ts).
-  if (isLumpy(def)) return { ...base, landable: true, autopilot: g <= 0.5 * accel, reason: 'airless small body: the drawn rock is the ground', type: null };
+  if (isLumpy(def)) return { ...base, ground: true, landable: true, autopilot: g <= 0.5 * accel, reason: 'airless small body: the drawn rock is the ground', type: null };
   const painted = paintedTypeOf(def);
   const photo = SOL_PHOTO[def.id];
   const type = painted?.type ?? photo?.type ?? null;
   if (type === 'gas' || type === 'icegiant' || type === null) return { ...base, landable: false, reason: 'no solid surface', type };
   const temp = painted?.temp ?? photo?.temp ?? 100;
   const air = airClassOf(def);
+  const severity = airSeverity(def);
   const heightMap = def.id === 'moon';
-  // Entry and drag are modelled (aero.ts): ships can now dip into thick air, aerobrake by hand or burn up,
-  // but nothing lands there yet. That is for landers (docs/atmospheres.md stage D).
-  if (air === 'thick') return { ...base, heightMap, landable: false, needsAtmosphere: true, reason: 'thick air: landing there takes a lander built for entry (not yet available)', type };
-  if (temp > 700) return { ...base, heightMap, landable: false, reason: `surface too hot (${temp.toFixed(0)} K)`, type };
-  if (g > 0.7 * accel) return { ...base, heightMap, landable: false, reason: `gravity ${(g / 9.81).toFixed(2)} g: no margin to hover`, type };
-  return { ...base, heightMap, thinAir: air === 'thin', landable: true, autopilot: g <= 0.5 * accel, reason: heightMap ? 'airless; real height map' : air === 'thin' ? 'thin air' : 'airless', type };
+  const over = !!severity && RATING_ORDER[severity] > RATING_ORDER[rating];
+  const b = { ...base, heightMap, air: severity, thinAir: air === 'thin', needsAtmosphere: over };
+  // Ground no ship survives on: Venus (737 K, 92 bar) and the hot, crushing thick-air generated worlds.
+  if (temp > 700) return { ...b, landable: false, reason: `surface too hot (${temp.toFixed(0)} K)${air === 'thick' ? ' under crushing air' : ''}`, type };
+  if (air === 'thick' && temp > 600) return { ...b, landable: false, reason: `crushing air (tens of bar) over ${temp.toFixed(0)} K ground: no pressure hull built for 1 bar inside survives it`, type };
+  // Air thicker than her rating: the ground is there, for a ship rated for it (docs/atmospheres.md stage D).
+  if (over) {
+    const who = severity === 'mild' ? 'a lander or a ship whose hull and drive take a slow entry (the Packet does)' : 'an entry vehicle with a heat shield (the lighter)';
+    return { ...b, ground: true, landable: false, reason: `${air} air: coming down through it takes ${who}`, type };
+  }
+  if (g > 0.7 * accel) return { ...b, ground: true, landable: false, reason: `gravity ${(g / 9.81).toFixed(2)} g: no margin to hover`, type };
+  // Through thick air the guidance meets the ground from the air's terminal speed, not from orbit: it flies to 0.75 of full thrust.
+  return {
+    ...b, ground: true, landable: true, autopilot: g <= (air === 'thick' ? 0.75 : 0.5) * accel,
+    reason: heightMap ? 'airless; real height map' : air === 'thin' ? 'thin air' : severity ? `${air} air, entry flown (${severity === 'mild' ? 'slow' : 'shielded'})` : 'airless', type,
+  };
 }
 
 /**
@@ -1146,11 +1190,24 @@ export interface SystemContext {
   accel?: number;
 }
 
-/** Sol's surface bases: chosen, not scored. Midbay Hard (surface.ts) is the Moon's. */
-const SOL_BASES: { id: string; kind: SiteKind; size: 1 | 2 | 3 }[] = [
+/**
+ * Sol's surface bases: chosen, not scored. Midbay Hard (surface.ts) is the
+ * Moon's. Bases under thick air are for ships rated for it (`rating`: the
+ * lighter at Earth, any lander or the Packet at Titan) and stand where they
+ * are put (`at`, degrees, within SITE_MAX_LAT of the equator): Earth's on
+ * land in the photograph, a coastal port and an inland field (the ground
+ * itself is the mean sphere with fine roughness: Earth's sea is not
+ * modelled, so the bases stand well inland of any coast).
+ */
+const SOL_BASES: { id: string; kind: SiteKind; size: 1 | 2 | 3; n?: number; rating?: AirRating; at?: { lat: number; lon: number; setting: string } }[] = [
   { id: 'mars', kind: 'port', size: 3 },
   { id: 'ceres', kind: 'iceworks', size: 2 },
   { id: 'callisto', kind: 'iceworks', size: 2 },
+  // Earth: a port on the coastal plain of west equatorial Africa, and a field on the east African plateau.
+  { id: 'earth', n: 1, kind: 'port', size: 3, rating: 'thick', at: { lat: 0.25, lon: 9.95, setting: 'coast' } },
+  { id: 'earth', n: 2, kind: 'outpost', size: 2, rating: 'thick', at: { lat: 0.55, lon: 35.4, setting: 'plateau' } },
+  // Titan: an ice works on the equatorial dune plains, reached by the Packet through slow, thick air.
+  { id: 'titan', kind: 'iceworks', size: 2, rating: 'mild' },
 ];
 
 const siteCache = new Map<string, GeneratedSite[]>();
@@ -1167,8 +1224,10 @@ export function systemSites(ctx: SystemContext): GeneratedSite[] {
   if (!ctx.star) {
     for (const b of SOL_BASES) {
       const def = ctx.defs.find((d) => d.id === b.id);
-      if (!def || !landability(def, { accel }).landable) continue;
-      const s = makeSite(def, 1, b.kind, b.size, taken, accel);
+      // A base under thick air is for landers (their thrust, not the Packet's: 3 g).
+      const a = b.rating === 'thick' ? Math.max(accel, 30) : accel;
+      if (!def || !landability(def, { accel: a, rating: b.rating }).landable) continue;
+      const s = makeSite(def, b.n ?? 1, b.kind, b.size, taken, a, b.rating, b.at);
       if (s) out.push(s);
     }
   } else {
@@ -1311,11 +1370,14 @@ export function siteOn(def: BodyDef, opts: { n?: number; kind?: SiteKind; size?:
   return makeSite(def, opts.n ?? 1, opts.kind ?? 'outpost', opts.size ?? 1, new Set(opts.taken ?? []), opts.accel ?? 9.81);
 }
 
-function makeSite(def: BodyDef, n: number, kind: SiteKind, size: 1 | 2 | 3, taken: Set<string>, accel: number): GeneratedSite | null {
+function makeSite(
+  def: BodyDef, n: number, kind: SiteKind, size: 1 | 2 | 3, taken: Set<string>, accel: number,
+  rating?: AirRating, at?: { lat: number; lon: number; setting: string },
+): GeneratedSite | null {
   const w = worldOf(def);
   if (!w) return null;
   const R = w.R;
-  const L = landability(def, { accel });
+  const L = landability(def, { accel, rating });
   const info: PointInfo = { material: 'rock', craterFloor: 0, plain: 0, volcano: 0, canyon: 0, shore: 1 };
   const dirOf = (lat: number, lon: number): [number, number, number] => {
     const cl = Math.cos(lat * D);
@@ -1339,7 +1401,9 @@ function makeSite(def: BodyDef, n: number, kind: SiteKind, size: 1 | 2 | 3, take
   const cands: { lat: number; lon: number; score: number; setting: string }[] = [];
   const dLon = 1;
   const lon0 = rnd() * dLon;
-  for (let lat = -2.5; lat <= 2.5; lat += 1.25) {
+  // Put where it is put: the only candidate.
+  if (at) cands.push({ lat: at.lat, lon: at.lon, score: 1, setting: at.setting });
+  for (let lat = -2.5; lat <= 2.5 && !at; lat += 1.25) {
     for (let lon = -180 + lon0; lon < 180; lon += dLon) {
       hAt(lat, lon, false, info);
       if (info.material === 'lava' || info.material === 'ice' && w.type === 'desert') continue;
@@ -1362,7 +1426,7 @@ function makeSite(def: BodyDef, n: number, kind: SiteKind, size: 1 | 2 | 3, take
   let best: { lat: number; lon: number; score: number; setting: string } | null = null;
   for (const c of cands.slice(0, 10)) {
     const rough = ring(c.lat, c.lon, [800, 1600, 3000], true);
-    if (!isFinite(rough)) continue;
+    if (!isFinite(rough) && !at) continue;
     const score = c.score * 0.3 - rough / 40;
     if (!best || score > best.score) best = { ...c, score };
   }
@@ -1383,6 +1447,7 @@ function makeSite(def: BodyDef, n: number, kind: SiteKind, size: 1 | 2 | 3, take
   const where: Record<string, string> = {
     'crater floor': 'on a crater floor', 'volcano foot': 'under the shoulder of a great volcano', 'canyon rim': 'above a canyon',
     'ice plain edge': 'at the edge of a bright ice plain', mare: 'on a dark lava plain', 'dark plain': 'on a dark plain', coast: 'by the shore', plain: 'on level ground',
+    plateau: 'on a high inland plateau',
   };
   const bias: Record<SiteKind, MarketHint['bias']> = {
     mine: { alloys: 0.4, rareearths: 0.4, structural: 0.3, fissiles: 0.2, machinery: -0.2 },

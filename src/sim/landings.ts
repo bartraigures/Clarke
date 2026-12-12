@@ -24,7 +24,7 @@ import type { Body } from './system';
 import { rockGround, rockRange } from './rockground';
 import { withSite } from './apollo11';
 import { SUTTON_GRAVES, airOf, density, steadyLimit, suttonGraves } from './aero';
-import { attachHeightMap, descentOptions, groundFor, isLumpy, judgeTouchdown, landability, surfaceAt, terrainRangeOf, type Landability, type SurfaceInfo } from './worldground';
+import { attachHeightMap, descentOptions, groundFor, isLumpy, judgeTouchdown, landability, surfaceAt, terrainRangeOf, type AirRating, type Landability, type SurfaceInfo } from './worldground';
 
 /** Bodies whose ground is a measured height map (main.ts fetches it): their bases and terrain are set here by hand. */
 export const HEIGHT_MAP_BODIES = new Set(['moon']);
@@ -56,8 +56,8 @@ export function sitesOn(bodyId: string): SurfaceSite[] {
 
 export const siteById = (id: string): SurfaceSite | undefined => sites.get(id);
 
-/** Can a ship land here, and may the autopilot fly it? (worldground.ts landability at the ship's thrust.) */
-export const landingRule = (def: BodyDef, accel = 9.81): Landability => landability(def, { accel });
+/** Can a ship land here, and may the autopilot fly it? (worldground.ts landability at the ship's thrust and air rating.) */
+export const landingRule = (def: BodyDef, accel = 9.81, rating?: AirRating): Landability => landability(def, { accel, rating });
 
 /** Highest and lowest ground, m from the mean radius. */
 export function terrainOf(def: BodyDef): TerrainRange {
@@ -76,7 +76,7 @@ const grounds = new Map<string, Ground | null>();
 export function generatedGround(def: BodyDef): Ground | null {
   let g = grounds.get(def.id);
   if (g === undefined) {
-    g = HEIGHT_MAP_BODIES.has(def.id) || !landability(def).landable ? null
+    g = HEIGHT_MAP_BODIES.has(def.id) || !landability(def).ground ? null
       : isLumpy(def) ? rockGround(def.id, def.radius)
       : groundFor(def, sitesOn(def.id));
     grounds.set(def.id, g);

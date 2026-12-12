@@ -944,6 +944,8 @@ export interface GuideState {
   v: Vec3;
   /** The drive's present axis, if known: throttle is held back until the nose is near the asked direction. */
   nose?: Vec3;
+  /** In air: the air's push on her now, m/s^2, system axes (the terminal descent feeds it forward). */
+  drag?: Vec3;
 }
 
 /** Throttle held back while the nose is off the asked direction: full within 5 deg, none past 25. */
@@ -1120,7 +1122,9 @@ export function guideDescent(p: DescentPlan, phase: DescentPhase, s: GuideState,
     let aE = (wantE - u.x) / 3, aN = (wantN - u.y) / 3;
     const aH = Math.hypot(aE, aN);
     if (aH > aSide) { aE *= aSide / aH; aN *= aSide / aH; }
-    const aL = vec3(aE, aN, Math.max(aZ, 0.05));
+    // In air: what the air already pushes is taken off what the drive must give.
+    const dr = s.drag ? vec3(dot(s.drag, fr.east), dot(s.drag, fr.north), dot(s.drag, fr.up)) : vec3();
+    const aL = vec3(aE - dr.x, aN - dr.y, Math.max(aZ - dr.z, 0.05));
     const dir = unit(add(add(mul(fr.east, aL.x), mul(fr.north, aL.y)), mul(fr.up, aL.z)));
     // The throttle is set for the vertical need along the nose as it actually
     // points, so a nose still swinging never lets the ship drop.
@@ -1237,10 +1241,8 @@ function fmtTime(s: number): string {
 /** Longitude wrapped to (-180, 180]. */
 export const wrapLon = wrap360;
 
-// Atmospheres, later. Nothing above is airless by accident except three
-// places: guideDescent/guideAscent fly in vacuum (no drag, no heating, no
-// aerobraking), the touchdown rules ignore wind, and surfaceReadout's
-// timeToImpact ignores drag. With an atmosphere the frames, ground, sites,
-// landed state, lift-off and touchdown rules stand as they are; the guidance
-// grows an entry phase (and drag in its predictions), and the readout a
-// terminal-velocity term.
+// Atmospheres (docs/atmospheres.md stage D): the entry, the airbrake and the
+// climb through air are src/sim/entry.ts; guideDescent's terminal descent
+// takes the air's push fed forward (GuideState.drag). Still airless here:
+// the touchdown rules ignore wind (there is none: the air turns with the
+// ground), and surfaceReadout's timeToImpact ignores drag.
