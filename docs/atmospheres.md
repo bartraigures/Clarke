@@ -353,6 +353,8 @@ Sizes are lines of code including tests, roughly.
 
 ### Stage E: visuals (about 600 lines; agents cannot see renders, so budget a browser look and a second pass)
 
+**Built (2026-12-12), awaiting a browser look:** `render/reentry.ts` and `render/reentrymath.ts`. Hot skin: each face's skin temperature as blackbody colour (Planckian locus, Krystek's fit) at an HDR brightness of (T / 1,600 K)^4, faded in from 650 to 900 K, masked per face from the hull normal and position in her axes, leaning windward on the flanks; ablative faces char (darken) as used. Shock layer: a paraboloid shell (plus a softer halo) about the velocity through the air, standing off by 0.8 r_n rho_inf / rho_s (about 0.09 r_n hypersonic), brightness 2.6 (q / 1 MW/m^2)^0.6 from 10 kW/m^2 when the stagnation temperature passes 2,500 to 6,000 K; colour by gas. Wake: an analytic Gaussian column, e-folding 150 m at 300 kW/m^2 to 1.5 km. A far glint. `space.fx.reentry`, `space.fx.reentryParts`, `space.air.glowTest(kW, K, face, km/s)`, `space.air.glow()`.
+
 - **Plasma sheath and shock-layer glow:** a shell ahead of the windward face, its brightness from the heat rate (zero below about 50 kW/m², the brightest at a few MW/m²), colour from the gas and temperature (air: orange-pink to white; CO₂: paler; nitrogen and methane on Titan: violet-pink), feeding bloom; a wake trail behind.
 - **Heated surfaces:** face temperature drives an emissive tint on the hull (dull red at 800 K up to orange-white).
 - **Contrails, dust and haze:** a condensation or haze trail in cold air; landing-burn dust (exists) raised much higher in air; Titan's haze.

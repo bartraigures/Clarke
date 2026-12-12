@@ -8,7 +8,7 @@ import { AU, J2000_UNIX, SOL, type BodyDef, type BodyKind } from './sim/sol';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
 import { NOSE_TIP, Ship, airWarpRate, findEvent, predict, type Patch } from './sim/ship';
-import { AIR_RULES, HEAT_SHIELDS, MATERIALS, airOf, isAirWreck, shieldById, steadyLimit, type AirTrim } from './sim/aero';
+import { AIR_RULES, FACES, HEAT_SHIELDS, MATERIALS, SKIN_COLD, airOf, coolSkin, isAirWreck, shieldById, steadyLimit, type AirTrim, type Face } from './sim/aero';
 import { entryState } from './sim/airflight';
 import { berthBehind, parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
 import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_OMEGA, RAMA_REACH, RAMA_TOP, fromBody, inShipAxes, isVisitor, makeRama, ramaDef, spinVector, toBody, visitorBasis, visitorClearance } from './sim/rama';
@@ -17,6 +17,7 @@ import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
 import { buildRcs } from './render/ships/rcs';
 import { createFx } from './render/fx';
 import { attachExhaust, carrierDrive } from './render/plume';
+import { createReentry, type ReentryInput } from './render/reentry';
 import { createPlanPanel, shipDestinations, type ArrivalChoice, type Destination } from './ui/plan';
 import { createSky } from './render/sky';
 import { buildStation, spinStation } from './render/station';
@@ -3219,6 +3220,79 @@ function airTick(): void {
   ship.keelGear = !!econ.account.gear;
 }
 
+// ---------- re-entry glow: the sim's figures for render/reentry.ts ----------
+
+/** A look at the glow without flying an entry (space.air.glowTest), or null. */
+let glowTest: { heat: number; skin: number; face: Face; V: number } | null = null;
+/** How charred each built-in ablative face looks (kept for the session: an ablator does not un-char). */
+const charMem: Record<Face, number> = { tail: 0, nose: 0, belly: 0, side: 0 };
+const rInput: ReentryInput = {
+  u: [-1, 0, 0], heat: { tail: 0, nose: 0, belly: 0, side: 0 }, skinT: { tail: 0, nose: 0, belly: 0, side: 0 }, char: { tail: 0, nose: 0, belly: 0, side: 0 },
+  airId: 'earth', gas: 'air', gamma: 1.4, molar: 0.029, T: 250, V: 0, mach: 0, rn: 10,
+};
+const rQ = new THREE.Quaternion(), rV = new THREE.Vector3();
+const FACE_AXIS: Record<Face, [number, number, number]> = { tail: [-1, 0, 0], nose: [1, 0, 0], belly: [0, 0, -1], side: [0, 1, 0] };
+
+/** How charred each face is, 0..1: a fitted ablator by what is used of it, a built-in one by the heat it has soaked up. */
+function charOf(f: Face): number {
+  const sh = ship.shield;
+  if (sh?.material === 'ablator' && sh.face === f) {
+    const left = sh.areal ? Math.max(0, ship.skin.abl / sh.areal) : 1;
+    return ship.skin.Q[f] > 1e6 || left < 1 ? (left > 0 ? 0.35 + 0.65 * (1 - left) : 1) : 0;
+  }
+  if (ship.aero.built?.[f] === 'ablator') {
+    charMem[f] = Math.max(charMem[f], 1 - Math.exp(-ship.skin.Q[f] / 20e6));
+    return charMem[f];
+  }
+  return 0;
+}
+
+/** The figures for the glow this frame: from her flight through the air, or the glow test; null when there is nothing to draw. */
+function reentryInput(): ReentryInput | null {
+  const a = ship.airNow;
+  const air = airOf(ship.parent.def) ?? airOf(sys.get('earth').def)!;
+  rInput.airId = air.id; rInput.gas = air.gas; rInput.gamma = air.gamma; rInput.molar = air.M;
+  for (const f of FACES) rInput.char[f] = charOf(f);
+  if (glowTest) {
+    const g = glowTest;
+    rInput.u = [...FACE_AXIS[g.face]]; // moving that face first
+    for (const f of FACES) {
+      rInput.heat[f] = f === g.face ? g.heat : 0.1 * g.heat;
+      rInput.skinT[f] = f === g.face ? g.skin : SKIN_COLD + 0.35 * (g.skin - SKIN_COLD);
+    }
+    rInput.T = 250; rInput.V = g.V; rInput.mach = g.V / 300; rInput.rn = ship.aero.rn[g.face];
+    return rInput;
+  }
+  if (!a || ship.crashed || ship.landed || ship.docked) {
+    // Out of the air her skin cools from red heat over minutes (the sim brings ship.skin up to date only on the
+    // next entry, so cool it here for the eye as aero.ts coolSkin would): show it while it is warm enough to glow.
+    if (ship.crashed) return null;
+    let warm = false;
+    for (const f of FACES) {
+      rInput.heat[f] = 0;
+      rInput.skinT[f] = coolSkin(ship.skin.T[f], ship.t - ship.skin.t);
+      warm ||= rInput.skinT[f] > 650;
+    }
+    if (!warm) return null;
+    rInput.V = 0; rInput.mach = 0;
+    return rInput;
+  }
+  // Her motion through the air (the air turns with the world), in her own axes.
+  const r = ship.r, v = ship.v, w = bodyFrame(ship.parent, ship.t).w;
+  rV.set(v.x - (w.y * r.z - w.z * r.y), v.y - (w.z * r.x - w.x * r.z), v.z - (w.x * r.y - w.y * r.x));
+  rQ.set(ship.q[0], ship.q[1], ship.q[2], ship.q[3]).invert();
+  rV.applyQuaternion(rQ).normalize();
+  rInput.u = [rV.x, rV.y, rV.z];
+  let hot: Face = 'tail';
+  for (const f of FACES) {
+    rInput.heat[f] = a.heat[f];
+    rInput.skinT[f] = ship.skin.T[f];
+    if (a.heat[f] > a.heat[hot]) hot = f;
+  }
+  rInput.T = a.T; rInput.V = a.V; rInput.mach = a.mach; rInput.rn = ship.aero.rn[hot];
+  return rInput;
+}
+
 /**
  * window.space.air: for the console and test scripts. pass() and entry()
  * put her (the flown ship) on an orbit a minute or two short of a body's
@@ -3240,6 +3314,21 @@ const airApi = {
     trajectoryKey = '';
     return mode ? `Holding ${mode}${mode === 'belly' ? ` ${alphaDeg}°` : ''}, bank ${bankDeg}°` : 'No trim: as she is held';
   },
+  /**
+   * The re-entry glow without flying an entry: heatKw (kW/m^2) on one face (default her tail), its skin at skinK,
+   * the others a little warm, at speedKms through the parent's air (Earth's if she has none). glowTest(null) ends it.
+   */
+  glowTest: (heatKw: number | null = 500, skinK = 1500, face: Face = 'tail', speedKms = 7.5) => {
+    if (heatKw === null) {
+      glowTest = null;
+      return 'Glow test off';
+    }
+    if (!FACES.includes(face)) return `No face ${face}: ${FACES.join(', ')}`;
+    glowTest = { heat: heatKw * 1e3, skin: skinK, face, V: speedKms * 1e3 };
+    return `Glow test: ${heatKw} kW/m² on her ${face}, skin ${skinK} K, ${speedKms} km/s`;
+  },
+  /** The glow's last figures: skin brightness, shock-layer level, stand-off (m), wake e-folding (m), stagnation temperature (K), size on screen (px). */
+  glow: () => ({ ...reentry.last, shape: { ...reentry.shape } }),
   shields: () => HEAT_SHIELDS.map((x) => ({ id: x.id, name: x.name, face: x.face, material: x.material, mass: x.mass, price: x.price })),
   /** Fit a heat shield (free, for testing; yards do not sell them yet), or none. */
   shield: (id: string | null) => {
@@ -3353,6 +3442,10 @@ const fleetViews = new Map<string, FleetView>();
 const fleetPool: FleetView[] = []; // models no longer needed, kept for reuse
 const fleetPanel = createFleetPanel({ rows: () => fleetRows(), yard: () => yardView(), act: (a, i, cls) => fleetAct(a, i, cls) });
 shipView.object.add(buildCradle()); // the Packet's lander cradle, under her keel
+// Re-entry glow (render/reentry.ts): hot skin on the flown ship's hull, shock layer, wake.
+const reentry = createReentry(shipView.object);
+reentry.patchModel(shipView.object);
+reentry.setModel(shipView.object, ship.aero.diameter);
 
 function fleetView(fs: FleetShip): FleetView {
   const k = fleetPool.findIndex((v) => v.cls === fs.cls);
@@ -3432,8 +3525,10 @@ function dressActive(dt: number): void {
         altModels.set(cls, a);
       }
       a.model.visible = true;
+      reentry.patchModel(a.model);
     }
     dressedAs = cls;
+    reentry.setModel(cls === 'packet' ? shipView.object : altModels.get(cls)!.model, ship.aero.diameter);
   }
   // A pinnace on her cradle: placed again after the flown ship's attitude was settled this frame, so she does not lag it.
   for (const fs of fleet.carried(fleet.current)) {
@@ -4811,6 +4906,7 @@ renderer.setAnimationLoop(() => {
   drawMining(dt); // the mining panel, while landed
 
   dressActive(dt); // the flown ship's model, if she is not a Packet
+  reentry.update(reentryInput(), camera); // re-entry glow from her heat rates and skin (render/reentry.ts)
   if (starMap.open) {
     fx.plain();
     starMap.render(dt);

@@ -15,6 +15,7 @@ import {
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { adaptExposure, apparentSize, beaconFlash, exposureFor, floodIntensity, spool } from './fxmath';
 import { colourUniform, exhausts, plumeFx } from './plume';
+import { reentryFx } from './reentry';
 
 type FloatUniform = { value: number };
 
@@ -46,6 +47,8 @@ export interface FxSettings {
   floodLux: number;
   /** Limb glow on worlds with air. */
   atmospheres: boolean;
+  /** Re-entry heating: hot skin, shock layer, wake (render/reentry.ts). */
+  reentry: boolean;
 }
 
 const DEFAULTS: FxSettings = {
@@ -66,6 +69,7 @@ const DEFAULTS: FxSettings = {
   floodDim: true,
   floodLux: 2.5,
   atmospheres: true,
+  reentry: true,
 };
 
 const TONE = { aces: THREE.ACESFilmicToneMapping, agx: THREE.AgXToneMapping, neutral: THREE.NeutralToneMapping } as const;
@@ -387,6 +391,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     }
     uGlare.value = Math.min(1.5, 0.6 + 0.9 / Math.max(1, gain));
 
+    reentryFx.on = settings.reentry;
     uSun.value.copy(sun.position);
     for (const a of airs) a.visible = settings.atmospheres && sun.intensity > 0;
   }
@@ -440,6 +445,8 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     },
     /** Exhaust switches: volume, steps, spark, light, dust. */
     plume: plumeFx,
+    /** Re-entry parts: skin, sheath, wake, spark, and gain (the shock layer's brightness). */
+    reentryParts: reentryFx,
     /** Set several at once: space.fx.set({ bloom: false, exposure: 1.2 }). */
     set(patch: Partial<FxSettings> & { steps?: number }) {
       const { steps, ...rest } = patch;
