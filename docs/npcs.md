@@ -1,6 +1,19 @@
 # Other ships and people (NPCs): plan
 
-Status 2026-12-12: **plan only; nothing built.** The owner asked (2026-12-12) to "plan NPCs". Everything below the "Owner's words" section is a proposal by Claude. Settle the open questions with the owner before building.
+Status 2026-12-12: **N0 and N1 built** (below); N2 onwards planned. The owner asked (2026-12-12) to "plan NPCs". Everything below the "Owner's words" section is a proposal by Claude.
+
+### Built: N0 and N1
+
+- **Classes** (`sim/npcclass.ts`): the player's class table unchanged (an NPC Packet is `SHIP_CLASSES.packet`), plus NPC-only Brig (170 m, 2,000 t hold, 0.5 g), Transport (280 m, 8,000 t, 0.25 g), Sloop (64 m, 150 t, 1.2 g) and Cutter (58 m, 2 g), each with its roles and the model drawn for it until it has its own. NPC-only classes are not sold at yards.
+- **Fleet** (`sim/traffic.ts`): 400 ships in Sol from a seed: 100 liners (46 transports, 54 brigs), 60 tramps (brigs, sloops, Packets), 30 packets on fast legs, 40 miners (Packets with gear, at workings on the Moon, Mars, Psyche and Pallas), 60 hoys (ore containers from Psyche, Vesta, Juno and Ceres; bulk containers High Dock to Port Tranquil), 10 revenue cutters, 100 tenders (pinnaces Port Tranquil to Midbay Hard and the south-pole ice, lighters Mars Roads to Fairlead Strand, sloops High Dock to Port Tranquil). Owners: Cislunar Carrying Company, Inner Planets Line, Belt and Jovian Line, General Packet Office, Miners' Guild, Ceres Towing Company, Tranquil Lighterage, Fairlead Lighterage, Revenue Service, independents.
+- **Timetables:** each ship's time is cut into fixed slots (sized for her longest passage) from a seeded phase; in slot n she lies at port P(n) for a seeded spell, then sails to P(n+1). Everything (route, times, cargo) is a pure function of seed and clock, so the fleet is under way at once on a new game or a load, and nothing is replayed.
+- **Voyages** (`sim/legestimate.ts`): Economy legs are Lambert arcs per sphere of influence crossed (escape, cruise, capture; the cruise time picked from four candidates by least excess speed); fast legs are flip-at-midpoint torch flights between the moving ports; local hops (station to ground, ground to ground) swing round the world, leaving when the station passes over. Positions are continuous; arcs are nudged onto their end points (under 31 m off); paths never pass inside a world.
+- **Markets:** one event queue in time order; a departure loads cargo and caloric, an arrival lands it, through `trade.ts shipTraffic` (stock only, back-dated exactly when applied late). Cargo is chosen from the day's price lists at equilibrium (`listPrice`), sized so each group's flow on a leg moves a market's stock by a set share (`LOT_SHARE`). Same history at x10 and x10,000,000 (tested bit for bit).
+- **Balance** (20 years headless, `traffic.test.ts`): prices 0.61x to 1.66x base, the largest move by traffic 0.71x (medicines at Mars Roads); nothing out of 0.4-2.5x or near empty; the player's best loop earns 89-91% of today's.
+- **Seen:** labels ("brig Mary Tregarthen") on ships under way near the camera's focus (24 nearest), drive glints on every burning ship in the system (48 nearest), a TRAFFIC list on the station services panel, `space.npc` hooks. No models yet (N2).
+- **Saved:** `npcs` section: seed and the time events have run to (44 bytes).
+- **Cost:** 0.21 ms a frame at x10,000,000 and 120 fps (64 events), 0.04 ms at x1,000,000; 0.4 ms budget a frame (1.5 ms when a month behind); after more than a year away the queue starts again 120 days back.
+- **Simplified for now:** ships on the ground stand at the world's mean radius; a ship delivers what she planned to load even if the port ran short (3% of loadings); glints are drawn where the ship is, not where she was a light-time ago (N3).
 
 ## Owner's words (the only fixed requirements)
 
