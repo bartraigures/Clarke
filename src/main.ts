@@ -1337,7 +1337,7 @@ function autopilotTick() {
     if (meet) {
       // Beside one of your own ships (or the station she is docked at): a pinnace goes on to dock on the cradle if asked.
       const host = shipGoal(fleet, meet).ship;
-      auto.status = `${auto.arrival.circle ? 'Circling' : 'Holding station'} ${(off / 1e3).toFixed(1)} km from ${auto.target.def.name}${host.ship.docked ? `, where ${host.name} is docked` : ''}${auto.arrival.dock ? '' : fleet.current.cls === 'lander' ? '. g: dock on her cradle' : ''}`;
+      auto.status = `${auto.arrival.circle ? 'Circling' : 'Holding station'} ${(off / 1e3).toFixed(1)} km from ${auto.target.def.name}${host.ship.docked ? `, where ${host.name} is docked` : ''}${auto.arrival.dock ? '' : fleet.current.cls !== 'lander' ? '' : SHIP_CLASSES[host.cls].cradles > fleet.carried(host).length ? '. g: dock on her cradle' : `. ${host.name}'s cradle is taken (${fleet.carried(host).map((c) => c.name).join(', ')})`}`;
       if (auto.arrival.dock) {
         auto.target = null;
         startCradleDocking(host);
