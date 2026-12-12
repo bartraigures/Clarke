@@ -1,5 +1,4 @@
-// Other ships, as seen (docs/npcs.md stage N1, minimal): no models yet (stage
-// N2), only
+// Other ships, as seen (docs/npcs.md stages N1 and N2):
 //  - a label with a small marker (the label layer's dot) on each ship under
 //    way near the camera's focus, "brig Mary Tregarthen", nearest first, at
 //    most MAX_LABELS; ships in port are on the station's Traffic board;
@@ -8,16 +7,21 @@
 //    tenders on their hops, any ship at the start and end of a coast): a
 //    point of light of fixed size on screen, hidden behind worlds by the
 //    depth test.
-//  - a plain box of her length (a quarter as broad), along her path, for the
-//    one ship marked (gone to, held beside or looked at) while within a few
-//    hundred km of the camera: a placeholder until stage N2 builds models.
+//  - her model (render/ships/npcmodels.ts: her class, and a variant from her
+//    id) for the one ship marked (gone to, held beside or looked at) while
+//    under way within a few hundred km of the camera: nose along her path, or
+//    along her thrust while her drive burns (forward over the first half of
+//    the voyage, braking over the second), the exhaust lit while it burns,
+//    and the cheap far model beyond a few km.
 // Positions come from the voyage records (src/sim/traffic.ts): a rough pass
 // over the whole fleet a few frames at a time picks who is near or burning,
 // and those are placed exactly every frame.
 import * as THREE from 'three/webgpu';
 import { abs, exp, float, length, smoothstep, uv, vec3 as tvec3, vec4 } from 'three/tsl';
 import type { Vec3 } from '../sim/kepler';
-import { NPC_CLASSES } from '../sim/npcclass';
+import { burnsCaloric, NPC_CLASSES } from '../sim/npcclass';
+import { attachExhaust, exhausts, type Exhaust } from './plume';
+import { npcModel, seedOf, setNpcLod } from './ships/npcmodels';
 import type { NpcShip, NpcWhere, Traffic } from '../sim/traffic';
 
 export const MAX_LABELS = 24;
@@ -72,13 +76,39 @@ export function createTrafficView(h: TrafficViewHooks) {
     scene.add(s);
     glints.push(s);
   }
-  // The placeholder hull for the marked ship: a unit box scaled to her class.
-  const box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardNodeMaterial({ color: 0x9a9ea2, roughness: 0.75, metalness: 0.2 }));
-  box.name = 'npc-box';
-  box.visible = false;
-  box.frustumCulled = false;
-  scene.add(box);
-  const bp = { x: 0, y: 0, z: 0 }, bq = { x: 0, y: 0, z: 0 }, xAxis = new THREE.Vector3(1, 0, 0), dir = new THREE.Vector3();
+  // The marked ship's model (built or cloned when she is first marked), and her exhaust.
+  let drawn: { id: string; model: THREE.Group; exhaust: Exhaust } | null = null;
+  const bp = { x: 0, y: 0, z: 0 }, xAxis = new THREE.Vector3(1, 0, 0), dir = new THREE.Vector3();
+  const wa: NpcWhere = { ...w, r: { x: 0, y: 0, z: 0 } }, wb: NpcWhere = { ...w, r: { x: 0, y: 0, z: 0 } };
+  let lastFrame = 0;
+  function modelFor(s: NpcShip) {
+    if (drawn?.id === s.id) return drawn;
+    if (drawn) {
+      drawn.model.removeFromParent();
+      exhausts.delete(drawn.exhaust);
+    }
+    const model = npcModel(s.cls, seedOf(s.id));
+    model.name = `npc-${s.id}`;
+    scene.add(model);
+    const c = NPC_CLASSES[s.cls];
+    const exhaust = attachExhaust(model, c.model === 'hoy' ? 'tug' : burnsCaloric(c) && c.model !== 'lander' && c.model !== 'lighter' ? 'packet' : 'lander');
+    return (drawn = { id: s.id, model, exhaust });
+  }
+  /** Her heading: along her path (relative to the body whose sphere she is in), or along her thrust while burning. */
+  function heading(s: NpcShip, t: number, burning: boolean): boolean {
+    traffic.where(s, t, wa);
+    traffic.where(s, t + 2, wb);
+    if (wa.frame === wb.frame) dir.set(wb.r.x - wa.r.x, wb.r.y - wa.r.y, wb.r.z - wa.r.z);
+    else {
+      const p = wa.frame.pos, q = wb.frame.pos;
+      dir.set(q.x + wb.r.x - p.x - wa.r.x, q.y + wb.r.y - p.y - wa.r.y, q.z + wb.r.z - p.z - wa.r.z);
+    }
+    if (dir.lengthSq() < 1e-8) return false;
+    dir.normalize();
+    const T = wa.voyage?.timing;
+    if (burning && T && t > (T.depart + T.arrive) / 2) dir.negate(); // braking: tail first
+    return true;
+  }
   const labels: { el: HTMLDivElement; ship: NpcShip | null; x: number; y: number; z: number }[] = [];
   for (let i = 0; i < MAX_WIDE; i++) {
     const el = document.createElement('div');
@@ -120,7 +150,7 @@ export function createTrafficView(h: TrafficViewHooks) {
     on: true,
     /** The contacts panel's switch: label every ship under way within `range` of `centre` (a live system-frame position). */
     wide: null as { range: number; centre: Vec3 } | null,
-    /** The ship drawn as a placeholder box when near the camera (main.ts: the one gone to, held beside or looked at). */
+    /** The ship drawn with her model when near the camera (main.ts: the one gone to, held beside or looked at). */
     marked: null as NpcShip | null,
     /** Her system-frame position now, into out. */
     position(s: NpcShip, t: number, out: Vec3): Vec3 {
@@ -135,20 +165,24 @@ export function createTrafficView(h: TrafficViewHooks) {
     update(t: number, cam: Vec3, focus: Vec3, dist: number, show: boolean, camera: THREE.PerspectiveCamera) {
       for (const g of glints) g.visible = false;
       shown = 0;
-      box.visible = false;
+      if (drawn) drawn.model.visible = false;
+      const now = performance.now() / 1000, dt = Math.min(0.1, lastFrame ? now - lastFrame : 0);
+      lastFrame = now;
       if (!show || !this.on) return;
       const m = this.marked;
       if (m) {
-        place(m, t, bp);
-        const x = bp.x - cam.x, y = bp.y - cam.y, z = bp.z - cam.z;
-        if (Math.hypot(x, y, z) < 300e3) {
-          place(m, t + 1, bq);
-          const L = NPC_CLASSES[m.cls].length;
-          box.position.set(x, y, z);
-          box.scale.set(L, 0.25 * L, 0.25 * L);
-          dir.set(bq.x - bp.x, bq.y - bp.y, bq.z - bp.z);
-          if (dir.lengthSq() > 1e-6) box.quaternion.setFromUnitVectors(xAxis, dir.normalize());
-          box.visible = true;
+        const ww = place(m, t, bp);
+        const x = bp.x - cam.x, y = bp.y - cam.y, z = bp.z - cam.z, d = Math.hypot(x, y, z);
+        // Under way only: in port she is at her berth (not drawn yet: stage N2's berths).
+        if (d < 300e3 && ww.state === 'under way') {
+          const burning = ww.burning;
+          const v = modelFor(m);
+          v.model.position.set(x, y, z);
+          if (heading(m, t, burning)) v.model.quaternion.setFromUnitVectors(xAxis, dir);
+          setNpcLod(v.model, d);
+          v.model.visible = true;
+          v.model.updateMatrixWorld(true);
+          v.exhaust.update(dt, burning ? 1 : 0, camera);
         }
       }
       if (!seeded) { roughPass(t, N); seeded = true; } else roughPass(t, SWEEP);
@@ -211,7 +245,10 @@ export function createTrafficView(h: TrafficViewHooks) {
     counts() {
       let way = 0, burn = 0;
       for (let i = 0; i < N; i++) { if (flags[i] & 1) way++; if (flags[i] & 2) burn++; }
-      return { ships: N, underWay: way, burning: burn, labelled: shown, glints: glints.filter((x) => x.visible).length };
+      return {
+        ships: N, underWay: way, burning: burn, labelled: shown, glints: glints.filter((x) => x.visible).length,
+        model: drawn?.model.visible ? { id: drawn.id, variant: drawn.model.userData.npc?.variant, far: drawn.model.getObjectByName('npc-far')?.visible ?? false, throttle: drawn.exhaust.level } : null,
+      };
     },
   };
 }

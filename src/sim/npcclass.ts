@@ -7,7 +7,7 @@
 // Packet's constants: an NPC Packet is SHIP_CLASSES.packet itself, so a change
 // to the Packet changes the NPC Packets too. The NPC-only classes are not for
 // sale at yards (they are not in SHIP_CLASSES, which the yards list); each
-// names the model drawn for her until she has her own (stage N2).
+// names the model drawn for her (stage N2: each has her own now).
 //
 // Every class burns caloric (the torch's 10,000 km/s exhaust) except the hoy,
 // which runs her small drive wet at 120 km/s (src/sim/tug.ts). Sizes follow
@@ -53,8 +53,8 @@ export interface NpcClass {
   lands: number;
   /** What she is used for. */
   roles: NpcRole[];
-  /** The model drawn for her (stage N2): her own class's, or the nearest until hers is built. */
-  model: ClassId;
+  /** The model drawn for her (stage N2): her own class's (render/ships/npcmodels.ts), or the nearest until hers is built. */
+  model: NpcClassId;
 }
 
 /** Torch tanks sized for `dv` (m/s) on the empty hull. */
@@ -87,25 +87,25 @@ const NPC_ONLY: Record<'brig' | 'transport' | 'sloop' | 'cutter', NpcClass> = {
     id: 'brig', name: 'Brig',
     blurb: 'General trader of the inner system: 170 m, 2,600 t dry, two holds of 2,000 t in all. 0.5 g; coasts between ports, and sets down on small airless worlds.',
     length: 170, dryTonnes: 2600, holdTonnes: 2000, tank: torch(6e6), accel: 0.5 * 9.81, lands: 1.5,
-    roles: ['liner', 'tramp'], model: 'packet',
+    roles: ['liner', 'tramp'], model: 'brig',
   },
   transport: {
     id: 'transport', name: 'Transport',
     blurb: 'Bulk freighter: 280 m of truss and cargo frames, 6,000 t dry, 8,000 t of hold. 0.25 g; station to station on slow, cheap transfers.',
     length: 280, dryTonnes: 6000, holdTonnes: 8000, tank: torch(4e6), accel: 0.25 * 9.81, lands: 0,
-    roles: ['liner'], model: 'packet',
+    roles: ['liner'], model: 'transport',
   },
   sloop: {
     id: 'sloop', name: 'Sloop',
     blurb: 'Small fast trader and tender: 64 m, 420 t dry, a 150 t hold, 1.2 g. Lands on airless worlds up to the Moon.',
     length: 64, dryTonnes: 420, holdTonnes: 150, tank: torch(8e6), accel: 1.2 * 9.81, lands: 1.7,
-    roles: ['tramp', 'tender'], model: 'lander',
+    roles: ['tramp', 'tender'], model: 'sloop',
   },
   cutter: {
     id: 'cutter', name: 'Cutter',
     blurb: 'Revenue cutter: 58 m, 380 t dry, 2 g on deep tanks. Patrols the approaches and answers distress calls.',
     length: 58, dryTonnes: 380, holdTonnes: 20, tank: torch(1.2e7), accel: 2 * 9.81, lands: 1.7,
-    roles: ['cutter'], model: 'lander',
+    roles: ['cutter'], model: 'cutter',
   },
 };
 
