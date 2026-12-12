@@ -16,9 +16,15 @@ Status 2026-12-12: **stage 1 decisions settled (see "Owner's decisions"); stage 
 - **Landed only:** the ship must be touched down to mine; no mining while holding station.
 - **Profit about equal to trading:** slower but steady, no purchase cost; metal rocks pay best but lie far out.
 
+- **A dredger** (new working-craft class, small): a mining ship you leave landed on a rock to dig unattended, and come back for later.
+  - It **flies itself** (own drive): send it by autopilot, or switch to it and fly it by hand. So it needs **ship ownership** (several ships, switch between them), the same groundwork the tug needs.
+  - **Collection:** the Packet comes back, docks or lands beside it, and moves the dredger's ore bin into its hold.
+  - **No upkeep for now:** it digs until its bin is full, then waits. Wear could come later.
+
 Consequence: today only spheres are landable (`landability()` in `worldground.ts` rejects every `kind: 'asteroid'` as lumpy). So stage 1 splits:
 - **1a** mining gear, ore, refineries, mining panel: works wherever the ship is landed (Ceres, moons, generated worlds).
 - **1b** milligravity touchdown on the lumpy asteroids (Bennu, Eros, Ida, Psyche...), matching the rendered shape.
+- **1c** ship ownership (several ships, switch, save) and the dredger: model, buying one, unattended mining over time, transferring ore to the Packet.
 
 ## What already exists
 
