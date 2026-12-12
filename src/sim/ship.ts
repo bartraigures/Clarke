@@ -20,12 +20,13 @@ import {
 import { RAMA_FLOOR, attitudeInBody, carriedBy, inShipAxes, isVisitor, spinVector, toBody, visitorBasis } from './rama';
 import { PACKET_DRY_KG, PACKET_PROP_KG, HAB_STEP, HAB_STEP_LOW, apparentG, axial, floorContact, habStep, within, type FloorContact } from './spinhab';
 import { classifyTouchdown } from './surface';
+import { belowSurface, heightOver, isOblate, lowestHeight, surfaceImpact } from './spheroid';
 import {
   AIR_RULES, FACES, PACKET_AERO, airOf, airTopRadius, density, shieldById,
   type AeroShape, type AirTrim, type Face, type HeatShield, type Material,
 } from './aero';
 import {
-  NO_PUSH, airGridStep, coldSkin, coolTo, copySample, flyAir, newSample, quatOf, sampleAt, skinStepAll,
+  NO_PUSH, airGridStep, airHeight, coldSkin, coolTo, copySample, flyAir, newSample, quatOf, sampleAt, skinStepAll,
   type AirCtx, type AirSample, type Attitude, type Push, type Skin,
 } from './airflight';
 
@@ -174,7 +175,7 @@ export function findEvent(parent: Body, el: Elements, t0: number, air = false): 
   const mu = parent.def.mu;
   let best: Event = { t: t0 + (el.e < 1 ? period(el.a, mu) : 20 * YEAR), kind: 'orbit', body: null };
   if (periapsis(el) < parent.def.radius) {
-    const t = timeAtRadius(el, mu, parent.def.radius, t0, true);
+    const t = surfaceImpact(parent.def, el, mu, t0); // the sphere, or an oblate body's spheroid (spheroid.ts)
     if (t !== null && t < best.t) best = { t, kind: 'impact', body: null };
   }
   const top = air ? airTopRadius(parent.def) : 0;
@@ -405,7 +406,7 @@ export function flyBurn(s: FlightState, dir: Vec3, dv: number, accel: number, tr
   let seg: Trace | null = null, tMark = -Infinity;
   let lowest = Infinity;
   for (let remaining = dv; remaining > 1e-9; ) {
-    lowest = Math.min(lowest, Math.hypot(s.r.x, s.r.y, s.r.z) - s.parent.def.radius);
+    lowest = Math.min(lowest, heightOver(s.parent.def, s.r));
     if (trace && (!seg || seg.parent !== s.parent)) {
       seg = { parent: s.parent, t0: s.t, t1: s.t, pts: [s.r.x, s.r.y, s.r.z] };
       trace.push(seg);
@@ -958,7 +959,7 @@ export class Ship {
     thrustAdvance(this, pushDir, a, Infinity, Math.min(dtMax, cap));
     this.dvSpent += (main + rcs) * (this.t - t0);
     if (ground) this.checkGround(ground);
-    else if (Math.hypot(this.r.x, this.r.y, this.r.z) < this.parent.def.radius) {
+    else if (belowSurface(this.parent.def, this.r)) {
       this.crashed = true;
       this.free = false;
     }
@@ -1196,7 +1197,7 @@ export class Ship {
       // Over known ground a ship on a path into the body stays in free flight, where the
       // true ground is felt: on rails only the mean radius is (and Midbay is 680 m below it).
       const el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
-      if (periapsis(el) < this.parent.def.radius) return;
+      if (lowestHeight(this.parent.def, el, this.parent.def.mu) < 0) return;
     }
     this.free = on;
     if (!on) {
@@ -1345,7 +1346,7 @@ export class Ship {
     const b = this.parent;
     const skin = {} as Record<Face, Material>;
     for (const f of FACES) skin[f] = this.skinOf(f);
-    return { mu: b.def.mu, R: b.def.radius, air: airOf(b.def)!, w: bodyFrame(b, this.t).w, shape: this.aero, mass: this.airMass, skin };
+    return { mu: b.def.mu, R: b.def.radius, oblate: isOblate(b.def) ? b.def : undefined, air: airOf(b.def)!, w: bodyFrame(b, this.t).w, shape: this.aero, mass: this.airMass, skin };
   }
 
   /** Fit (or take off, null) a heat shield; an ablator comes new. */
@@ -1394,7 +1395,7 @@ export class Ship {
     const powered = this.free && this.controls.main > 0;
     if (!trim && !powered) {
       // Above what the thrusters can hold, she swings tail-first.
-      const h = Math.hypot(this.r.x, this.r.y, this.r.z) - ctx.R;
+      const h = airHeight(ctx, this.r, Math.hypot(this.r.x, this.r.y, this.r.z));
       const w = ctx.w, r = this.r;
       const vx = this.v.x - (w.y * r.z - w.z * r.y), vy = this.v.y - (w.z * r.x - w.x * r.z), vz = this.v.z - (w.x * r.y - w.y * r.x);
       const q = 0.5 * airDensity(ctx, h) * (vx * vx + vy * vy + vz * vz);
@@ -1438,7 +1439,7 @@ export class Ship {
     else if (this.armed && this.node) tMax = Math.min(tMax, Math.max(this.t + 1e-6, this.burnStart()));
     const ground = this.ground;
     const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
-    const clearance = rm - this.parent.def.radius > GROUND_CEILING ? null : ground ? this.groundClearance(ground) : rm - this.parent.def.radius;
+    const clearance = rm - this.parent.def.radius > GROUND_CEILING ? null : ground ? this.groundClearance(ground) : heightOver(this.parent.def, this.r);
     const t0 = this.t;
     const dt = airGridStep(ctx, c.att, c.push, this.r, this.v, this.t, tMax, s0, { clearance, powered: this.free && (c.main > 0 || c.rcs > 0) });
     this.t = t0 + dt;
@@ -1475,7 +1476,7 @@ export class Ship {
     if (ground) {
       this.checkGround(ground);
       if (this.crashed || this.landed) { this.airNow = null; return; }
-    } else if (Math.hypot(this.r.x, this.r.y, this.r.z) < this.parent.def.radius) {
+    } else if (belowSurface(this.parent.def, this.r)) {
       this.burn = null;
       this.nodes = [];
       this.armed = false;
@@ -1778,7 +1779,7 @@ export class Ship {
       // A planned burn low over known ground meets the true ground, not the mean radius.
       this.checkGround(ground);
       if (this.crashed || this.landed) return;
-    } else if (Math.hypot(this.r.x, this.r.y, this.r.z) < this.parent.def.radius) {
+    } else if (belowSurface(this.parent.def, this.r)) {
       this.burn = null;
       this.nodes = [];
       this.armed = false;
@@ -2112,7 +2113,7 @@ export interface AirPredict {
 
 /** A leg through air from (r, v) at t: the path, and how it ends (airflight.ts flyAir, coarse steps). */
 function airLeg(parent: Body, r: Vec3, v: Vec3, t: number, a: AirPredict, planned: boolean): { patch: Patch; end: string } {
-  const ctx: AirCtx = { mu: parent.def.mu, R: parent.def.radius, air: airOf(parent.def)!, w: bodyFrame(parent, t).w, shape: a.shape, mass: a.mass, skin: a.skin };
+  const ctx: AirCtx = { mu: parent.def.mu, R: parent.def.radius, oblate: isOblate(parent.def) ? parent.def : undefined, air: airOf(parent.def)!, w: bodyFrame(parent, t).w, shape: a.shape, mass: a.mass, skin: a.skin };
   const res = flyAir(ctx, { trim: a.trim, q: a.q }, r, v, t, { coarse: true, every: 2, skin: a.now, hull: a.hull, maxSteps: 30000, tMax: t + 3 * 86400, swing: true });
   let pts = res.path;
   if (pts.length > 3 * 1500) {

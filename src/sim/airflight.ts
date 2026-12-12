@@ -19,6 +19,8 @@
 import { elementsFromState, meanMotion, stateAt, vec3, type Elements, type Vec3 } from './kepler';
 import { qFromAxes, qrotate, type Quat } from './quat';
 import { bodyFrame } from './surface';
+import { surfaceRadius } from './spheroid';
+import type { BodyDef } from './sol';
 import type { Body } from './system';
 import {
   FACES, MATERIALS, airHere, aeroForce, airTopRadius, coolSkin, faceHeating, heatDamage, loadDamage, newForce, scaleHeight, skinStep, trimAxes,
@@ -34,6 +36,12 @@ export interface AirCtx {
   mu: number;
   /** Mean radius, m. */
   R: number;
+  /**
+   * An oblate body (BodyDef.polar set, as Saturn): heights are then measured
+   * over its spheroid (spheroid.ts), whose equatorial radius is R. Absent: over
+   * the sphere of radius R.
+   */
+  oblate?: BodyDef;
   air: Air;
   /** The body's angular velocity, system axes, rad/s (the air turns with it). */
   w: Vec3;
@@ -100,6 +108,9 @@ const hereS: AirHere = { rho: 0, T: 0, a: 0, lambda: 0 };
 const noseS = vec3(), zS = vec3();
 const forceS = newForce();
 
+/** Height over the body's surface (the 1 bar level of a giant) at r, |r| = rm, m. */
+export const airHeight = (ctx: AirCtx, r: Vec3, rm: number): number => rm - (ctx.oblate ? surfaceRadius(ctx.oblate, r) : ctx.R);
+
 /** Total acceleration (gravity, her push and the air's), into out. */
 function accelAt(ctx: AirCtx, att: Attitude, push: Push, r: Vec3, v: Vec3, out: Vec3): void {
   const rm = Math.hypot(r.x, r.y, r.z);
@@ -107,7 +118,7 @@ function accelAt(ctx: AirCtx, att: Attitude, push: Push, r: Vec3, v: Vec3, out: 
   out.x = k * r.x + push.a.x;
   out.y = k * r.y + push.a.y;
   out.z = k * r.z + push.a.z;
-  airHere(ctx.air, rm - ctx.R, hereS);
+  airHere(ctx.air, airHeight(ctx, r, rm), hereS);
   if (!(hereS.rho > 0)) return;
   airRel(ctx, r, v, vrelS);
   axesNow(att, r, vrelS, noseS, zS);
@@ -161,7 +172,7 @@ export function copySample(a: AirSample, out: AirSample = newSample()): AirSampl
 /** The air and her heating at a state. `push` for the loads felt and the drive's shielding of her tail. */
 export function sampleAt(ctx: AirCtx, att: Attitude, push: Push, r: Vec3, v: Vec3, out: AirSample = newSample()): AirSample {
   const rm = Math.hypot(r.x, r.y, r.z);
-  out.h = rm - ctx.R;
+  out.h = airHeight(ctx, r, rm);
   const here = airHere(ctx.air, out.h);
   out.rho = here.rho;
   out.T = here.T;
@@ -384,7 +395,7 @@ export function flyAir(
   const skin = o.skin ? { T: { ...o.skin.T }, Q: { ...o.skin.Q }, abl: o.skin.abl, t } : coldSkin(t);
   let hull = o.hull ?? 1;
   const push = o.push ?? NO_PUSH;
-  const top = ctx.R + ctx.air.top, ground = ctx.R + (o.ground ?? 0);
+  const top = ctx.air.top, ground = o.ground ?? 0; // heights over the surface
   const path: number[] = [r.x, r.y, r.z];
   const every = o.every ?? 0;
   let mark = t;
@@ -399,8 +410,8 @@ export function flyAir(
   let end: AirPass['end'] = 'time', steps = 0;
   const tMax = o.tMax ?? t0 + 86400, maxSteps = o.maxSteps ?? 400000;
   while (t < tMax && steps < maxSteps) {
-    const rm = Math.hypot(r.x, r.y, r.z);
-    const clearance = rm - ground < 30e3 ? rm - ground : null;
+    const hg = airHeight(ctx, r, Math.hypot(r.x, r.y, r.z)) - ground;
+    const clearance = hg < 30e3 ? hg : null;
     const dt = airGridStep(ctx, att, push, r, v, t, tMax, s0, { clearance, coarse: o.coarse });
     t += dt;
     steps++;
@@ -417,9 +428,9 @@ export function flyAir(
     const next = swingAt(s0);
     if (next !== att) { att = next; sampleAt(ctx, att, push, r, v, s0); }
     if ((d.broken || hull <= 0) && AIR_RULES.wreck) { end = 'wreck'; break; }
-    const rn = Math.hypot(r.x, r.y, r.z);
-    if (rn <= ground) { end = 'ground'; break; }
-    if (rn > top && s1.vUp > 0) { end = 'out'; break; }
+    const hn = airHeight(ctx, r, Math.hypot(r.x, r.y, r.z));
+    if (hn <= ground) { end = 'ground'; break; }
+    if (hn > top && s1.vUp > 0) { end = 'out'; break; }
   }
   path.push(r.x, r.y, r.z);
   return { end, t, r, v, path, hull: Math.max(0, hull), skin, peak, steps };

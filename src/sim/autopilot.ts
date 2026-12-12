@@ -14,6 +14,7 @@ import {
 } from './kepler';
 import { lambert } from './lambert';
 import { airTopRadius } from './aero';
+import { lowestHeight } from './spheroid';
 import {
   exitFrame, flyBurn, nodeFromDeltaV, nodeMagnitude, predictFrom, simulateBurn,
   type FlightState, type ManeuverNode, type Ship,
@@ -307,7 +308,7 @@ function aimTransfer(
     if (Math.abs(rp / rpWant - 1) < 0.02) break;
     b *= impactParameter(rpWant, speed, G.def.mu) / impactParameter(rp, speed, G.def.mu);
   }
-  if (!best || periapsis(best.el) < G.def.radius * 1.02 || Math.abs(periapsis(best.el) / rpWant - 1) > 0.25) return null;
+  if (!best || lowestHeight(G.def, best.el, G.def.mu) < G.def.radius * 0.02 || Math.abs(periapsis(best.el) / rpWant - 1) > 0.25) return null;
   return [best.node, circulariseAtPeriapsis(G, best.el, -Infinity)!];
 }
 
@@ -360,7 +361,7 @@ function planDirect(ship: Ship, G: Body): LegPlan {
       const L = lambert(s.r, g.r, tof, mu, h);
       if (!L) continue;
       // Reject transfers that dive into the body we are leaving.
-      if (dot(s.r, L.v1) < 0 && periapsis(elementsFromState(s.r, L.v1, mu, t1)) < P.def.radius + 50e3) continue;
+      if (dot(s.r, L.v1) < 0 && lowestHeight(P.def, elementsFromState(s.r, L.v1, mu, t1), mu) < 50e3) continue;
       const dv = sub(L.v1, s.v), vinf = sub(L.v2, g.v);
       // Delta-v, plus a small charge for waiting (1 m/s an hour) so that a
       // slightly cheaper burn days away does not beat a good one now.
@@ -566,7 +567,7 @@ function planDescent(ship: Ship): LegPlan {
 /** Ship is passing through, or in a lopsided orbit: brake into a circle at periapsis. */
 function planCapture(ship: Ship): LegPlan {
   const P = ship.parent;
-  if (periapsis(ship.el) < P.def.radius * 1.02) return failed(`Trajectory hits ${P.def.name}`);
+  if (lowestHeight(P.def, ship.el, P.def.mu) < P.def.radius * 0.02) return failed(`Trajectory hits ${P.def.name}`); // over a spheroid for an oblate body (spheroid.ts)
   const node = circulariseAtPeriapsis(P, ship.el, ship.t + 30) ?? brakeIntoCircleNow(P, ship);
   if (!node) return failed(`Already past closest approach to ${P.def.name}`);
   return planned(`Capturing at ${P.def.name}: burn in ${fmtT(node.t - ship.t)}, ${fmtV(nodeMagnitude(node))}`, [node]);
