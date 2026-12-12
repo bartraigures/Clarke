@@ -3391,6 +3391,8 @@ renderer.setAnimationLoop(() => {
     }
   }
   placeWorld(cx, cy, cz);
+  // Inside Rama the Sun is behind 100 m of hull: no globe or glare showing through it.
+  if (ramaEye.on && ramaBody()) viewOfBody.get(here().root)!.object.visible = false;
   updateRocks(); // the rocks near the eye, on the patch just placed
   updateSkins((b) => viewOfBody.get(b)!.object);
   // The lamps stay in the scene and are dimmed to nothing when off; on, fx dims them as the lit station comes close.
