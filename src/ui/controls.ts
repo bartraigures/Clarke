@@ -1,11 +1,14 @@
 // The controls popup: every key and gesture, grouped by topic, the groups that
 // matter now first. Built from ui/controlsdata.ts (the one table). Toggled by
 // ? (or /), the Controls button beside Save/Load, or the touch bar's ?; Esc closes it.
-// A one-line hint ("? controls") shows for the first few sessions only.
+// A one-line hint ("? controls") shows for the first few sessions only. A Manual
+// link opens the player's manual (public/manual/) in a new tab.
 
 import { CONTROL_GROUPS, entryCaps, groupOrder, hintSession, relevantGroups, type ControlContext } from './controlsdata';
 
 const HINT_KEY = 'space.controls.hint';
+/** The player's manual (public/manual/, served beside the game). */
+const MANUAL_URL = import.meta.env.BASE_URL + 'manual/';
 
 const CSS = `
 #controls { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 30;
@@ -16,6 +19,8 @@ const CSS = `
 #controls .head i { color: #6f8a7e; font-style: normal; }
 #controls button { font: inherit; color: #b9d7c8; background: #12211f; border: 1px solid #2c4a45; border-radius: 2px; padding: 2px 8px; cursor: pointer; }
 #controls button:hover { background: #1c3632; color: #fff; }
+#controls a.manual { color: #b9d7c8; background: #12211f; border: 1px solid #2c4a45; border-radius: 2px; padding: 2px 8px; text-decoration: none; }
+#controls a.manual:hover { background: #1c3632; color: #fff; }
 #controls .groups { columns: 270px 3; column-gap: 18px; }
 #controls .group { break-inside: avoid; margin: 0 0 10px; }
 #controls .group h3 { margin: 0 0 3px; font-size: 12px; font-weight: 600; color: #8fb3a3; letter-spacing: 0.06em;
@@ -98,7 +103,7 @@ export function createControlsUi(opts: { touch: boolean }): ControlsUi {
       }).join('');
       return `<div class="group${now.has(g.id) ? ' now' : ''}"><h3>${esc(g.title.toUpperCase())}</h3>${rows}</div>`;
     }).join('');
-    el.innerHTML = `<div class="head"><span class="title">CONTROLS</span><i>? or Esc to close</i><button data-x>Close</button></div><div class="groups">${groups}</div>`;
+    el.innerHTML = `<div class="head"><span class="title">CONTROLS</span><i>? or Esc to close</i><a class="manual" href="${MANUAL_URL}" target="_blank" rel="noopener" title="The player's manual and quick start, in a new tab">Manual</a><button data-x>Close</button></div><div class="groups">${groups}</div>`;
   };
   el.addEventListener('click', (e) => {
     if ((e.target as HTMLElement).closest('[data-x]')) ui.close();

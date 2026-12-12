@@ -1,0 +1,701 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clarke: manual</title>
+<link rel="stylesheet" href="manual.css">
+</head>
+<body>
+<div class="topbar">
+  <span class="brand">CLARKE</span>
+  <a href="./">Guide</a>
+  <a href="quickstart.html">Quick start</a>
+  <a class="here" href="manual.html">Manual</a>
+  <a href="#keys">Keys</a>
+  <a class="play" href="../">Play the game &rarr;</a>
+</div>
+
+<div class="with-side">
+<nav class="side">
+  <details open>
+    <summary>CONTENTS</summary>
+    <ol>
+      <li><a href="#view">1. Getting around the view</a></li>
+      <li><a href="#time">2. Time and warp</a></li>
+      <li><a href="#orbits">3. Orbits made simple</a>
+        <ol>
+          <li><a href="#pe-ap">Periapsis and apoapsis</a></li>
+          <li><a href="#dv">&Delta;v and fuel</a></li>
+          <li><a href="#nodes">Manoeuvre nodes</a></li>
+        </ol>
+      </li>
+      <li><a href="#autopilot">4. The autopilot</a>
+        <ol>
+          <li><a href="#modes">Economy, Wait, Fast</a></li>
+          <li><a href="#arrival">Arrival choices</a></li>
+          <li><a href="#refusals">When it refuses</a></li>
+        </ol>
+      </li>
+      <li><a href="#docking">5. Docking</a>
+        <ol><li><a href="#hand">Hand flying</a></li></ol>
+      </li>
+      <li><a href="#trade">6. Stations and trade</a>
+        <ol><li><a href="#goods">The goods</a></li><li><a href="#services">Fuel, repairs, yards</a></li></ol>
+      </li>
+      <li><a href="#landing">7. Landing</a>
+        <ol><li><a href="#touchdown">Touchdown rules</a></li><li><a href="#earth">Landing on Earth</a></li></ol>
+      </li>
+      <li><a href="#fleet">8. Ships and the fleet</a>
+        <ol><li><a href="#classes">The classes</a></li><li><a href="#cradles">Cradles</a></li></ol>
+      </li>
+      <li><a href="#mining">9. Mining and rocks</a>
+        <ol><li><a href="#digging">Digging ore</a></li><li><a href="#grapple">The grapple</a></li><li><a href="#boulders">Boulders and delivery</a></li><li><a href="#rings">Saturn's rings</a></li></ol>
+      </li>
+      <li><a href="#air">10. Atmospheres</a></li>
+      <li><a href="#stars">11. Between the stars</a>
+        <ol><li><a href="#carriers">Carriers</a></li><li><a href="#relativity">Relativity</a></li><li><a href="#alone">Flying alone</a></li></ol>
+      </li>
+      <li><a href="#others">12. Other ships</a></li>
+      <li><a href="#saving">13. Saving and loading</a></li>
+      <li><a href="#settings">14. Settings and performance</a></li>
+      <li><a href="#credits">15. Credits</a></li>
+      <li><a href="#glossary">16. Glossary</a></li>
+      <li><a href="#keys">Key reference</a></li>
+    </ol>
+  </details>
+</nav>
+
+<main>
+<h1>MANUAL</h1>
+<p class="lead">Everything in the game, one topic at a time. New players should read the <a href="quickstart.html">quick start</a> first.</p>
+<p>The game is set in the real solar system at its real size. Ships move on real orbits, under gravity, and every trip takes real time.
+The one invented thing is the drive fuel, <b>caloric</b>, which lets ships burn their engines for days. Anything the autopilot does, you can also do by hand.</p>
+
+<!-- ============================================================ 1 -->
+<h2 id="view">1. Getting around the view</h2>
+<h3>The camera</h3>
+<ul>
+  <li><kbd class="g">drag</kbd> turns the camera round whatever it is centred on. <kbd class="g">wheel</kbd> zooms. On a touch screen, drag with one finger and pinch to zoom.</li>
+  <li>The camera always centres on one thing, its <b>focus</b>. The HUD shows it (<em>focus &hellip; camera &hellip; away</em>).</li>
+  <li><kbd class="g">click</kbd> a name label to focus on it. <kbd>[</kbd> and <kbd>]</kbd> step to the previous or next body.</li>
+  <li><kbd>C</kbd> puts the focus back on your ship.</li>
+</ul>
+<p>Distances are real, so most of space is empty. Zoom out a long way from the Earth and the Moon becomes a dot; zoom out further and the Earth does too.
+The labels show where things are.</p>
+
+<h3>Labels, orbits and stars</h3>
+<ul>
+  <li><kbd>O</kbd> shows or hides orbit lines, including your ship's predicted path.</li>
+  <li><kbd>L</kbd> cycles how many star names are shown in the sky. While you fly by hand, <kbd>L</kbd> is a thruster key instead.</li>
+  <li><kbd class="g">click</kbd> a star in the sky to open its fact sheet. <kbd>Esc</kbd> clears the selected star.</li>
+  <li><kbd>V</kbd> switches to the port view: looking out of your docking port, for docking by hand.</li>
+  <li><kbd>F</kbd> switches the floodlights on or off.</li>
+</ul>
+
+<h3>The star map</h3>
+<p><kbd>M</kbd> opens a 3D map of the nearby stars (from a real catalogue of about 11,700 stars). <kbd>M</kbd> or <kbd>Esc</kbd> closes it.</p>
+<ul>
+  <li><kbd class="g">drag</kbd> turns the map, <kbd class="g">wheel</kbd> zooms it.</li>
+  <li><kbd class="g">click</kbd> a star to select it. Double-click centres the map on it.</li>
+  <li><kbd>C</kbd> centres on the selected star. <kbd>Z</kbd> centres on your ship.</li>
+  <li>While the map is open, only its own keys and the time keys (<kbd>,</kbd> <kbd>.</kbd> <kbd>Space</kbd>) work.</li>
+</ul>
+<figure class="shot" data-todo="The star map (m) with a nearby star selected (e.g. Toliman / Alpha Centauri), its label highlighted and the map bar at the bottom right showing the selection.">
+  <figcaption>The star map with a star selected.</figcaption>
+</figure>
+
+<!-- ============================================================ 2 -->
+<h2 id="time">2. Time and warp</h2>
+<p>Real distances mean real waits: about five days to the Moon on an economical course, months to Mars. Time warp speeds the game clock up.</p>
+<ul>
+  <li><kbd>.</kbd> warps faster, <kbd>,</kbd> slower. The steps are x1, x10, x100, x1,000 and so on up to x10,000,000.
+    Two more steps, up to x1,000,000,000, are open only on a crossing between the stars.</li>
+  <li><kbd>Space</kbd> pauses and resumes.</li>
+  <li>The HUD's top line shows the date (UTC) and the rate in use.</li>
+</ul>
+<h3>Warping through burns</h3>
+<p>You can keep warp on while the engine burns. The game does the physics properly at any rate, so the result is the same as at x1.
+But it eases the rate down before a planned burn starts so you see it begin. When that happens the HUD says <em>holding for burn</em> and shows the rate you asked for.</p>
+<p>Warp is also capped in some places:</p>
+<ul>
+  <li>low over the ground, and while the landing autopilot is working;</li>
+  <li>while flying by hand in free flight (x100 at most);</li>
+  <li>inside an atmosphere, where the rate depends on how fast things change. Warp stops when you leave the air;</li>
+  <li>moving fast through Saturn's rings.</li>
+</ul>
+<p>Warp drops back to x1 when you dock and when an autopilot finishes.</p>
+
+<!-- ============================================================ 3 -->
+<h2 id="orbits">3. Orbits made simple</h2>
+<p>An orbit is falling round a world while moving sideways fast enough to keep missing it. In a 400 km orbit round the Earth that takes about 7.7 km/s,
+and one lap takes about an hour and a half. With the engine off, a ship stays on its orbit for ever. You need fuel only to <em>change</em> orbit.</p>
+
+<h3 id="pe-ap">Periapsis and apoapsis</h3>
+<p>Most orbits are ellipses, a little lopsided. The lowest point is the <b>periapsis</b> (<b>Pe</b>) and the highest is the <b>apoapsis</b> (<b>Ap</b>).
+The HUD shows both as heights above the surface, with the time for one lap (the <b>period</b>):</p>
+<p><code>orbit   Earth   alt 400 km   7.67 km/s<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Pe 397 km   Ap 403 km   period 1h 32m</code></p>
+<p>If Pe is below the ground, you are going to hit it; the HUD then says <em>hits &hellip; in &hellip;</em>.
+If the orbit is not closed at all, it says <em>escape trajectory</em>: you are leaving that world for good.</p>
+<div class="physics">
+  <p>The rules of thumb that every orbit follows:</p>
+  <ul>
+    <li>Speed up (burn <b>prograde</b>, forwards along your path) and the far side of the orbit rises.</li>
+    <li>Slow down (burn <b>retrograde</b>) and the far side drops.</li>
+    <li>So to raise your lowest point, burn prograde at your highest point, and the other way round.</li>
+    <li>Higher orbits are slower and take longer per lap. To catch something ahead of you, you drop lower, not speed up.</li>
+  </ul>
+</div>
+
+<h3>Spheres of influence</h3>
+<p>Near the Earth, the Earth's gravity rules; far from it, the Sun's does. The game switches your orbit from one to the other at the edge
+(the <b>sphere of influence</b>). The HUD says when the next switch comes: <em>Moon encounter in &hellip;</em> or <em>leaves Earth in &hellip;</em>.</p>
+
+<h3 id="dv">&Delta;v and fuel</h3>
+<p><b>&Delta;v</b> ("delta-v") is how much your ship can change its speed with the fuel aboard. Every manoeuvre costs some.
+The HUD shows <em>fuel</em> (how full the tanks are) and <em>&Delta;v left</em>. Cargo makes the ship heavier, so a full hold means less &Delta;v and slower acceleration.</p>
+<div class="physics">
+  <p>Why going faster costs so much more fuel. A coasting transfer between two orbits needs a push at each end, and nothing in between.
+  A Fast trip accelerates half way and brakes the other half. Its &Delta;v grows with the distance and with how hard you push:
+  to halve the trip time, you need about twice the &Delta;v. Earth to Mars by coasting needs a few km/s and takes months.
+  At a steady 1 g it takes a few days, but needs over a thousand times as much &Delta;v.</p>
+  <p>The Packet's caloric torch throws its exhaust out at 10,000 km/s, so she can afford that. Smaller landers use plain hydrogen
+  heated to 10 km/s, and their &Delta;v is counted in single km/s. They cannot fly Fast.</p>
+</div>
+
+<h3 id="nodes">Manoeuvre nodes and burns</h3>
+<p>A <b>manoeuvre node</b> is a planned burn: a time, and a change of speed in three directions. The <b>MANOEUVRE PLAN</b> half of the autopilot panel edits it.</p>
+<ol class="steps">
+  <li>Press <kbd>N</kbd> (or <b>New node</b>). A node appears ten minutes ahead on your orbit.</li>
+  <li>Move it in time with the <b>&minus;10m</b> &hellip; <b>+10m</b> buttons, or jump it to <b>At Pe</b> or <b>At Ap</b>.</li>
+  <li>Set the burn with the <b>Prograde</b>, <b>Normal</b> and <b>Radial</b> rows (steps of 10 and 100 m/s, or type a number).
+    Prograde is along your path; normal tilts the orbit's plane; radial points away from the world.</li>
+  <li>Read the result underneath: the new Pe and Ap, encounters, and a warning in red if it hits something. With orbits on (<kbd>O</kbd>) the new path is drawn.</li>
+  <li>Press <b>Arm auto-burn</b>, or <b>Arm and warp to burn</b>. The ship turns and fires at the right moment, centred on the node.</li>
+</ol>
+<p><b>Clear</b> removes the node and cancels any autopilot course. The HUD shows <em>BURNING &hellip; to go</em> while the engine runs.</p>
+
+<!-- ============================================================ 4 -->
+<h2 id="autopilot">4. The autopilot</h2>
+<p>The <b>AUTOPILOT</b> panel (top right; the <b>Autopilot</b> button on a touch screen) plans and flies whole journeys.
+It plots one leg at a time: leave orbit, cross, arrive. It shows its plan as manoeuvre nodes and flies them itself. You only need to turn up time warp.</p>
+<figure class="shot" data-todo="The AUTOPILOT panel with the Go to menu open, showing the grouped list (Earth with High Dock, the Moon with Port Tranquil and Midbay Hard, Mars...), and the Fast / Economy / Wait for window buttons.">
+  <figcaption>The autopilot panel with the Go to menu open.</figcaption>
+</figure>
+<h3>Destinations</h3>
+<p><b>Go to</b> lists every planet, moon, station, dwarf planet, asteroid and comet in the system, grouped by planet. Surface bases are marked &#9661; under their world.
+Then come <b>Your ships</b> (&#9670;), the visiting objects if any, and the stars.</p>
+
+<h3 id="modes">Economy, Wait for window, Fast</h3>
+<div class="scroll"><table>
+  <tr><th>Button</th><th>What it does</th><th>Cost</th></tr>
+  <tr><td><b>Economy</b></td><td>Leaves now on a coasting transfer: one burn to leave, a long coast, one burn to arrive.</td><td>Nearly free. Days to the Moon, months to the planets.</td></tr>
+  <tr><td><b>Wait for window</b></td><td>The same, but first waits in orbit for the cheapest departure date. Warp through the wait.</td><td>The least fuel. You may wait weeks or months.</td></tr>
+  <tr><td><b>Fast</b></td><td>Burns the whole way at full thrust: accelerate, turn over half way, brake into orbit.</td><td>Hours to the Moon, days to the planets, but a lot of caloric.</td></tr>
+</table></div>
+<div class="physics">
+  <p>Why windows matter. The planets move. A coasting transfer to Mars only works when Mars will be at the far end of your path when you get there.
+  That lines up about every 26 months. Leave at the wrong time and the trip costs much more &Delta;v, or takes much longer. <b>Wait for window</b> finds the good date for you.</p>
+</div>
+<p>Fast trips need enough &Delta;v. If the tanks cannot cover it, the autopilot says how much is needed and how much you have.</p>
+
+<h3 id="arrival">Arrival choices</h3>
+<ul>
+  <li><b>At a planet or moon:</b> a <b>Circular</b> orbit at a height you choose, or an <b>Elliptical</b> one with a low and a high point.
+    At a ringed planet there is also <b>Ring orbit</b> (see <a href="#rings">Saturn's rings</a>).</li>
+  <li><b>At a station:</b> <b>Dock, from</b> a distance (arrive that far off, then dock automatically), <b>Hold at</b> (sit beside it, sharing its orbit),
+    or <b>Circle at</b> (loop round it once per orbit).</li>
+  <li><b>At a surface base:</b> the autopilot flies to a 50 km orbit over the equator (higher over tall mountains), then lands on a free pad.</li>
+  <li><b>At one of your ships:</b> it meets her and holds a few hundred metres off. A pinnace can go on to dock on her cradle.</li>
+</ul>
+<p><b>Cancel</b> (or <kbd>R</kbd> for hand control) stops any autopilot. The status line under the buttons always says what the autopilot is doing.</p>
+
+<h3>Two-press trips</h3>
+<p>Two kinds of trip are worked out in full before you commit: <b>Ring orbit</b>, and any <b>Go to</b> while clamped to a rock.
+The first press shows the arrival date, the &Delta;v and how much of the tanks it takes. Press the same button again within a minute to go.</p>
+
+<h3 id="refusals">When it refuses, and why</h3>
+<p>The autopilot says why it cannot do something. The common answers:</p>
+<ul>
+  <li><em>Standing on the ground: lift off first</em> or <em>Docked: undock first</em>.</li>
+  <li><em>Fast transfer &hellip; needs X; the tanks hold Y</em>: refuel, lighten the hold, or go Economy.</li>
+  <li><em>No transfer &hellip; found</em> or <em>Could not converge</em>: the planner could not find a path from here. Try another mode, or later.</li>
+  <li><em>Refused: the path goes into the air of &hellip;</em>: the <b>air-safety rule</b>. The autopilot will not plan a path that dips into a world's atmosphere,
+    or comes closer than a margin above it (a tenth of the air's depth, at least 10 km). Its parking orbits always sit above the air.
+    Only the landing and entry autopilots go into air on purpose.</li>
+</ul>
+<div class="limits">
+  <p>In other star systems, Economy transfers between two planets often fail to plan ("Could not converge"). The autopilot then flies a direct, fuel-limited course instead.
+  A planned burn near the edge of a sphere of influence can sometimes draw as a sawtooth line.</p>
+</div>
+
+<!-- ============================================================ 5 -->
+<h2 id="docking">5. Docking</h2>
+<p>Stations are kilometres across and have many ports on their still central hub. Only the habitat rings turn.</p>
+<h3>Automatic</h3>
+<ul>
+  <li>Choose <b>On arrival: Dock</b> in the autopilot, or</li>
+  <li>press <kbd>G</kbd> within 20 km of a station. The docking autopilot picks a free port, lines up and comes in slowly. <kbd>G</kbd> again cancels and gives you control.</li>
+  <li>A pinnace within a few km of her mother ship's free cradle docks on the cradle first.</li>
+  <li><kbd>U</kbd> undocks.</li>
+</ul>
+<h3>Capture limits</h3>
+<p>The latches catch only a gentle, square contact: ports within <b>1.2 m</b> of each other, closing at no more than <b>0.4 m/s</b>, and lined up within <b>6&deg;</b>.
+Anything harder is a collision. Under 0.5 m/s a bump does no harm; above that the hull takes damage, growing with the square of the speed. A 6 m/s blow wrecks an undamaged ship.</p>
+
+<h3 id="hand">Hand flying</h3>
+<p><kbd>R</kbd> takes hand control (and stops any autopilot). The HUD shows <em>HAND CONTROL</em>. <kbd>R</kbd> again hands back.</p>
+<div class="scroll"><table>
+  <tr><th>Keys</th><th>Action</th></tr>
+  <tr><td class="k"><kbd>W</kbd> <kbd>S</kbd></td><td>nose down / up</td></tr>
+  <tr><td class="k"><kbd>A</kbd> <kbd>D</kbd></td><td>nose left / right</td></tr>
+  <tr><td class="k"><kbd>Q</kbd> <kbd>E</kbd></td><td>roll left / right</td></tr>
+  <tr><td class="k"><kbd>I</kbd> <kbd>K</kbd></td><td>slide up / down</td></tr>
+  <tr><td class="k"><kbd>J</kbd> <kbd>L</kbd></td><td>slide left / right</td></tr>
+  <tr><td class="k"><kbd>H</kbd> <kbd>N</kbd></td><td>thrusters forward / back</td></tr>
+  <tr><td class="k"><kbd>Shift</kbd></td><td>hold for fine control</td></tr>
+  <tr><td class="k"><kbd>T</kbd></td><td>attitude hold: keep pointing the way she points now</td></tr>
+  <tr><td class="k"><kbd>=</kbd> <kbd>-</kbd> <kbd>Z</kbd> <kbd>X</kbd></td><td>main drive throttle up, down, full, cut</td></tr>
+</table></div>
+<p>These keys fire small manoeuvring thrusters, so every push changes your speed until you push the other way. In space nothing slows you down for you.</p>
+<p>To dock by hand:</p>
+<ol class="steps">
+  <li>Get within a kilometre or so, nearly still relative to the station (the autopilot's <b>Hold at</b> is a good start).</li>
+  <li>Press <kbd>V</kbd> for the port view, and <kbd>F</kbd> for floodlights if the port is in shadow.</li>
+  <li>The docking display (bottom right) shows the port as a cross, how far off line you are, the distance and closing speed, and the angle.
+    Readings turn green when they are inside the capture limits.</li>
+  <li>Turn to face the port with <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd>, then <kbd>T</kbd> to hold that attitude.</li>
+  <li>Slide onto the line with <kbd>I</kbd> <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd>, and come in with <kbd>H</kbd>, braking with <kbd>N</kbd>. Hold <kbd>Shift</kbd> for small pulses near the end.</li>
+  <li>Arrive under 0.4 m/s. The latches catch and the HUD says <em>DOCKED</em>.</li>
+</ol>
+<figure class="shot" data-todo="Hand docking at High Dock in port view (v): the port in the centre of the view, the docking display at the bottom right with its target cross and green readings, the HUD showing HAND CONTROL.">
+  <figcaption>Docking by hand in the port view.</figcaption>
+</figure>
+<div class="note"><p>While hand control is on, <kbd>N</kbd> and <kbd>L</kbd> are thruster keys. Turn hand control off to use them for a new node and star names.</p></div>
+
+<!-- ============================================================ 6 -->
+<h2 id="trade">6. Stations and trade</h2>
+<p>Dock (or land on a base's pad) and press <kbd>B</kbd> for station services. Sol has three stations and several surface bases:</p>
+<ul>
+  <li><b>High Dock</b>, in Earth orbit: farms, factories and money. Makes food, instruments, medicines, seed stock and fine goods. Short of everything that must be lifted from the ground.</li>
+  <li><b>Port Tranquil</b>, round the Moon: ice, regolith, sunlight. Distils caloric, makes structural stock. Imports food and manufactures.</li>
+  <li><b>Mars Roads</b>, round Mars: mines and reactors. Makes refined metals, rare earths, fissiles and water. Short of comforts and medicines.</li>
+  <li>Surface bases: <b>Midbay Hard</b> (Moon), <b>Fairlead Strand</b> (Mars), <b>Keelson Quay</b> (Ceres), <b>Shoal Wharf</b> (Callisto),
+    <b>Marline Hard</b> (Titan), <b>Holdfast Landing</b> and <b>Cockle Staithe</b> (Earth).</li>
+  <li>The two interstellar carriers, <b>Indiaman Meridian</b> and <b>Indiaman Halcyon</b>, keep small stores for berthed ships.</li>
+</ul>
+
+<h3>The market</h3>
+<p>Each row is one good: tonnes per unit, the station's stock, the <b>Buy</b> and <b>Sell</b> prices, the trend, <b>P/C</b> (produced or consumed here),
+and how much you hold. Buy and sell with the <b>1</b> / <b>10</b> / <b>max</b> (or <b>all</b>) buttons, or click a row and type a quantity.
+Every figure has a tip when you hover over it.</p>
+<ul>
+  <li>Prices follow stock. A station that makes a good keeps plenty and sells it cheap; one that uses it pays more.</li>
+  <li>Your own trades move the price. A big order gets dearer as you buy, and cheaper as you sell. Buying and selling at the same station always loses the small spread.</li>
+  <li>Stock drifts back to normal over two to six weeks, so a market you emptied refills.</li>
+  <li>Prices also wander slowly over the years, by up to about &plusmn;9% in Sol.</li>
+  <li>Other ships trade too. Their cargoes move stock up and down. The <b>TRAFFIC</b> board lists their arrivals and departures.</li>
+  <li>The <b>&equiv;</b> button beside a good shows its price at every port you know of. <b>HINTS</b> suggests where your hold would sell best.</li>
+</ul>
+
+<h3 id="goods">The goods</h3>
+<div class="scroll"><table>
+  <tr><th>Good</th><th>t/unit</th><th class="num">Base price</th><th>Notes</th></tr>
+  <tr><td>Water &amp; Volatiles</td><td>1</td><td class="num">14</td><td>Ice and carbon ices: drinking, air and reaction mass.</td></tr>
+  <tr><td>Caloric</td><td>1</td><td class="num">320</td><td>Drive fuel. Hazardous cargo.</td></tr>
+  <tr><td>Structural Stock</td><td>1</td><td class="num">40</td><td>Hull plate, girders, sintered regolith block.</td></tr>
+  <tr><td>Refined Metals</td><td>1</td><td class="num">85</td><td>Steel, titanium, aluminium.</td></tr>
+  <tr><td>Rare Earths</td><td>1</td><td class="num">650</td><td>For magnets and drives.</td></tr>
+  <tr><td>Fissiles</td><td>1</td><td class="num">1,100</td><td>Reactor fuel. Hazardous cargo.</td></tr>
+  <tr><td>Foodstuffs</td><td>1</td><td class="num">110</td><td>Grain, tinned and dried stores.</td></tr>
+  <tr><td>Machinery</td><td>1</td><td class="num">520</td><td>Pumps, mills, fabricators, spares.</td></tr>
+  <tr><td>Instruments</td><td>0.1</td><td class="num">260</td><td>Electronics and sensors.</td></tr>
+  <tr><td>Medicines</td><td>0.1</td><td class="num">340</td><td>Drugs, vaccines, surgical stores.</td></tr>
+  <tr><td>Seed &amp; Embryo Stock</td><td>0.05</td><td class="num">300</td><td>For new farms.</td></tr>
+  <tr><td>Fine Goods</td><td>0.1</td><td class="num">450</td><td>Wine, tea, silk: the comforts of a long voyage.</td></tr>
+  <tr><td>Art &amp; Heirlooms</td><td>0.02</td><td class="num">1,200</td><td>What cannot be sent by radio. The exotic goods of the star trade.</td></tr>
+  <tr><td>Specimens &amp; Cores</td><td>0.02</td><td class="num">900</td><td>Samples from other worlds, for laboratories.</td></tr>
+</table></div>
+<p>Prices are per unit, at a balanced market. Light goods (0.1 t a unit or less) pack a lot of value into a small hold.
+Three kinds of raw <b>ore</b> (carbonaceous, stony, metal) also appear on the board: only refineries buy them, and nobody sells them. See <a href="#mining">Mining</a>.</p>
+<div class="tip"><p>A good loop to start with: Foodstuffs or Medicines from High Dock to Port Tranquil, Caloric or Structural Stock back.
+High Dock to Mars Roads pays more per trip but takes far longer.</p></div>
+
+<h3 id="services">Fuel, repairs and yards</h3>
+<ul>
+  <li><b>Fuel:</b> <b>+10%</b> or <b>Fill</b>. You pay for the caloric (about 2% of the propellant); the reaction mass is thrown in.
+    Landers that fly on hydrogen at 10 km/s pay for the hydrogen too, off the station's water market. A station must sell caloric to refuel you.</li>
+  <li><b>Repairs:</b> <b>+10%</b> or <b>Full</b>. Each percent of hull costs metal, machinery and labour at local prices, about 120 cr at a balanced market.</li>
+  <li><b>Yards</b> (High Dock, Port Tranquil, Mars Roads and the more developed stations of other systems) fit and remove the
+    <b>mining gear</b> and the <b>rock grapple</b>, and sell, buy and hire out ships (press <kbd>6</kbd> for the fleet panel).</li>
+  <li><b>Cargo and performance:</b> the panel shows how your cargo cuts your acceleration and &Delta;v.</li>
+</ul>
+
+<!-- ============================================================ 7 -->
+<h2 id="landing">7. Landing</h2>
+<p>You can land anywhere on solid ground, not only on pads. Airless worlds and small bodies are the easy ones: the Moon, Mercury, Ceres, Callisto and many other moons, the asteroids, and the airless worlds of other systems.
+Mars, Pluto and Triton have thin air that hardly matters.</p>
+<h3>The landing autopilot</h3>
+<p>Get into orbit round the world. The panel's <b>Surface</b> row appears once you are in a low enough orbit. Then:</p>
+<ul>
+  <li><kbd>1</kbd> <b>Land at pad</b>: down on the nearest free pad of a base on this world.</li>
+  <li><kbd>2</kbd> <b>Land here</b>: down on the ground ahead, on your ground track (or straight below if hovering).</li>
+  <li><kbd>3</kbd> <b>Climb to orbit</b>: lift off and climb to a round orbit above the peaks.</li>
+  <li>Any of <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> again switches the landing autopilot off and gives you control.</li>
+</ul>
+<p>Or choose a base (&#9661;) in <b>Go to</b>: the autopilot flies there, settles into a low orbit, and lands on a free pad.</p>
+<figure class="shot" data-todo="Landing on the Moon at Midbay Hard: the ship low over the ground with legs down, the landing display at the bottom right, the HUD showing surface alt, vertical and across speeds, and AUTO LANDING.">
+  <figcaption>The landing display, coming down on the Moon.</figcaption>
+</figure>
+<h3>Landing by hand</h3>
+<p>Below 100 km the HUD adds surface figures: height, vertical speed, speed across the ground, tilt, time to impact, and when a full-thrust braking burn must start.</p>
+<ul>
+  <li><kbd>R</kbd> hand control first, then <kbd>=</kbd> and <kbd>-</kbd> throttle the main drive up and down (<kbd>Shift</kbd> for fine steps), <kbd>Z</kbd> full, <kbd>X</kbd> cut.</li>
+  <li><kbd>Y</kbd> raises or lowers the landing legs. Do not forget them.</li>
+  <li><kbd>U</kbd> lifts off once landed.</li>
+  <li><kbd>B</kbd> opens station services when you stand on a base's pad.</li>
+</ul>
+<p>The Packet lands tail-first, standing up on her legs.</p>
+
+<h3 id="touchdown">Touchdown rules</h3>
+<div class="scroll"><table>
+  <tr><th></th><th>Down</th><th>Across</th><th>Tilt</th><th>Turning</th></tr>
+  <tr><td><b>Gentle</b> (no harm)</td><td>&le; 2 m/s</td><td>&le; 1 m/s</td><td>&le; 5&deg;</td><td>&lt; 1&deg;/s</td></tr>
+  <tr><td><b>Crash</b> (ship lost)</td><td>&gt; 6 m/s</td><td>&gt; 3 m/s</td><td>&gt; 12&deg;</td><td>&gt; 4&deg;/s</td></tr>
+</table></div>
+<p>Between the two, the landing is <b>hard</b>: the legs bottom out and the hull takes damage, more the harder you hit.
+Generated worlds add their own ground: steep slopes topple a ship, and molten rock and open sea are lost whatever the speed.</p>
+<h3>Which worlds</h3>
+<ul>
+  <li>The landing autopilot flies where gravity is no more than half your ship's thrust (about 0.5 g for the Packet). Up to 0.7 of her thrust you can still land by hand; above that there is no margin to hover, and landing is refused.</li>
+  <li>No ship lands on gas or ice giants (no surface), on Venus, or on any world hotter than 700 K.</li>
+  <li>Worlds with thick air need a ship rated for it. Titan's air is thick but slow, and the Packet can come down through it. Earth's needs the <b>Lighter</b>.</li>
+</ul>
+
+<h3 id="earth">Landing on Earth with the Lighter</h3>
+<p>The <b>Lighter</b> is the air lander: a 40 m cone on a 16 m heat shield. She enters base first, like a capsule, trims with four flaps, and lands on eight engines set into the shield.
+Buy or hire one at High Dock's yard (fleet panel, <kbd>6</kbd>), switch to her, and choose <b>Holdfast Landing</b> (a coastal port) or <b>Cockle Staithe</b> (a plateau field) in <b>Go to</b>.
+She flies the whole entry herself: down through the air on her shield with the engine covers closed, then the covers open for the landing burn.</p>
+<p>Under air the sky is drawn from the world's own air and star: blue over the Earth, other colours elsewhere. The ground is lit by the sky.</p>
+<p>The sea is not a landing ground. The landing autopilot refuses to come down on open water ("That is open sea"), and a hand landing in the sea loses the ship.</p>
+<div class="limits">
+  <p>The landing autopilot has trouble above about 0.6 g; heavier worlds are for hand landing. The last approach to a pad can creep sideways slowly.
+  There is a short hitch the first time a base comes into view. On Earth the ground is a smooth sphere with fine roughness: the coastline is in the map, but the sea's surface is not modelled.</p>
+</div>
+
+<!-- ============================================================ 8 -->
+<h2 id="fleet">8. Ships and the fleet</h2>
+<p>Press <kbd>6</kbd> for the fleet panel. It lists every ship you own or hire, where she is, her fuel, cargo and hull, with buttons to
+<b>fly</b> her (switch to her), <b>view</b> her, <b>rename</b> her, and work her cradle. Docked at a yard, it also lets you <b>buy</b>, <b>sell</b> and <b>hire</b>.</p>
+<p>Your purse is shared. Each ship's hold and fittings stay with her. Ships you are not flying carry on under real physics: they coast on their orbits, ride their station or stand on the ground.
+You cannot switch away from a ship while she is under power or an autopilot is flying her.</p>
+
+<h3 id="classes">The classes</h3>
+<div class="scroll"><table>
+  <tr><th>Class</th><th>What she is</th><th class="num">Price</th><th class="num">Hire</th></tr>
+  <tr><td><b>Packet</b></td><td>Your first ship. 112 m, five decks, 300 t hold, 1 g torch drive, 8,000 km/s of &Delta;v when empty. Lands tail-first. Carries one pinnace on a cradle under her keel. Takes mining gear and a grapple.</td><td class="num">1,500,000</td><td class="num">-</td></tr>
+  <tr><td><b>Hoy</b></td><td>Asteroid tug. 41 m, crew of three, strong and slow. Runs on water at 120 km/s. Almost no hold, no legs. Takes a grapple.</td><td class="num">180,000</td><td class="num">-</td></tr>
+  <tr><td><b>Pinnace</b></td><td>Lander for airless worlds. 28 m on four legs, 20 t of crew and cargo, 4.5 km/s laden on hydrogen: a round trip to the Moon's surface on one fill. Mars only if she can refuel to climb back. Rides a Packet's or a barque's cradle.</td><td class="num">45,000</td><td class="num">150 a day</td></tr>
+  <tr><td><b>Lighter</b></td><td>Air lander, for Earth and other worlds with thick air (and airless ones). 40 m cone, 20 t of crew and cargo, ablative heat shield. Too big for the Packet's cradle: station-based, or on a barque's middle cradle.</td><td class="num">120,000</td><td class="num">400 a day</td></tr>
+  <tr><td><b>Barque</b></td><td>Exploration mother ship. 180 m of open truss with a spinning habitat ring, 150 t hold, 0.5 g. Cradles for two pinnaces and a lighter. Never lands. Rides an Indiaman's great berth between the stars. Built only at the biggest yards (High Dock, Port Tranquil).</td><td class="num">2,400,000</td><td class="num">-</td></tr>
+</table></div>
+<ul>
+  <li><b>Buying:</b> docked at a yard, <b>buy</b> in the fleet panel. She waits docked at that station.</li>
+  <li><b>Selling:</b> a yard pays 70% of the new price, less in proportion to hull damage.</li>
+  <li><b>Hiring:</b> pinnaces and lighters can be hired by the day. The yard wants to see three days' hire in your purse. You settle when you hand her back at any yard.</li>
+</ul>
+
+<h3 id="cradles">Cradles: launch, recover, refuel</h3>
+<ul>
+  <li><b>launch</b> sets a carried lander free beside her mother ship. Switch to her and fly her down.</li>
+  <li><b>Recover:</b> fly the lander back within a few km and press <kbd>G</kbd>: she docks onto the free cradle. You can also choose the mother ship under <b>Your ships</b> in <b>Go to</b>.
+    The same capture limits apply as at a port.</li>
+  <li><b>refuel</b>: a lander on the cradle fills her tanks from Water &amp; Volatiles in the mother ship's hold. Carry some water.</li>
+  <li><b>stow</b> berths a carried lander at the station where the mother ship is docked.</li>
+  <li>A ship carrying a lander cannot land or lift off. The autopilot refuses. A hand landing tears the lander off the cradle: she is wrecked and the mother ship loses 10% of her hull.</li>
+</ul>
+<h3>Wrecks</h3>
+<p>A wrecked ship stays in the fleet list. A yard will <b>scrap</b> her: it pays 7% of her new price, less a salvage fee for fetching her that grows with the distance
+(a few credits at the yard's door, about 2,000 cr from the Moon, tens of thousands from Mars). A wrecked hired ship costs half her class's price to <b>settle</b>;
+it is taken automatically at your next dock if you do not pay at a yard first.</p>
+
+<!-- ============================================================ 9 -->
+<h2 id="mining">9. Mining and rocks</h2>
+<h3 id="digging">Digging ore</h3>
+<p>A Packet can carry an <b>Excavator set</b> (8,000 cr, 45 t, fitted at a yard under station services). Land, then press <kbd>4</kbd> to dig; <kbd>4</kbd> again stops.
+The ore goes into the hold, and digging stops when the hold is full.</p>
+<ul>
+  <li>What you dig depends on the rock: <b>carbonaceous</b> (dark, carbon-rich, with bound water), <b>stony</b>, or <b>metal</b> (nickel-iron).</li>
+  <li>Each site has a grade (how much of the ground is worth loading). The mining panel shows rock, grade and dig rate.</li>
+  <li>The dig rate comes from the gear's 300 kW and how hard the rock is: about 54 t an hour of carbon-rich ore at the best grade, 8 t of stony, 1.3 t of metal.</li>
+  <li>Sell ore at a refinery: <b>Port Tranquil</b> takes stony and carbonaceous ore, <b>Mars Roads</b> stony and metal. High Dock buys none.</li>
+</ul>
+
+<h3 id="grapple">The rock grapple</h3>
+<p>The <b>Rock grapple</b> (6,000 cr, 60 t, fitted at a yard, on a Packet or a Hoy) clamps your ship nose-first onto a small rock so you can push it with your drive.</p>
+<ul>
+  <li>Only small, lumpy bodies with no bases can be clamped: asteroids, boulders, small moons.</li>
+  <li><kbd>5</kbd>, or <b>Clamp at pole</b> in the panel's <b>Rock</b> row: the autopilot comes down by the nearer pole and clamps on. Pushing there drives the rock along its spin axis.</li>
+  <li><b>Clamp at equator</b> clamps near the equator. As the rock turns, your nose sweeps round, and the drive fires only in a window when it points the way you want (&plusmn;30&deg; by default). Push in pulses.</li>
+  <li><kbd>U</kbd> or <b>Let go</b> releases.</li>
+  <li>While clamped, <kbd>N</kbd> plans a push along her axis. The plan panel shows a <b>Push way</b>, a <b>Window</b> and a <b>Push</b> size, with the share of thrust that goes the right way.</li>
+  <li>The grapple holds only a quarter of the Packet's thrust, so a big rock moves slowly.</li>
+</ul>
+<p>The HUD shows <em>CLAMPED</em>, the pair's mass, push and acceleration. Physics is real: a heavy rock takes a lot of &Delta;v to move, and a pushed asteroid leaves its family of boulders behind.</p>
+<h3>Going somewhere with a rock</h3>
+<p>Choose a destination in <b>Go to</b> while clamped. The first press shows the days, &Delta;v and share of your tanks it will take. Press again within a minute to commit.
+The rock's autopilot pushes, changes grip and coasts by itself. <kbd>R</kbd>, <kbd>U</kbd> or <b>Cancel</b> stop it; she stays clamped.
+A 1,000 t boulder from Bennu to Port Tranquil with a Hoy takes about two years and a third of her tanks.</p>
+
+<h3 id="boulders">Boulder fields and delivery</h3>
+<ul>
+  <li>Six asteroids have a field of loose boulders trailing them: Bennu, Apophis, Eros, Ida, Gaspra and Psyche. 240 boulders in all, from 46 t to 32,000 t.</li>
+  <li>Near a field, the panel's <b>Boulders</b> row lists the nearest (type C carbon-rich, S stony, M metal, with mass and distance). <b>Go</b> flies over and holds station behind one.</li>
+  <li><kbd>8</kbd> delivers a clamped rock to a station within 5 km, closing at under 5 m/s. Any yard pays <b>500 cr a tonne</b> for the mass (radiation shielding and ballast already in orbit).
+    A refinery that takes that ore pays the ore's value on top.</li>
+  <li><kbd>4</kbd> beside a boulder mines it away.</li>
+</ul>
+
+<h3 id="rings">Saturn's rings</h3>
+<p>Saturn's rings are drawn from real measurements of their thickness. Close in, they become a field of ice pieces from centimetres to metres across, on their own orbits.</p>
+<ul>
+  <li>Choose Saturn in <b>Go to</b> and <b>Ring orbit</b>: a circular orbit in the ring plane, moving with the ice. Pick a named place in the rings or type a distance. This is a two-press trip.</li>
+  <li>Crossing the rings at speed is dangerous. At 1 m/s relative to the ice no harm is done; at 5 m/s you lose a few percent of hull; at 50 m/s you are likely to be wrecked. The named gaps hold only dust.</li>
+  <li>With a grapple, <kbd>5</kbd> takes a piece of 1 m or more within 150 m. It becomes a rock of ice that you can deliver (sold as water) or dig.</li>
+</ul>
+<div class="limits"><p>Tugs and boulders are recent. Delivering rocks and pushing them with the autopilot work, but have been tried less than trading and landing.</p></div>
+
+<!-- ============================================================ 10 -->
+<h2 id="air">10. Atmospheres</h2>
+<p>Below the top of a world's air, a ship leaves her simple orbit and is flown step by step through drag, lift and heating. The HUD shows <em>IN AIR</em> with:</p>
+<ul>
+  <li>height, dynamic pressure (<b>q</b>, how hard the air pushes), Mach number and air density;</li>
+  <li>heating on the hottest face, its limit, and the skin temperature;</li>
+  <li>loads in g, along and across the ship.</li>
+</ul>
+<div class="physics">
+  <p>At orbital speed, air does not just slow you down: it is squeezed in front of you so hard that it glows. The heat grows with the cube of your speed.
+  A blunt shield, presented flat to the air, pushes the hot layer away from the hull and burns away slowly (ablates) to carry the heat off.</p>
+</div>
+<ul>
+  <li>Each class is rated for the air it can come down through: <b>thin</b> (Mars; every lander), <b>mild</b> (Titan's slow thick air; the Packet), <b>thick</b> (Earth; only the Lighter).</li>
+  <li>Too much heat or load damages the ship, and enough of it burns her up. Legs can be torn off.</li>
+  <li>The Lighter has a built-in ablative shield (14 t). A full repair at a yard re-lines it.</li>
+  <li>The re-entry glow is drawn from the actual heating: hot skin, the glowing shock layer on the face into the wind, and a faint wake.</li>
+  <li>Time warp is slowed in the air and stops when you leave it.</li>
+</ul>
+<div class="limits"><p>Heat shields for other ships are not on sale yet. There is no aerobraking option in the autopilot yet; the autopilot keeps out of the air (see <a href="#refusals">the air-safety rule</a>). Re-entry glow costs some frame rate.</p></div>
+
+<!-- ============================================================ 11 -->
+<h2 id="stars">11. Between the stars</h2>
+<p>The nearest star is over four light-years away. Even at light speed that is four years. Ordinary ships do not cross on their own; they ride a carrier.</p>
+
+<h3 id="carriers">Carriers (Indiamen)</h3>
+<p>Two carriers wait in high Earth orbit: <b>Indiaman Meridian</b> and <b>Indiaman Halcyon</b>. A carrier accelerates at 1 g to the half-way point, turns over, and brakes at 1 g.</p>
+<ol class="steps">
+  <li>Fly to a carrier and dock (<b>Go to</b>, <b>Dock</b>). You are berthed aboard.</li>
+  <li>Pick a star in <b>Go to</b> (under <em>Stars within 25 light-years</em>), or open its fact sheet and press <b>Set course</b>.</li>
+  <li><b>Fast</b> sends her flat out, close to light speed. The other buttons cruise at half light speed: slower, and much cheaper.</li>
+  <li>The fare is paid on departure. It depends on how much the trip changes the carrier's speed, your ship's mass and your cargo.
+    To Toliman (Alpha Centauri, 4.4 light-years), a Packet with an empty hold pays about 5,900 cr at half light speed, or about 20,000 cr flat out.</li>
+  <li>Warp up (up to x1,000,000,000 between the stars). The HUD shows speed, the time-dilation factor, distance to go and the carrier's propellant.</li>
+  <li>On arrival the carrier parks in the new system. Undock and fly on. To come home, choose <b>Sol</b>. <b>Stop</b> brings her to rest wherever she is.</li>
+</ol>
+<p>While berthed under way you can only choose a star, Sol or Stop. A barque, too big for an ordinary berth, rides in a great berth.</p>
+
+<h3 id="relativity">Relativity: two clocks</h3>
+<div class="physics">
+  <p>Close to light speed, time aboard runs slower than time at home. This is real, and the game follows it exactly.
+  The HUD shows <em>time runs N&times; slow aboard</em> under way, and afterwards <em>ship's clock is &hellip; behind home</em>.
+  The date on the HUD is home time; your crew's clock is shown beside it once they differ by more than a minute.</p>
+  <p>To Toliman at half light speed: about 9.3 years pass at home, 8.1 aboard. Flat out: 6.0 years at home, only 3.6 aboard, with a top speed of 95% of light.
+  Markets, other ships and the planets all move on home time while you are away.</p>
+</div>
+
+<h3>Star fact sheets and other systems</h3>
+<p>Click a star in the sky or on the map for its fact sheet: type, distance, brightness, and its planets. Known exoplanets are real data; where none are known, planets are generated.
+Each system you visit is built from its star's data, with stations and bases on the best worlds and its own markets.</p>
+<ul>
+  <li>Frontier markets want what only an old economy makes: instruments, medicines, art, seed stock. They pay well for specimens.</li>
+  <li>News travels at light speed. Prices you see for a far system are as old as its distance in light-years.</li>
+</ul>
+
+<h3 id="alone">Flying alone</h3>
+<p>A ship can set out for a star on her own: the fact sheet's <b>Set course &hellip; in this ship</b> says roughly how long. With a Packet's tanks it is centuries.
+The <b>Manual burn</b> row lets you burn a set &Delta;v toward a star, forwards, backwards or the way she points, and then coast. You can stop anywhere between the stars.</p>
+
+<!-- ============================================================ 12 -->
+<h2 id="others">12. Other ships</h2>
+<p>About 400 other ships work Sol: brigs, transports, sloops and cutters of several lines, sailing to timetables between the ports. Their cargoes move the markets.
+Near you, they are drawn and flown along real port tracks.</p>
+<h3>The contacts panel</h3>
+<p><kbd>7</kbd> opens the contacts panel: other ships, nearest first, as you see them.</p>
+<div class="physics">
+  <p>Light is not instant. A ship 2 AU away is seen where she was 16 minutes ago, and doing what she was doing then. The panel shows every contact at that delayed position.</p>
+</div>
+<ul>
+  <li>Filters: all, near me (within a range), burning, or by port.</li>
+  <li>Click a row to put the camera on her (<kbd>C</kbd> brings it back).</li>
+  <li><b>go</b> sends your autopilot to her. If she is coasting near you, it is a real rendezvous, holding a few hundred metres off. If she is in port, you go to the port.
+    If she is under way elsewhere, you meet her at her destination.</li>
+  <li>Below the list, pick any port to see its arrivals and departures board. A switch labels every ship within a range you choose.</li>
+</ul>
+<div class="limits"><p>You cannot hail or trade with other ships yet. Combat is not in the game.</p></div>
+
+<!-- ============================================================ 13 -->
+<h2 id="saving">13. Saving and loading</h2>
+<ul>
+  <li><b>Autosave</b> every 30 seconds, and when you dock, undock, land, lift off, start or end a star crossing, and when you leave the page.</li>
+  <li><kbd>P</kbd> quick-saves. <kbd>Shift+P</kbd> quick-loads. The <b>Save</b> and <b>Load</b> buttons at the bottom right do the same.</li>
+  <li><b>New game</b> asks you to click twice. It clears your saves.</li>
+  <li>On opening, the game carries on from your newest save.</li>
+  <li>Saves are kept in the browser's local storage for this address. A different browser, a private window, or a different address has its own game.</li>
+  <li>A save that will not load is set aside rather than deleted, and the game tells you so.</li>
+</ul>
+<h3>The wreck screen</h3>
+<p>If your ship is lost, a <b>SHIP WRECKED</b> panel says how, and offers <b>Load last save</b> (the newest save before the wreck; autosaves are not written on a course into the ground) or <b>New game</b>.
+A wreck cannot be quick-saved.</p>
+
+<!-- ============================================================ 14 -->
+<h2 id="settings">14. Settings and performance</h2>
+<ul>
+  <li><b>Browser:</b> a desktop browser with a reasonable graphics card works best. The game uses WebGPU where available and falls back to WebGL2.</li>
+  <li><b>First load:</b> about 200 MB of planet maps (the Earth, Moon and Pluto at up to 16,000 pixels across, where the graphics card allows). The browser caches them.</li>
+  <li><b>Post-processing off:</b> add <code>?fx=off</code> to the address (bloom, glare and exposure effects off) for a faster, plainer picture.</li>
+  <li><b>Touch buttons:</b> <code>?touch=1</code> turns them on, <code>?touch=0</code> off. They come on by themselves on iPhone and iPad.</li>
+  <li><b>Advanced:</b> the browser console has a <code>space</code> object. <code>space.fx</code> switches individual effects (the choice is remembered);
+    <code>space.fx.reset()</code> restores the defaults. <code>space.surface.quality('low')</code> lowers the close-up ground detail.</li>
+  <li>If the browser hangs, check that the computer is not short of memory; other heavy programs make it worse.</li>
+</ul>
+<div class="limits"><p>There is a pause of about a second at start-up, and a short hitch when a station or base first comes into range, while textures are made.
+The floodlight beam shows as a grey cone in open space. Faint stars are very faint.</p></div>
+
+<!-- ============================================================ 15 -->
+<h2 id="credits">15. Credits</h2>
+<p>The <b>Credits</b> button in the game (beside Save and Load) lists every source. The planet maps come from Solar System Scope (CC BY 4.0) and NASA/USGS (public domain).
+The star catalogue is the HYG database (CC BY-SA 4.0) with the NASA Exoplanet Archive. Saturn's ring profile is from the NASA Planetary Data System Ring-Moon Systems Node (public domain).
+Full details: <a href="../textures/CREDITS.md">textures/CREDITS.md</a> and <a href="../data/CREDITS.md">data/CREDITS.md</a>.</p>
+
+<!-- ============================================================ 16 -->
+<h2 id="glossary">16. Glossary</h2>
+<div class="scroll"><table>
+  <tr><td><b>Apoapsis (Ap)</b></td><td>The highest point of an orbit.</td></tr>
+  <tr><td><b>Ablator</b></td><td>Heat-shield material that burns away slowly, carrying heat off with it.</td></tr>
+  <tr><td><b>AU</b></td><td>Astronomical unit: the Earth's distance from the Sun, about 150 million km. Light takes about 8 minutes to cross it.</td></tr>
+  <tr><td><b>Caloric</b></td><td>The drive fuel. About 2% of a torch ship's propellant by mass, and nearly all its cost.</td></tr>
+  <tr><td><b>Carrier / Indiaman</b></td><td>A huge ship that carries smaller ships between the stars.</td></tr>
+  <tr><td><b>Cradle</b></td><td>A berth on a mother ship where a lander rides.</td></tr>
+  <tr><td><b>&Delta;v (delta-v)</b></td><td>How much a ship can change her speed with the fuel aboard. The currency of space travel.</td></tr>
+  <tr><td><b>Economy transfer</b></td><td>A coasting path from one orbit to another: a burn at each end, nothing between.</td></tr>
+  <tr><td><b>Escape trajectory</b></td><td>A path fast enough to leave a world's gravity for good.</td></tr>
+  <tr><td><b>Exhaust speed</b></td><td>How fast a drive throws its propellant out. Faster exhaust means more &Delta;v from the same fuel.</td></tr>
+  <tr><td><b>Fast (torch) transfer</b></td><td>Burning the whole way: accelerate, turn over, brake.</td></tr>
+  <tr><td><b>g</b></td><td>The Earth's surface gravity, 9.81 m/s&sup2;. A 1 g drive pushes you back into your seat as hard as the Earth's gravity.</td></tr>
+  <tr><td><b>Light-time</b></td><td>How long light (and news) takes to cross a distance. You see distant ships where they were, not where they are.</td></tr>
+  <tr><td><b>Light-year</b></td><td>The distance light travels in a year: about 63,000 AU.</td></tr>
+  <tr><td><b>Manoeuvre node</b></td><td>A planned burn: when, and how much in each direction.</td></tr>
+  <tr><td><b>Normal / radial</b></td><td>Burn directions: normal is square to the orbit's plane (tilts it); radial points away from the world.</td></tr>
+  <tr><td><b>Parking orbit</b></td><td>A low, round orbit to wait in before landing or leaving.</td></tr>
+  <tr><td><b>Patched conics</b></td><td>The way the game joins orbits: round one world inside its sphere of influence, round the next outside it.</td></tr>
+  <tr><td><b>Periapsis (Pe)</b></td><td>The lowest point of an orbit.</td></tr>
+  <tr><td><b>Period</b></td><td>The time for one lap of an orbit.</td></tr>
+  <tr><td><b>Prograde / retrograde</b></td><td>Forwards / backwards along your path. Burning prograde raises the far side of your orbit.</td></tr>
+  <tr><td><b>Reaction mass</b></td><td>What a drive throws out the back: water for the torch ships, hydrogen for the landers.</td></tr>
+  <tr><td><b>Sphere of influence</b></td><td>The region where a world's gravity matters more than its parent's.</td></tr>
+  <tr><td><b>Time dilation</b></td><td>Near light speed, the ship's clock runs slow compared with clocks at home.</td></tr>
+  <tr><td><b>Transfer window</b></td><td>The time when the planets line up for a cheap coasting transfer.</td></tr>
+</table></div>
+
+<!-- ============================================================ keys -->
+<h2 id="keys">Key reference</h2>
+<p>The same list as the in-game controls popup (<kbd>?</kbd>). Gestures are shown with dashed caps. On a touch screen the bar's buttons press the same keys.</p>
+<div class="scroll">
+<table id="keytable">
+  <tr class="grp"><th colspan="2">CAMERA AND VIEW</th></tr>
+  <tr><td class="k"><kbd class="g">drag</kbd></td><td>look round (touch: one finger)</td></tr>
+  <tr><td class="k"><kbd class="g">wheel</kbd></td><td>zoom (touch: pinch)</td></tr>
+  <tr><td class="k"><kbd class="g">click</kbd></td><td>a label: focus on it; a star: its facts</td></tr>
+  <tr><td class="k"><kbd>[</kbd> <kbd>]</kbd></td><td>focus on the previous / next body</td></tr>
+  <tr><td class="k"><kbd>C</kbd></td><td>back to the ship</td></tr>
+  <tr><td class="k"><kbd>O</kbd></td><td>orbits on / off</td></tr>
+  <tr><td class="k"><kbd>L</kbd></td><td>star names: cycle</td></tr>
+  <tr><td class="k"><kbd>V</kbd></td><td>port view (out of the docking port)</td></tr>
+  <tr><td class="k"><kbd>F</kbd></td><td>floodlights</td></tr>
+  <tr><td class="k"><kbd>Esc</kbd></td><td>clear the selected star; close the controls panel</td></tr>
+  <tr><td class="k"><kbd>?</kbd> <kbd>/</kbd></td><td>the controls panel</td></tr>
+
+  <tr class="grp"><th colspan="2">TIME</th></tr>
+  <tr><td class="k"><kbd>,</kbd> <kbd>.</kbd></td><td>time warp down / up (also during burns)</td></tr>
+  <tr><td class="k"><kbd>Space</kbd></td><td>pause</td></tr>
+
+  <tr class="grp"><th colspan="2">NAVIGATION AND AUTOPILOT</th></tr>
+  <tr><td class="k"><kbd class="g">Go to</kbd></td><td>autopilot panel (top right): pick a destination, then Fast, Economy or Wait for window</td></tr>
+  <tr><td class="k"><kbd>N</kbd></td><td>new manoeuvre node (while clamped: a push along her axis)</td></tr>
+
+  <tr class="grp"><th colspan="2">DOCKING AND STATIONS</th></tr>
+  <tr><td class="k"><kbd>G</kbd></td><td>dock automatically (within 20 km; a pinnace: her cradle first); again to cancel</td></tr>
+  <tr><td class="k"><kbd>U</kbd></td><td>undock</td></tr>
+  <tr><td class="k"><kbd>B</kbd></td><td>station services: market, fuel, repairs, yard (docked or on a pad)</td></tr>
+
+  <tr class="grp"><th colspan="2">HAND FLYING</th></tr>
+  <tr><td class="k"><kbd>R</kbd></td><td>hand control on / off (takes over from any autopilot)</td></tr>
+  <tr><td class="k"><kbd>W</kbd> <kbd>S</kbd></td><td>nose down / up</td></tr>
+  <tr><td class="k"><kbd>A</kbd> <kbd>D</kbd></td><td>nose left / right</td></tr>
+  <tr><td class="k"><kbd>Q</kbd> <kbd>E</kbd></td><td>roll left / right</td></tr>
+  <tr><td class="k"><kbd>I</kbd> <kbd>K</kbd></td><td>slide up / down</td></tr>
+  <tr><td class="k"><kbd>J</kbd> <kbd>L</kbd></td><td>slide left / right</td></tr>
+  <tr><td class="k"><kbd>H</kbd> <kbd>N</kbd></td><td>thrusters forward / back</td></tr>
+  <tr><td class="k"><kbd>Shift</kbd></td><td>hold for fine control</td></tr>
+  <tr><td class="k"><kbd>T</kbd></td><td>attitude hold</td></tr>
+
+  <tr class="grp"><th colspan="2">LANDING AND SURFACE</th></tr>
+  <tr><td class="k"><kbd>1</kbd></td><td>land at a free pad (any of 1 2 3 again: autopilot off)</td></tr>
+  <tr><td class="k"><kbd>2</kbd></td><td>land here</td></tr>
+  <tr><td class="k"><kbd>3</kbd></td><td>climb to orbit</td></tr>
+  <tr><td class="k"><kbd>=</kbd> <kbd>-</kbd></td><td>main drive throttle up / down (hand control; Shift (<kbd>+</kbd> <kbd>_</kbd>): fine)</td></tr>
+  <tr><td class="k"><kbd>Z</kbd></td><td>main drive full</td></tr>
+  <tr><td class="k"><kbd>X</kbd></td><td>main drive cut</td></tr>
+  <tr><td class="k"><kbd>Y</kbd></td><td>landing legs up / down</td></tr>
+  <tr><td class="k"><kbd>U</kbd></td><td>lift off (landed)</td></tr>
+
+  <tr class="grp"><th colspan="2">MINING, GRAPPLE AND ROCKS</th></tr>
+  <tr><td class="k"><kbd>4</kbd></td><td>dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away</td></tr>
+  <tr><td class="k"><kbd>5</kbd></td><td>clamp nose-first at the nearer pole of a small rock (grapple fitted); ring pieces: take one; again to cancel</td></tr>
+  <tr><td class="k"><kbd>U</kbd></td><td>let go of a clamped rock</td></tr>
+  <tr><td class="k"><kbd>8</kbd></td><td>deliver a clamped rock to the station beside it (within 5 km and 5 m/s)</td></tr>
+
+  <tr class="grp"><th colspan="2">FLEET AND CONTACTS</th></tr>
+  <tr><td class="k"><kbd>6</kbd></td><td>fleet panel: switch ship, buy, sell, hire, launch</td></tr>
+  <tr><td class="k"><kbd>7</kbd></td><td>contacts: other ships, as seen at light speed</td></tr>
+
+  <tr class="grp"><th colspan="2">SAVING</th></tr>
+  <tr><td class="k"><kbd>P</kbd></td><td>quick-save</td></tr>
+  <tr><td class="k"><kbd>Shift+P</kbd></td><td>quick-load</td></tr>
+
+  <tr class="grp"><th colspan="2">STAR MAP</th></tr>
+  <tr><td class="k"><kbd>M</kbd></td><td>star map open / close (Esc closes too)</td></tr>
+  <tr><td class="k"><kbd class="g">drag</kbd> <kbd class="g">wheel</kbd></td><td>turn / zoom the map</td></tr>
+  <tr><td class="k"><kbd class="g">click</kbd></td><td>a star: select it; double-click: centre on it</td></tr>
+  <tr><td class="k"><kbd>C</kbd></td><td>centre on the selected star (map open)</td></tr>
+  <tr><td class="k"><kbd>Z</kbd></td><td>centre on the ship (map open)</td></tr>
+</table>
+</div>
+<p class="dim">Some keys do different things in different states: <kbd>N</kbd> and <kbd>L</kbd> are thruster keys while you fly by hand; <kbd>U</kbd> undocks, lifts off or lets go of a rock;
+<kbd>C</kbd> and <kbd>Z</kbd> work on the star map while it is open.</p>
+
+<a class="back" href="../">&larr; Back to the game</a>
+</main>
+</div>
+<script>
+  // On a narrow screen the contents start folded, and fold again after a link is followed.
+  (function () {
+    var d = document.querySelector('nav.side details');
+    var narrow = window.matchMedia('(max-width: 820px)');
+    if (narrow.matches) d.open = false;
+    d.addEventListener('click', function (e) {
+      if (narrow.matches && e.target.closest('a')) d.open = false;
+    });
+  })();
+</script>
+</body>
+</html>

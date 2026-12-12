@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clarke: quick start</title>
+<link rel="stylesheet" href="manual.css">
+</head>
+<body>
+<div class="topbar">
+  <span class="brand">CLARKE</span>
+  <a href="./">Guide</a>
+  <a class="here" href="quickstart.html">Quick start</a>
+  <a href="manual.html">Manual</a>
+  <a href="manual.html#keys">Keys</a>
+  <a class="play" href="../">Play the game &rarr;</a>
+</div>
+<div class="page">
+  <h1>QUICK START</h1>
+  <p class="lead">Enough to fly your first trading run. The <a href="manual.html">full manual</a> has the rest.</p>
+
+  <h2 id="what">What the game is</h2>
+  <p>A trading game set in the real solar system, at its real size. Ships follow real orbits. Trips take real time:
+  days to the Moon, months to Mars if you coast, years to the nearest stars. Time warp makes the waits short.</p>
+  <p>You start in a <b>Packet</b> (a 112 m merchant ship) in a 400 km orbit round the Earth, with <b>10,000 cr</b> and a 300 t hold.
+  The game saves itself as you play, and carries on where you left off next time.</p>
+
+  <figure class="shot" data-todo="The whole screen just after a new game: the Packet in Earth orbit, the HUD top left, the AUTOPILOT panel top right, the Save / Load / Credits bar bottom right.">
+    <figcaption>The screen at the start: HUD top left, autopilot panel top right, save bar bottom right.</figcaption>
+  </figure>
+
+  <h2 id="camera">The camera</h2>
+  <ul>
+    <li><kbd class="g">drag</kbd> to look round. <kbd class="g">wheel</kbd> to zoom in and out.</li>
+    <li><kbd class="g">click</kbd> a name label to centre the camera on that planet, moon or station.
+      <kbd>[</kbd> and <kbd>]</kbd> step through them in turn.</li>
+    <li><kbd>C</kbd> brings the camera back to your ship.</li>
+    <li><kbd>O</kbd> shows or hides the orbit lines. <kbd>M</kbd> opens the 3D star map.</li>
+  </ul>
+  <p>The HUD at the top left shows the date, the time-warp rate, your credits and hold, and your orbit:
+  <b>Pe</b> (lowest point) and <b>Ap</b> (highest point) above the surface, the orbital period, fuel and &Delta;v left.</p>
+
+  <h2 id="warp">Time warp</h2>
+  <ul>
+    <li><kbd>.</kbd> speeds time up, <kbd>,</kbd> slows it down. The steps go x1, x10, x100 &hellip; up to x10,000,000.</li>
+    <li><kbd>Space</kbd> pauses.</li>
+    <li>Warp works during burns too. The game holds the rate down when a burn is coming up, so it cannot be skipped.
+      The HUD says <em>holding for burn</em> when this happens.</li>
+  </ul>
+
+  <h2 id="autopilot">The autopilot</h2>
+  <p>The <b>AUTOPILOT</b> panel at the top right takes you anywhere in the solar system.</p>
+  <ol class="steps">
+    <li>Pick a place in <b>Go to</b>. The list is grouped by planet: each planet with its moons, stations and surface bases (marked &#9661;),
+      then dwarf planets, asteroids, your own ships, and the stars.</li>
+    <li>Say how to arrive. At a planet or moon, choose an orbit and its height. At a station, choose <b>Dock</b>, <b>Hold at</b> or <b>Circle at</b>, and a distance.</li>
+    <li>Choose how to fly there:
+      <ul>
+        <li><b>Economy</b>: leave now on a coasting transfer. Slow (days to the Moon, months to the planets) but almost free.</li>
+        <li><b>Wait for window</b>: the same, but wait for the cheapest launch date first.</li>
+        <li><b>Fast</b>: burn all the way. Accelerate, flip half way, brake. Days instead of months, but heavy on fuel.</li>
+      </ul>
+    </li>
+    <li>Turn up time warp. The ship flies each burn herself and tells you in the status line what she is doing.</li>
+  </ol>
+  <p>The ordinary buttons start at once. Two trips ask twice: going into Saturn's rings with <b>Ring orbit</b>, and pushing a clamped rock.
+  The first press shows what the trip will take (days, &Delta;v, how much of your tanks). Press the same button again within a minute to go.</p>
+  <div class="physics">
+    <p>Why Fast costs so much: on a coasting transfer you pay only for a push at each end. On a Fast trip you burn the whole way.
+    To halve the travel time you need about twice the speed change, and so about twice the fuel. A Fast hop to the Moon takes a few hours instead of days,
+    but needs about thirty times the &Delta;v.</p>
+  </div>
+
+  <h2 id="dock">Docking</h2>
+  <p>Choose a station in <b>Go to</b> with <b>On arrival: Dock</b>, and the autopilot docks for you.</p>
+  <p>If you are already within 20 km of a station, press <kbd>G</kbd> and the docking autopilot brings you in. Press <kbd>G</kbd> again to cancel.
+  <kbd>U</kbd> undocks.</p>
+
+  <h2 id="trade">Station services: buy low, sell high</h2>
+  <p>Once docked, press <kbd>B</kbd> for station services.</p>
+  <ul>
+    <li>The market table lists every good with its stock, the price to <b>Buy</b> and the price you get if you <b>Sell</b>.
+      <b>P/C</b> says whether the station produces or consumes it. Producers sell cheap; consumers pay well.</li>
+    <li>Use the <b>1</b>, <b>10</b> and <b>max</b> buttons, or type a quantity. Big orders move the price against you.</li>
+    <li>Hover over any heading or figure for a tip explaining it.</li>
+    <li><b>Fill</b> refuels, <b>Full</b> repairs the hull. Fuel is cheap unless you have been flying Fast.</li>
+    <li>The <b>&equiv;</b> button by a good shows its prices at the other ports.</li>
+  </ul>
+
+  <figure class="shot" data-todo="Station services panel (b) docked at High Dock: the market table, with Foodstuffs and Medicines visible, and the SHIP SERVICES rows below.">
+    <figcaption>Station services at High Dock.</figcaption>
+  </figure>
+
+  <h2 id="first-run">A first trading run: High Dock to Port Tranquil</h2>
+  <p>High Dock orbits the Earth. Earth has farms and factories. Port Tranquil orbits the Moon, which has ice, rock and caloric works but no farms.</p>
+  <ol class="steps">
+    <li>In <b>Go to</b>, pick <b>High Dock</b>, <b>On arrival: Dock, from 2 km</b>, and press <b>Economy</b>. Warp up with <kbd>.</kbd> and let her dock.</li>
+    <li>Press <kbd>B</kbd>. Buy <b>Foodstuffs</b> (about 128 t for your 10,000 cr) or <b>Medicines</b> (about 40 units, only 4 t).
+      Earth produces both. The Moon pays well for them.</li>
+    <li>Top up the fuel with <b>Fill</b> if it is not full.</li>
+    <li><b>Go to</b> <b>Port Tranquil</b>, Dock, <b>Economy</b>. The trip takes a few days of game time.</li>
+    <li>Sell. At today's prices either cargo sells for about 1.6 to 1.7 times what you paid, so expect roughly 6,000 to 7,000 cr profit.</li>
+    <li>For the way back, buy <b>Caloric</b> (the Moon distils it; Earth pays nearly double) or <b>Structural Stock</b>, and sell at High Dock.</li>
+  </ol>
+  <p>Prices drift slowly with time, and each trade moves them. Check the Buy and Sell columns before you commit.
+  The <b>HINTS</b> section of the panel suggests where your cargo would fetch most.</p>
+
+  <h2 id="saving">Saving</h2>
+  <ul>
+    <li>The game autosaves every 30 seconds and whenever you dock, undock, land, lift off, or start or end a star crossing.</li>
+    <li><kbd>P</kbd> quick-saves. <kbd>Shift+P</kbd> quick-loads. The <b>Save</b> and <b>Load</b> buttons at the bottom right do the same.</li>
+    <li>Saves live in this browser, for this web address. Clearing the browser's site data deletes them.</li>
+    <li>If you wreck the ship, a panel offers to load the last save made before the wreck.</li>
+  </ul>
+
+  <h2 id="help">The controls popup</h2>
+  <p>Press <kbd>?</kbd> (or <kbd>/</kbd>, or the <b>Controls</b> button) for every key. The groups that matter right now
+  (docking, landing, hand flying&hellip;) come first, marked <em>now</em>. <kbd>Esc</kbd> closes it.
+  It also links to this manual.</p>
+
+  <h2 id="touch">Touch controls on phones and tablets</h2>
+  <p>On an iPhone or iPad, buttons appear along the bottom of the screen. Elsewhere, add <code>?touch=1</code> to the address to turn them on
+  (and <code>?touch=0</code> to turn them off).</p>
+  <ul>
+    <li>One finger drags the view. Pinch to zoom. Tap a label to focus on it.</li>
+    <li><b>&laquo;</b> <b>II</b> <b>&raquo;</b> are time warp down, pause, and warp up. <b>Autopilot</b> shows or hides the autopilot panel.</li>
+    <li>The bar changes with what you are doing. Near a station you get <b>Dock</b>; docked, <b>Services</b> and <b>Undock</b>;
+      near a world, <b>Land pad</b>, <b>Land here</b> and <b>To orbit</b>.</li>
+    <li><b>Hand</b> takes hand control and adds a pad of thruster buttons that fire while you hold them.</li>
+    <li><b>?</b> opens the controls popup.</li>
+  </ul>
+
+  <h2>Where next</h2>
+  <ul>
+    <li><a href="manual.html#orbits">Orbits made simple</a>, if Pe, Ap and &Delta;v are new to you.</li>
+    <li><a href="manual.html#landing">Landing</a> on the Moon: try <b>Go to</b> <b>Midbay Hard</b>.</li>
+    <li><a href="manual.html#docking">Docking by hand</a>.</li>
+    <li><a href="manual.html#stars">Between the stars</a>.</li>
+  </ul>
+  <a class="back" href="../">&larr; Back to the game</a>
+</div>
+</body>
+</html>
