@@ -68,12 +68,21 @@ export interface Arrival {
   standoff?: number;
   /** Arrive by then at the latest (s): a ship whose path leaves this orbit then (sim/npcmeet.ts). */
   by?: number;
+  /**
+   * What an hour of the trip is worth against delta-v when choosing a
+   * transfer, m/s per hour (default 1). A pushed rock (sim/pairpilot.ts),
+   * whose delta-v is dear and whose time is cheap, asks for less.
+   */
+  timeCost?: number;
 }
 
 /** How far from a station's (or small moon's) surface the autopilot stops, m. It never aims at the thing itself. */
 let standoff = 2000;
 /** Arrival.by for the plan in hand: transfers to a small target arriving later are not considered. */
 let latest = Infinity;
+/** Arrival.timeCost for the plan in hand: m/s an hour of waiting and flying is charged in choosing a transfer. */
+let timeCost = 1;
+
 /** The stand-off the autopilot keeps from b when asked for `asked`: never under 200 m, nor under 5 km from a visitor's spinning hull. */
 export const standoffFor = (b: Body, asked = 2000) => Math.max(isVisitor(b) ? VISITOR_STANDOFF : 200, asked);
 /**
@@ -365,7 +374,7 @@ function planDirect(ship: Ship, G: Body): LegPlan {
       const dv = sub(L.v1, s.v), vinf = sub(L.v2, g.v);
       // Delta-v, plus a small charge for waiting (1 m/s an hour) so that a
       // slightly cheaper burn days away does not beat a good one now.
-      const cost = len(dv) + (G.soi > 0 ? captureCost(len(vinf), G.def.mu, rpWant) : len(vinf)) + (t1 - tMin + tof) / 3600;
+      const cost = len(dv) + (G.soi > 0 ? captureCost(len(vinf), G.def.mu, rpWant) : len(vinf)) + ((t1 - tMin + tof) / 3600) * timeCost;
       if (!best || cost < best.cost) best = { t1, tof, dv, vinf, cost };
     }
   }
@@ -811,6 +820,7 @@ export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arriva
   wanted = null;
   standoff = standoffFor(target, arrival?.standoff);
   latest = arrival?.by ?? Infinity;
+  timeCost = arrival?.timeCost ?? 1;
   if (arrival?.altitude !== undefined && target.soi > 0) {
     const R = target.def.radius;
     // Keep the whole orbit above the surface and well inside the body's sphere of influence.
@@ -841,6 +851,7 @@ export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arriva
     wanted = null;
     berthSide = 1;
     latest = Infinity;
+    timeCost = 1;
   }
 }
 

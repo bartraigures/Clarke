@@ -58,10 +58,11 @@ import {
   G as GRAV, type PushDirName,
 } from './sim/grapple';
 import {
-  Captures, HAUL_ROCK_NAME, cappedStores, deliveryRefusal, dugKg, haulBuyers, haulValue, isGone, massNow, newLedger, oreLeftT, recordTaken,
+  Captures, HAUL_ROCK_NAME, cappedStores, deliveryRefusal, dugKg, haulBuyer, haulBuyers, haulValue, isGone, massNow, newLedger, oreLeftT, recordTaken,
   restoreLedger, rockGrade, rockSite, snapshotLedger, type Haul, type HaulRock,
 } from './sim/capture';
 import { buildGrapple } from './render/ships/grapple';
+import { PAIR_MODES, PairPilot, planPair, type PairMode, type PairOptions, type PairPlan } from './sim/pairpilot';
 import { BoulderCatalogue, berthGap, oreValue, planHop, spinRefusal } from './sim/boulderfield';
 import { Fleet, cradleOrigin, type FleetShip } from './sim/fleet';
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
@@ -1752,7 +1753,7 @@ const plan = createPlanPanel(ship, {
     }
     if (index >= destinations.length + sites.length) return orderCarrier(starOrders[index - destinations.length - sites.length].order, mode === 'fast' ? 1 : 0.5);
     if (index >= destinations.length) return goToSite(sites[index - destinations.length], mode);
-    if (ship.clampedTo) return say('Clamped to a rock: the autopilot cannot fly the pair. Plan pushes with New node (n): the Push way menu has the ways her turning nose can reach; u lets go', 9000);
+    if (ship.clampedTo) return pairCourse(destinations[index], mode, arrival); // the pair: the rock's autopilot (sim/pairpilot.ts)
     if (ship.landed) return say('Standing on the ground: lift off first (3: climb to orbit)');
     if (away()) {
       // Aboard a carrier she goes where the carrier goes. Alone, the ship flies in to a parking orbit by the
@@ -1783,12 +1784,14 @@ const plan = createPlanPanel(ship, {
       say('Drive cut: coasting');
     }
     if (auto.target || bgo.target) auto.status = 'Autopilot cancelled';
+    if (pairPilot) stopPairPilot(), (auto.status = 'Autopilot cancelled: she stays clamped');
+    pairOffer = null;
     auto.target = null;
     bgo.target = null;
     stopSurface(); // and the landing autopilot
   },
   starAdvice,
-  status: () => (cross.ship ? cross.status : surface ? surface.status : auto.status),
+  status: () => (cross.ship ? cross.status : surface ? surface.status : pairPilot ? pairPilot.status : auto.status),
   // The landing buttons: from any orbit low enough for the descent autopilot (600 km, sim/surfacepilot.ts), not only
   // once the surface readout comes on at 100 km. If the orbit is too lopsided, the pilot says what it needs.
   nearSurface: () => !!sread || !!ship.landed
@@ -1994,10 +1997,11 @@ function stopDocking() {
 
 function setFlight(on: boolean) {
   if (on && (ship.burn || ship.crashed)) return;
-  const takeOver = !!docking || !!surface || !!habPilot; // the landing autopilots too
+  const takeOver = !!docking || !!surface || !!habPilot || !!pairPilot; // the landing autopilots too, and the rock's
   stopDocking();
   stopSurface();
   stopHabPilot();
+  stopPairPilot();
   if (takeOver && !on) on = true; // r during an automatic docking hands the ship to the pilot
   flight.on = on;
   held.clear();
@@ -2900,6 +2904,7 @@ function ramaHud(lines: string[]): void {
 /** The ship-focus HUD's surface lines. */
 function surfaceHud(lines: string[]): void {
   const L = ship.landed, h = sread;
+  if (pairPilot) pairHud(lines);
   if (L?.clamped) grappleHud(lines);
   else if (L) {
     const lp = landedPad();
@@ -3564,6 +3569,101 @@ const airApi = {
   },
 };
 
+// ---------- the rock's autopilot (src/sim/pairpilot.ts) ----------
+// "Go to" while clamped: the first press plans the trip on a stand-in and says
+// what it will take; a second press of the same within a minute commits. The
+// pilot pushes, changes grip and coasts by itself; r (hand control), u (let go)
+// or Cancel stop it, and she stays clamped.
+let pairPilot: PairPilot | null = null;
+/** The trip last offered: the same button again within a minute flies it. */
+let pairOffer: { key: string; plan: PairPlan; t: number; at: number } | null = null;
+const dateOf = (t: number) => new Date((t + J2000_UNIX) * 1000).toISOString().slice(0, 10);
+function stopPairPilot(): void {
+  pairPilot?.cancel();
+  pairPilot = null;
+}
+function pairOptions(mode: PairMode, arrival?: ArrivalChoice): PairOptions {
+  return {
+    mode,
+    arrival: arrival && (arrival.altitude !== undefined || arrival.apoapsis !== undefined) ? { altitude: arrival.altitude, apoapsis: arrival.apoapsis } : undefined,
+    buyerNote: (st) => {
+      const h = ship.clampedTo ? captures.haul(ship.clampedTo) : null;
+      if (!h || haulBuyer(econ, st.def.id, h.rock).takes) return null;
+      return `${st.def.name} has no yard or refinery that takes ${HAUL_ROCK_NAME[h.rock]} rock`;
+    },
+    reload: () => cargoChanged(),
+  };
+}
+/** The dry run's line: time, delta-v, tanks, arrival; and any warnings. */
+function pairPlanLine(plan: PairPlan): string {
+  return `${plan.summary}; arriving ${dateOf(plan.arrive)}${plan.warnings.length ? `. ${plan.warnings.join('. ')}` : ''}`;
+}
+/** Go to, while clamped: offer the trip, or (the same again within a minute) fly it. */
+function pairCourse(target: Body, mode: PairMode, arrival?: ArrivalChoice): string {
+  const rock = ship.clampedTo;
+  if (!rock) return 'Not clamped';
+  const opts = pairOptions(mode, arrival);
+  const key = `${target.def.id}|${mode}|${opts.arrival?.altitude ?? ''}|${opts.arrival?.apoapsis ?? ''}`;
+  const now = performance.now();
+  if (pairOffer && pairOffer.key === key && now - pairOffer.at < 60000) {
+    const plan = pairOffer.plan.ok && pairOffer.t === ship.t ? pairOffer.plan : undefined; // (time moved on: planned again)
+    pairOffer = null;
+    return startPair(target, opts, plan);
+  }
+  const plan = planPair(ship, target, opts);
+  if (!plan.ok) {
+    pairOffer = null;
+    const why = `${rock.def.name} to ${target.def.name}: cannot. ${plan.reason}`;
+    say(why, 12000);
+    return why;
+  }
+  pairOffer = { key, plan, t: ship.t, at: now };
+  const line = `${pairPlanLine(plan)}. Press again within a minute to go (or try Fast, Economy, Wait for window)`;
+  auto.status = line;
+  say(line, 15000);
+  return line;
+}
+function startPair(target: Body, opts: PairOptions, plan?: PairPlan): string {
+  try {
+    auto.target = null;
+    stopDocking();
+    stopSurface();
+    stopHabPilot();
+    stopPairPilot();
+    flight.on = false;
+    held.clear();
+    ship.controls.main = 0;
+    pairPilot = new PairPilot(ship, target, opts, plan);
+  } catch (e) {
+    pairPilot = null;
+    const why = `${target.def.name}: cannot. ${(e as Error).message}`;
+    say(why, 12000);
+    return why;
+  }
+  const line = `Autopilot with ${ship.clampedTo!.def.name}: ${pairPlanLine(pairPilot.plan)}. Cancel, r or u stops it`;
+  say(line, 10000);
+  return line;
+}
+/** Each frame while the rock's autopilot flies. */
+function pairTick(): void {
+  const p = pairPilot!;
+  if (!p.flyTo(state.t)) return;
+  pairPilot = null;
+  ship.advance(state.t); // (done before the frame's end: on to it)
+  state.warp = 0;
+  const st = p.target.def.kind === 'station' && !p.failed ? '. 8 delivers it' : '';
+  auto.status = p.status;
+  say(p.failed ? `Rock autopilot stopped: ${p.status}` : `${p.status}${st}`, 12000);
+}
+/** The HUD's line while the rock's autopilot flies. */
+function pairHud(lines: string[]): void {
+  const p = pairPilot!, b = p.burn, plan = p.plan;
+  const next = b ? (ship.burn ? `<b>PUSHING</b> ${fmtSpeed(b.dv)} ${ship.pushFiring ? 'firing' : 'waiting for the window'}` : `next push ${fmtSpeed(b.dv)} in ${fmtDuration(Math.max(0, b.t - state.t))}`)
+    : p.gripping ? 'changing grip' : '';
+  lines.push(`<b>AUTO</b>   ${p.status}   ${next}`);
+  lines.push(`        ${PAIR_MODES[p.mode].label} to ${p.target.def.name}: arriving about ${dateOf(plan.arrive)}   Δv flown ${(p.flown / 1000).toFixed(2)} of ${(plan.dv / 1000).toFixed(2)} km/s planned   tanks ${Math.round(ship.propellant * 100)}% (plan: ${Math.round(plan.tanksAfter * 100)}% at the end)   pushes ${p.pushes}, grips ${p.regrips}`);
+}
+
 /** window.space.grapple: for the console and test scripts. */
 const grappleApi = {
   state: () => {
@@ -3618,6 +3718,26 @@ const grappleApi = {
     const c = ship.pushCost(ship.node!)!;
     return `Push of ${dvMs} m/s ${typeof aim === 'string' ? aim : 'that way'} armed: ${c.windows ? `${c.windows} windows, ` : ''}${(c.efficiency * 100).toFixed(1)}% along it, firing ${(c.duty * 100).toFixed(1)}% of the time, ${(c.span / 3600).toFixed(1)} h of burn${c.windows ? ` after up to ${(c.turn / 3600).toFixed(1)} h for the first window` : ''}`;
   },
+  /**
+   * The rock's autopilot (sim/pairpilot.ts): fly the pair to a station, a world (an orbit: opts.altitude, km)
+   * or a heliocentric body. mode 'fast' | 'now' (Economy) | 'cheapest' (Wait for window). Commits at once.
+   */
+  goto: (targetId: string, opts: { mode?: PairMode; altitude?: number } = {}) => {
+    const target = sys.bodies.find((b) => b.def.id === targetId);
+    if (!target) return `No such place: ${targetId}`;
+    if (!ship.clampedTo) return 'Not clamped';
+    pairOffer = null;
+    return startPair(target, pairOptions(opts.mode ?? 'now', opts.altitude !== undefined ? { altitude: opts.altitude * 1e3 } : undefined));
+  },
+  /** The dry run only: time, delta-v, propellant, arrival; or why not. */
+  plan: (targetId: string, opts: { mode?: PairMode; altitude?: number } = {}) => {
+    const target = sys.bodies.find((b) => b.def.id === targetId);
+    if (!target) return `No such place: ${targetId}`;
+    const p = planPair(ship, target, pairOptions(opts.mode ?? 'now', opts.altitude !== undefined ? { altitude: opts.altitude * 1e3 } : undefined));
+    return { ...p, line: p.ok ? pairPlanLine(p) : p.reason, arriveDate: dateOf(p.arrive) };
+  },
+  /** The rock's autopilot now (null if off). */
+  autopilot: () => (pairPilot ? pairPilot.state() : null),
   /** The firing window, ±deg (10 to 60): for the hand throttle and for the next push planned (and the one planned now, if not yet lit). */
   window: (deg: number) => {
     const w = pushWindow(deg * Math.PI / 180);
@@ -5111,6 +5231,8 @@ renderer.setAnimationLoop(() => {
     if (docking?.phase === 'docked' || ship.crashed) docking = null;
   } else if (surface) {
     surfaceTick(); // the landing autopilot has her
+  } else if (pairPilot) {
+    pairTick(); // the rock's autopilot has the pair
   } else if (habPilot) {
     if (habPilot.flyTo(state.t)) {
       state.warp = 0;
