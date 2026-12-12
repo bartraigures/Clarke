@@ -268,7 +268,7 @@ function makeLander(): THREE.Group {
   // Floodlights under the module's rim, aimed down over the porch and the feet.
   for (const a of [Math.PI / 2, 0, Math.PI, -Math.PI / 2]) {
     const f = new THREE.Group();
-    f.position.set(-0.9, 4.75 * Math.cos(a), 4.75 * Math.sin(a));
+    f.position.set(-0.9, 4.55 * Math.cos(a), 4.55 * Math.sin(a));
     f.rotation.x = a - Math.PI / 2;
     box(f, k.dark, 0.35, 0.35, 0.3, 0, 0, 0, 0.04);
     add(f, new THREE.PlaneGeometry(0.28, 0.28).rotateY(-Math.PI / 2), k.lens, -0.18, 0, 0);
@@ -369,19 +369,20 @@ export function buildLandingLegs(): THREE.Group {
     const beam = new THREE.Group();
     const across = V(1, 0, 0).cross(r).normalize(); // the hinge axis
     beam.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(V(1, 0, 0), r, across));
-    // Knuckle round the hinge pin, the main beam, the absorber and its bright piston, a hydraulic line.
-    beam.add(rodMesh(k.dark, V(0, 0, -0.3), V(0, 0, 0.3), 0.3, 12));
+    // Knuckle round the hinge pin, the main beam, the absorber and its bright piston, a hydraulic line
+    // (two materials a leg and one a foot, to keep the draw calls as they were).
+    beam.add(rodMesh(k.grey, V(0, 0, -0.3), V(0, 0, 0.3), 0.3, 12));
     box(beam, k.grey, L * 0.55, 0.5, 0.42, L * 0.3, 0, 0, 0.07);
-    beam.add(rodMesh(k.dark, V(L * 0.5, 0, 0), V(L * 0.82, 0, 0), 0.3, 12));
+    beam.add(rodMesh(k.grey, V(L * 0.5, 0, 0), V(L * 0.82, 0, 0), 0.3, 12));
     beam.add(rodMesh(k.tank, V(L * 0.8, 0, 0), V(L - 0.2, 0, 0), 0.15, 10));
-    box(beam, k.dark, 0.3, 0.62, 0.5, L * 0.52, 0, 0, 0.05); // absorber clamp
-    beam.add(rodMesh(k.dark, V(0.5, 0.29, 0.12), V(L * 0.78, 0.29, 0.12), 0.035, 5));
+    box(beam, k.grey, 0.3, 0.62, 0.5, L * 0.52, 0, 0, 0.05); // absorber clamp
+    beam.add(rodMesh(k.grey, V(0.5, 0.29, 0.12), V(L * 0.78, 0.29, 0.12), 0.035, 5));
     pivot.add(beam);
     // The foot: ball joint, dished pad with ribs, dusty.
     const foot = new THREE.Group();
     foot.position.x = L;
     const fm = new THREE.Group(); // the sole is the foot's x = 0 plane, facing -X; the pad stands on it
-    add(fm, new THREE.SphereGeometry(0.22, 10, 8), k.dark, 0.3, 0, 0);
+    add(fm, new THREE.SphereGeometry(0.22, 10, 8), k.dust, 0.3, 0, 0);
     add(fm, revolve([[0, 0], [0, 0.95], [0.08, 1.0], [0.24, 0.85], [0.32, 0.3], [0.32, 0]], 20), k.dust);
     for (let j = 0; j < 6; j++) {
       const b = (j * Math.PI) / 3;

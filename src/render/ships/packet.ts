@@ -252,16 +252,16 @@ export function paintPacketAtlas(o: Paint): Uint8Array {
 
   // Micrometeoroid pitting and erosion on everything forward of x = 15, densest at the tip.
   const pits = rng(o.seed + 9);
-  for (let k = 0; k < 9000; k++) {
+  for (let k = 0; k < 5000; k++) {
     const x = 15 + 7.5 * Math.sqrt(pits());
     const f = (x - 15) / 7.5;
     if (pits() > f * f + 0.15) continue;
     const row = Math.floor(pits() * 4);
     const px = row === ROW_PORT ? ((X_MAX - x) / LEN) * AW : ((x - X_MIN) / LEN) * AW;
     const py = row * ROW + pits() * ROW;
-    const s = 0.6 + pits() * 1.4;
+    const s = 0.5 + pits() * 0.8;
     const dark = pits() < 0.7;
-    r.rect(px, py, px + s, py + s, dark ? [0.25, 0.24, 0.22, 0.6] : [0.92, 0.91, 0.88, 0.3], 0.5, 4);
+    r.rect(px, py, px + s, py + s, dark ? [0.3, 0.29, 0.27, 0.5] : [0.92, 0.91, 0.88, 0.3], 0.3, 4);
   }
   return r.bytes();
 }
