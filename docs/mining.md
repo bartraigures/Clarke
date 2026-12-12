@@ -1,0 +1,61 @@
+# Asteroid mining and rock capture: plan
+
+Status 2026-12-12: **not started; nothing here is approved yet.** The owner asked for two things (2026-12-11): "mining of asteroids", and "capture of small asteroids with special ships" (tow a whole rock to a station or refinery). Everything below the "Owner's words" section is a proposal by Claude. Settle the open questions with the owner before building.
+
+## Owner's words (the only fixed requirements)
+
+- Mining of asteroids.
+- Capture of small asteroids with special ships, towed to a station.
+- Working craft are small (the tug was cut from 158 m to about 41 m: "the spacecraft would be a lot smaller!").
+- The general rules in `CLAUDE.md` apply: real physics, open world (everything doable by hand), naval class names (the tug is a *hoy*), realistic hardware.
+
+## What already exists
+
+| Piece | Where | State |
+|---|---|---|
+| 13 real asteroids, plus Ceres and other dwarf planets | `src/sim/minor.ts` | On real JPL orbits, lumpy shapes (`render/boulders.ts`). **No spectral or composition type recorded.** |
+| Station holding beside any body | `Ship.holdStation(body, behind, circle)` in `src/sim/ship.ts` | Works; the autopilot uses it at stations. |
+| Landing on small bodies | `src/sim/surface.ts`, `surfacepilot.ts` | Works on Ceres; untested on km-sized rocks with milligravity. |
+| Market goods | `src/sim/trade.ts` | `water` (14 cr/t), `structural` (40), `alloys` (85), `rareearths` (650). **No "ore" good.** |
+| Cargo mass slowing the ship | `src/sim/loading.ts` (`applyCargo`, `loadedFigures`) | Works. Packet: 1,800 t dry, 300 t hold (`PACKET_DRY_MASS`, `PACKET_HOLD_TONNES`). |
+| 4,000 small boulders (3–60 m), types C/S/M, orbit families, spin and tumbling, composition in tonnes | `src/sim/tug.ts` (`generateBoulders`, `BoulderField`, `COMPOSITION`) | Built and tested; **not in the game world**. |
+| Tug spec, clamping rules, despinning, towing Δv, multi-tug teams, delivery estimate | `src/sim/tug.ts` (`TUG`, `CLAMP`, `clampCheck`, `despin`, `towAccel`, `propellantFor`, `tugTeam`, `planDelivery`) | Built and tested; **not wired in**. |
+| Tug model, 41 m with grapple arms | `src/render/ships/tug.ts` | Rebuilt 2026-12-12; **never seen rendered in the browser**. |
+
+Composition in `tug.ts` (fractions: volatiles, silicates, iron-nickel, platinum group):
+C (carbon-rich) 0.15 / 0.73 / 0.12 / 2e-6 · S (stony) 0.005 / 0.84 / 0.155 / 4e-6 · M (metal) 0.001 / 0.12 / 0.879 / 25e-6.
+
+## Proposed stage 1: mining from the Packet
+
+Goal: fly to an asteroid, hold station or land on it, run mining gear, fill the hold with ore, sell it.
+
+1. **Rock types for the named asteroids.** Add a `type: 'C' | 'S' | 'M'` (and perhaps V for Vesta) to `minor.ts`, from their real spectral classes (Psyche metal, Bennu and Hygiea carbon-rich, Eros and Ida stony, and so on). Generated systems' asteroids get seeded types.
+2. **Ore goods.** Proposal: three new goods, `ore-carbonaceous`, `ore-stony`, `ore-metal`, cheap per tonne and bulky, bought by stations with refineries; or simpler, mined material converts straight into existing goods (`water`, `alloys`, `rareearths`) at a refining loss. *Open question.*
+3. **Mining gear.** A fitted module bought at a station (cost, mass). Proposal: works only when landed or holding within about 50 m; extraction rate in tonnes per hour, slower on harder rock; uses power or a little caloric. Shown on the Packet model as a boom or drill head.
+4. **Yield.** Each asteroid's composition by type; a seeded richness per site so prospecting matters. Optional later: a prospecting scan.
+5. **UI.** A "Mine" panel or key while landed or holding: rate, hold filling, estimated value at the nearest buyer. Cargo mass updates acceleration through `applyCargo`.
+6. **Selling.** Through the normal market; prices move with stock as for other goods, so flooding one station drops the price.
+7. **Tests** in `src/sim/`: yields, rates, hold limits, mass and Δv effects, save and load.
+
+Rough size: one agent-sized job (sim + UI + small model addition), plus a browser check.
+
+## Proposed stage 2: catching rocks with a tug (hoy)
+
+Goal: a second, small ship that catches a whole boulder, despins it and tows it to a station that buys it whole.
+
+1. **Ship ownership.** The player owns more than one ship; switch between them; the tug can be bought, and possibly carried by or docked at a station. Saves must hold several ships. (Largest change: `main.ts` assumes one `ship`.)
+2. **Boulders in the world.** Put `BoulderField` into the `System`: only nearby boulders become bodies; labels and Go-to entries when close; rendered with `render/boulders.ts` and the type colours.
+3. **Catching.** Approach the rock's pole (`poleStation`), match its spin (`canMatchSpin`), clamp under the `CLAMP` rules (`clampCheck`), by hand or by autopilot, like docking.
+4. **Despinning and towing.** `despin` and `towAccel` / `propellantFor` with the rock's mass; the joined pair flies as one ship with combined mass, using the normal autopilot and manoeuvre nodes.
+5. **Delivery and payment.** A station buys the rock by tonnes and composition; or the rock is parked in orbit as a claim.
+6. **Teams.** `tugTeam(n)` for rocks too big for one tug (later).
+
+Rough size: two or three agent jobs; ownership first.
+
+## Open questions for the owner
+
+- Ore as new goods, or straight into existing goods?
+- Can the Packet mine at all, or only purpose-built mining ships (a new class)?
+- Must the ship land to mine, or can it mine while holding station?
+- How profitable should mining be compared with trading?
+- Stage 2: is a second owned ship wanted now, or should the tug be a hired service first?
