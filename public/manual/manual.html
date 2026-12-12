@@ -47,7 +47,7 @@
         <ol><li><a href="#touchdown">Touchdown rules</a></li><li><a href="#earth">Landing on Earth</a></li></ol>
       </li>
       <li><a href="#fleet">8. Ships and the fleet</a>
-        <ol><li><a href="#classes">The classes</a></li><li><a href="#cradles">Cradles</a></li></ol>
+        <ol><li><a href="#classes">The classes</a></li><li><a href="#cradles">Cradles</a></li><li><a href="#damage">Damage and heat</a></li></ol>
       </li>
       <li><a href="#mining">9. Mining and rocks</a>
         <ol><li><a href="#digging">Digging ore</a></li><li><a href="#grapple">The grapple</a></li><li><a href="#boulders">Boulders and delivery</a></li><li><a href="#rings">Saturn's rings</a></li></ol>
@@ -414,6 +414,29 @@ A yard pays half the price back for a fitting it takes off. <b>Combat is not in 
 <p>A wrecked ship stays in the fleet list. A yard will <b>scrap</b> her: it pays 7% of her new price, less a salvage fee for fetching her that grows with the distance
 (a few credits at the yard's door, about 2,000 cr from the Moon, tens of thousands from Mars). A wrecked hired ship costs half her class's price to <b>settle</b>;
 it is taken automatically at your next dock if you do not pay at a yard first.</p>
+<h3 id="damage">Damage and heat</h3>
+<p>The hull figure is the average of ten parts, each with its own condition. A knock against a station hurts the structure and the parts nearest
+the point that struck. What each part does when damaged:</p>
+<ul>
+  <li><b>Drive:</b> a light knock costs nothing; past a quarter lost, thrust falls. With no drive at all she cannot burn, and the autopilot says so.
+    The autopilot always plans with the thrust she has.</li>
+  <li><b>Radiators:</b> they throw off heat (below). Damaged, they throw off less.</li>
+  <li><b>Sensors:</b> damaged, the contacts panel sees other ships less far off. A ship under drive is still seen much farther than one coasting.</li>
+  <li><b>Thrusters</b> (fore and aft): damaged, she turns and slides more slowly, by hand and under the docking autopilot.</li>
+  <li><b>Tanks:</b> below half, propellant leaks away slowly.</li>
+  <li><b>Hold:</b> a hit spills that share of the cargo.</li>
+  <li><b>Crew decks:</b> a hit costs lives.</li>
+  <li><b>Docking port:</b> below 40% the latches will not hold, and she cannot dock.</li>
+</ul>
+<p><b>Repairs.</b> When any part is damaged, station services lists them all, with each one's condition and price and a <b>Repair</b> button, plus
+<b>Repair all</b>. A part costs its share of a full repair, at the same rate per percent of hull. A full repair also makes up the crew.
+A carrier's workshop patches the hull but rebuilds no parts.</p>
+<p><b>Heat.</b> Every ship stores heat in her own structure (and in a heat sink, if one is fitted). The drive, sunlight and the crew's own
+systems put heat in; the radiators throw it out. With the radiators sound, any ship can burn at full thrust for as long as her tanks last
+anywhere farther from the Sun than about a third of Earth's distance. In normal flying you never see heat at all. A <b>heat</b> line appears
+on the screen only when the store is more than a fifth full or the radiators are damaged or folded. If the store fills, the drive is held back to
+what the radiators can take. If even that is not enough (radiators shot away, or very close to the Sun), she overheats: first the radiators burn out,
+then the crew suffer.</p>
 
 <!-- ============================================================ 9 -->
 <h2 id="mining">9. Mining and rocks</h2>

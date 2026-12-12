@@ -908,6 +908,11 @@ function planReshape(ship: Ship, rpW: number, raW: number): LegPlan | null {
  * finish in when the target is a planet or moon.
  */
 export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arrival?: Arrival): LegPlan {
+  // No drive (shot away, or held to nothing by a full heat store: sim/damage.ts, sim/heat.ts). A damaged one
+  // plans with what it gives: ship.accel is the drive's figure now.
+  if (!(ship.accel > 0)) {
+    return { status: 'failed', message: ship.heatThrottle <= 0 ? 'The heat store is full: the drive is held to nothing until it cools' : 'The drive is out: a yard must repair it (or a tug tow her)', nodes: [] };
+  }
   const steered = (ok: (nodes: ManeuverNode[]) => boolean) => {
     steering = true;
     steerOk = ok;

@@ -275,7 +275,7 @@ describe('arms in a save', () => {
       visitors: [], moved: [], fleet: f.fleet.snapshot(), view: { focus: null, dist: 190, yaw: 0, pitch: 0, orbits: true },
     }, new SectionRegistry(), 1);
     expect(snap.version).toBe(SAVE_VERSION);
-    expect(SAVE_VERSION).toBe(6);
+    expect(SAVE_VERSION).toBeGreaterThanOrEqual(6);
     const back = decode(encode(snap));
     const sys = new System(SOL);
     sys.update(T0);

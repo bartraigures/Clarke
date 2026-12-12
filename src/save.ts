@@ -36,8 +36,14 @@ import { isClassId } from './sim/shipclass';
  *   6: arms (src/sim/arms.ts, docs/privateer.md P0). Each stored ship's `stores`
  *      gains `arms` (hardpoint id to item id); the flown ship's are in the
  *      `arms` section (main.ts). Older saves have none fitted.
+ *   7: subsystems and heat (src/sim/damage.ts, src/sim/heat.ts, docs/privateer.md
+ *      P1). Every stored ship (the flown one and the fleet's) gains `damage`
+ *      (each part's condition, and lives lost) and `heat` (the heat store, J,
+ *      radiators out or folded, and its clock). Older saves have neither: their
+ *      ships load cold, radiators out, and their hull figure spread evenly over
+ *      the parts (a sound ship is sound in every part).
  */
-export const SAVE_VERSION = 6;
+export const SAVE_VERSION = 7;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -136,6 +142,8 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
       ? { ...s.fleet, ships: s.fleet.ships.map((x: any) => (x && x.stores ? { ...x, stores: { ...x.stores, arms: {} } } : x)) }
       : s.fleet,
   }),
+  // Version 6 had no parts or heat: absent, they load sound (the hull figure spread evenly) and cold (ship.ts restore).
+  6: (s) => ({ ...s, version: 7 }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */
@@ -234,6 +242,15 @@ function checkShip(sh: any, w: string): void {
     if (L.body !== sh.parent) fail(`${w}.landed.body`);
   }
   if (sh.gear !== undefined) bool(sh.gear, `${w}.gear`);
+  if (sh.damage !== undefined) {
+    const d = obj(sh.damage, `${w}.damage`);
+    for (const v of Object.values(obj(d.parts, `${w}.damage.parts`))) num(v, `${w}.damage.parts`);
+    num(d.casualties, `${w}.damage.casualties`);
+  }
+  if (sh.heat !== undefined) {
+    const h = obj(sh.heat, `${w}.heat`);
+    num(h.H, `${w}.heat.H`); num(h.t, `${w}.heat.t`); bool(h.extended, `${w}.heat.extended`);
+  }
 }
 
 function check(s: any): void {

@@ -7,6 +7,7 @@ import { carrier, carrierClearance, isCarrier } from './carrier';
 import { qrotate } from './quat';
 import { isVisitor, RAMA_REACH, spinVector, visitorClearance } from './rama';
 import type { Ship } from './ship';
+import type { HitReport } from './damage';
 import type { Body } from './system';
 
 /**
@@ -146,6 +147,10 @@ export interface Hit {
   /** Hull integrity lost, 0..1. */
   damage: number;
   wrecked: boolean;
+  /** Condition each part lost (sim/damage.ts), if any damage was done. */
+  parts?: HitReport['lost'];
+  /** The hull sphere that struck: its centre in ship axes. */
+  sphere?: Vec3;
 }
 
 const sr = vec3(), sv = vec3(), p = vec3();
@@ -153,16 +158,17 @@ const last = new WeakMap<Ship, { station: Body; t: number; x: number; y: number;
 
 /** The deepest-buried hull sphere with the ship's centre at (cx, cy, cz) from the station, or null if clear. */
 function deepest(ship: Ship, station: Body, cx: number, cy: number, cz: number) {
-  let worst = 0, at: Vec3 | null = null;
+  let worst = 0, at: Vec3 | null = null, sphere: Vec3 | null = null;
   for (const s of ship.hullSpheres ?? HULL) {
     qrotate(ship.q, s.at, p);
     const d = stationClearance(station, cx + p.x, cy + p.y, cz + p.z, ship.t) - s.r;
     if (d < worst) {
       worst = d;
       at = vec3(cx + p.x, cy + p.y, cz + p.z);
+      sphere = s.at;
     }
   }
-  return at ? { depth: -worst, at } : null;
+  return at ? { depth: -worst, at, sphere: sphere! } : null;
 }
 
 /**
@@ -237,10 +243,11 @@ export function collide(ship: Ship, station: Body): Hit | null {
   // Sliding along a surface hurts less than striking it square, but it does hurt.
   const speed = into + 0.2 * slide;
   const damage = speed < SCRAPE ? 0 : damageFromEnergy(0.5 * speed * speed, 1); // (speed / WRECK)^2
-  ship.hull = Math.max(0, ship.hull - damage);
-  const wrecked = ship.hull <= 0;
+  // Onto the parts nearest the hull sphere that struck (sim/damage.ts): the hull falls by the same amount as ever.
+  const part = damage > 0 ? ship.hitAt(hit.sphere, damage) : null;
+  const wrecked = ship.hull <= 1e-12;
   if (wrecked) ship.wreck(station.def.name);
-  return { speed, damage, wrecked };
+  return { speed, damage, wrecked, parts: part?.lost, sphere: hit.sphere };
 }
 
 const clamp01 = (x: number) => Math.min(1, Math.max(0, x));

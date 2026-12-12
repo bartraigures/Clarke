@@ -79,6 +79,7 @@
 import { C, G0 } from './voyage';
 import { DAY, SOL, type BodyDef } from './sol';
 import { SITES } from './surface';
+import { SUB_NAMES, hullOf, partRepairCost, partRepairHull, type Conditions, type SubId } from './damage';
 
 const YEAR = 365.25 * DAY;
 const LIGHT_YEAR = 9.4607304725808e15;
@@ -919,6 +920,44 @@ export function repairQuote(econ: Economy, stationId: string, t: number, hull: n
 export function buyRepair(econ: Economy, stationId: string, t: number, hull: number, toHull = 1): RepairQuote {
   const q = repairQuote(econ, stationId, t, hull, toHull);
   if (q.ok) econ.account.credits -= q.cost;
+  return q;
+}
+
+/** Repairing one part (sim/damage.ts) to sound: the hull figure it restores, at the yard's rate per percent. */
+export interface PartRepairQuote extends RepairQuote {
+  part: SubId;
+  /** The part's condition before and after. */
+  from: number;
+  to: number;
+}
+
+/**
+ * Repair one part to full: priced on repairQuote's rate per percent of hull
+ * for the hull figure the part restores (its weight times its damage), so the
+ * parts one by one cost what a full repair does. Not on a carrier: a
+ * chandlery patches the hull, only a yard (a developed station's) rebuilds a part.
+ */
+export function partRepairQuote(econ: Economy, stationId: string, t: number, parts: Conditions, part: SubId): PartRepairQuote {
+  const base = repairQuote(econ, stationId, t, hullOf(parts), 1);
+  const from = parts[part];
+  const percent = Math.round(partRepairHull(parts, part) * 1000) / 10;
+  const out: PartRepairQuote = { ...base, part, from, to: 1, percent, cost: 0, hull: hullOf(parts) };
+  if (!base.perPercent) return { ...out, ok: false, reason: base.reason ?? 'No yard here' };
+  if (stationProfile(econ, stationId)?.kind === 'carrier') return { ...out, ok: false, reason: 'A carrier\'s workshop patches hulls; only a station\'s yard rebuilds a part' };
+  if (from >= 1) return { ...out, ok: true, cost: 0, to: from };
+  const cost = partRepairCost(parts, part, base.perPercent);
+  const after = hullOf(parts) + partRepairHull(parts, part);
+  if (cost > econ.account.credits) return { ...out, ok: false, cost, reason: `Repairing the ${SUB_NAMES[part].toLowerCase()} costs ${cr(cost)}; you have ${cr(econ.account.credits)}` };
+  return { ...out, ok: true, cost, hull: Math.min(1, after) };
+}
+
+/** Repair one part to full (parts changed in place) and pay for it. */
+export function buyPartRepair(econ: Economy, stationId: string, t: number, parts: Conditions, part: SubId): PartRepairQuote {
+  const q = partRepairQuote(econ, stationId, t, parts, part);
+  if (q.ok && q.cost > 0) {
+    econ.account.credits -= q.cost;
+    parts[part] = 1;
+  }
   return q;
 }
 

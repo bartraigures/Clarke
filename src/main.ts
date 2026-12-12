@@ -59,8 +59,10 @@ import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
-import { GOODS, addSites, carrierPassage, cargoMass, createEconomy, goodById, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
+import { GOODS, addSites, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { ARMS, armById, armsOf, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
+import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, isSubId, partLines, sensorFactor, spillCargo } from './sim/damage';
+import { HEAT_SHOWN, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
 import { setArms } from './render/ships/raiderkit';
 import { buildPacketArms } from './render/ships/packetarms';
 import { MINING_GEAR, rockOf, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
@@ -119,7 +121,7 @@ import { LINES as LINE_NAMES, Traffic, solPorts, type NpcShip } from './sim/traf
 import { createTrafficView, npcLabel } from './render/traffic';
 import { NPC_CLASSES } from './sim/npcclass';
 import { NearField } from './sim/nearfield';
-import { contactList, type ContactFilter, type Observer } from './sim/contacts';
+import { contactList, sensorRange, type ContactFilter, type Observer } from './sim/contacts';
 import { stateIn } from './sim/legestimate';
 import { createContactsPanel } from './ui/contacts';
 import { createControlsUi } from './ui/controls';
@@ -973,6 +975,9 @@ function observe(): Observer {
   while (root.parent) root = root.parent;
   stateIn(ship.parent, root, state.t, vec3(), observer.v);
   observer.v.x += ship.v.x; observer.v.y += ship.v.y; observer.v.z += ship.v.z;
+  // Damaged sensors see less far (sim/damage.ts sensorFactor); sound ones see all of Sol.
+  const share = sensorFactor(ship.parts);
+  observer.range = share < 1 ? sensorRange(share) : undefined;
   return observer;
 }
 function homePort(): string | null {
@@ -2165,6 +2170,8 @@ let docking: DockPilot | CradlePilot | null = null;
 
 function startDocking(station: Body) {
   if (ship.burn || ship.crashed || ship.docked) return;
+  const broken = dockRefusal(ship.parts);
+  if (broken) return void say(broken, 7000);
   auto.target = null;
   ship.nodes = [];
   ship.armed = false;
@@ -3601,6 +3608,91 @@ const armsApi = {
     cargoChanged();
     return `${it?.name ?? 'Fitting'} taken off ${slot}; the yard paid ${fmtCr(q.credits)}. Now ${fmtCr(econ.account.credits)}`;
   },
+};
+// ---------- damage and heat ----------
+// Her parts (sim/damage.ts) and her heat store (sim/heat.ts), docs/privateer.md P1.
+let heatNoted = 0;
+/** Every frame: cargo spilled by hits to the hold comes off it; news of the drive held by heat or overheating. */
+function damageTick(): void {
+  if (ship.cargoSpill > 0) {
+    const lost = spillCargo(econ.account.hold, ship.cargoSpill);
+    ship.cargoSpill = 0;
+    if (lost > 0) {
+      cargoChanged();
+      say(`The hold is holed: ${lost.toLocaleString('en-GB')} units of cargo lost`, 6000);
+    }
+  }
+  const C = ship.heatClass.structure + ship.heatSink;
+  const full = C > 0 && ship.heat.H >= C * 0.999;
+  if (full && performance.now() - heatNoted > 20000) {
+    heatNoted = performance.now();
+    const inp = ship.heatNow();
+    say(inp.other > inp.reject ? 'OVERHEATING: the radiators cannot keep up even with the drive cut. Their loop is burning out' : `Heat store full: the drive is held to ${Math.round(ship.heatThrottle * 100)}%`, 6000);
+  }
+}
+/** The HUD's heat and damage line: only when heat is above a fifth, the radiators are damaged or folded, or a part is badly hurt. */
+function damageHud(lines: string[]): void {
+  const C = ship.heatClass.structure + ship.heatSink, fill = C > 0 ? ship.heat.H / C : 0;
+  const rad = ship.parts.radiators, folded = !ship.heat.extended;
+  const worst = SUBSYSTEMS.filter((p) => p !== 'structure' && ship.parts[p] < 0.75);
+  if (fill > HEAT_SHOWN || rad < 0.95 || folded) { // (a scrape's few percent does not count)
+    const inp = ship.heatNow(), net = inp.drive * ship.heatThrottle + inp.other - inp.reject;
+    const eta = fill < 0.999 && net > 0 ? `   full in ${fmtDuration(timeToFull(ship.heat.H, inp))}` : '';
+    lines.push(`heat    <b>${Math.round(fill * 100)}%</b>   radiators ${folded ? '<b>folded</b>' : `${Math.round(rad * 100)}%`}   in ${(inp.drive * ship.heatThrottle / 1e6 + inp.other / 1e6).toFixed(1)} MW, out ${(Math.min(inp.reject, inp.drive * ship.heatThrottle + inp.other) / 1e6).toFixed(1)} MW of ${(inp.reject / 1e6).toFixed(1)}${ship.heatThrottle < 1 ? `   drive held to <b>${Math.round(ship.heatThrottle * 100)}%</b>` : ''}${eta}`);
+  }
+  if (worst.length) lines.push(`damage  ${worst.map((p) => `${SUB_NAMES[p].toLowerCase()} <b>${Math.round(ship.parts[p] * 100)}%</b>`).join('   ')}${driveFactor(ship.parts) <= 0 ? '   <b>NO DRIVE</b>' : ''}${ship.casualties >= 1 ? `   ${Math.floor(ship.casualties)} of ${ship.crew} crew lost` : ''}`);
+}
+/** window.space.damage: her parts and heat, for the console and test scripts. */
+const damageApi = {
+  /** Every part's condition and effect, the hull figure, crew, and the heat store. */
+  state: () => {
+    const inp = ship.heatNow(), C = inp.capacity;
+    return {
+      hull: +ship.hull.toFixed(4),
+      parts: Object.fromEntries(partLines(ship.parts).map((l) => [l.id, { condition: +l.condition.toFixed(4), effect: l.effect, weight: WEIGHTS[l.id] }])),
+      crew: ship.crew, casualties: Math.floor(ship.casualties),
+      drive: { accelG: +(ship.accel / 9.80665).toFixed(4), ratedG: +(ship.accelRated / 9.80665).toFixed(4), heatThrottle: +ship.heatThrottle.toFixed(4) },
+      rcs: { accel: ship.rcsAccel, angular: ship.rcsAngular },
+      dock: dockRefusal(ship.parts) ?? 'can dock',
+      sensors: { share: +sensorFactor(ship.parts).toFixed(4), rangeAU: +(sensorRange(sensorFactor(ship.parts)) / AU).toFixed(2) },
+      heat: {
+        storeGJ: +(ship.heat.H / 1e9).toFixed(3), capacityGJ: +(C / 1e9).toFixed(3), fill: C > 0 ? +(ship.heat.H / C).toFixed(4) : 0, extended: ship.heat.extended,
+        inMW: { drive: +(inp.drive / 1e6).toFixed(3), sunHotelExtra: +(inp.other / 1e6).toFixed(3) }, rejectMW: +(inp.reject / 1e6).toFixed(3),
+        radiators: { areaM2: ship.heatClass.radArea, tempK: ship.heatClass.radTemp, fullMW: +(fullRejection(ship.heatClass) / 1e6).toFixed(2), kWperM2: +(perSquareMetre(ship.heatClass.radTemp) / 1e3).toFixed(1) },
+        weaponAllowed: heatAllows('weapon', ship.heat.H, C),
+      },
+    };
+  },
+  /** Test hook: one part (drive, radiators, sensors, rcsFore, rcsAft, tanks, hold, crew, port, structure) loses `amount` of its condition. */
+  hit: (part: string, amount = 0.5) => {
+    if (!isSubId(part)) return `No part ${part} (${SUBSYSTEMS.join(', ')})`;
+    const r = ship.hitPart(part, amount);
+    if (ship.hull <= 1e-12 && !ship.crashed) ship.wreck('damage');
+    return `${SUB_NAMES[part]} ${Math.round(ship.parts[part] * 100)}%; hull ${(ship.hull * 100).toFixed(1)}% (lost ${(r.hull * 100).toFixed(1)}%)`;
+  },
+  /** Repair a part (or everything) at the yard she is docked at, paying for it. */
+  repair: (part?: string) => {
+    const st = ship.docked?.station;
+    if (!st) return 'Dock at a station with a yard first';
+    if (part === undefined) return tradeUi.repairAll();
+    if (!isSubId(part)) return `No part ${part} (${SUBSYSTEMS.join(', ')})`;
+    const q = buyPartRepair(econ, st.def.id, state.t, ship.parts, part);
+    return q.ok ? (q.cost > 0 ? `${SUB_NAMES[part]} repaired for ${fmtCr(q.cost)}; hull ${(ship.hull * 100).toFixed(1)}%` : `${SUB_NAMES[part]} is sound`) : q.reason ?? 'Not possible';
+  },
+  /** What repairing a part would cost here. */
+  quote: (part: string) => {
+    const st = ship.docked?.station;
+    if (!st || !isSubId(part)) return 'Dock at a yard, and name a part';
+    const q = partRepairQuote(econ, st.def.id, state.t, ship.parts, part);
+    return q.ok ? `${SUB_NAMES[part]} ${Math.round(q.from * 100)}% → 100%: ${fmtCr(q.cost)}` : q.reason ?? 'Not possible';
+  },
+  /** Radiators out (true) or folded (false); no argument: as they are. */
+  radiators: (out?: boolean) => {
+    if (out !== undefined) ship.heat.extended = out;
+    return ship.heat.extended ? 'Radiators out' : 'Radiators folded';
+  },
+  /** Extra heat coming in, MW (a stand-in for weapons until stage P2). */
+  load: (mw = 0) => ((ship.heatExtra = Math.max(0, mw) * 1e6), `Extra heat ${mw} MW`),
 };
 // Other ships: only the seed and how far their events have run (sim/traffic.ts); the rest is derived.
 registerSaveSection('npcs', { save: () => traffic.snapshot(), load: (d) => traffic.load(d, state.t), reset: () => traffic.restart(state.t) });
@@ -5901,13 +5993,17 @@ renderer.setAnimationLoop(() => {
   airTick(); // fittings the air has torn off
   grappleTick(); // a rock clamped or let go, or pushed: drive, tanks and the rock's orbit
   fleetTick(); // the other ships move on; a pinnace may meet a cradle
+  damageTick(); // cargo spilled by hits; heat news
   // Structure is solid: check the ship against any station it shares an orbit with.
   if (!ship.docked && !ship.crashed && !ship.landed && !ship.habLanded && !docking) {
     for (const st of visitors.length ? [...stations, ...visitors] : stations) {
       const hit = st.parent === ship.parent ? collide(ship, st) : null;
       if (!hit) continue;
       if (hit.wrecked) say(`WRECKED on ${st.def.name}`);
-      else if (hit.damage > 0) say(`COLLISION ${hit.speed.toFixed(1)} m/s: hull ${(ship.hull * 100).toFixed(0)}%`);
+      else if (hit.damage > 0) {
+        const worst = Object.entries(hit.parts ?? {}).filter(([p]) => p !== 'structure').sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))[0];
+        say(`COLLISION ${hit.speed.toFixed(1)} m/s: hull ${(ship.hull * 100).toFixed(0)}%${worst && isSubId(worst[0]) ? `, ${SUB_NAMES[worst[0]].toLowerCase()} ${Math.round(ship.parts[worst[0]] * 100)}%` : ''}`);
+      }
       else say('Scraped the station');
       if (hit.wrecked) {
         stopDocking();
@@ -6255,6 +6351,7 @@ renderer.setAnimationLoop(() => {
     );
     const ev = ship.nextEvent;
     lines.push(`fuel    ${(ship.propellant * 100).toFixed(1)}%   Δv left ${fmtSpeed(ship.dvLeft)}`);
+    damageHud(lines); // heat and damaged parts, only when they matter
     if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
     surfaceHud(lines); // landed, or low over the ground
     airHud(lines); // in air: pressure, heating, skin, loads
@@ -6459,7 +6556,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 /** window.space.memory(): JS heap (Chrome), GPU objects, and the CPU copies let go after upload (render/release.ts), MB. */
 (window as unknown as { space: Record<string, unknown> }).space.memory = () => {
