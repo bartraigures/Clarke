@@ -21,7 +21,7 @@
 // Winds, clouds and multiple scattering proper are not modelled. CHECK in a
 // browser: the overall gain against the auto exposure (airSky.gain).
 import * as THREE from 'three/webgpu';
-import { clamp as clampN, dot, exp, float, max, min, mix, normalize, positionWorld, pow, select, uniform, vec3, vec4 } from 'three/tsl';
+import { acos, asin, clamp as clampN, dot, float, length, max, min, normalize, positionWorld, sqrt, texture, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import { airOf, density, pressure, type Air, type Gas } from '../sim/aero';
 import { worldOf } from '../sim/worldground';
 import { temperatureColour } from '../sim/stars';
@@ -178,64 +178,74 @@ export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: 
   return out;
 }
 
-/** The sky's render object and its per-frame update. */
+/**
+ * The sky's lookup table: LUT_W columns of azimuth from the sun (0..pi, ends
+ * included), LUT_H rows of view elevation from -90 to 90 deg, square-root
+ * spaced so they crowd about the horizon (row j at lutMu(j / (LUT_H - 1))).
+ */
+export const LUT_W = 64, LUT_H = 64;
+/** Rows of the table made again per frame (about 0.6 ms). */
+const LUT_ROWS_PER_FRAME = 16;
+/** Row v (0..1) of the table to the view's cos(zenith), and back. */
+export const lutMu = (v: number): number => { const x = 2 * v - 1; return Math.sin(Math.sign(x) * x * x * (Math.PI / 2)); };
+export const lutRow = (mu: number): number => { const a = Math.asin(Math.max(-1, Math.min(1, mu))); return 0.5 + 0.5 * Math.sign(a) * Math.sqrt(Math.abs(a) / (Math.PI / 2)); };
+
+/**
+ * Fill the table for a sky seen from height h with the sun at cos(zenith)
+ * muSun: the radiance (per unit sunlight) at each view direction, darkened
+ * below the horizon's dip (the ground is drawn over it there). The same sum
+ * as skyRadiance; LUT_W x LUT_H of them, about 2.5 ms in all (rows0..rows1:
+ * only those rows).
+ */
+export function fillSkyLut(s: SkyGas, R: number, h: number, muSun: number, out: Float32Array, rows0 = 0, rows1 = LUT_H): void {
+  const sinS = Math.sqrt(Math.max(0, 1 - muSun * muSun));
+  for (let j = rows0; j < rows1; j++) {
+    const mu = Math.max(-0.999, Math.min(1, lutMu(j / (LUT_H - 1))));
+    const sinV = Math.sqrt(Math.max(0, 1 - mu * mu));
+    const ht = (R + h) * sinV - R;
+    const below = mu >= 0 ? 1 : Math.max(0.05, Math.min(1, ht / 500 + 1));
+    for (let i = 0; i < LUT_W; i++) {
+      const phi = (i / (LUT_W - 1)) * Math.PI;
+      const c = mu * muSun + sinV * sinS * Math.cos(phi);
+      const L = skyRadiance(s, R, h, mu, muSun, c);
+      const k = 4 * (j * LUT_W + i);
+      out[k] = L[0] * below; out[k + 1] = L[1] * below; out[k + 2] = L[2] * below; out[k + 3] = 1;
+    }
+  }
+}
+
+/**
+ * The sky's render object and its per-frame update. Per pixel it only reads
+ * the table (fillSkyLut), made again on the CPU when the sun or her height
+ * has moved enough to show.
+ */
 export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   const uUp = uniform(new THREE.Vector3(0, 0, 1));
   const uSun = uniform(new THREE.Vector3(0, 0, 1));
-  const uH = uniform(0), uR = uniform(6.371e6), uGain = uniform(1.2);
-  const uRay = uniform(new THREE.Vector3()), uHaze = uniform(new THREE.Vector3()), uAlb = uniform(new THREE.Vector3());
-  const uHR = uniform(8000), uHM = uniform(1200), uG = uniform(0.76);
-  const uOzone = uniform(new THREE.Vector3()), uTint = uniform(new THREE.Vector3(1, 1, 1));
+  const uGain = uniform(1.2);
+  const data = new Float32Array(LUT_W * LUT_H * 4);
+  const lut = new THREE.DataTexture(data, LUT_W, LUT_H, THREE.RGBAFormat, THREE.FloatType);
+  lut.magFilter = lut.minFilter = THREE.LinearFilter;
+  lut.wrapS = lut.wrapT = THREE.ClampToEdgeWrapping;
+  lut.colorSpace = THREE.NoColorSpace;
+  lut.needsUpdate = true;
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  type N = any;
-  const mass = (mu: N, H: N, h: N = uH): N => {
-    const c0 = pow(float(2).mul(H).div(float(Math.PI).mul(uR.add(h))), 0.5);
-    const above = exp(h.negate().div(H)).div(max(mu, 0).add(c0));
-    const ht = uR.add(h).mul(pow(max(float(1).sub(mu.mul(mu)), 0), 0.5)).sub(uR);
-    const below = float(2).mul(exp(max(ht, 0).negate().div(H))).div(c0).sub(exp(h.negate().div(H)).div(mu.negate().add(c0)));
-    return select(mu.greaterThanEqual(0), above, below);
-  };
   // Opaque, first in the opaque list, no depth test or write: everything drawn after it covers it (a transparent one
   // would be drawn after the opaque scene and over it).
   const mat = new THREE.MeshBasicNodeMaterial({ side: THREE.BackSide, depthTest: false, depthWrite: false, transparent: false, fog: false });
   const dir = normalize(positionWorld);
   const up = normalize(vec3(uUp)), sunDir = normalize(vec3(uSun));
-  const mu = clampN(dot(dir, up), -0.999, 1);
+  const mu = clampN(dot(dir, up), -1, 1);
   const muS = dot(sunDir, up);
-  const c = dot(dir, sunDir);
-  const mR = mass(mu, uHR), mM = mass(mu, uHM);
-  const ray = vec3(uRay), haze = vec3(uHaze), alb = vec3(uAlb);
-  const tR = ray.mul(uHR).mul(mR), tM = haze.mul(uHM).mul(mM);
-  const tv = tR.add(tM);
-  // Sunlight met along the view path at a few heights (render as sunlit in the CPU sum), each in or out of the planet's shadow.
-  let sunT: N = vec3(0);
-  for (const [x, w] of SUN_SAMPLES) {
-    const hs = uH.add(uHR.mul(x).mul(max(mu, 0.05)));
-    const sR = mass(muS, uHR, hs), sM = mass(muS, uHM, hs);
-    const ht = uR.add(hs).mul(pow(max(float(1).sub(muS.mul(muS)), 0), 0.5)).sub(uR);
-    const lit = select(muS.greaterThanEqual(0), float(1), smoothShadow(ht));
-    sunT = sunT.add(exp(ray.mul(uHR).mul(sR).add(haze.mul(uHM).mul(sM)).negate()).mul(lit).mul(w));
-  }
-  const pR = float(0.75).mul(c.mul(c).add(1));
-  const g2 = uG.mul(uG);
-  const pM = float(1).sub(g2).div(pow(float(1).add(g2).sub(uG.mul(2).mul(c)), 1.5));
-  const single = tR.mul(pR).add(tM.mul(pM).mul(alb)).div(max(tv, 1e-9)).mul(float(1).sub(exp(tv.negate())));
-  const col = ray.mul(uHR).mul(exp(uH.negate().div(uHR))).add(haze.mul(uHM).mul(exp(uH.negate().div(uHM))));
-  const multi = alb.mul(0.25).mul(pow(max(muS.add(0.1), 0).div(1.1), 0.5)).mul(float(1).sub(exp(col.negate()))).mul(exp(col.mul(-0.15)));
-  const lm = (m: N): N => float(1).div(pow(max(m, 0).mul(max(m, 0)).add(float(5e4).div(uR)), 0.5));
-  const ozoneSun = select(muS.greaterThanEqual(0), lm(muS), min(float(30), lm(float(0)).mul(float(1).sub(muS.mul(60)))));
-  const ozone = exp(vec3(uOzone).mul(ozoneSun.add(lm(mu))).negate());
-  const tint = vec3(uTint);
-  // Below the horizon's dip the eye looks at the ground (drawn over this): kept dark, never a white floor.
-  const htView = uR.add(uH).mul(pow(max(float(1).sub(mu.mul(mu)), 0), 0.5)).sub(uR);
-  const sky = select(mu.greaterThanEqual(0), float(1), clampN(htView.div(500).add(1), 0.05, 1));
-  const L = sunT.mul(ozone).mul(tint).mul(single).add(multi.mul(tint).mul(float(1).sub(exp(tv.negate())))).mul(sky);
-  mat.colorNode = vec4(min(L.mul(uGain), vec3(20)), 1);
-  function smoothShadow(ht: N): N {
-    return mix(float(0), float(1), clampN(ht.div(2000), 0, 1));
-  }
-  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 24), mat);
+  const dirH = dir.sub(up.mul(mu)), sunH = sunDir.sub(up.mul(muS));
+  const cphi = clampN(dot(dirH, sunH).div(max(length(dirH).mul(length(sunH)), 1e-6)), -1, 1);
+  const u = acos(cphi).div(Math.PI);
+  const elev = asin(mu);
+  const v = float(0.5).add(sqrt(elev.abs().div(Math.PI / 2)).mul(elev.sign()).mul(0.5)); // lutRow
+  // Half-texel insets: the table's first and last samples sit on its edges.
+  const uv = vec2(u.mul((LUT_W - 1) / LUT_W).add(0.5 / LUT_W), v.mul((LUT_H - 1) / LUT_H).add(0.5 / LUT_H));
+  mat.colorNode = vec4(min(texture(lut, uv).rgb.mul(uGain), vec3(20)), 1);
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), mat);
   mesh.name = 'air-sky';
   mesh.scale.setScalar(1e13);
   mesh.frustumCulled = false;
@@ -244,15 +254,20 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   scene.add(mesh);
 
   const starOpacity = stars.opacity;
+  let made = { sky: null as SkyGas | null, h: NaN, muS: NaN };
+  const spare = new Float32Array(data.length);
+  let job: { s: SkyGas; R: number; h: number; muS: number; row: number } | null = null;
   const state = {
     enabled: true,
     /** Brightness of the sky against the sunlight (CHECK in a browser against the auto exposure). */
     gain: 1.2,
-    last: { body: null as string | null, heightKm: 0, zenith: [0, 0, 0] as [number, number, number], stars: 1, drawn: false },
+    /** The light the sky sheds on the ground (zenith radiance times pi, per unit sunlight), for the scene's sky light. */
+    skylight: [0, 0, 0] as [number, number, number],
+    last: { body: null as string | null, heightKm: 0, zenith: [0, 0, 0] as [number, number, number], stars: 1, drawn: false, lutMs: 0 },
     /**
      * Each frame: the eye at `eye` (m, system axes, double precision), the
      * world nearest it with air, `sunDir` (unit, from the eye), `sunLevel`
-     * the sunlight's strength (0 at night or in star flight).
+     * the sunlight's strength (0 at night or in star flight), the star's temperature.
      */
     update(eye: { x: number; y: number; z: number }, body: { def: BodyDef; pos: { x: number; y: number; z: number } } | null, sunDir: THREE.Vector3, sunLevel: number, starK = 5772) {
       const s = body && state.enabled ? skyOf(body.def, starK) : null;
@@ -261,29 +276,49 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
       if (s && air && body) {
         const dx = eye.x - body.pos.x, dy = eye.y - body.pos.y, dz = eye.z - body.pos.z;
         const rr = Math.hypot(dx, dy, dz), R = body.def.radius, h = rr - R;
-        // Visible while the air above her still scatters (two scale heights' worth of the thickest part).
         if (h < Math.min(air.top, 25 * Math.max(s.hR, s.hM))) {
           drawn = true;
           uUp.value.set(dx / rr, dy / rr, dz / rr);
           uSun.value.copy(sunDir).normalize();
-          uH.value = Math.max(0, h);
-          uR.value = R;
-          uRay.value.set(...s.rayleigh); uHaze.value.set(...s.haze); uAlb.value.set(...s.albedo);
-          uHR.value = s.hR; uHM.value = s.hM; uG.value = s.g;
-          uOzone.value.set(...s.ozone); uTint.value.set(...s.sun);
           uGain.value = state.gain * sunLevel;
           const muS = uSun.value.dot(uUp.value as unknown as THREE.Vector3);
-          const z = skyRadiance(s, R, Math.max(0, h), 1, muS, muS);
+          const hh = Math.max(0, h);
+          // The table again when the sun has moved a fifth of a degree or more near the horizon, or her height by 2 % (of a scale height near the ground).
+          const t0 = performance.now();
+          if (made.sky !== s) {
+            // A new world: the whole table at once.
+            fillSkyLut(s, R, hh, muS, data);
+            lut.needsUpdate = true;
+            made = { sky: s, h: hh, muS };
+            job = null;
+          } else if (!job && (Math.abs(muS - made.muS) > 0.0035 || Math.abs(hh - made.h) > 0.02 * Math.max(hh, s.hR))) {
+            job = { s, R, h: hh, muS, row: 0 };
+          }
+          if (job) {
+            // Made again a few rows a frame into a spare table (under warp the sun moves every frame), then swapped in.
+            const r1 = Math.min(LUT_H, job.row + LUT_ROWS_PER_FRAME);
+            fillSkyLut(job.s, job.R, job.h, job.muS, spare, job.row, r1);
+            job.row = r1;
+            if (r1 === LUT_H) {
+              data.set(spare);
+              lut.needsUpdate = true;
+              made = { sky: job.s, h: job.h, muS: job.muS };
+              job = null;
+            }
+          }
+          state.last.lutMs = performance.now() - t0;
+          const z = skyRadiance(s, R, hh, 1, muS, muS);
+          state.skylight = [Math.PI * z[0], Math.PI * z[1], Math.PI * z[2]];
           const lum = 0.2126 * z[0] + 0.7152 * z[1] + 0.0722 * z[2];
-          // Stars gone by day (a zenith as bright as Earth's at noon is far past them), back at dusk.
           const starsLeft = Math.max(0, Math.min(1, 1 - lum * sunLevel * 40));
           stars.opacity = starOpacity * starsLeft;
-          state.last = { body: body.def.id, heightKm: h / 1e3, zenith: z, stars: starsLeft, drawn };
+          state.last = { body: body.def.id, heightKm: h / 1e3, zenith: z, stars: starsLeft, drawn, lutMs: state.last.lutMs };
         }
       }
       if (!drawn) {
         stars.opacity = starOpacity;
-        state.last = { body: body?.def.id ?? null, heightKm: 0, zenith: [0, 0, 0], stars: 1, drawn };
+        state.skylight = [0, 0, 0];
+        state.last = { body: body?.def.id ?? null, heightKm: 0, zenith: [0, 0, 0], stars: 1, drawn, lutMs: state.last.lutMs };
       }
       mesh.visible = drawn;
     },

@@ -88,7 +88,7 @@ import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, 
 import { paintedTypeOf, seaAt, seaColour, siteMarket, systemSites, type GeneratedSite } from './sim/worldground';
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, type TerrainPatch } from './render/worldrelief';
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
-import { DETAIL_PERIOD, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
+import { DETAIL_PERIOD, GROUND_FLOOR, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
 import { ShipShadows, airFill, shadowSwitch, sunAngle, type ShadowInput } from './render/shadows';
 import { TerrainShadows, type TerrainInput } from './render/terrainshadow';
 import { CasterShadows, type CasterInput } from './render/castershadows';
@@ -227,6 +227,37 @@ function airAround(cx: number, cy: number, cz: number): Body | null {
 
 const sunLight = new THREE.PointLight(0xffffff, 3.2, 0, 0); // decay 0: constant with distance
 scene.add(sunLight, new THREE.AmbientLight(0xffffff, 0.02));
+/** The sky's light on everything under it (airSky.skylight: its colour and strength from the same scattering), 0 outside an air. */
+const skyLight = new THREE.AmbientLight(0xffffff, 0);
+scene.add(skyLight);
+
+type Axes3 = { e: { x: number; y: number; z: number }; n: { x: number; y: number; z: number }; u: { x: number; y: number; z: number } };
+/** The axes the orbit camera's yaw and pitch were last taken in: the ground's (east, north, up) near a surface, else null. */
+let viewAxes: Axes3 | null = null;
+const dot3 = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) => a.x * b.x + a.y * b.y + a.z * b.z;
+/** East, north and up on the ground under the flown ship (system axes). */
+function groundAxes(): Axes3 | null {
+  const r = ship.r, rl = Math.hypot(r.x, r.y, r.z);
+  if (!(rl > 0)) return null;
+  const u = { x: r.x / rl, y: r.y / rl, z: r.z / rl };
+  const p = bodyFrame(ship.parent, state.t).z;
+  let e = { x: p.y * u.z - p.z * u.y, y: p.z * u.x - p.x * u.z, z: p.x * u.y - p.y * u.x };
+  let el = Math.hypot(e.x, e.y, e.z);
+  if (el < 1e-6) {
+    // At a pole: any level direction will do.
+    e = Math.abs(u.x) < 0.9 ? { x: 0, y: u.z, z: -u.y } : { x: -u.z, y: 0, z: u.x };
+    el = Math.hypot(e.x, e.y, e.z);
+  }
+  e = { x: e.x / el, y: e.y / el, z: e.z / el };
+  const n = { x: u.y * e.z - u.z * e.y, y: u.z * e.x - u.x * e.z, z: u.x * e.y - u.y * e.x };
+  return { e, n, u };
+}
+/** The unit direction from the focus to the eye for a yaw and pitch, in the given axes (null: the system's). */
+function viewDir(yaw: number, pitch: number, a: Axes3 | null): { x: number; y: number; z: number } {
+  const cp = Math.cos(pitch), x = cp * Math.cos(yaw), y = cp * Math.sin(yaw), z = Math.sin(pitch);
+  if (!a) return { x, y, z };
+  return { x: a.e.x * x + a.n.x * y + a.u.x * z, y: a.e.y * x + a.n.y * y + a.u.y * z, z: a.e.z * x + a.n.z * y + a.u.z * z };
+}
 // The flown ship's shadow on the ground while she is low (render/shadows.ts): the Sun's light takes it as its custom shadow
 // node (set before anything is compiled). Only meshes with receiveShadow sample it, and updateShadows gives the ground,
 // rocks, bases and Tranquility Base's hardware receiveShadow only while the map is drawn: off, their shaders are as before.
@@ -2374,7 +2405,9 @@ function placePatch(cx: number, cy: number, cz: number): void {
   p.mesh.quaternion.set(fr.q[0], fr.q[1], fr.q[2], fr.q[3]);
   p.mesh.visible = viewOfBody.get(b)?.object.visible ?? false;
   p.mesh.material = patchMat.material; // the quality's (or the plain one, detail off)
-  patchMat.set(k.material.map, k.material.color);
+  // Ground colours from a map seen from orbit through an air come out too dark for land under that air: lifted to a floor
+  // (render/grounddetail.ts set), for any world with air.
+  patchMat.set(k.material.map, k.material.color, airOf(b.def) ? GROUND_FLOOR : 0);
   patchMat.patch({ r0: p.r0, maskRadius: p.maskRadius, R: b.def.radius, detailAxes: p.detailAxes });
   rockLayer.setMap(k.material.map, k.material.color);
   // The sun in the patch's axes.
@@ -5652,10 +5685,19 @@ renderer.setAnimationLoop(() => {
 
   // Camera position in the system frame, float64.
   const f = state.focus;
-  const cp = Math.cos(state.pitch);
-  const ox = state.dist * cp * Math.cos(state.yaw);
-  const oy = state.dist * cp * Math.sin(state.yaw);
-  const oz = state.dist * Math.sin(state.pitch);
+  // Low over a surface or landed, yaw and pitch are taken in the ground's east-north-up axes at the ship (pitch 0 is
+  // level with the horizon); elsewhere in the system's. Changed over without a jump.
+  const gAxes = f === shipTarget && (sread || ship.landed) && !ship.habitat ? groundAxes() : null;
+  if (!!gAxes !== !!viewAxes) {
+    const d = viewDir(state.yaw, state.pitch, viewAxes ?? gAxes);
+    const a = gAxes ?? null;
+    const [x, y, z] = a ? [dot3(d, a.e), dot3(d, a.n), dot3(d, a.u)] : [d.x, d.y, d.z];
+    state.yaw = Math.atan2(y, x);
+    state.pitch = Math.asin(Math.max(-1, Math.min(1, z)));
+  }
+  viewAxes = gAxes;
+  const od = viewDir(state.yaw, state.pitch, gAxes);
+  const ox = state.dist * od.x, oy = state.dist * od.y, oz = state.dist * od.z;
   const ox0 = f.pos.x + ox, oy0 = f.pos.y + oy, oz0 = f.pos.z + oz;
   let cx = ox0, cy = oy0, cz = oz0;
   if (flight.portView) {
@@ -5747,6 +5789,11 @@ renderer.setAnimationLoop(() => {
   }
   placeWorld(cx, cy, cz);
   airSky.update({ x: cx, y: cy, z: cz }, cross.ship ? null : airAround(cx, cy, cz), sunLight.position, sunLight.intensity / 3.2, here().star ? starTemperature(here().star!) ?? 5772 : 5772);
+  {
+    const [r, g, bl] = airSky.skylight, m = Math.max(r, g, bl);
+    skyLight.intensity = m > 0 ? sunLight.intensity * m : 0;
+    if (m > 0) skyLight.color.setRGB(r / m, g / m, bl / m, THREE.LinearSRGBColorSpace);
+  }
   trafficView.update(state.t, { x: cx, y: cy, z: cz }, f.pos, state.dist, inSol() && !starMap.open, camera); // other ships: glints, and who is labelled
   // Inside Rama the Sun is behind 100 m of hull: no globe or glare showing through it.
   {

@@ -68,7 +68,7 @@
 // Units: metres.
 import * as THREE from 'three/webgpu';
 import {
-  Fn, If, attribute, dFdx, dFdy, dot, float, floor, fract, length, max, mix, normalize, normalLocal, positionLocal, saturate, select, sin, smoothstep,
+  Fn, If, attribute, clamp as clampN, dFdx, dFdy, dot, float, floor, fract, length, max, mix, normalize, normalLocal, positionLocal, saturate, select, sin, smoothstep,
   texture, transformNormalToView, uniform, uv, vec2, vec3, vec4,
 } from 'three/tsl';
 import type { BodyDef } from '../sim/sol';
@@ -693,7 +693,8 @@ export interface GroundMaterial {
   /** The material to draw the patch with now (the quality's, or the plain one with the detail off). */
   readonly material: THREE.MeshStandardMaterial;
   /** Follow the globe's map and tint. */
-  set(tex: THREE.Texture | null, colour: THREE.Color): void;
+  /** The map and its tint; `floor` lifts dark ground to at least that linear luminance (at most 3 times), 0 for none. */
+  set(tex: THREE.Texture | null, colour: THREE.Color, floor?: number): void;
   /** A new patch: its centre radius, mask, and detail axes. */
   patch(p: { r0: number; maskRadius: number; R: number; detailAxes: readonly number[] }): void;
   /**
@@ -777,10 +778,26 @@ const noiseN = (p: THREE.Node<'vec2'>) => {
  * (and a plain one), compiled when first used; all share their uniforms and
  * textures, so every change is a uniform or a texture's contents.
  */
+/**
+ * The ground's albedo floor under an air (linear luminance). A colour map made
+ * from orbit is darkened by what the air takes out and is built for the globe
+ * seen whole; land seen from beside the ship reads as 0.1-0.25 (soil, scrub,
+ * sand). Dark map colours are lifted to this, by at most GROUND_LIFT_MAX.
+ */
+export const GROUND_FLOOR = 0.16;
+export const GROUND_LIFT_MAX = 3;
+/** The lift the patch shader gives a map colour (linear rgb), for tests. */
+export function liftGround(c: [number, number, number], floor = GROUND_FLOOR): [number, number, number] {
+  const lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  const k = Math.min(GROUND_LIFT_MAX, Math.max(1, floor / Math.max(lum, 1e-3)));
+  return [c[0] * k, c[1] * k, c[2] * k];
+}
+
 export function groundMaterial(initial: DetailQuality = 'medium'): GroundMaterial {
   const blank = blankMap();
   const mapNode = texture(blank, vec2(fract(uv().x), uv().y));
   const tint = uniform(new THREE.Color(0xffffff));
+  const albFloor = uniform(0);
   const texP = atlasTexture(), texS = atlasTexture();
   const blueP = uniform(0), blueS = uniform(0);
   const axes = uniform(new THREE.Vector4(1, 0, 0, 1));
@@ -808,7 +825,9 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     material.maskNode = isSite.and(siteIn).and(inPrint).or(isSite.not().and(patchIn));
     // The site's albedo (blast zone, trodden ground); 1 elsewhere.
     const siteAlb = select(isSite.and(isPrint.not()), gnd.x, float(1));
-    const base = mix(mapNode.rgb.mul(tint).mul(siteAlb), vec3(0.5), greyOn);
+    const mapped = mapNode.rgb.mul(tint);
+    const lifted = mapped.mul(clampN(albFloor.div(max(dot(mapped, vec3(0.2126, 0.7152, 0.0722)), 1e-3)), 1, GROUND_LIFT_MAX));
+    const base = mix(lifted.mul(siteAlb), vec3(0.5), greyOn);
     if (q === 'off') {
       material.colorNode = vec4(base, float(1));
       return material;
@@ -962,9 +981,10 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     get material() {
       return get(wanted ? quality : 'off');
     },
-    set(tex, colour) {
+    set(tex, colour, fl = 0) {
       mapNode.value = tex ?? blank;
       tint.value.copy(colour);
+      albFloor.value = fl;
     },
     patch(p) {
       r0.value = p.r0;
