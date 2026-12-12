@@ -65,10 +65,14 @@ export interface Arrival {
   apoapsis?: number;
   /** At a station: how far behind it on its orbit to stop, m. */
   standoff?: number;
+  /** Arrive by then at the latest (s): a ship whose path leaves this orbit then (sim/npcmeet.ts). */
+  by?: number;
 }
 
 /** How far from a station's (or small moon's) surface the autopilot stops, m. It never aims at the thing itself. */
 let standoff = 2000;
+/** Arrival.by for the plan in hand: transfers to a small target arriving later are not considered. */
+let latest = Infinity;
 /** The stand-off the autopilot keeps from b when asked for `asked`: never under 200 m, nor under 5 km from a visitor's spinning hull. */
 export const standoffFor = (b: Body, asked = 2000) => Math.max(isVisitor(b) ? VISITOR_STANDOFF : 200, asked);
 /**
@@ -351,6 +355,7 @@ function planDirect(ship: Ship, G: Body): LegPlan {
     const s = stateOf(P, ship.el, t1);
     for (let j = 0; j < NF; j++) {
       const tof = tofOf(j, NF);
+      if (t1 + tof > latest) continue;
       const g = bodyState(G, t1 + tof);
       const L = lambert(s.r, g.r, tof, mu, h);
       if (!L) continue;
@@ -742,7 +747,9 @@ function planClose(ship: Ship, G: Body): LegPlan {
   const h = unit(cross(s.r, s.v));
   const unbound = isUnbound(G);
   // A visitor races round the Sun far too fast for a fraction of an orbit to mean anything: an hour or so, nearly straight.
-  const tofs = unbound ? [1800, 3600, 7200] : [0.12, 0.2, 0.3].map((f) => f * period(G.def.elements!.a, G.orbitMu));
+  let tofs = unbound ? [1800, 3600, 7200] : [0.12, 0.2, 0.3].map((f) => f * period(G.def.elements!.a, G.orbitMu));
+  // Arriving by a time asked for: shorter hops if need be.
+  if (latest < Infinity) tofs = tofs.map((x) => Math.min(x, [0.3, 0.5, 0.7][tofs.indexOf(x)] * (latest - t1))).filter((x) => x > 600);
   for (const tof of tofs) {
     const t2 = t1 + tof;
     const g = berth(G, t2);
@@ -802,6 +809,7 @@ function planReshape(ship: Ship, rpW: number, raW: number): LegPlan | null {
 export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arrival?: Arrival): LegPlan {
   wanted = null;
   standoff = standoffFor(target, arrival?.standoff);
+  latest = arrival?.by ?? Infinity;
   if (arrival?.altitude !== undefined && target.soi > 0) {
     const R = target.def.radius;
     // Keep the whole orbit above the surface and well inside the body's sphere of influence.
@@ -831,6 +839,7 @@ export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arriva
   } finally {
     wanted = null;
     berthSide = 1;
+    latest = Infinity;
   }
 }
 
@@ -876,9 +885,10 @@ function planLegInner(ship: Ship, target: Body, mode: PlanMode): LegPlan {
       : round;
   }
   const k = chain.indexOf(P);
-  // Unsettled, the ship first gets into a proper orbit; except when chasing a visitor, whose own orbit is unbound.
+  // Unsettled, the ship first gets into a proper orbit; except when chasing a visitor, whose own orbit is unbound,
+  // or anything small that is itself on a lopsided path (another ship on a transfer, sim/npcmeet.ts).
   const G0 = k > 0 ? chain[k - 1] : null;
-  if (!settled && !(G0 && isUnbound(G0))) return planCapture(ship);
+  if (!settled && !(G0 && (isUnbound(G0) || (!(G0.soi > 0) && !(G0.def.elements!.e < SETTLED_E))))) return planCapture(ship);
 
   if (k > 0) {
     const G = chain[k - 1];

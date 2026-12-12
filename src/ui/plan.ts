@@ -50,6 +50,8 @@ export interface ArrivalChoice {
   ship?: string;
   /** Go on down to this point, degrees (beside one of your ships standing on the ground), from the orbit asked for. */
   landAt?: { lat: number; lon: number };
+  /** Arrive by then at the latest, s (another ship, whose path leaves her orbit then: src/sim/npcmeet.ts). */
+  by?: number;
 }
 
 /** One entry of the "Go to" menu. `label` is its full name; in the menu it shows as `text` under the heading `group`. */

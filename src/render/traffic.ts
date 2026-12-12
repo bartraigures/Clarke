@@ -8,6 +8,9 @@
 //    tenders on their hops, any ship at the start and end of a coast): a
 //    point of light of fixed size on screen, hidden behind worlds by the
 //    depth test.
+//  - a plain box of her length (a quarter as broad), along her path, for the
+//    one ship marked (gone to, held beside or looked at) while within a few
+//    hundred km of the camera: a placeholder until stage N2 builds models.
 // Positions come from the voyage records (src/sim/traffic.ts): a rough pass
 // over the whole fleet a few frames at a time picks who is near or burning,
 // and those are placed exactly every frame.
@@ -69,6 +72,13 @@ export function createTrafficView(h: TrafficViewHooks) {
     scene.add(s);
     glints.push(s);
   }
+  // The placeholder hull for the marked ship: a unit box scaled to her class.
+  const box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardNodeMaterial({ color: 0x9a9ea2, roughness: 0.75, metalness: 0.2 }));
+  box.name = 'npc-box';
+  box.visible = false;
+  box.frustumCulled = false;
+  scene.add(box);
+  const bp = { x: 0, y: 0, z: 0 }, bq = { x: 0, y: 0, z: 0 }, xAxis = new THREE.Vector3(1, 0, 0), dir = new THREE.Vector3();
   const labels: { el: HTMLDivElement; ship: NpcShip | null; x: number; y: number; z: number }[] = [];
   for (let i = 0; i < MAX_WIDE; i++) {
     const el = document.createElement('div');
@@ -110,6 +120,8 @@ export function createTrafficView(h: TrafficViewHooks) {
     on: true,
     /** The contacts panel's switch: label every ship under way within `range` of `centre` (a live system-frame position). */
     wide: null as { range: number; centre: Vec3 } | null,
+    /** The ship drawn as a placeholder box when near the camera (main.ts: the one gone to, held beside or looked at). */
+    marked: null as NpcShip | null,
     /** Her system-frame position now, into out. */
     position(s: NpcShip, t: number, out: Vec3): Vec3 {
       place(s, t, out);
@@ -123,7 +135,22 @@ export function createTrafficView(h: TrafficViewHooks) {
     update(t: number, cam: Vec3, focus: Vec3, dist: number, show: boolean, camera: THREE.PerspectiveCamera) {
       for (const g of glints) g.visible = false;
       shown = 0;
+      box.visible = false;
       if (!show || !this.on) return;
+      const m = this.marked;
+      if (m) {
+        place(m, t, bp);
+        const x = bp.x - cam.x, y = bp.y - cam.y, z = bp.z - cam.z;
+        if (Math.hypot(x, y, z) < 300e3) {
+          place(m, t + 1, bq);
+          const L = NPC_CLASSES[m.cls].length;
+          box.position.set(x, y, z);
+          box.scale.set(L, 0.25 * L, 0.25 * L);
+          dir.set(bq.x - bp.x, bq.y - bp.y, bq.z - bp.z);
+          if (dir.lengthSq() > 1e-6) box.quaternion.setFromUnitVectors(xAxis, dir.normalize());
+          box.visible = true;
+        }
+      }
       if (!seeded) { roughPass(t, N); seeded = true; } else roughPass(t, SWEEP);
       const wide = this.wide;
       const reach = wide ? wide.range : Math.max(6 * dist, 2e7);
