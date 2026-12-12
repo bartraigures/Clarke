@@ -617,8 +617,8 @@ shipView.object.add(fittings);
 {
   // The ship's own docking collar, at the tip of the nose.
   const ring = new THREE.Mesh(
-    new THREE.TorusGeometry(3.2, 0.5, 10, 32),
-    new THREE.MeshStandardMaterial({ color: 0xff8a3c, roughness: 0.6, metalness: 0.2, emissive: 0x552200 }),
+    new THREE.TorusGeometry(3.2, 0.22, 10, 40), // a slim bare-metal capture ring: the model now carries the collar's own detail
+    new THREE.MeshStandardMaterial({ color: 0x8d9197, roughness: 0.45, metalness: 0.85 }),
   );
   ring.rotation.y = Math.PI / 2;
   ring.position.set(SHIP_PORT.pos.x - 0.4, SHIP_PORT.pos.y, SHIP_PORT.pos.z);
