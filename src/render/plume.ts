@@ -224,7 +224,7 @@ export function createExhaust(anchor: Anchor, look: ExhaustLook): Exhaust {
         const coreFall = exp(s.negate().div(uCoreLen));
         const core = coreFall.mul(exp(r2.negate().div(w2.mul(0.3)))).mul(6);
         const knots = pow(cos(s.mul(TWO_PI / look.gap).div(uCoreLen.div(look.coreLen))).mul(0.5).add(0.5), 6)
-          .mul(exp(s.negate().div(uCoreLen.mul(3.2))))
+          .mul(exp(s.negate().div(uCoreLen.mul(1.0)))) // gone within a few nozzle widths: seen in the browser, a slower fade striped the whole tail
           .mul(exp(r2.negate().div(w2.mul(0.12))))
           .mul(4 * look.diamonds);
         const sheath = pow(coreFall, 0.5).mul(exp(r2.negate().div(w2.mul(0.9)))).mul(0.5);
