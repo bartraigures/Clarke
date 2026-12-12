@@ -207,9 +207,13 @@ scene.add(sky.mesh);
 
 const sunLight = new THREE.PointLight(0xffffff, 3.2, 0, 0); // decay 0: constant with distance
 scene.add(sunLight, new THREE.AmbientLight(0xffffff, 0.02));
-// The flown ship's shadow on the ground while she is low (render/shadows.ts): its node goes into the ground's and the rocks'
-// shadowed material variants, drawn only while the map is (updateShadows); otherwise they draw with their own materials.
+// The flown ship's shadow on the ground while she is low (render/shadows.ts): the Sun's light takes it as its custom shadow
+// node (set before anything is compiled). Only meshes with receiveShadow sample it, and updateShadows gives the ground,
+// rocks, bases and Tranquility Base's hardware receiveShadow only while the map is drawn: off, their shaders are as before.
 const shadows = new ShipShadows();
+renderer.shadowMap.enabled = true;
+sunLight.castShadow = true;
+(sunLight.shadow as unknown as { shadowNode: THREE.Node }).shadowNode = shadows.node;
 shadows.prime(renderer);
 // ---------- fx (render/fx.ts): HDR pipeline, bloom, exposure, glare, glows; window.space.fx ----------
 const fx = createFx(renderer, scene, camera, sunLight);
@@ -2228,8 +2232,8 @@ const bases = new Map<string, THREE.Group>();
  */
 const PATCH_ALT = 25e3;
 const PATCH_MS = 5;
-const patchMat = groundMaterial('medium', shadows.node);
-const rockLayer = new RockLayer(shadows.node);
+const patchMat = groundMaterial();
+const rockLayer = new RockLayer();
 const closeUp = {
   body: null as Body | null,
   patch: null as TerrainPatch | null,
@@ -2405,15 +2409,19 @@ function updateShadows(): void {
   shadows.update(renderer, shadowIn);
   shadowedGround(shadows.active);
 }
-/** The ground and rocks drawn with their shadowed variants (the map drawn this frame) or their own materials. */
+/** The receivers take the ship's shadow (the map drawn this frame) or not (exactly their shaders without shadows). */
+const shadowRoots: (THREE.Object3D | null | undefined)[] = [];
 function shadowedGround(on: boolean): void {
   if (!on) shadows.off();
-  patchMat.shadowed(on);
-  rockLayer.shadowed(on);
-  const p = closeUp.patch;
-  if (p) p.mesh.material = patchMat.material;
-  const sg = apollo.ground;
-  if (sg && sg.mesh.material !== patchMat.material) sg.mesh.material = sg.prints.material = patchMat.material;
+  shadowRoots.length = 0;
+  shadowRoots.push(closeUp.patch?.mesh, rockLayer.group, apollo.ground?.mesh, apollo.hw?.large, apollo.hw?.small);
+  for (const b of bases.values()) shadowRoots.push(b);
+  shadows.receive(shadowRoots, on);
+  // Her own hull (and a pinnace on her cradle), with self-shadowing on.
+  shadowRoots.length = 0;
+  shadowRoots.push(shipView.object);
+  for (const fv of fleetViews.values()) shadowRoots.push(fv.view.object);
+  shadows.receive(shadowRoots, on && shadows.selfShadowing);
 }
 
 const fmtLatLon = (lat: number, lon: number) =>
@@ -5791,8 +5799,13 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
     return shadows.info();
   },
   /** Frustum (half-width, far, reach, texel), map size, casters, fill, penumbra strength, CPU ms of the pass. */
-  info: () => ({ ...shadows.info(), switchedOn: shadowOn }),
-  /** Show the map in the lower left corner. */
+  info: () => ({
+    ...shadows.info(), switchedOn: shadowOn,
+    receiving: { patch: !!closeUp.patch?.mesh.receiveShadow, rocks: rockLayer.group.children.some((m) => m.receiveShadow) },
+  }),
+  /** Her own hull takes her shadow too (off by default; the first switch compiles her materials' shadowed shaders). */
+  self: (v = true) => (shadows.self(v), v),
+  /** Show the map in the lower left corner, and darken a little the ground where the map is read (its footprint). */
   debug: (v = true) => (shadows.debug(v), v),
 };
 (window as unknown as { space: Record<string, unknown> }).space.rings = {

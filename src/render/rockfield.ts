@@ -147,18 +147,7 @@ export class RockLayer {
   private nBlobs = 0;
   readonly stats: RockLayerStats = { near: 0, far: 0, uploads: 0, rebuildsPerSecond: 0, uploadsPerSecond: 0, scanned: 0, cells: 0, pending: 0, rebuildMs: 0, worstMs: 0 };
 
-  private plain!: THREE.Material;
-  private shaded: THREE.Material | null = null;
-  private shadowOn = false;
-  /** The flown ship's shadow on the rocks (render/shadows.ts) on or off: off, the rocks' own material, as without it. */
-  shadowed(on: boolean): void {
-    const want = on && !!this.shaded;
-    if (want === this.shadowOn) return;
-    this.shadowOn = want;
-    for (const m of this.meshes) m.mesh.material = want ? this.shaded! : this.plain;
-  }
-
-  constructor(shadowNode: THREE.Node | null = null) {
+  constructor() {
     this.blank = blankMap();
     const info = attribute('rockInfo', 'vec3');
     this.map = texture(this.blank, vec2(fract(info.x), info.y));
@@ -166,13 +155,6 @@ export class RockLayer {
     const material = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0, vertexColors: true });
     // The ground's colour where the rock lies, a little brighter (fresh rock, less weathered than the regolith), by its own shade.
     material.colorNode = vec4(this.map.rgb.mul(this.tint).mul(info.z).mul(1.1), float(1));
-    this.plain = material;
-    // The same with the flown ship's shadow on it (render/shadows.ts), used only while that is drawn.
-    if (shadowNode) {
-      const shaded = material.clone();
-      shaded.colorNode = vec4(this.map.rgb.mul(this.tint).mul(info.z).mul(1.1).mul(shadowNode as THREE.Node<'float'>), float(1));
-      this.shaded = shaded;
-    }
     // Soft contact shadows: a dark blur stretched away from the sun under each near rock, so it sits on the ground.
     const blobMat = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false });
     const r = length(uv().sub(0.5).mul(vec2(1, 1)));

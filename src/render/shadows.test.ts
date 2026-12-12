@@ -175,6 +175,88 @@ describe('the shadow factor (the receiving node, on the CPU from the same unifor
   }
 });
 
+describe('the map\'s orientation (a CPU raster of her stand-ins, as the GPU draws them)', () => {
+  /**
+   * Her stand-ins drawn as the GPU would: through the shadow camera's own
+   * matrices, NDC y = +1 on row 0 (WebGPU's framebuffer; three.js makes WebGL
+   * sample render targets the same way), the stored value her distance + 1.
+   * Sampled as the receivers' textureLoad does: row floor(v N), no flip.
+   */
+  function rasterMap(shadows: ShipShadows, N: number) {
+    const map = new Float32Array(N * N);
+    const cam = shadows.camera;
+    const pv = new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    const view = new THREE.Vector3();
+    for (const p of (shadows as any).proxies as THREE.Mesh[]) {
+      if (!p.visible) continue;
+      const g = p.geometry, pos = g.getAttribute('position'), idx = g.index;
+      const n = idx ? idx.count : pos.count;
+      const P = (k: number, out: THREE.Vector3) => out.fromBufferAttribute(pos, idx ? idx.getX(k) : k).applyMatrix4(p.matrixWorld);
+      for (let t = 0; t < n; t += 3) {
+        const w = [P(t, a).clone(), P(t + 1, b).clone(), P(t + 2, c).clone()];
+        const s = w.map((q) => {
+          const d = view.copy(q).applyMatrix4(cam.matrixWorldInverse).z;
+          const ndc = q.clone().applyMatrix4(pv);
+          return { x: (ndc.x * 0.5 + 0.5) * N, y: (0.5 - ndc.y * 0.5) * N, v: -d + 1 };
+        });
+        const x0 = Math.max(0, Math.floor(Math.min(...s.map((q) => q.x)))), x1 = Math.min(N - 1, Math.ceil(Math.max(...s.map((q) => q.x))));
+        const y0 = Math.max(0, Math.floor(Math.min(...s.map((q) => q.y)))), y1 = Math.min(N - 1, Math.ceil(Math.max(...s.map((q) => q.y))));
+        const area = (s[1].x - s[0].x) * (s[2].y - s[0].y) - (s[2].x - s[0].x) * (s[1].y - s[0].y);
+        if (Math.abs(area) < 1e-12) continue;
+        for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+          const px = x + 0.5, py = y + 0.5;
+          const w0 = ((s[1].x - px) * (s[2].y - py) - (s[2].x - px) * (s[1].y - py)) / area;
+          const w1 = ((s[2].x - px) * (s[0].y - py) - (s[0].x - px) * (s[2].y - py)) / area;
+          const w2 = 1 - w0 - w1;
+          if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+          const v = w0 * s[0].v + w1 * s[1].v + w2 * s[2].v, k = y * N + x;
+          if (map[k] === 0 || v < map[k]) map[k] = v;
+        }
+      }
+    }
+    return (u: number, v: number) => {
+      const x = Math.min(N - 1, Math.max(0, Math.floor(u * N))), y = Math.min(N - 1, Math.max(0, Math.floor(v * N)));
+      return map[y * N + x];
+    };
+  }
+
+  for (const e of [10, 30]) {
+    it(`puts her shadow on the ground behind her and meeting her feet, not mirrored (sun ${e} deg)`, () => {
+      const { shadows, sun, height } = landedPacket(e);
+      const map = rasterMap(shadows, 256);
+      const t = (z: number) => z / sun[2];
+      const along = (z: number): V3 => [30 - sun[0] * t(z), -20 - sun[1] * t(z), 0]; // the ground point her axis at height z shades
+      // Down-light of her hull, low and high: dark.
+      expect(shadows.litAt(along(height * 0.2), map)).toBeLessThan(0.3);
+      expect(shadows.litAt(along(height * 0.8), map)).toBeLessThan(0.3);
+      // Just beyond the shadow of her nose: lit (a mirrored map would shade it with her legs' or miss her nose).
+      expect(shadows.litAt(along(height * 1.08), map)).toBe(1);
+      // At her feet, down-light: dark; a few metres sunward of her feet: lit.
+      expect(shadows.litAt(along(1.5), map)).toBeLessThan(0.3);
+      expect(shadows.litAt([30 + sun[0] * 15, -20 + sun[1] * 15, 0], map)).toBe(1);
+    });
+  }
+});
+
+describe('receivers', () => {
+  it('take the shadow only while it is drawn', () => {
+    const shadows = new ShipShadows('low');
+    const patch = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshStandardMaterial());
+    const rocks = new THREE.Group();
+    rocks.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial()));
+    patch.add(rocks);
+    shadows.receive([patch, rocks, null], true);
+    expect(patch.receiveShadow && rocks.children[0].receiveShadow).toBe(true);
+    shadows.receive([patch, rocks], false);
+    expect(patch.receiveShadow || rocks.children[0].receiveShadow).toBe(false);
+    // A new patch while it is drawn.
+    const next = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshStandardMaterial());
+    shadows.receive([next], true);
+    expect(next.receiveShadow).toBe(true);
+  });
+});
+
 describe('shaders', () => {
   const build = (renderer: any, scene: THREE.Scene, camera: THREE.Camera, o: THREE.Mesh, lights: THREE.Light[]) => {
     const b: any = renderer.backend.createNodeBuilder(o, renderer);
@@ -187,59 +269,58 @@ describe('shaders', () => {
     return b.fragmentShader as string;
   };
   function check(webgl: boolean) {
-    const renderer: any = new THREE.WebGPURenderer({ forceWebGL: webgl, logarithmicDepthBuffer: true } as any);
-    renderer._bindings = undefined;
-    renderer.hasFeature = () => false;
+    const tag = webgl ? 'glsl' : 'wgsl';
     const shadows = new ShipShadows();
-    const scene = new THREE.Scene();
+    // As main.ts has it, and as it was before shadows (no shadow map, no castShadow).
+    const make = (withShadows: boolean) => {
+      const renderer: any = new THREE.WebGPURenderer({ forceWebGL: webgl, logarithmicDepthBuffer: true } as any);
+      renderer._bindings = undefined;
+      renderer.hasFeature = () => false;
+      renderer.shadowMap.enabled = withShadows;
+      const sun = new THREE.PointLight(0xffffff, 3.2, 0, 0);
+      if (withShadows) {
+        sun.castShadow = true;
+        (sun.shadow as unknown as { shadowNode: THREE.Node }).shadowNode = shadows.node;
+      }
+      const amb = new THREE.AmbientLight(0xffffff, 0.02);
+      const scene = new THREE.Scene();
+      scene.add(sun, amb);
+      return { renderer, scene, lights: [sun, amb] as THREE.Light[] };
+    };
+    const now = make(true), before = make(false);
     const camera = new THREE.PerspectiveCamera(50, 1.5, 0.5, 1e14);
-    const sun = new THREE.PointLight(0xffffff, 3.2, 0, 0);
-    const amb = new THREE.AmbientLight(0xffffff, 0.02);
-    scene.add(sun, amb);
     const pg = new THREE.PlaneGeometry(100, 100);
     pg.setAttribute('ground', new THREE.BufferAttribute(new Float32Array(4 * pg.attributes.position.count), 4));
     pg.setAttribute('detail', new THREE.BufferAttribute(new Float32Array(2 * pg.attributes.position.count), 2));
-    const tag = webgl ? 'glsl' : 'wgsl';
-    const out: Record<string, string> = {};
-    // The terrain patch's materials (render/grounddetail.ts), plain (as before shadows), and with the node off and on.
-    for (const q of ['medium', 'off'] as const) {
-      const plainMat = groundMaterial('medium');
-      const withNode = groundMaterial('medium', shadows.node);
-      if (q === 'off') {
-        plainMat.detail(false);
-        withNode.detail(false);
-      }
-      const mesh = (m: THREE.Material) => new THREE.Mesh(pg, m);
-      out[`plain-${q}`] = build(renderer, scene, camera, mesh(plainMat.material), [sun, amb]);
-      out[`off-${q}`] = build(renderer, scene, camera, mesh(withNode.material), [sun, amb]);
-      withNode.shadowed(true);
-      out[`on-${q}`] = build(renderer, scene, camera, mesh(withNode.material), [sun, amb]);
-      withNode.shadowed(false);
-      out[`off2-${q}`] = build(renderer, scene, camera, mesh(withNode.material), [sun, amb]);
+    const detailOff = groundMaterial('medium');
+    detailOff.detail(false);
+    const rocks = new RockLayer();
+    const rock = rocks.group.children.find((c) => c.name.startsWith('rocks-')) as THREE.InstancedMesh;
+    const meshes: Record<string, THREE.Mesh> = {
+      patch: new THREE.Mesh(pg, groundMaterial('medium').material),
+      'patch-plain': new THREE.Mesh(pg, detailOff.material),
+      rock,
+      base: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.8 })),
+    };
+    for (const [name, m] of Object.entries(meshes)) {
+      m.receiveShadow = false;
+      const was = build(before.renderer, before.scene, camera, m, before.lights);
+      const off = build(now.renderer, now.scene, camera, m, now.lights);
+      // Off: bit for bit the shader it had before shadows.
+      expect(off, `${tag} ${name} off`).toBe(was);
+      expect(off).not.toMatch(/52\.98/);
+      m.receiveShadow = true;
+      const on = build(now.renderer, now.scene, camera, m, now.lights);
+      expect(on, `${tag} ${name} on`).toMatch(/52\.98/); // the PCF disc's per-pixel turn
+      m.receiveShadow = false;
+      expect(build(now.renderer, now.scene, camera, m, now.lights), `${tag} ${name} off again`).toBe(was);
     }
-    // The rocks: their own material, and the shadowed one.
-    const rocks = new RockLayer(shadows.node);
-    const rock = rocks.group.children.find((c) => (c as THREE.InstancedMesh).isInstancedMesh && c.name.startsWith('rocks-')) as THREE.InstancedMesh;
-    const rockPlain = build(renderer, scene, camera, rock, [sun, amb]);
-    rocks.shadowed(true);
-    const rockOn = build(renderer, scene, camera, rock, [sun, amb]);
-    rocks.shadowed(false);
-    expect(build(renderer, scene, camera, rock, [sun, amb]), `${tag} rocks off`).toBe(rockPlain);
-    expect(rockPlain).not.toMatch(/52\.98/);
-    expect(rockOn).toMatch(/52\.98/); // the PCF disc's per-pixel turn
     // The caster pass and the debug view.
     const proxy = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), (shadows as any).depthMaterial);
     shadows.debug(true);
     const quad = (shadows as any).debugScene.children[0] as THREE.Mesh;
-    expect(build(renderer, scene, shadows.camera, proxy, []).length).toBeGreaterThan(100);
-    expect(build(renderer, scene, camera, quad, []).length).toBeGreaterThan(100);
-    for (const q of ['medium', 'off']) {
-      // Off: the very shader the ground had before shadows (bit for bit), and back again after.
-      expect(out[`off-${q}`], `${tag} ${q} off`).toBe(out[`plain-${q}`]);
-      expect(out[`off2-${q}`], `${tag} ${q} off again`).toBe(out[`plain-${q}`]);
-      expect(out[`plain-${q}`]).not.toMatch(/52\.98/);
-      expect(out[`on-${q}`], `${tag} ${q} on`).toMatch(/52\.98/);
-    }
+    expect(build(now.renderer, now.scene, shadows.camera, proxy, []).length).toBeGreaterThan(100);
+    expect(build(now.renderer, now.scene, camera, quad, []).length).toBeGreaterThan(100);
   }
   it('builds for WebGPU (WGSL)', () => check(false));
   it('builds for the WebGL2 fallback (GLSL)', () => check(true));
