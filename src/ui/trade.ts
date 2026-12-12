@@ -17,6 +17,8 @@ import {
 } from '../sim/trade';
 import { shipFuel } from '../sim/loading';
 import { fmtSpeed } from './format';
+import { addTipSource, installTips } from './tips';
+import { TRADE_TIP_HEADINGS, TRADE_TIP_IDS, tradeTipSource } from './tradetips';
 import {
   fmtCr, fmtTonnes, fuelLine, marketRows, repairLine, sellHintLines, tradeIdeaLines, tradeLine, type RouteIdea,
 } from './tradeview';
@@ -48,28 +50,37 @@ export function createTradeUi(hooks: TradeHooks) {
   el.id = 'trade';
   el.style.display = 'none';
   const btns = (side: Side, g: string) =>
-    NS.map((n) => `<td><button id="trade-${side}-${g}-${n}" data-side="${side}" data-good="${g}" data-n="${n}" title="${side === 'buy' ? 'Buy' : 'Sell'} ${n === 'max' ? (side === 'buy' ? 'as many as you can' : 'all you hold') : n}">${n === 'max' ? (side === 'buy' ? 'max' : 'all') : n}</button></td>`).join('');
+    NS.map((n) => `<td><button id="trade-${side}-${g}-${n}" data-side="${side}" data-good="${g}" data-n="${n}" data-tip="btn.${side}.${n}">${n === 'max' ? (side === 'buy' ? 'max' : 'all') : n}</button></td>`).join('');
   el.innerHTML = `
-    <div class="row"><span class="title" id="trade-title"></span><span id="trade-where"></span><button class="close" id="trade-close" title="Close (b)">×</button></div>
+    <div class="row"><span class="title" id="trade-title"></span><span id="trade-where"></span><button class="close" id="trade-close">×</button></div>
     <div id="trade-account"></div>
     <table id="trade-market">
-      <thead><tr><th class="name">Goods</th><th title="Tonnes per unit">t/unit</th><th>Stock</th><th title="Price to buy one unit">Buy</th><th title="Price for selling one unit">Sell</th>
-        <th title="Price over the next week">Tr</th><th title="P: produced here (cheap); C: consumed here (dear)">P/C</th><th>Held</th>
-        <th colspan="3" class="grp">buy</th><th colspan="3" class="grp">sell</th></tr></thead>
-      <tbody>${GOODS.map((g) => `<tr data-good="${g.id}"><td class="name">${esc(g.name)}</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>${btns('buy', g.id)}${btns('sell', g.id)}</tr>`).join('')}</tbody>
+      <thead><tr><th class="name" data-tip="col.goods">Goods</th><th data-tip="col.unit">t/unit</th><th data-tip="col.stock">Stock</th><th data-tip="col.buy">Buy</th><th data-tip="col.sell">Sell</th>
+        <th data-tip="col.trend">Tr</th><th data-tip="col.pc">P/C</th><th data-tip="col.held">Held</th>
+        <th colspan="3" class="grp" data-tip="col.buybtns">buy</th><th colspan="3" class="grp" data-tip="col.sellbtns">sell</th></tr></thead>
+      <tbody>${GOODS.map((g) => `<tr data-good="${g.id}"><td class="name" data-tip="good:${g.id}">${esc(g.name)}</td>${['unit', 'stock', 'buy', 'sell', 'trend', 'role', 'held'].map((k) => `<td data-tip="${k}:${g.id}"></td>`).join('')}${btns('buy', g.id)}${btns('sell', g.id)}</tr>`).join('')}</tbody>
     </table>
     <div class="row"><label>Quantity</label><input id="trade-qty" type="number" min="1" step="1" value="1">
       <span id="trade-sel"></span><button id="trade-qbuy">Buy</button><button id="trade-qsell">Sell</button></div>
     <div id="trade-qquote" class="out"></div>
     <div id="trade-quote" class="out"></div>
     <div class="sub">SHIP SERVICES</div>
-    <div class="row"><span id="trade-fuel" class="grow"></span><button id="trade-fuel10" title="Buy 10% of full tanks">+10%</button><button id="trade-fuelfill" title="Fill the tanks">Fill</button></div>
-    <div class="row"><span id="trade-hull" class="grow"></span><button id="trade-rep10" title="Repair 10% of the hull">+10%</button><button id="trade-repfull" title="Repair the hull fully">Full</button></div>
+    <div class="row"><span id="trade-fuel" class="grow"></span><button id="trade-fuel10">+10%</button><button id="trade-fuelfill">Fill</button></div>
+    <div class="row"><span id="trade-hull" class="grow"></span><button id="trade-rep10">+10%</button><button id="trade-repfull">Full</button></div>
     <div id="trade-perf" class="out"></div>
     <div id="trade-carrier" class="out"></div>
     <div class="sub">HINTS</div>
     <div id="trade-hints" class="out"></div>`;
   document.body.append(el);
+
+  // Popup tips (src/ui/tips.ts); their wording is in src/ui/tradetips.ts.
+  for (const [id, key] of Object.entries(TRADE_TIP_IDS)) el.querySelector(`#${id}`)?.setAttribute('data-tip', key);
+  for (const sub of el.querySelectorAll<HTMLElement>('.sub')) {
+    const key = TRADE_TIP_HEADINGS[sub.textContent?.trim() ?? ''];
+    if (key) sub.dataset.tip = key;
+  }
+  const tips = installTips();
+  addTipSource(tradeTipSource(hooks));
 
   const $ = <T extends HTMLElement>(id: string) => el.querySelector<T>(`#${id}`)!;
   const title = $('trade-title'), where = $('trade-where'), account = $('trade-account');
@@ -212,10 +223,8 @@ export function createTradeUi(hooks: TradeHooks) {
         c[3].textContent = r.buy;
         c[4].textContent = r.sell;
         c[5].textContent = r.trend;
-        c[5].title = r.trendTitle;
         c[5].className = r.trend === '▲' ? 'up' : r.trend === '▼' ? 'down' : '';
         c[6].textContent = r.role;
-        c[6].title = r.roleTitle;
         c[6].className = r.role === 'P' ? 'prod' : r.role === 'C' ? 'cons' : '';
         c[7].textContent = r.held;
         tr.classList.toggle('off', !r.traded);
@@ -250,6 +259,7 @@ export function createTradeUi(hooks: TradeHooks) {
   function setOpen(on: boolean) {
     open = on && !!station();
     el.style.display = open ? '' : 'none';
+    if (!open) tips.hide();
     if (open) {
       last = null;
       lastHints = -Infinity;
