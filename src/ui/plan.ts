@@ -17,6 +17,10 @@ export function describePatches(patches: Patch[], now: number): string {
       lines.push(`<b>${p.parent.def.name}</b>  under thrust for ${fmtDuration(p.t1 - p.t0)}`);
       continue;
     }
+    if (p.end === 'aero') {
+      lines.push(`<b>${p.parent.def.name}</b>  through the air for ${fmtDuration(p.t1 - p.t0)}`);
+      continue;
+    }
     const R = p.parent.def.radius;
     const shape = p.el.e < 1
       ? `Pe ${fmtDist(periapsis(p.el) - R)}  Ap ${fmtDist(apoapsis(p.el) - R)}  ${fmtDuration(period(p.el.a, p.parent.def.mu))}`
@@ -25,7 +29,8 @@ export function describePatches(patches: Patch[], now: number): string {
     const eta = fmtDuration(p.t1 - now);
     if (p.end === 'enter') lines.push(`  → ${p.next!.def.name} encounter in ${eta}`);
     else if (p.end === 'exit') lines.push(`  → leaves ${p.parent.def.name} in ${eta}`);
-    else if (p.end === 'impact') lines.push(`  <span class="warn">→ hits ${p.parent.def.name} in ${eta}</span>`);
+    else if (p.end === 'impact') lines.push(`  <span class="warn">→ ${p.t1 === p.t0 ? 'down (or lost) on' : 'hits'} ${p.parent.def.name} in ${eta}</span>`);
+    else if (p.end === 'air') lines.push(`  → into the air of ${p.parent.def.name} in ${eta}`);
   }
   return lines.join('\n');
 }

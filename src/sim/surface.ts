@@ -921,6 +921,13 @@ export interface DescentPlan {
   gateSpeed?: number;
   /** Braking is planned at this share of full thrust on average, leaving the rest for the profile's peak and corrections. Default 0.6. */
   share?: number;
+  /**
+   * A body with air: height over the mean radius below which she must not
+   * coast (landings.ts airLimits; heating). Drag takes her below the
+   * vacuum path, so falling under it starts the braking at once (its plume
+   * then shields her tail).
+   */
+  airFloor?: number;
 }
 
 /** The ship's state as the guidance needs it: relative to the body's centre, system axes. */
@@ -1067,6 +1074,7 @@ export function guideDescent(p: DescentPlan, phase: DescentPhase, s: GuideState,
     const dir = unit(b.a);
     if (phase === 'coast') {
       if ((b.V * b.V) / (2 * b.R) >= share * A) return guideDescent(p, 'braking', s, s.t + b.tgo);
+      if (p.airFloor !== undefined && rm - p.body.def.radius < p.airFloor && dot(s.r, s.v) < 0) return guideDescent(p, 'braking', s, s.t + b.tgo);
       // Roughly when the braking will start: when V^2 / 2R grows to share * A.
       const due = Math.max(0, (b.R - (b.V * b.V) / (2 * share * A)) / Math.max(b.V, 1));
       return { dir, throttle: 0, phase, status: `Coasting, braking in ${fmtTime(due)}`, wait: Math.max(0, 0.5 * due - 30) };
@@ -1132,6 +1140,12 @@ export interface AscentPlan {
   rise?: number;
   /** Ground radius at the lift-off point (for the rise). */
   groundRadius: number;
+  /**
+   * A body with air: height over the mean radius below which she must not
+   * build up speed (landings.ts airLimits; heating). The climb is steered
+   * steeply until she is above it.
+   */
+  airFloor?: number;
 }
 
 /**
@@ -1172,7 +1186,10 @@ export function guideAscent(p: AscentPlan, phase: AscentPhase, s: GuideState): C
   if (phase === 'burn') {
     if (apo >= p.radius) return guideAscent(p, 'coast', s);
     const vc = Math.sqrt(mu / rm);
-    const vzWant = 5 + 40 * (1 - clamp(vh / vc, 0, 1));
+    let vzWant = 5 + 40 * (1 - clamp(vh / vc, 0, 1));
+    // In air: climb out of the thick of it before building up speed (up at as much as 400 m/s, easing to the floor).
+    const floor = p.airFloor ?? 0;
+    if (floor > 0) vzWant = Math.max(vzWant, 400 * clamp((p.body.def.radius + floor - rm) / floor + 0.25, 0, 1));
     const geff = mu / (rm * rm) - (vh * vh) / rm;
     const aZ = clamp(geff + (vzWant - vz) / 4, -0.5 * A, 0.9 * A);
     const aN = clamp(-vn / 4 - dot(s.r, n) / 400, -0.3 * A, 0.3 * A);
