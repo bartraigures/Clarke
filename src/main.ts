@@ -2450,7 +2450,7 @@ function updateShadows(): void {
 const tq = new THREE.Quaternion(), tv = new THREE.Vector3(), tw = new THREE.Vector3(), tPos = new THREE.Vector3();
 const terrainIn: TerrainInput = { patch: { id: '', positions: [], indices: [], lat: 0, lon: 0, r0: 0 }, sun: [0, 0, 1], eye: [0, 0, 0], sunAngle: 0, fill: 0 };
 const casterRoots: (THREE.Object3D | null | undefined)[] = [];
-const casterIn: CasterInput = { anchor: shipView.object, casters: casterRoots, centre: [0, 0, 0], sun: [0, 0, 1], up: [0, 0, 1], fill: 0 };
+const casterIn: CasterInput = { anchor: shipView.object, casters: casterRoots, stamp: 0, centre: [0, 0, 0], sun: [0, 0, 1], fill: 0 };
 let terrainBody: Body | null = null;
 function groundShadows(): void {
   const p = closeUp.patch, b = closeUp.body;
@@ -2501,22 +2501,22 @@ function groundShadows(): void {
   const hz = fr && fr.lat === p.lat && fr.lon === p.lon ? terrainShadows.heightAt(cx, cy) : null;
   // Only with the eye low enough to see rocks (they are drawn within a few hundred metres).
   if (half > 0 && hz !== null && tw.z - hz < 3000 && casterShadows.enabled) {
-    tPos.set(cx, cy, hz).applyQuaternion(p.mesh.quaternion).add(p.mesh.position);
+    // In the patch's axes: the map is made in them and kept while only the camera moves.
     const ci = casterIn;
     ci.anchor = p.mesh;
-    ci.centre[0] = tPos.x; ci.centre[1] = tPos.y; ci.centre[2] = tPos.z;
-    tv.copy(sunLight.position).sub(tPos).normalize();
-    ci.sun[0] = tv.x; ci.sun[1] = tv.y; ci.sun[2] = tv.z;
-    tv.set(0, 0, 1).applyQuaternion(p.mesh.quaternion);
-    ci.up[0] = tv.x; ci.up[1] = tv.y; ci.up[2] = tv.z;
+    ci.centre[0] = cx; ci.centre[1] = cy; ci.centre[2] = hz;
+    ci.sun[0] = ti.sun[0]; ci.sun[1] = ti.sun[1]; ci.sun[2] = ti.sun[2];
+    ci.stamp = rockLayer.stats.uploads;
     ci.fill = fill;
     casterRoots.length = 0;
     casterRoots.push(rockLayer.group, apollo.hw?.large, apollo.hw?.small);
-    for (const base of bases.values()) if (base.visible && base.position.lengthSq() < 30e3 * 30e3) casterRoots.push(base);
+    // Bases within a few km of the map (the map culls their meshes to its square).
+    for (const base of bases.values()) if (base.visible && base.position.lengthSq() < 8e3 * 8e3) casterRoots.push(base);
     if (ti.sun[2] > 0) casterShadows.update(renderer, ci);
     else casterShadows.off();
   } else casterShadows.off();
-  rockLayer.blobFade(casterShadows.active ? tPos.set(casterIn.centre[0], casterIn.centre[1], casterIn.centre[2]) : null, half);
+  const cc = casterShadows.centre;
+  rockLayer.blobFade(cc ? tPos.set(cc[0], cc[1], cc[2]).applyQuaternion(p.mesh.quaternion).add(p.mesh.position) : null, half);
   shadowedGround();
 }
 

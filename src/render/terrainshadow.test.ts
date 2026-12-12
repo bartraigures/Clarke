@@ -3,9 +3,10 @@
 // cascades handing over, and the casters' frustum.
 import { describe, expect, it } from 'vitest';
 import {
-  NO_GROUND, TERRAIN_CASCADES, TerrainShadows, marchCeiling, rasterHeights, sweepCeilings, sampleCeiling, toGrid, type Grid,
+  NO_GROUND, SOFT, TERRAIN_CASCADES, TerrainShadows, ceilingLit, marchCeiling, rasterHeights, rasterSSJob, sweepCeilings, sampleCeiling, toGrid, type Grid,
 } from './terrainshadow';
-import { CASTER_MAP, CASTER_TALL, casterLight, fitCasterFrustum } from './castershadows';
+import * as THREE from 'three/webgpu';
+import { CASTER_MAP, CASTER_MIN_TEXELS, CASTER_SUN_FRAMES, CASTER_TALL, CasterShadows, casterLight, fitCasterFrustum, overSquare } from './castershadows';
 
 const deg = Math.PI / 180;
 
@@ -158,5 +159,141 @@ describe('the casters\' map', () => {
       }
       expect(f.texel).toBeCloseTo((2 * half) / 2048, 9);
     }
+  });
+});
+
+describe('smooth ceilings (no rows of false shadow along the sun)', () => {
+  it('skipping the nearest texels matches a march that starts that far out', () => {
+    const hills = (x: number, y: number) => 30 * Math.sin(x / 137) * Math.cos(y / 153) + 6 * Math.sin((x + y) / 41);
+    const el = 4 * deg, tanE = Math.tan(el);
+    const m = meshOf(hills, 1200, 600);
+    const g: Grid = { size: 256, cell: 4, cu: 0, cv: 0, ca: 1, sa: 0, skip: 3 };
+    const h = rasterHeights(m.positions, m.indices, g);
+    const rg = sweepCeilings(h, g, tanE, new Float32Array(2 * 256 * 256));
+    let worst = 0;
+    for (let k = 0; k < 100; k++) {
+      const i = 20 + ((k * 37) % 200), j = 20 + ((k * 91) % 200);
+      const x = (i + 0.5 - 128) * 4, y = (j + 0.5 - 128) * 4;
+      const H = marchCeiling(hills, x, y, 1, 0, tanE, 4, (256 - i - 0.5) * 4 - 2, 12);
+      worst = Math.max(worst, Math.abs(H - sampleCeiling(rg, 256, i + 0.5, j + 0.5)[0]));
+    }
+    expect(worst).toBeLessThan(0.3);
+  });
+
+  it('bumps under a coarse texel leave no rows of shadow along the sun', () => {
+    // 8 m bumps 40-50 m apart on a gentle slope: smaller than the coarse grid's 84 m texel. Their own shading is the
+    // lighting's (N.L); the grid must not turn them into whole rows of dark, which drew stripes along the sun.
+    const bumps = (x: number, y: number) => 8 * Math.sin(x / 13) * Math.sin(y / 17) + 0.02 * x;
+    const m = meshOf(bumps, 6000, 1500);
+    const tanE = Math.tan(4 * deg);
+    const rowJump = (fixed: boolean) => {
+      const spec = TERRAIN_CASCADES.medium[1];
+      const g: Grid = { ...spec, ...(fixed ? {} : { skip: 1, ss: 1 }), size: 128, cu: 0, cv: 0, ca: Math.cos(0.3), sa: Math.sin(0.3) };
+      const job = rasterSSJob(m.positions, m.indices, g);
+      let r = job.next();
+      while (!r.done) r = job.next();
+      const rg = sweepCeilings(r.value, g, tanE, new Float32Array(2 * 128 * 128));
+      const rows: number[] = [];
+      for (let j = 10; j < 118; j++) {
+        let d = 0, c = 0;
+        for (let i = 10; i < 110; i++)
+          for (const fx of [0.1, 0.4, 0.7]) {
+            const gx = i + fx, gy = j + 0.5, [H, D] = sampleCeiling(rg, 128, gx, gy);
+            const u = (gx - 64) * spec.cell, v = (gy - 64) * spec.cell, x = u * g.ca - v * g.sa, y = u * g.sa + v * g.ca;
+            d += 1 - ceilingLit(bumps(x, y), H, D, 0.0093, Math.cos(4 * deg) ** 2, spec.cell, 0, 0.15 * spec.cell * tanE + 0.05, fixed ? SOFT * spec.cell * tanE : 0);
+            c++;
+          }
+        rows.push(d / c);
+      }
+      let jump = 0;
+      for (let k = 1; k < rows.length; k++) jump += Math.abs(rows[k] - rows[k - 1]);
+      return jump / rows.length;
+    };
+    const before = rowJump(false), now = rowJump(true);
+    expect(before).toBeGreaterThan(0.008); // as it was: rows differing
+    expect(now).toBeLessThan(0.004);
+  });
+
+  it('averaging sub-samples gives the mean height of a texel', () => {
+    const m = meshOf((x) => (Math.floor(x / 10) % 2 === 0 ? 10 : 0), 400, 400); // 10 m stripes
+    const g: Grid = { size: 8, cell: 40, cu: 0, cv: 0, ca: 1, sa: 0, ss: 8 };
+    const job = rasterSSJob(m.positions, m.indices, g);
+    let r = job.next();
+    while (!r.done) r = job.next();
+    for (const v of r.value) expect(v).toBeGreaterThan(2), expect(v).toBeLessThan(8);
+  });
+});
+
+describe('the casters\' map is cheap', () => {
+  const stub = (calls: number[]) => ({
+    getRenderTarget: () => null, getClearAlpha: () => 1, getClearColor: (c: THREE.Color) => c.set(0), setClearColor: () => {}, autoClear: true,
+    setRenderTarget: () => {}, render: (sc: THREE.Scene) => calls.push(sc.children.filter((c) => c.visible).reduce((a, c) => a + ((c as THREE.InstancedMesh).isInstancedMesh ? (c as THREE.InstancedMesh).count : 1), 0)),
+  }) as unknown as THREE.WebGPURenderer;
+  function field() {
+    const anchor = new THREE.Object3D();
+    anchor.position.set(100, -50, 20);
+    anchor.quaternion.setFromEuler(new THREE.Euler(0.3, -0.2, 1.1));
+    const rocks = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.5, 0), new THREE.MeshStandardMaterial(), 2000);
+    const mm = new THREE.Matrix4();
+    let k = 0;
+    for (let i = 0; i < 40; i++)
+      for (let j = 0; j < 50; j++) {
+        // A 2 km by 2.5 km field; rocks 1 m, and every fifth a pebble 10 cm across.
+        const s = (i + j) % 5 === 0 ? 0.1 : 1;
+        rocks.setMatrixAt(k++, mm.makeScale(s, s, s).setPosition(-1000 + 50 * i, -1250 + 50 * j, 0));
+      }
+    anchor.add(rocks);
+    const tank = new THREE.Mesh(new THREE.CylinderGeometry(3, 3, 10), new THREE.MeshStandardMaterial());
+    tank.position.set(30, 0, 5);
+    const far = new THREE.Mesh(new THREE.BoxGeometry(5, 5, 5), new THREE.MeshStandardMaterial());
+    far.position.set(-900, 600, 2);
+    anchor.add(tank, far);
+    anchor.updateMatrixWorld(true);
+    return { anchor, rocks };
+  }
+
+  it('draws only the casters over its square, and not specks', () => {
+    const { anchor } = field();
+    const c = new CasterShadows('medium'), calls: number[] = [];
+    const el = 20 * deg, sun: [number, number, number] = [Math.cos(el), 0, Math.sin(el)];
+    c.update(stub(calls), { anchor, casters: [anchor], stamp: 0, centre: [0, 0, 0], sun, fill: 0.04 });
+    // The square is 200 m across; with the reach up-sun (to +x) it spans about x -100..+400, y -100..100: rocks 50 m apart.
+    expect(calls).toHaveLength(1);
+    const f = c.frustum!;
+    let expected = 1; // the tank
+    for (let i = 0; i < 40; i++)
+      for (let j = 0; j < 50; j++) {
+        if ((i + j) % 5 === 0) continue; // pebbles: under CASTER_MIN_TEXELS
+        if (overSquare(f, [-1000 + 50 * i, -1250 + 50 * j, 0], 0.5 * 1.0001)) expected++;
+      }
+    expect(calls[0]).toBe(expected);
+    expect(calls[0]).toBeLessThan(60);
+    expect(0.1 / f.texel).toBeLessThan(CASTER_MIN_TEXELS);
+  });
+
+  it('is drawn again only when the centre steps, the casters change, or the Sun moves (throttled)', () => {
+    const { anchor } = field();
+    const c = new CasterShadows('medium'), calls: number[] = [], r = stub(calls);
+    const sun = (deg4: number): [number, number, number] => [Math.cos(deg4 * deg), 0, Math.sin(deg4 * deg)];
+    const inp = { anchor, casters: [anchor], stamp: 0, centre: [0, 0, 0] as [number, number, number], sun: sun(4), fill: 0.04 };
+    c.update(r, inp);
+    for (let k = 0; k < 20; k++) {
+      anchor.position.x += 3; // the camera moving: the anchor moves in the scene
+      inp.centre = [k * 0.2, 0, 0]; // under a lattice step
+      c.update(r, inp);
+    }
+    expect(calls).toHaveLength(1);
+    inp.centre = [25, 0, 0];
+    c.update(r, inp);
+    expect(calls).toHaveLength(2);
+    inp.stamp = 1;
+    c.update(r, inp);
+    expect(calls).toHaveLength(3);
+    inp.sun = sun(4.01);
+    for (let k = 0; k < CASTER_SUN_FRAMES + 2; k++) c.update(r, inp);
+    expect(calls).toHaveLength(4);
+    // Placed each frame by the anchor: the receivers' uniforms follow its turn.
+    const right = new THREE.Vector3(...c.frustum!.right).applyQuaternion(anchor.quaternion);
+    expect((c as any).u.right.value.distanceTo(right)).toBeLessThan(1e-9);
   });
 });

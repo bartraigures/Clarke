@@ -56,14 +56,29 @@ import { Fn, If, clamp, float, floor, max, mix, positionWorld, smoothstep, textu
 export interface CascadeSpec {
   size: number;
   cell: number;
+  /**
+   * Ground this many texels sunward and nearer is left out of a texel's
+   * ceiling: a grid this coarse cannot say whether a slope that near shades
+   * the point (the lighting's own N.L does), and leaving it in made rows of
+   * false shadow along the sun.
+   */
+  skip: number;
+  /** Heights rasterised at this many samples a texel a side and averaged (no aliasing of small craters into stripes). */
+  ss: number;
 }
 export type TerrainQuality = 'low' | 'medium' | 'high';
 /** Fine (round the eye) then coarse (the whole patch, 41 km). */
 export const TERRAIN_CASCADES: Record<TerrainQuality, readonly CascadeSpec[]> = {
-  low: [{ size: 256, cell: 20 }, { size: 256, cell: 168 }],
-  medium: [{ size: 512, cell: 8 }, { size: 512, cell: 84 }],
-  high: [{ size: 1024, cell: 4 }, { size: 512, cell: 84 }],
+  low: [{ size: 256, cell: 20, skip: 2, ss: 1 }, { size: 256, cell: 168, skip: 2, ss: 3 }],
+  medium: [{ size: 512, cell: 8, skip: 2, ss: 1 }, { size: 512, cell: 84, skip: 2, ss: 2 }],
+  high: [{ size: 1024, cell: 4, skip: 3, ss: 1 }, { size: 512, cell: 84, skip: 2, ss: 2 }],
 };
+/**
+ * A ceiling is only known to about the drop of the sun's ray over a texel:
+ * this share of it widens every shadow's edge (smooth, not stepped, from
+ * texel to texel).
+ */
+export const SOFT = 0.5;
 /** No ground here: an empty texel's height and ceiling. */
 export const NO_GROUND = -1e9;
 /** Distance stand-in where nothing sets the ceiling. */
@@ -88,6 +103,9 @@ export interface Grid {
   /** cos and sin of the sun's azimuth (from x east towards y north). */
   ca: number;
   sa: number;
+  /** As CascadeSpec (1 if not given). */
+  skip?: number;
+  ss?: number;
 }
 
 /** Frame (x, y) to the grid's continuous texel coordinates (texel i spans [i, i + 1)). */
@@ -105,6 +123,7 @@ export function* rasterJob(positions: ArrayLike<number>, indices: ArrayLike<numb
   const N = g.size, h = out ?? new Float32Array(N * N);
   h.fill(NO_GROUND);
   const gx = new Float64Array(3), gy = new Float64Array(3), gz = new Float64Array(3);
+  let work = 0; // texels looked at since the last pause (big triangles cost more than small)
   for (let t = 0; t < indices.length; t += 3) {
     for (let k = 0; k < 3; k++) {
       const i = indices[t + k];
@@ -131,7 +150,38 @@ export function* rasterJob(positions: ArrayLike<number>, indices: ArrayLike<numb
         }
       }
     }
-    if (t % (3 * chunk) === 0 && t) yield;
+    work += 8;
+    if (x0 <= x1 && y0 <= y1) work += (x1 - x0 + 1) * (y1 - y0 + 1);
+    if (work > 25 * chunk * 8) {
+      work = 0;
+      yield;
+    }
+  }
+  return h;
+}
+
+let ssScratch: Float32Array | null = null;
+/** rasterJob at `g.ss` samples a texel a side, averaged over the samples with ground. */
+export function* rasterSSJob(positions: ArrayLike<number>, indices: ArrayLike<number>, g: Grid, out?: Float32Array, chunk = 1500): Generator<void, Float32Array, void> {
+  const ss = Math.max(1, Math.round(g.ss ?? 1)), N = g.size, h = out ?? new Float32Array(N * N);
+  if (ss === 1) return yield* rasterJob(positions, indices, g, h, chunk);
+  const M = N * ss;
+  if (!ssScratch || ssScratch.length !== M * M) ssScratch = new Float32Array(M * M);
+  const fine = yield* rasterJob(positions, indices, { ...g, size: M, cell: g.cell / ss, ss: 1 }, ssScratch, chunk);
+  for (let j = 0; j < N; j++) {
+    for (let i = 0; i < N; i++) {
+      let sum = 0, n = 0;
+      for (let b = 0; b < ss; b++)
+        for (let a = 0; a < ss; a++) {
+          const v = fine[(j * ss + b) * M + i * ss + a];
+          if (v > NO_GROUND / 2) {
+            sum += v;
+            n++;
+          }
+        }
+      h[j * N + i] = n ? sum / n : NO_GROUND;
+    }
+    if ((j & 63) === 63) yield;
   }
   return h;
 }
@@ -152,7 +202,9 @@ export function rasterHeights(positions: ArrayLike<number>, indices: ArrayLike<n
  * `rg` is given: [H, D] per texel). Rows j0 to j1 (all by default).
  */
 export function sweepCeilings(h: Float32Array, g: Grid, tanE: number, rg: Float32Array, edge?: (j: number) => [number, number, number], j0 = 0, j1 = g.size): Float32Array {
-  const N = g.size, dz = g.cell * tanE, c = g.cell;
+  const N = g.size, dz = g.cell * tanE, c = g.cell, skip = Math.max(1, g.skip ?? 1);
+  // The ceilings counting every texel sunward, in a row (those `skip` - 1 texels sunward are what is kept).
+  const rowH = skip > 1 ? new Float64Array(N) : null, rowD = skip > 1 ? new Float64Array(N) : null;
   for (let j = j0; j < j1; j++) {
     let H = NO_GROUND, D = NO_DIST;
     let hn = NO_GROUND; // the height sunward of the texel being worked
@@ -169,8 +221,18 @@ export function sweepCeilings(h: Float32Array, g: Grid, tanE: number, rg: Float3
           D += c;
         }
       }
-      rg[2 * k] = Math.max(H, NO_GROUND);
-      rg[2 * k + 1] = Math.min(D, NO_DIST);
+      let Hk = H, Dk = D;
+      if (rowH && rowD) {
+        rowH[i] = H;
+        rowD[i] = D;
+        const s = i + skip - 1;
+        if (s < N) {
+          Hk = rowH[s] - (skip - 1) * dz;
+          Dk = rowD[s] + (skip - 1) * c;
+        }
+      }
+      rg[2 * k] = Math.max(Hk, NO_GROUND);
+      rg[2 * k + 1] = Math.min(Dk, NO_DIST);
       hn = h[k];
     }
   }
@@ -192,18 +254,19 @@ export function sampleCeiling(rg: Float32Array, N: number, gx: number, gy: numbe
 /**
  * Share of sunlight at height z under a ceiling H set D away: the Sun's disc
  * (angular diameter `sunAng`) half up at z = H, wholly up a disc above
- * (penumbra), at least `fill`. cos2 = cos^2 of the sun's elevation (height
+ * (penumbra, widened by `soft` m: the grid's own uncertainty), at least `fill`. cos2 = cos^2 of the sun's elevation (height
  * over distance to angle). `bias` m added to z.
  */
-export function ceilingLit(z: number, H: number, D: number, sunAng: number, cos2: number, cell: number, fill: number, bias = 0): number {
-  const lit = Math.min(1, Math.max(0, 0.5 + ((z - H + bias) * cos2) / (Math.max(D, cell) * Math.max(1e-5, sunAng))));
+export function ceilingLit(z: number, H: number, D: number, sunAng: number, cos2: number, cell: number, fill: number, bias = 0, soft = 0): number {
+  const width = (Math.max(D, cell) * Math.max(1e-5, sunAng)) / cos2 + soft;
+  const lit = Math.min(1, Math.max(0, 0.5 + (z - H + bias) / width));
   return fill + (1 - fill) * lit;
 }
 
 /** Brute force: the ceiling over (x, y) by marching towards the sun over a height function, for tests. */
-export function marchCeiling(hAt: (x: number, y: number) => number, x: number, y: number, ca: number, sa: number, tanE: number, step: number, reach: number): number {
+export function marchCeiling(hAt: (x: number, y: number) => number, x: number, y: number, ca: number, sa: number, tanE: number, step: number, reach: number, from = step): number {
   let H = NO_GROUND;
-  for (let s = step; s <= reach; s += step) H = Math.max(H, hAt(x + s * ca, y + s * sa) - s * tanE);
+  for (let s = from; s <= reach; s += step) H = Math.max(H, hAt(x + s * ca, y + s * sa) - s * tanE);
   return H;
 }
 
@@ -259,7 +322,7 @@ export class TerrainShadows {
     sunAng: uniform(0.0093),
     cos2: uniform(1),
     fill: uniform(0.04),
-    grids: [0, 1].map(() => ({ cu: uniform(0), cv: uniform(0), cell: uniform(1), size: uniform(2), bias: uniform(0) })),
+    grids: [0, 1].map(() => ({ cu: uniform(0), cv: uniform(0), cell: uniform(1), size: uniform(2), bias: uniform(0), soft: uniform(0) })),
   };
 
   constructor(quality: TerrainQuality = 'medium') {
@@ -291,7 +354,8 @@ export class TerrainShadows {
       const at = (ox: number, oy: number) => tn.sample(b.add(vec2(ox, oy)).add(0.5).div(G.size)) as unknown as THREE.Node<'vec4'>;
       const s00 = at(0, 0), s10 = at(1, 0), s01 = at(0, 1), s11 = at(1, 1);
       const r = mix(mix(s00.xy, s10.xy, f.x), mix(s01.xy, s11.xy, f.x), f.y);
-      const lit = clamp(float(0.5).add(z.sub(r.x).add(G.bias).mul(u.cos2).div(max(r.y, G.cell).mul(u.sunAng))), 0, 1);
+      const width = max(r.y, G.cell).mul(u.sunAng).div(u.cos2).add(G.soft);
+      const lit = clamp(float(0.5).add(z.sub(r.x).add(G.bias).div(width)), 0, 1);
       return lit;
     };
     return Fn(() => {
@@ -432,13 +496,13 @@ export class TerrainShadows {
         return old && old.length === g.size * g.size ? old : new Float32Array(g.size * g.size);
       });
       for (let c = 0; c < grids.length; c++) {
-        yield* rasterJob(patch.positions, patch.indices, grids[c], heights[c]);
+        yield* rasterSSJob(patch.positions, patch.indices, grids[c], heights[c]);
         yield;
       }
     }
     // Coarse first; the fine grid's sunward edge from it. Rows in bands of ~128 k texels a step.
     const rg = (this.rgBufs = grids.map((g, c) => (this.rgBufs[c]?.length === 2 * g.size * g.size ? this.rgBufs[c] : new Float32Array(2 * g.size * g.size))));
-    const band = (N: number) => Math.max(1, Math.floor(131072 / N));
+    const band = (N: number) => Math.max(1, Math.floor(65536 / N));
     for (let j = 0; j < grids[1].size; j += band(grids[1].size)) {
       sweepCeilings(heights[1], grids[1], tanE, rg[1], undefined, j, Math.min(grids[1].size, j + band(grids[1].size)));
       yield;
@@ -472,6 +536,7 @@ export class TerrainShadows {
       G.cell.value = g.cell;
       G.size.value = g.size;
       G.bias.value = 0.15 * g.cell * b.tanE + 0.05;
+      G.soft.value = SOFT * g.cell * b.tanE;
     });
     this.u.ca.value = b.grids[0].ca;
     this.u.sa.value = b.grids[0].sa;
@@ -488,7 +553,7 @@ export class TerrainShadows {
     if (!b || this.u.on.value < 0.5) return 1;
     const lit = (c: number) => {
       const g = b.grids[c], [gx, gy] = toGrid(g, x, y), [H, D] = sampleCeiling(b.rg[c], g.size, gx, gy);
-      return { edge: Math.min(gx, g.size - gx, gy, g.size - gy) - EDGE_TEXELS, v: ceilingLit(z, H, D, this.u.sunAng.value, this.u.cos2.value, g.cell, 0, this.u.grids[c].bias.value) };
+      return { edge: Math.min(gx, g.size - gx, gy, g.size - gy) - EDGE_TEXELS, v: ceilingLit(z, H, D, this.u.sunAng.value, this.u.cos2.value, g.cell, 0, this.u.grids[c].bias.value, this.u.grids[c].soft.value) };
     };
     const a = lit(0), c = lit(1);
     let v = 1;

@@ -93,15 +93,39 @@ const isCaster = (o: THREE.Object3D): o is THREE.Mesh => {
 };
 
 export interface CasterInput {
-  /** An object placed in the scene this frame near the map (the terrain patch's mesh): the receivers measure from it. */
+  /**
+   * The object whose axes the map is made in and placed by each frame (the
+   * terrain patch's mesh, its own axes x east, y north, z up). The casters
+   * must stand still in it (rocks, bases, Tranquility's hardware do), so a
+   * map made once serves while only the camera moves.
+   */
   anchor: THREE.Object3D;
   /** Roots whose visible opaque meshes cast (rocks, bases, Tranquility Base's hardware). */
   casters: readonly (THREE.Object3D | null | undefined)[];
-  /** The map's ground point, camera-relative. */
+  /** Changes whenever a caster's instances change (the rock layer's upload count). */
+  stamp: number;
+  /** The map's ground point, in the anchor's axes. */
   centre: [number, number, number];
+  /** Unit, to the Sun, in the anchor's axes. */
   sun: [number, number, number];
-  up: [number, number, number];
   fill: number;
+}
+
+/** Redraw for the Sun when it has moved this far (rad): a 10 m caster's shadow tip at a 4 deg sun moves a texel. */
+export const CASTER_SUN_STEP = 5e-5;
+/** At most one redraw for the Sun alone in this many frames (time warp). */
+export const CASTER_SUN_FRAMES = 8;
+/** The map's centre is kept on a lattice of this share of its half-width (redrawn when it steps). */
+export const CASTER_STEP = 0.1;
+/** Casters smaller across than this many texels are left out (their shadows would be a speck). */
+export const CASTER_MIN_TEXELS = 3;
+
+const UP: V3 = [0, 0, 1];
+
+/** Is a sphere (centre c, radius r, in the frustum's axes) over the map's square? */
+export function overSquare(f: CasterFrustum, c: V3, r: number): boolean {
+  const [x, y, d] = casterLight(f, c);
+  return Math.abs(x) < f.half + r && Math.abs(y) < f.half + r && d > f.near - r && d < f.far + r;
 }
 
 export class CasterShadows {
@@ -110,6 +134,7 @@ export class CasterShadows {
   readonly node: THREE.Node;
   enabled = true;
   active = false;
+  /** The map's frustum, in the anchor's axes. */
   frustum: CasterFrustum | null = null;
   private quality: CasterQuality = 'medium';
   private readonly scene = new THREE.Scene();
@@ -121,13 +146,22 @@ export class CasterShadows {
     if (isCaster(o)) this.found.push(o);
   };
   private anchorObj: THREE.Object3D | null = null;
+  // What the map was drawn for.
+  private drawn: { anchor: THREE.Object3D; cx: number; cy: number; sun: V3; stamp: number; roots: (THREE.Object3D | null | undefined)[]; frame: number } | null = null;
+  private frameNo = 0;
+  private redraws = 0;
   private readonly m = new THREE.Matrix4();
+  private readonly mi = new THREE.Matrix4();
+  private readonly mt = new THREE.Matrix4();
+  private readonly q = new THREE.Quaternion();
   private readonly bx = new THREE.Vector3();
   private readonly by = new THREE.Vector3();
   private readonly bz = new THREE.Vector3();
+  private readonly sph = new THREE.Sphere();
   private readonly clear = new THREE.Color();
   private ms = 0;
   private casters = 0;
+  private instances = 0;
   private readonly u = {
     on: uniform(0),
     anchor: uniform(new THREE.Vector3()),
@@ -183,8 +217,10 @@ export class CasterShadows {
     })();
   }
 
+
   setQuality(q: CasterQuality): void {
     this.quality = q;
+    this.drawn = null;
     const spec = CASTER_MAP[q];
     if (spec && this.target.width !== spec.size) {
       this.target.setSize(spec.size, spec.size);
@@ -197,9 +233,21 @@ export class CasterShadows {
     return CASTER_MAP[this.quality]?.half ?? 0;
   }
 
+  /** The map's ground point now (in the anchor's axes), or null. */
+  get centre(): V3 | null {
+    const d = this.drawn;
+    return d && this.active ? [d.cx, d.cy, this.centreZ] : null;
+  }
+  private centreZ = 0;
+
   off(): void {
     this.active = false;
     this.u.on.value = 0;
+  }
+
+  /** Forget the map (it is drawn again at the next update). */
+  invalidate(): void {
+    this.drawn = null;
   }
 
   prime(renderer: THREE.WebGPURenderer): void {
@@ -209,47 +257,127 @@ export class CasterShadows {
     renderer.setRenderTarget(prev);
   }
 
+  /**
+   * Each frame. Draws the map only when it must (the centre stepped, the
+   * casters changed, a new anchor, or the Sun moved CASTER_SUN_STEP, at most
+   * every CASTER_SUN_FRAMES frames for the Sun alone); otherwise only places
+   * the one drawn (a handful of uniforms).
+   */
   update(renderer: THREE.WebGPURenderer, inp: CasterInput): void {
     const spec = CASTER_MAP[this.quality];
     if (!this.enabled || !spec) return this.off();
-    const t0 = performance.now();
+    this.frameNo++;
+    const step = CASTER_STEP * spec.half;
+    const cx = Math.round(inp.centre[0] / step) * step, cy = Math.round(inp.centre[1] / step) * step;
+    const d = this.drawn, sun = inp.sun;
+    let redraw = !d || d.anchor !== inp.anchor || d.cx !== cx || d.cy !== cy || d.stamp !== inp.stamp || d.roots.length !== inp.casters.length;
+    if (!redraw && d) for (let i = 0; i < inp.casters.length && !redraw; i++) redraw = d.roots[i] !== inp.casters[i];
+    if (!redraw && d) {
+      const c = sun[0] * d.sun[0] + sun[1] * d.sun[1] + sun[2] * d.sun[2];
+      redraw = Math.acos(Math.min(1, c)) > CASTER_SUN_STEP && this.frameNo - d.frame >= CASTER_SUN_FRAMES;
+    }
     this.anchorObj = inp.anchor;
+    if (redraw) {
+      // The height under a re-centred map: the one given (the ground near the eye; a step off changes it little).
+      if (!d || d.cx !== cx || d.cy !== cy || d.anchor !== inp.anchor) this.centreZ = inp.centre[2];
+      this.draw(renderer, inp, [cx, cy, this.centreZ], spec.half, spec.size);
+      this.drawn = { anchor: inp.anchor, cx, cy, sun: [sun[0], sun[1], sun[2]], stamp: inp.stamp, roots: inp.casters.slice(), frame: this.frameNo };
+    }
+    // Place it: its axes and origin from the anchor's axes into the scene's (the anchor is in the scene's root).
+    const f = this.frustum!, a = inp.anchor, u = this.u;
+    this.q.copy(a.quaternion);
+    u.right.value.set(...f.right).applyQuaternion(this.q);
+    u.up.value.set(...f.up).applyQuaternion(this.q);
+    u.dir.value.set(...f.dir).applyQuaternion(this.q);
+    u.offset.value.set(...f.origin).applyQuaternion(this.q);
+    u.fill.value = inp.fill;
+    u.on.value = 1;
+    this.active = true;
+  }
+
+  private draw(renderer: THREE.WebGPURenderer, inp: CasterInput, centre: V3, half: number, size: number): void {
+    const t0 = performance.now();
+    const a = inp.anchor;
+    a.updateMatrixWorld(true);
+    this.mi.copy(a.matrixWorld).invert();
+    const f = fitCasterFrustum(centre, half, inp.sun, UP, size);
+    this.frustum = f;
+    const minR = 0.5 * CASTER_MIN_TEXELS * f.texel;
     this.found.length = 0;
     for (const r of inp.casters) {
       if (!r || !r.visible) continue;
       r.updateMatrixWorld(true);
       r.traverseVisible(this.collect);
     }
-    const f = fitCasterFrustum(inp.centre, spec.half, inp.sun, inp.up, spec.size);
-    this.frustum = f;
+    // The camera: the frustum's frame in the anchor's axes, into the scene's.
     const cam = this.camera;
     cam.left = -f.half; cam.right = f.half; cam.top = f.half; cam.bottom = -f.half;
     cam.near = f.near; cam.far = f.far;
     cam.updateProjectionMatrix();
-    cam.position.set(f.origin[0], f.origin[1], f.origin[2]);
     this.m.makeBasis(this.bx.set(...f.right), this.by.set(...f.up), this.bz.set(-f.dir[0], -f.dir[1], -f.dir[2]));
-    cam.quaternion.setFromRotationMatrix(this.m);
-    cam.updateMatrixWorld(true);
-    // Stand-ins: plain meshes from a pool; each instanced mesh its own, sharing its instance buffer.
-    let np = 0;
+    this.m.setPosition(f.origin[0], f.origin[1], f.origin[2]);
+    cam.matrixWorld.multiplyMatrices(a.matrixWorld, this.m);
+    cam.matrixWorld.decompose(cam.position, cam.quaternion, cam.scale);
+    cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
+    cam.matrixAutoUpdate = false;
+    cam.matrixWorldAutoUpdate = false;
+    // Stand-ins: plain meshes over the square from a pool; instanced ones their own copy of the instances over it.
+    let np = 0, ni = 0;
     for (const p of this.instanced.values()) p.visible = false;
+    const c: [number, number, number] = [0, 0, 0];
     for (const src of this.found) {
+      const geo = src.geometry;
+      if (!geo.boundingSphere) geo.computeBoundingSphere();
+      const bs = geo.boundingSphere!;
+      // Source to the anchor's axes.
+      this.mt.multiplyMatrices(this.mi, src.matrixWorld);
       const inst = src as THREE.InstancedMesh;
-      let p: THREE.Mesh;
       if (inst.isInstancedMesh) {
         let ip = this.instanced.get(inst);
-        if (!ip) {
-          ip = new THREE.InstancedMesh(inst.geometry, this.depthMaterial, 1);
-          ip.instanceMatrix = inst.instanceMatrix;
+        if (!ip || ip.instanceMatrix.count < inst.count) {
+          if (ip) {
+            this.scene.remove(ip);
+            ip.dispose();
+          }
+          ip = new THREE.InstancedMesh(geo, this.depthMaterial, Math.max(16, inst.instanceMatrix.count));
+          ip.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
           ip.frustumCulled = false;
           ip.matrixAutoUpdate = false;
           ip.matrixWorldAutoUpdate = false;
           this.instanced.set(inst, ip);
           this.scene.add(ip);
         }
-        ip.count = inst.count;
-        p = ip;
+        const from = inst.instanceMatrix.array as Float32Array, to = ip.instanceMatrix.array as Float32Array;
+        const e = this.mt.elements;
+        let n = 0;
+        for (let k = 0; k < inst.count; k++) {
+          const o = 16 * k;
+          // The instance's bounding sphere, in the anchor's axes.
+          const sx = Math.hypot(from[o], from[o + 1], from[o + 2]), sy = Math.hypot(from[o + 4], from[o + 5], from[o + 6]), sz = Math.hypot(from[o + 8], from[o + 9], from[o + 10]);
+          const r = bs.radius * Math.max(sx, sy, sz) * this.mt.getMaxScaleOnAxis();
+          if (r < minR) continue;
+          const lx = from[o] * bs.center.x + from[o + 4] * bs.center.y + from[o + 8] * bs.center.z + from[o + 12];
+          const ly = from[o + 1] * bs.center.x + from[o + 5] * bs.center.y + from[o + 9] * bs.center.z + from[o + 13];
+          const lz = from[o + 2] * bs.center.x + from[o + 6] * bs.center.y + from[o + 10] * bs.center.z + from[o + 14];
+          c[0] = e[0] * lx + e[4] * ly + e[8] * lz + e[12];
+          c[1] = e[1] * lx + e[5] * ly + e[9] * lz + e[13];
+          c[2] = e[2] * lx + e[6] * ly + e[10] * lz + e[14];
+          if (!overSquare(f, c, r)) continue;
+          to.set(from.subarray(o, o + 16), 16 * n++);
+        }
+        if (!n) continue;
+        ip.count = n;
+        ip.instanceMatrix.clearUpdateRanges();
+        ip.instanceMatrix.addUpdateRange(0, 16 * n);
+        ip.instanceMatrix.needsUpdate = true;
+        ip.matrixWorld.copy(src.matrixWorld);
+        ip.visible = true;
+        ni += n;
       } else {
+        this.sph.copy(bs).applyMatrix4(this.mt);
+        if (this.sph.radius < minR) continue;
+        c[0] = this.sph.center.x; c[1] = this.sph.center.y; c[2] = this.sph.center.z;
+        if (!overSquare(f, c, this.sph.radius)) continue;
         if (np === this.plain.length) {
           const m = new THREE.Mesh(undefined, this.depthMaterial);
           m.matrixAutoUpdate = false;
@@ -258,23 +386,19 @@ export class CasterShadows {
           this.plain.push(m);
           this.scene.add(m);
         }
-        p = this.plain[np++];
-        p.geometry = src.geometry;
+        const p = this.plain[np++];
+        p.geometry = geo;
+        p.visible = true;
+        p.matrixWorld.copy(src.matrixWorld);
       }
-      p.visible = true;
-      p.matrixWorld.copy(src.matrixWorld);
     }
     for (let i = np; i < this.plain.length; i++) this.plain[i].visible = false;
-    this.casters = this.found.length;
-    const a = inp.anchor.position, u = this.u;
-    u.offset.value.set(f.origin[0] - a.x, f.origin[1] - a.y, f.origin[2] - a.z);
-    u.right.value.set(...f.right);
-    u.up.value.set(...f.up);
-    u.dir.value.set(...f.dir);
+    this.casters = np + ni;
+    this.instances = ni;
+    const u = this.u;
     u.invHalf.value = 1 / f.half;
     u.bias.value = CASTER_BIAS * f.texel + 0.02;
     u.offsetN.value = CASTER_OFFSET * f.texel;
-    u.fill.value = inp.fill;
     const prevTarget = renderer.getRenderTarget(), prevAlpha = renderer.getClearAlpha(), prevAuto = renderer.autoClear;
     renderer.getClearColor(this.clear);
     renderer.setClearColor(0x000000, 0);
@@ -284,16 +408,16 @@ export class CasterShadows {
     renderer.setRenderTarget(prevTarget);
     renderer.setClearColor(this.clear, prevAlpha);
     renderer.autoClear = prevAuto;
-    u.on.value = 1;
-    this.active = true;
-    this.ms += 0.1 * (performance.now() - t0 - this.ms);
+    this.redraws++;
+    this.ms += 0.2 * (performance.now() - t0 - this.ms);
   }
 
   info() {
     const f = this.frustum, spec = CASTER_MAP[this.quality];
     return {
       enabled: this.enabled, active: this.active, quality: this.quality, size: spec?.size ?? 0, halfM: spec?.half ?? 0,
-      texelCm: f ? +(f.texel * 100).toFixed(1) : null, reach: f ? Math.round((f.far - f.half) / 2) : null, casters: this.casters, cpuMs: +this.ms.toFixed(3),
+      texelCm: f ? +(f.texel * 100).toFixed(1) : null, reach: f ? Math.round((f.far - f.half) / 2) : null,
+      casters: this.casters, rocks: this.instances, redraws: this.redraws, frames: this.frameNo, drawMs: +this.ms.toFixed(3),
     };
   }
 }
