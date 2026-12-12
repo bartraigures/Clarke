@@ -279,6 +279,20 @@ describe('autopilot', () => {
     const m = sys.get('moon').def.elements!;
     return new Ship(sys.get('earth'), { a: 6.771e6, e: 0.0005, i: m.i, lan: m.lan, argp: 0, M0: 0, epoch: T0 }, T0);
   };
+  /**
+   * Parked, then up out of the top of Earth's air: a long burn from 400 km sags
+   * into it (aero.ts air top, 393 km), so the autopilot climbs first
+   * (autopilot.ts airGuard; the owner lost a Packet that way, 2026-12-12).
+   */
+  const climbed = (sys: System) => {
+    const ship = parked(sys);
+    const plan = planLeg(ship, sys.get('mercury'), 'now');
+    expect(plan.prelude, plan.message).toBe(true);
+    ship.nodes = plan.nodes;
+    ship.armed = true;
+    while (ship.nodes.length || ship.burn) ship.advance(ship.t + (ship.burn ? 5 : 600));
+    return ship;
+  };
   /** Fly a destination to the end the way the game does: plan a leg, arm it, repeat. */
   const fly = (ship: Ship, target: ReturnType<System['get']>, tLimit: number) => {
     const log: string[] = [];
@@ -460,7 +474,7 @@ describe('autopilot', () => {
 
   it('finds a course to every planet, leaving now or waiting for the cheapest window', () => {
     const sys = new System(SOL);
-    const ship = parked(sys);
+    const ship = climbed(sys);
     for (const id of ['mercury', 'venus', 'mars', 'jupiter', 'saturn']) {
       for (const mode of ['now', 'cheapest'] as const) {
         const plan = planLeg(ship, sys.get(id), mode);
@@ -477,7 +491,7 @@ describe('autopilot', () => {
   it('plans and flies fast torch transfers that end in orbit at the destination', () => {
     const sys = new System(SOL);
     for (const id of ['mars', 'moon', 'jupiter', 'venus']) {
-      const ship = parked(sys), dest = sys.get(id);
+      const ship = climbed(sys), dest = sys.get(id);
       const plan = planLeg(ship, dest, 'fast');
       expect(plan.status, `${id}: ${plan.message}`).toBe('planned');
       expect(plan.message, id).toMatch(/^Fast to/);

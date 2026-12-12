@@ -1641,7 +1641,7 @@ function autopilotTick() {
     // Beside her: the berth a few hundred metres off her hull as she moves now; then keep with her (npcHoldTick).
     if (leg.status === 'arrived') { auto.arrival.standoff = npcStandoff(auto.target, state.t); npcHold = { id: npcIdOf(auto.target)!, next: state.t + 600 }; }
   }
-  if (auto.mode === 'cheapest') auto.mode = 'now'; // only the first departure waits for a window
+  if (auto.mode === 'cheapest' && !leg.prelude) auto.mode = 'now'; // only the first departure waits for a window (a climb clear of the air first is not it)
   if (leg.status === 'arrived' && !(auto.target.soi > 0)) {
     // A station, or a body too small to orbit: share its orbit from here on,
     // this far from its surface.

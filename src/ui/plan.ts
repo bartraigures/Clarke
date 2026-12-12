@@ -5,6 +5,7 @@ import { nodeMagnitude, type ManeuverNode, type Patch, type Ship } from '../sim/
 import { PUSH_DIRS, PUSH_WINDOW, isPushDirName, pushWindow, type PushDirName } from '../sim/grapple';
 import { PACKET_TANK, fullPropellant } from '../sim/trade';
 import { fmtDist, fmtDuration, fmtSpeed } from './format';
+import { airDip, airDipText } from '../sim/airsafe';
 
 type Axis = 'prograde' | 'normal' | 'radial';
 const AXES: [Axis, string][] = [['prograde', 'Prograde'], ['normal', 'Normal'], ['radial', 'Radial']];
@@ -477,7 +478,10 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       if (wall - lastResult > 250) {
         lastResult = wall;
         const planned = patches.filter((p) => p.planned);
-        resultOut.innerHTML = planned.length ? describePatches(planned, t) : '';
+        // Any planned leg (the autopilot's or one dialled in by hand) that dips into a world's air: say so before it is flown.
+        const dip = planned.length ? airDip(planned) : null;
+        resultOut.innerHTML = (planned.length ? describePatches(planned, t) : '') +
+          (dip ? `\n<span class="warn">Warning: ${esc(airDipText(dip))}, in ${fmtDuration(Math.max(0, dip.t - t))}</span>` : '');
       }
       armBtn.textContent = ship.armed ? 'Disarm' : 'Arm auto-burn';
       armBtn.classList.toggle('on', ship.armed);

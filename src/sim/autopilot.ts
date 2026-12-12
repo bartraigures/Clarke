@@ -14,9 +14,10 @@ import {
 } from './kepler';
 import { lambert } from './lambert';
 import { airTopRadius } from './aero';
+import { airDip, airDipText, airMargin, airSafeRadius } from './airsafe';
 import { lowestHeight } from './spheroid';
 import {
-  exitFrame, flyBurn, nodeFromDeltaV, nodeMagnitude, predictFrom, simulateBurn,
+  exitFrame, flyBurn, ignitionTime, nodeFromDeltaV, nodeMagnitude, predictFrom, simulateBurn,
   type FlightState, type ManeuverNode, type Ship,
 } from './ship';
 import { isUnbound, isVisitor, VISITOR_STANDOFF } from './rama';
@@ -33,6 +34,8 @@ export interface LegPlan {
   status: 'planned' | 'arrived' | 'failed';
   message: string;
   nodes: ManeuverNode[];
+  /** A leg flown before the journey proper (a climb clear of the air): a wait for a launch window still comes after it. */
+  prelude?: boolean;
 }
 
 const DAY = 86400;
@@ -49,13 +52,14 @@ const HOLD_GAP = 10e3, HOLD_SPEED = 2;
 /**
  * Radius of the low parking orbit the autopilot aims for around a body:
  * 1.1 R + 100 km (closer in for a body with a small sphere of influence),
- * and always above its air (aero.ts air top, plus 50 km or 2% of the radius):
+ * and always above its air (aero.ts air top, plus 50 km, 2% of the radius or
+ * airsafe.ts's margin, a tenth of the air's depth, whichever is most):
  * Titan's parking orbit was 357 km up, deep in its air; Pluto's 219 km.
  */
 export const parkingRadius = (b: Body) => {
   const top = airTopRadius(b.def);
   const base = Math.min(b.def.radius * 1.1 + 100e3, Math.max(0.3 * b.soi, 1.06 * b.def.radius));
-  return top > 0 ? Math.max(base, top + Math.max(50e3, 0.02 * b.def.radius)) : base;
+  return top > 0 ? Math.max(base, top + Math.max(airMargin(b.def), 50e3, 0.02 * b.def.radius)) : base;
 };
 
 /** How the player wants to end up at the destination. */
@@ -283,7 +287,7 @@ function aimTransfer(
 
   // A body with gravity: aim to one side so the flyby's closest approach is at
   // the parking radius, then brake into a circle there.
-  const rpWant = park(G);
+  let rpWant = park(G);
   const speed = len(vinf);
   const side = unit(cross(vinf, unit(cross(g.r, g.v)))); // gives a prograde pass
 
@@ -303,22 +307,35 @@ function aimTransfer(
     return [s.node, { t: t2 - len(dv2) / accel / 2, prograde: 0, normal: 0, radial: 0, inertial: dv2 }];
   }
 
-  let b = impactParameter(rpWant, speed, G.def.mu);
+  // The pass and the capture burn must stay clear of G's air (airsafe.ts): the
+  // flyby can come in a little low, and a long capture burn centred on the low
+  // point sinks her below it. If they would dip, aim the pass higher by the
+  // shortfall and try again.
+  const safe = airSafeRadius(G.def);
   let dv = dv0;
-  let best: { node: ManeuverNode; el: Elements } | null = null;
-  for (let outer = 0; outer < 7; outer++) {
-    const s = shoot(start, accel, tNode, dv, add(g.r, mul(side, b)), propagate, tol);
-    if (!s) break;
-    dv = s.dv;
-    const leg = predictFrom(start, [s.node], accel).find((p) => p.planned && p.end !== 'burn' && p.parent === G);
-    if (!leg) break;
-    best = { node: s.node, el: leg.el };
-    const rp = periapsis(leg.el);
-    if (Math.abs(rp / rpWant - 1) < 0.02) break;
-    b *= impactParameter(rpWant, speed, G.def.mu) / impactParameter(rp, speed, G.def.mu);
+  for (let tries = 0; tries < 4; tries++) {
+    let b = impactParameter(rpWant, speed, G.def.mu);
+    let best: { node: ManeuverNode; el: Elements } | null = null;
+    for (let outer = 0; outer < 7; outer++) {
+      const s = shoot(start, accel, tNode, dv, add(g.r, mul(side, b)), propagate, tol);
+      if (!s) break;
+      dv = s.dv;
+      const leg = predictFrom(start, [s.node], accel).find((p) => p.planned && p.end !== 'burn' && p.parent === G);
+      if (!leg) break;
+      best = { node: s.node, el: leg.el };
+      const rp = periapsis(leg.el);
+      // (Never low into the air: within 2% of the pass asked, and above the air's margin.)
+      if (Math.abs(rp / rpWant - 1) < 0.02 && !(rp < safe)) break;
+      b *= impactParameter(rpWant, speed, G.def.mu) / impactParameter(rp, speed, G.def.mu);
+    }
+    if (!best || lowestHeight(G.def, best.el, G.def.mu) < G.def.radius * 0.02 || Math.abs(periapsis(best.el) / rpWant - 1) > 0.25) return null;
+    const nodes = [best.node, circulariseAtPeriapsis(G, best.el, -Infinity)!];
+    if (!(safe > 0)) return nodes;
+    const dip = airDip(predictFrom(start, nodes, accel).filter((p) => p.parent === G), { margin: 0.5 });
+    if (!dip) return nodes;
+    rpWant += dip.asked - dip.over + 0.5 * airMargin(G.def);
   }
-  if (!best || lowestHeight(G.def, best.el, G.def.mu) < G.def.radius * 0.02 || Math.abs(periapsis(best.el) / rpWant - 1) > 0.25) return null;
-  return [best.node, circulariseAtPeriapsis(G, best.el, -Infinity)!];
+  return null;
 }
 
 /** A retrograde burn at the next periapsis that leaves a circular orbit. Null if periapsis has passed. */
@@ -817,6 +834,73 @@ function planReshape(ship: Ship, rpW: number, raW: number): LegPlan | null {
  * finish in when the target is a planet or moon.
  */
 export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arrival?: Arrival): LegPlan {
+  return airGuard(ship, target, planLegRaw(ship, target, mode, arrival));
+}
+
+/**
+ * Every leg the autopilot hands back keeps clear of every world's air
+ * (airsafe.ts), with a quarter of its margin to spare (the aims keep all of
+ * it; a finite burn can sag below its aim a little): a leg that would dip into it
+ * is refused with the reason. One remedy is tried first: leaving a low orbit
+ * on a long burn (a burn centred on its node is fixed in direction, so it
+ * pushes her down at the start), she first climbs to an orbit twice as high,
+ * from which the burn is gentler, and plans again from there.
+ */
+function airGuard(ship: Ship, target: Body, plan: LegPlan): LegPlan {
+  if (plan.status !== 'planned' || !plan.nodes.length) return plan;
+  const P = ship.parent;
+  const top = airTopRadius(P.def);
+  const rNow = len(ship.r);
+  // Already in the air (or below its top): flying out is better than refusing.
+  if (top > 0 && rNow < top) return plan;
+  const start = { parent: P, el: ship.el, t: ship.t };
+  const floors: { body: Body; r: number }[] = [];
+  // Leaving from below the margin: ask no more than the orbit she is in, less a little.
+  if (ship.el.e < 1) floors.push({ body: P, r: Math.min(periapsis(ship.el), rNow) - 1e3 });
+  // Going to something small that itself orbits low (another ship, a station): no more than its own low point, less a little.
+  if (!(target.soi > 0) && target.parent && target.def.elements) floors.push({ body: target.parent, r: periapsis(target.def.elements) - 5e3 });
+  const check = (nodes: ManeuverNode[]) => airDip(predictFrom(start, nodes, ship.accel), { margin: 0.25, floors });
+  const dip = check(plan.nodes);
+  if (!dip) return plan;
+  // Sagging on the way out of this orbit (during or soon after the first burn): climb first.
+  const n0 = plan.nodes[0];
+  const leaving = dip.body === P && dip.t < ignitionTime(n0, ship.accel) + 2 * nodeMagnitude(n0) / ship.accel + 0.25 * period(ship.el.a, P.def.mu);
+  if (leaving && ship.el.e < SETTLED_E && apoapsis(ship.el) < 0.12 * P.soi) {
+    const raise = raiseOrbit(ship, Math.min(2 * ship.el.a, 0.25 * P.soi));
+    if (raise && !check(raise.nodes)) return { ...raise, prelude: true, message: `${raise.message} (${airDipText(dip)} from here)` };
+  }
+  return failed(`Refused: ${airDipText(dip)}. ${plan.message}`);
+}
+
+/** Two burns to a round orbit of radius r about her parent: raise the far side at the next periapsis, round it off there. */
+function raiseOrbit(ship: Ship, r: number): LegPlan | null {
+  const P = ship.parent, mu = P.def.mu, el = ship.el;
+  if (!(r > apoapsis(el))) return null;
+  const t1 = el.e > 1e-3 ? timeAtMeanAnomaly(el, mu, 0, ship.t + LEAD) : ship.t + LEAD;
+  const s1 = stateOf(P, el, t1);
+  const r1 = len(s1.r);
+  const v1 = len(s1.v);
+  // Prograde along her motion there, to the speed that takes the far side out to r.
+  const horiz = unit(sub(s1.v, mul(unit(s1.r), dot(s1.v, unit(s1.r)))));
+  const vWant = mul(horiz, apsisSpeed(mu, r1, r));
+  const n1 = nodeFromDeltaV(s1.r, s1.v, sub(vWant, s1.v), t1);
+  const b = simulateBurn(P, el, n1, ship.accel, ship.t);
+  const n2 = circulariseAtApoapsis(P, b.el, b.tEnd);
+  if (!n2) return null;
+  const alt = (x: number) => `${Math.round((x - P.def.radius) / 1e3).toLocaleString('en')} km`;
+  return planned(`Climbing to a ${alt(r)} orbit at ${P.def.name} first: burn in ${fmtT(t1 - ship.t)}, ${fmtV(Math.abs(v1 - len(vWant)) + nodeMagnitude(n2))}`, [n1, n2]);
+}
+
+/** A prograde burn at the next apoapsis that leaves a circular orbit. */
+function circulariseAtApoapsis(parent: Body, el: Elements, tNow: number): ManeuverNode | null {
+  if (!(el.e < 1)) return null;
+  const mu = parent.def.mu, ra = apoapsis(el);
+  const t = timeAtMeanAnomaly(el, mu, Math.PI, tNow);
+  const dv = Math.sqrt(mu / ra) - Math.sqrt((mu * (1 - el.e)) / ra);
+  return { t, prograde: dv, normal: 0, radial: 0 };
+}
+
+function planLegRaw(ship: Ship, target: Body, mode: PlanMode, arrival?: Arrival): LegPlan {
   wanted = null;
   standoff = standoffFor(target, arrival?.standoff);
   latest = arrival?.by ?? Infinity;
@@ -824,7 +908,8 @@ export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arriva
   if (arrival?.altitude !== undefined && target.soi > 0) {
     const R = target.def.radius;
     // Keep the whole orbit above the surface and well inside the body's sphere of influence.
-    const rp = Math.min(Math.max(R + arrival.altitude, R * 1.02), Math.max(0.4 * target.soi, R * 1.06));
+    // ... and above its air, with the margin (airsafe.ts).
+    const rp = Math.min(Math.max(R + arrival.altitude, R * 1.02, airSafeRadius(target.def)), Math.max(0.4 * target.soi, R * 1.06));
     const ra = Math.min(Math.max(R + (arrival.apoapsis ?? 0), rp), Math.max(0.7 * target.soi, rp));
     wanted = { body: target, rp, ra };
   }
