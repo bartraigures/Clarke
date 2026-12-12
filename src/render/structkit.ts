@@ -650,7 +650,8 @@ export function foilMat(color: number): THREE.MeshStandardMaterial {
   const t = FOIL();
   return setWeather(new THREE.MeshStandardMaterial({
     color, map: t.map, normalMap: t.normalMap, normalScale: new THREE.Vector2(1.5, 1.5), roughnessMap: t.orm, metalnessMap: t.orm,
-    roughness: 1, metalness: 1, vertexColors: true,
+    // Mostly diffuse: with no surroundings to mirror, a fully metallic blanket renders black with one blinding glint (seen in the browser).
+    roughness: 1, metalness: 0.3, vertexColors: true,
   }), { amp: 0.15, scale: 50 });
 }
 

@@ -34,7 +34,7 @@ const MAT = lazy(() => ({
   whiteWin: windowMat(0xd0d2ce, 2.2),
   shield: plateMat(0x74767a, { normal: 1.6 }),
   shieldDark: plateMat(0x4a4c50),
-  radiator: radiatorMat(0x4a3a34, 0.55),
+  radiator: radiatorMat(0x4a3a34, 0.14, 0xc8401c), // a dull glow: brighter read as a red slab
   dark: plateMat(0x3c3d40),
   metal: plainMat(0x9a9ea3, 0.45, 0.7),
   member: plainMat(0xaeb1b5, 0.5, 0.6),
