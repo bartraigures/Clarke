@@ -65,6 +65,8 @@ describe('N1: the fleet', () => {
     expect(traffic.ships.length).toBe(400);
     const names = new Set(traffic.ships.map((s) => s.name));
     expect(names.size).toBe(400);
+    // No sister ships with numbers: every name stands on its own.
+    for (const nm of names) expect(nm).not.toMatch(/\d/);
     const count: Record<string, number> = {};
     for (const s of traffic.ships) {
       count[`${s.role} ${NPC_CLASSES[s.cls].name}`] = (count[`${s.role} ${NPC_CLASSES[s.cls].name}`] ?? 0) + 1;
@@ -256,6 +258,29 @@ describe('N1: events and markets', () => {
     expect(board.some((l) => l.kind === 'inbound')).toBe(true);
     expect(board.some((l) => l.kind === 'in port')).toBe(true);
     for (const l of board) if (l.kind !== 'outbound') expect(l.t).toBeGreaterThanOrEqual(T0 + 10 * DAY);
+  });
+
+  it('fills most of a hold with a few goods, moving the markets by only a share of it', () => {
+    const { traffic } = world();
+    const mass = (g: string) => GOODS.find((x) => x.id === g)!.unitMass;
+    let laden = 0, full = 0, partShare = 0, carried = 0;
+    for (const s of traffic.ships) {
+      if (s.role !== 'liner' && s.role !== 'tramp' && s.role !== 'tow') continue;
+      for (let n = 0; n < 6; n++) {
+        const v = traffic.voyage(s, Math.floor((T0 - s.phase) / s.slot) + n);
+        if (!v || !v.cargo.length) continue;
+        const hold = s.role === 'tow' ? 400 : NPC_CLASSES[s.cls].holdTonnes;
+        const tonnes = v.cargo.reduce((m, l) => m + l.units * mass(l.good), 0);
+        expect(v.cargo.length).toBeLessThanOrEqual(3);
+        for (const l of v.cargo) { expect(l.market).toBeGreaterThanOrEqual(0); expect(l.market).toBeLessThanOrEqual(l.units); }
+        laden++;
+        if (tonnes >= 0.6 * hold) full++;
+        carried += tonnes;
+        partShare += v.cargo.reduce((m, l) => m + l.market * mass(l.good), 0);
+      }
+    }
+    console.log(`Laden passages: ${laden}, ${((100 * full) / laden).toFixed(0)}% at 60% of hold or more; market share of tonnage ${((100 * partShare) / carried).toFixed(1)}%`);
+    expect(full / laden).toBeGreaterThan(0.9);
   });
 
   it('costs well under half a millisecond a frame, even at x10,000,000', () => {

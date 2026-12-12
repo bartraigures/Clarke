@@ -184,17 +184,36 @@ export const SOL_GROUPS: Group[] = [
   { n: 30, cls: 'sloop', role: 'tender', line: 'cislunar', ports: ['highdock', 'tranquil'], mode: 'fast', dwell: [1, 4], push: 0.5 },
 ];
 
-// Names: plain, plausible, invented; people, virtues, birds and places of no one fiction.
+// Names: plain, plausible, invented; people, virtues, birds, working words and
+// places, in the style of old merchant ships. No famous ship or craft names.
 const GIVEN = ['Mary', 'Anne', 'Eliza', 'Grace', 'Hannah', 'Ruth', 'Martha', 'Jane', 'Ada', 'Nell', 'Amara', 'Ines', 'Yuki', 'Leila', 'Priya',
-  'Thomas', 'John', 'William', 'Samuel', 'Owen', 'Hugh', 'Kofi', 'Tomas', 'Ravi', 'Kenji', 'Mateo', 'Ilya', 'Farid', 'Duncan', 'Rhys'];
+  'Thomas', 'John', 'William', 'Samuel', 'Owen', 'Hugh', 'Kofi', 'Tomas', 'Ravi', 'Kenji', 'Mateo', 'Ilya', 'Farid', 'Duncan', 'Rhys',
+  'Bridget', 'Agnes', 'Esther', 'Lydia', 'Rosa', 'Mei', 'Ayla', 'Zainab', 'Freya', 'Ingrid', 'Catrin', 'Sunita', 'Abena', 'Marta', 'Lucia',
+  'Edwin', 'Robert', 'Isaac', 'Ezra', 'Jonah', 'Emeka', 'Arjun', 'Haruto', 'Pavel', 'Anders', 'Callum', 'Ewan', 'Joaquin', 'Tariq', 'Niall'];
 const FAMILY = ['Tregarthen', 'Penhallow', 'Haldane', 'Okafor', 'Nakamura', 'Lindqvist', 'Moreau', 'Castell', 'Brannock', 'Osei', 'Varga',
-  'Achterberg', 'Quayle', 'Iqbal', 'Ferreira', 'Halloran', 'Mbeki', 'Sorensen', 'Takeda', 'Kowal', 'Rasmussen', 'Ochoa', 'Pryor', 'Ndlovu', 'Garrow'];
+  'Achterberg', 'Quayle', 'Iqbal', 'Ferreira', 'Halloran', 'Mbeki', 'Sorensen', 'Takeda', 'Kowal', 'Rasmussen', 'Ochoa', 'Pryor', 'Ndlovu', 'Garrow',
+  'Trelawney', 'Polglase', 'Ashdown', 'Fairweather', 'Mackintosh', 'Abernethy', 'Delacroix', 'Vasquez', 'Adeyemi', 'Mensah', 'Hashimoto',
+  'Bergstrom', 'Novak', 'Dalgleish', 'Pennock', 'Rourke', 'Esterhazy', 'Kirkbride', 'Oyelaran', 'Saltonstall', 'Venn', 'Whitlock', 'Yarrow', 'Zielinski'];
 const VIRTUES = ['Good Intent', 'Diligent', 'Thrift', 'Amity', 'Concord', 'Patience', 'Fair Trader', 'Two Brothers', 'Three Sisters', "Hope's Return",
-  'Steady', 'Kindly Light', 'Providence', 'Prosper', 'Industry', 'Faithful', 'Prudent', 'Plain Dealing', 'Content', 'Willing Mind'];
-const BIRDS = ['Petrel', 'Curlew', 'Kittiwake', 'Plover', 'Whimbrel', 'Shearwater', 'Fulmar', 'Merlin', 'Sanderling', 'Dunlin', 'Turnstone', 'Godwit', 'Skua', 'Gannet', 'Tern'];
-const WORK = ['Hard Graft', 'Stubborn', 'Mule', 'Carthorse', 'Badger', 'Plodder', 'Shoulder', 'Bulldog', 'Toiler', 'Grindstone', 'Ox', 'Hauler', 'Mattock', 'Crowbar', 'Windlass'];
-const PLACES = ['City of Tharsis', 'Hellas', 'Elysium', 'Syrtis', 'Arcadia', 'Utopia', 'Chryse', 'Tempe', 'Noachis', 'Meridiani', 'Serenity', 'Crisium',
-  'Imbrium', 'Nectaris', 'Copernicus', 'Kepler', 'Aristarchus', 'Ptolemy', 'Albategnius', 'Hipparchus', 'Clavius', 'Tycho', 'Plato', 'Grimaldi', 'Langrenus'];
+  'Steady', 'Kindly Light', 'Providence', 'Prosper', 'Industry', 'Faithful', 'Prudent', 'Plain Dealing', 'Content', 'Willing Mind',
+  'Good Fortune', 'Fair Promise', 'Constance', 'Temperance', 'Fortitude', 'Charity', 'Clemency', 'Constant', 'Good Will', 'Free Gift',
+  'Friendship', 'Good Neighbour', "Brothers' Venture", 'Mutual Aid', 'Fair Exchange', 'True Love', 'Happy Return', 'Safe Return', 'Welcome Home',
+  'Busy Bee', 'Even Keel', 'True Measure', 'Full Measure', 'Honest Penny', 'Small Hope', 'Plenty', 'Bountiful', 'Frugal', 'Industrious',
+  'Prudence', 'Trusty', 'Steadfast', 'Gratitude', 'Blessing', 'Good Report', 'Fair Wind', 'Merry Meeting', 'Long Expected', 'Increase', 'Delight',
+  'Four Friends', 'Two Sisters', 'Brotherly Love', 'Good Account', 'Fair Dealer', 'Sure Return', 'Honest Trader', 'Willing Hands'];
+const BIRDS = ['Petrel', 'Curlew', 'Kittiwake', 'Plover', 'Whimbrel', 'Shearwater', 'Fulmar', 'Sanderling', 'Dunlin', 'Turnstone', 'Godwit', 'Skua',
+  'Gannet', 'Tern', 'Lapwing', 'Redshank', 'Greenshank', 'Knot', 'Ruff', 'Avocet', 'Stint', 'Phalarope', 'Guillemot', 'Razorbill', 'Puffin',
+  'Cormorant', 'Shag', 'Heron', 'Egret', 'Bittern', 'Grebe', 'Dabchick', 'Moorhen', 'Coot', 'Teal', 'Wigeon', 'Pintail', 'Shoveler', 'Eider',
+  'Scoter', 'Merganser', 'Goosander', 'Smew', 'Linnet', 'Wren', 'Siskin', 'Redpoll', 'Bunting', 'Pipit', 'Wagtail', 'Whinchat', 'Stonechat',
+  'Wheatear', 'Fieldfare', 'Redwing', 'Nightjar', 'Dotterel', 'Oystercatcher'];
+const WORK = ['Hard Graft', 'Stubborn', 'Mule', 'Carthorse', 'Badger', 'Plodder', 'Shoulder', 'Bulldog', 'Toiler', 'Grindstone', 'Ox', 'Hauler',
+  'Mattock', 'Crowbar', 'Windlass', 'Capstan', 'Bollard', 'Hawser', 'Shire', 'Dray', 'Drudge', 'Packhorse', 'Steady Pull', 'Heave Ho', 'Long Haul',
+  'Dogged', 'Tenacious', 'Sturdy', 'Stalwart', 'Bullock', 'Yoke', 'Hod', 'Sledge', 'Maul', 'Tusker', 'Brawn', 'Plough', 'Harrow', 'Winch',
+  'Tackle', 'Purchase', 'Gritstone', 'Anvil', 'Lever', 'Jackscrew', 'Grapnel', 'Bulwark', 'Millstone', 'Drayhorse', 'Old Reliable'];
+const PLACES = ['Tharsis', 'Hellas', 'Syrtis', 'Arcadia', 'Chryse', 'Tempe', 'Noachis', 'Meridiani', 'Crisium', 'Argyre', 'Isidis', 'Amazonis',
+  'Hesperia', 'Aonia', 'Imbrium', 'Nectaris', 'Fecunditatis', 'Nubium', 'Humorum', 'Vaporum', 'Frigoris', 'Procellarum', 'Aristarchus',
+  'Albategnius', 'Grimaldi', 'Langrenus', 'Marius', 'Reiner', 'Plinius', 'Theophilus', 'Cyrillus', 'Catharina', 'Posidonius', 'Endymion',
+  'Petavius', 'Vendelinus', 'Furnerius', 'Schickard', 'Gassendi', 'Bullialdus', 'Arzachel', 'Alphonsus', 'Maurolycus', 'Ceraunius', 'Olympia'];
 
 /** One ship of the traffic. */
 export interface NpcShip {
@@ -225,6 +244,15 @@ export interface NpcShip {
   cadence: number;
 }
 
+/**
+ * One lot of a ship's cargo. She carries `units`, most of her hold; only
+ * `market` of them move the stock of the stations at either end, the rest
+ * being bought from and sold to traders not modelled (the stations stand for
+ * whole ports). That keeps the market effect of a big hull bounded however
+ * plausible her manifest.
+ */
+export interface CargoLot { good: GoodId; units: number; market: number }
+
 /** A passage: one voyage record. */
 export interface Voyage {
   n: number;
@@ -234,9 +262,11 @@ export interface Voyage {
   start: number;
   ready: number;
   timing: Timing;
-  cargo: { good: GoodId; units: number }[];
-  /** Caloric bought for the passage, tonnes. */
+  cargo: CargoLot[];
+  /** Caloric burnt on the passage, tonnes. */
   caloric: number;
+  /** Of which bought from the departure station's market (scaled like the cargo), tonnes. */
+  caloricMarket: number;
   /** The path, worked out when first asked for. */
   segs?: Seg[];
 }
@@ -265,7 +295,7 @@ export interface TrafficLine {
   other: Port;
   /** Arrival (inbound), departure (in port), or arrival at the other end (outbound), s. */
   t: number;
-  cargo: { good: GoodId; units: number }[];
+  cargo: CargoLot[];
 }
 
 export interface TrafficStats {
@@ -419,24 +449,29 @@ export class Traffic {
 
   private nameFor(g: Group, i: number, used: Set<string>): string {
     const pick = <T>(xs: readonly T[], salt: number) => xs[mix(this.seed, i, salt) % xs.length];
-    for (let tries = 0; tries < 50; tries++) {
-      const s = 100 + tries * 7;
+    const person = (s: number) => `${pick(GIVEN, s + 2)} ${pick(FAMILY, s + 3)}`;
+    for (let tries = 0; tries < 200; tries++) {
+      const s = 100 + tries * 7, r = u01(this.seed, i, s + 1);
       let name: string;
       switch (g.role) {
         case 'cutter': name = pick(BIRDS, s); break;
-        case 'tow': name = pick(WORK, s); break;
-        case 'liner': name = u01(this.seed, i, s + 1) < 0.5 ? pick(PLACES, s) : `${pick(GIVEN, s + 2)} ${pick(FAMILY, s + 3)}`; break;
-        case 'tender': name = u01(this.seed, i, s + 1) < 0.5 ? pick(BIRDS, s) : pick(VIRTUES, s + 2); break;
-        default: name = u01(this.seed, i, s + 1) < 0.55 ? `${pick(GIVEN, s + 2)} ${pick(FAMILY, s + 3)}` : pick(VIRTUES, s);
+        case 'tow': name = r < 0.6 ? pick(WORK, s) : person(s); break;
+        case 'liner':
+          name = r < 0.2 ? pick(PLACES, s) : r < 0.32 ? `City of ${pick(PLACES, s)}` : r < 0.42 ? `Pride of ${pick(PLACES, s)}`
+            : r < 0.52 ? `Lady ${pick(GIVEN, s + 2)}` : person(s);
+          break;
+        case 'tender': name = r < 0.45 ? pick(BIRDS, s) : r < 0.85 ? pick(VIRTUES, s + 2) : `Little ${pick(GIVEN, s + 2)}`; break;
+        default:
+          name = r < 0.45 ? person(s) : r < 0.8 ? pick(VIRTUES, s) : r < 0.9 ? `${pick(GIVEN, s + 2)} and ${pick(GIVEN, s + 4)}`
+            : `${pick(PLACES, s)} Trader`;
       }
+      if (!used.has(name) && !/^(\w+) and \1$/.test(name)) { used.add(name); return name; }
+    }
+    // Every person's name in turn: thousands, so one is always free.
+    for (let k = 0; ; k++) {
+      const name = `${GIVEN[(i + k) % GIVEN.length]} ${FAMILY[Math.floor((i + k) / GIVEN.length) % FAMILY.length]}`;
       if (!used.has(name)) { used.add(name); return name; }
     }
-    // Sister ships share a name with a number.
-    let n = 2;
-    const base = g.role === 'tow' ? pick(WORK, 1) : pick(VIRTUES, 1);
-    while (used.has(`${base} ${n}`)) n++;
-    used.add(`${base} ${n}`);
-    return `${base} ${n}`;
   }
 
   /** The longest passage between any two of her ports, sampled over a few years, plus her longest spell in port. */
@@ -503,8 +538,12 @@ export class Traffic {
     const cargo = this.cargoFor(s, n, from, to, timing.depart);
     const cls = NPC_CLASSES[s.cls];
     const tonnes = cargo.reduce((m, l) => m + l.units * goodById(l.good)!.unitMass, 0);
-    const caloric = burnsCaloric(cls) ? npcTripFuel(cls, timing.dv, tonnes) * CALORIC_FRACTION : 0;
-    const v: Voyage = { n, from, to, start, ready, timing, cargo, caloric };
+    const marketTonnes = cargo.reduce((m, l) => m + l.market * goodById(l.good)!.unitMass, 0);
+    const burns = burnsCaloric(cls);
+    const caloric = burns ? npcTripFuel(cls, timing.dv, tonnes) * CALORIC_FRACTION : 0;
+    // Her fuel draw on the station is sized like her cargo's market share.
+    const caloricMarket = burns ? npcTripFuel(cls, timing.dv, marketTonnes) * CALORIC_FRACTION : 0;
+    const v: Voyage = { n, from, to, start, ready, timing, cargo, caloric, caloricMarket };
     c.unshift(v);
     if (c.length > 3) c.pop();
     return v;
@@ -523,21 +562,27 @@ export class Traffic {
    * goods by weighted chance among the best; packets a little light freight
    * with their mail; tenders stores; miners and hoys bring ore from workings.
    */
-  private cargoFor(s: NpcShip, n: number, from: number, to: number, t: number): { good: GoodId; units: number }[] {
+  private cargoFor(s: NpcShip, n: number, from: number, to: number, t: number): CargoLot[] {
     const cls = NPC_CLASSES[s.cls];
     const A = this.ports[from], B = this.ports[to];
     const k = this.cargoScale * LOT_SHARE[s.role];
     if (!(k > 0)) return [];
-    const load = 0.55 + 0.45 * u01(this.seed, s.idx, n, 17);
-    // A lot that keeps her group's flow on this leg at the set share of the market's stock.
+    // She sails with most of her hold filled (a hoy with one bulk container).
+    const load = 0.7 + 0.25 * u01(this.seed, s.idx, n, 17);
+    const room0 = s.role === 'tow' ? 400 + 500 * u01(this.seed, s.idx, n, 19) : cls.holdTonnes * load;
+    // The part of a lot that moves the market: what keeps her group's flow on
+    // this leg at the set share of the market's stock. The rest of her cargo
+    // passes through to buyers and sellers not modelled.
     const lot = (eq: number, gi: number) => (k * eq * s.cadence) / (GOODS[gi].tauDays * DAY);
+    const lotOf = (gi: number, units: number, eq: number, least = 0): CargoLot =>
+      ({ good: GOODS[gi].id, units, market: Math.min(units, Math.max(least, Math.floor(lot(eq, gi)))) });
     if (A.kind === 'site') {
       // From the workings to the refinery (or, for ice, the field's tank farm).
       const ore = ORE_AT.get(A.id);
-      const pb = ore && B.market ? this.list(B.market, t)?.[GOOD_INDEX.get(ore)!] : null;
+      const gi = ore ? GOOD_INDEX.get(ore)! : -1;
+      const pb = ore && B.market ? this.list(B.market, t)?.[gi] : null;
       if (!ore || !pb) return [];
-      const tonnes = s.role === 'tow' ? 400 + 500 * u01(this.seed, s.idx, n, 19) : cls.holdTonnes * load;
-      return [{ good: ore, units: Math.max(1, Math.round(Math.min(tonnes, lot(pb.eqStock, GOOD_INDEX.get(ore)!)))) }];
+      return [lotOf(gi, Math.max(1, Math.round(room0 / GOODS[gi].unitMass)), pb.eqStock, 1)];
     }
     if (!A.market || !B.market || s.role === 'miner') return [];
     const la = this.list(A.market, t), lb = this.list(B.market, t);
@@ -561,15 +606,15 @@ export class Traffic {
       while (first < top.length - 1 && (r -= w[first]) > 0) first++;
       picks = [top[first]];
       if (top.length > 1 && u01(this.seed, s.idx, n, 29) < 0.4) picks.push(top[(first + 1) % top.length]);
-    } else picks = ideas.slice(0, s.role === 'liner' || s.role === 'tow' ? 4 : 2);
-    // A hoy tows a container of bulk goods; the others fill their holds.
-    let room = s.role === 'tow' ? 600 : cls.holdTonnes * load;
-    const out: { good: GoodId; units: number }[] = [];
+    } else picks = ideas.slice(0, s.role === 'liner' ? 3 : 2);
+    // The best good takes the largest share of the hold; the last takes what is left.
+    let room = room0;
+    const out: CargoLot[] = [];
     for (const [j, x] of picks.entries()) {
-      const share = j === picks.length - 1 ? 1 : 0.35 + 0.3 * u01(this.seed, s.idx, n, 31 + j);
-      const units = Math.floor(Math.min((room * share) / x.mass, lot(x.eq, x.gi)));
+      const share = j === picks.length - 1 ? 1 : 0.45 + 0.25 * u01(this.seed, s.idx, n, 31 + j);
+      const units = Math.floor((room * share) / x.mass);
       if (units < 1) continue;
-      out.push({ good: GOODS[x.gi].id, units });
+      out.push(lotOf(x.gi, units, x.eq));
       room -= units * x.mass;
     }
     return out;
@@ -648,14 +693,14 @@ export class Traffic {
       const A = this.ports[v.from];
       if (A.market) {
         for (const l of v.cargo) {
-          if (A.kind === 'site') continue;
-          const moved = -shipTraffic(econ, A.market, l.good, -l.units, e.t, TAKE);
+          if (A.kind === 'site' || !(l.market > 0)) continue;
+          const moved = -shipTraffic(econ, A.market, l.good, -l.market, e.t, TAKE);
           this.stats.loaded += moved;
-          this.stats.short += Math.max(0, l.units - moved);
+          this.stats.short += Math.max(0, l.market - moved);
           this.onTrade?.({ t: e.t, ship: s, port: A, good: l.good, units: -moved });
         }
-        if (v.caloric > 0 && this.list(A.market, e.t)?.[GOOD_INDEX.get('caloric')!]) {
-          const got = -shipTraffic(econ, A.market, 'caloric', -v.caloric, e.t, TAKE);
+        if (v.caloricMarket > 0 && this.list(A.market, e.t)?.[GOOD_INDEX.get('caloric')!]) {
+          const got = -shipTraffic(econ, A.market, 'caloric', -v.caloricMarket, e.t, TAKE);
           this.stats.caloric += got;
           this.onTrade?.({ t: e.t, ship: s, port: A, good: 'caloric', units: -got });
         }
@@ -666,7 +711,8 @@ export class Traffic {
       const B = this.ports[v.to];
       if (B.market) {
         for (const l of v.cargo) {
-          const moved = shipTraffic(econ, B.market, l.good, l.units, e.t);
+          if (!(l.market > 0)) continue;
+          const moved = shipTraffic(econ, B.market, l.good, l.market, e.t);
           this.stats.landed += moved;
           this.onTrade?.({ t: e.t, ship: s, port: B, good: l.good, units: moved });
         }
