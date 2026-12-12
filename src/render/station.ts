@@ -16,6 +16,7 @@
 // containers, handrails, service arms) is drawn within a few kilometres of
 // each docking face (structkit nearOnly).
 import * as THREE from 'three/webgpu';
+import { releaseGeometryAfterUpload } from './release';
 import { layout, toStation, wheelAngle } from '../sim/collision';
 import { stationPorts } from '../sim/docking';
 import { isCarrier } from '../sim/carrier';
@@ -217,6 +218,10 @@ function sideBands(z0: number, z1: number, r: number, n: number, features: [numb
  * axle through it (the x axis). The rings are the groups "ring+" and "ring-".
  */
 export function buildStation(body: Body): THREE.Group {
+  // Its vertex arrays are let go once it is drawn (render/release.ts: never changed or read back).
+  return releaseGeometryAfterUpload(buildStationModel(body));
+}
+function buildStationModel(body: Body): THREE.Group {
   if (isCarrier(body)) return buildCarrier(body);
   const L = layout(body);
   if (L.design === 'spine') return buildSpine(body);

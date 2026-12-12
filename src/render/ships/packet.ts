@@ -16,6 +16,7 @@
 // lands on her tail, so aft is down), and pitting on the nose. Everything
 // else is merged into one mesh per material; the portholes are instanced.
 import * as THREE from 'three/webgpu';
+import { releaseGeometryAfterUpload, releaseTextureAfterUpload } from '../release';
 import {
   Lattice, Raster, bake, coarseField, bellMaterial, chamferBox, glass, glow, hazardMaterial, revolve, rng, rodMesh, stencilText, surface,
 } from '../hullkit';
@@ -506,6 +507,10 @@ function portholes(g: THREE.Group, k: Mats, seed: number, glassMat: THREE.Materi
 }
 
 export function buildPacket(opts: PacketOptions = {}): THREE.Group {
+  // Its vertex arrays are let go once it is drawn (render/release.ts: never changed or read back).
+  return releaseGeometryAfterUpload(buildPacketModel(opts));
+}
+function buildPacketModel(opts: PacketOptions = {}): THREE.Group {
   const accent = opts.accent ?? '#d4502a';
   const seed = opts.seed ?? 7;
   const weathering = Math.min(1, Math.max(0, opts.weathering ?? 0.5));
@@ -518,6 +523,7 @@ export function buildPacket(opts: PacketOptions = {}): THREE.Group {
   atlas.anisotropy = 8;
   atlas.needsUpdate = true;
   atlas.name = 'packet-atlas';
+  releaseTextureAfterUpload(atlas); // painted once per model
 
   const k: Mats = {
     mech: surface({ name: 'packet-mech', color: 0x3b3c40, detail: 'machinery', roughness: 0.5, metalness: 0.55, wear: 0.35 * weathering, grime: 0.3 }),

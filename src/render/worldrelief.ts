@@ -116,6 +116,49 @@ export function* globeJob(def: BodyDef, sites: readonly SurfaceSite[] = [], segW
 }
 
 /**
+ * THREE.SphereGeometry(1, segW, segH), each vertex pushed out by
+ * `factor(u, uvY)` (its own uv, as float32), built straight into typed arrays.
+ * Bit for bit what making the sphere and then scaling its positions gives,
+ * without the sphere's plain JavaScript arrays: for the Moon's relief
+ * (1536 x 768, 1.2 million vertices) those were well over 100 MB of garbage.
+ */
+export function reliefSphere(segW: number, segH: number, factor: (u: number, uvY: number) => number = () => 1): THREE.BufferGeometry {
+  const nv = (segW + 1) * (segH + 1);
+  const pos = new Float32Array(nv * 3), nrm = new Float32Array(nv * 3), uvs = new Float32Array(nv * 2);
+  let n = 0;
+  for (let iy = 0; iy <= segH; iy++) {
+    const v = iy / segH, theta = v * Math.PI;
+    const y = Math.cos(theta), ring = Math.sqrt(1 - y * y);
+    const uOff = iy === 0 ? 0.5 / segW : iy === segH ? -0.5 / segW : 0;
+    for (let ix = 0; ix <= segW; ix++, n++) {
+      const u = ix / segW, phi = u * 2 * Math.PI;
+      const x = -ring * Math.cos(phi), z = ring * Math.sin(phi);
+      const inv = 1 / (Math.sqrt(x * x + y * y + z * z) || 1);
+      nrm[3 * n] = x * inv; nrm[3 * n + 1] = y * inv; nrm[3 * n + 2] = z * inv;
+      uvs[2 * n] = u + uOff; uvs[2 * n + 1] = 1 - v;
+      const f = factor(uvs[2 * n], uvs[2 * n + 1]);
+      pos[3 * n] = Math.fround(x) * f; pos[3 * n + 1] = Math.fround(y) * f; pos[3 * n + 2] = Math.fround(z) * f;
+    }
+  }
+  const W = segW + 1, big = nv > 65535;
+  const idx = big ? new Uint32Array(segW * (segH - 1) * 6) : new Uint16Array(segW * (segH - 1) * 6);
+  let m = 0;
+  for (let iy = 0; iy < segH; iy++) {
+    for (let ix = 0; ix < segW; ix++) {
+      const a = iy * W + ix + 1, b = iy * W + ix, c = (iy + 1) * W + ix, d = (iy + 1) * W + ix + 1;
+      if (iy !== 0) { idx[m++] = a; idx[m++] = b; idx[m++] = d; }
+      if (iy !== segH - 1) { idx[m++] = b; idx[m++] = c; idx[m++] = d; }
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setIndex(new THREE.BufferAttribute(idx, 1));
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  return geo;
+}
+
+/**
  * Discard a globe's fragments within an angle of a direction (sphere-local,
  * as the globe's geometry has it): where the terrain patch lies, so the
  * globe's chords, which can stand above the true ground, never poke through

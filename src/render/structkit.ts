@@ -16,6 +16,7 @@
 // Paint is kept matte and of moderate albedo (no pure white): a ship's own
 // floodlights at a few metres are many times brighter than the sun.
 import * as THREE from 'three/webgpu';
+import { releaseTextureAfterUpload } from './release';
 
 // ---------------------------------------------------------------- numbers
 
@@ -545,7 +546,7 @@ export function makeTexture(p: Pixels, metres: [number, number] = [1, 1], srgb =
   t.anisotropy = 16;
   t.repeat.set(1 / metres[0], 1 / metres[1]);
   t.needsUpdate = true;
-  return t;
+  return releaseTextureAfterUpload(t); // never painted again: the pixels go once on the GPU
 }
 
 interface SetTextures { map: THREE.DataTexture; normalMap: THREE.DataTexture; orm: THREE.DataTexture; emissiveMap?: THREE.DataTexture; bytes: number }

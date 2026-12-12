@@ -19,6 +19,7 @@
 // arms (two pieces each, one mesh per material per piece) and the plume stay
 // separate.
 import * as THREE from 'three/webgpu';
+import { releaseGeometryAfterUpload } from '../release';
 import { TUG_LAYOUT } from '../../sim/tug';
 import { bake, bellMaterial, chamferBox, glass, glow, hazardMaterial, revolve, rodMesh, surface } from '../hullkit';
 
@@ -325,6 +326,10 @@ export interface TugOptions {
 }
 
 export function buildTug(opts: TugOptions = {}): THREE.Group {
+  // Its vertex arrays are let go once it is drawn (render/release.ts: never changed or read back).
+  return releaseGeometryAfterUpload(buildTugModel(opts));
+}
+function buildTugModel(opts: TugOptions = {}): THREE.Group {
   const k = materials();
   const g = new THREE.Group();
   g.scale.setScalar(SCALE);

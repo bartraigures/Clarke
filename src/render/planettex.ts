@@ -11,6 +11,7 @@
 // frames. Rows run south to north, the order a THREE.DataTexture expects
 // (row 0 is v = 0, which on THREE.SphereGeometry is the -y pole).
 import * as THREE from 'three/webgpu';
+import { releaseTextureAfterUpload } from './release';
 import type { BodyDef } from '../sim/sol';
 
 import { SOL_SURFACE, cellEdge, clamp01, craterScales, fbm, hash4, makeNoise, quantile, remix, ridged, rng, seedOf, smooth, surfaceTypeFor, type Noise, type SurfaceType } from '../sim/paintcore';
@@ -787,7 +788,7 @@ function dataTexture(data: Uint8ClampedArray, W: number, H: number, colour: bool
   t.generateMipmaps = true;
   t.anisotropy = 8;
   t.needsUpdate = true;
-  return t;
+  return releaseTextureAfterUpload(t); // painted once: a new painting makes new textures
 }
 
 /** GPU textures from painted images. */

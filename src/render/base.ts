@@ -27,6 +27,7 @@
 // procedural maps in metre UVs, one mesh per material. Lamps are per base
 // (setBaseNight dims them).
 import * as THREE from 'three/webgpu';
+import { releaseGeometryAfterUpload } from './release';
 import type { SurfaceSite } from '../sim/surface';
 import { worksFor, type BaseKind } from '../sim/baseworks';
 import { buildLander, LANDER } from './ships/lander';
@@ -238,6 +239,10 @@ export function basePads(site: SurfaceSite): { id: string; x: number; y: number;
 }
 
 export function buildBase(site: SurfaceSite, opts: BaseOptions = {}): THREE.Group {
+  // Its vertex arrays are let go once it is drawn (render/release.ts: never changed or read back).
+  return releaseGeometryAfterUpload(buildBaseModel(site, opts));
+}
+function buildBaseModel(site: SurfaceSite, opts: BaseOptions = {}): THREE.Group {
   const seed0 = opts.seed ?? 1871;
   const rnd = rng(seed0);
   const works = worksFor(opts.kind, opts.size ?? 3);
