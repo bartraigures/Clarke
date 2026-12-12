@@ -1,6 +1,6 @@
 # Saturn's rings close up: plan
 
-Status 2026-12-12: **plan only; nothing built.** The owner asked (2026-12-12) to "fly into the rings and see them as real fields of ice and rock pieces, not a flat disc" (roadmap item 7 in the project guide). `docs/eastereggs.md` adds a rare egg inside them: a small moonlet with a "propeller" gap. Everything below the "Owner's words" section is a proposal by Claude. Settle the open questions with the owner before building.
+Status 2026-12-12: **R1 built** (far rings from the real profile, lit and shadowed both ways; Saturn's IAU pole and oblate shape: `sim/rings.ts`, `render/rings.ts`, `tools/rings/build.mjs`, `public/data/rings_saturn.json`); R2 onwards not started. The owner asked (2026-12-12) to "fly into the rings and see them as real fields of ice and rock pieces, not a flat disc" (roadmap item 7 in the project guide). `docs/eastereggs.md` adds a rare egg inside them: a small moonlet with a "propeller" gap. Everything below the "Owner's words" section is a proposal by Claude. Settle the open questions with the owner before building.
 
 ## Owner's words (the only fixed requirements)
 

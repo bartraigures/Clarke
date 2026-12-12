@@ -3,9 +3,10 @@
 //
 // Planet elements: JPL "approximate positions of the planets", J2000 values,
 // held fixed (no secular drift). Moons use mean sizes and shapes of orbit and
-// circle in their planet's equatorial plane (as drawn, tilted about the x
-// axis), except the Moon, which has its real plane. Where a moon is along its
-// orbit at any date is NOT real, again except for the Moon.
+// circle in their planet's equatorial plane (as drawn: tilted about the x
+// axis, or for Saturn about its real equator's node), except the Moon, which
+// has its real plane. Where a moon is along its orbit at any date is NOT real,
+// again except for the Moon.
 import type { Elements, Vec3 } from './kepler';
 import { MINOR } from './minor';
 import { COMETS } from './comets';
@@ -27,8 +28,10 @@ export interface BodyDef {
   parent?: string;
   /** GM, m^3/s^2 */
   mu: number;
-  /** Mean radius, m */
+  /** Mean radius, m. For an oblate body with `polar` set: the equatorial radius. */
   radius: number;
+  /** Polar radius, m, for an oblate body (Saturn); absent for a sphere. */
+  polar?: number;
   color: number;
   elements?: Elements;
   /**
@@ -36,11 +39,18 @@ export interface BodyDef {
    * ship, src/sim/grapple.ts moveRock); absent for a body on its own orbit.
    */
   elements0?: Elements;
-  rings?: { inner: number; outer: number; color: number };
+  /** Ring system: its extent, m. The profile is public/data/rings_<id>.json; photometry and shadows in src/sim/rings.ts. */
+  rings?: { inner: number; outer: number };
   /** For a station: which of the station designs it is built to. Default 'drum'. */
   design?: 'drum' | 'spine' | 'truss' | 'needle';
   /** Tilt of the spin axis from the ecliptic pole, degrees. */
   tilt?: number;
+  /**
+   * Ecliptic longitude of the ascending node of the body's equator on the
+   * ecliptic, degrees. Default 0: the axis is tilted about the system x axis,
+   * the pole leaning towards -y. Body axes are Rz(node) Rx(tilt) Rz(spin).
+   */
+  node?: number;
   /** Sidereal day, hours; negative spins backwards. Moons without one keep the same face to their parent. */
   dayHours?: number;
   /** Which way longitude 0 faced at J2000, degrees. */
@@ -77,8 +87,40 @@ function sat(tilt: number, aKm: number, e: number, M0: number): Elements {
   return { a: aKm * 1e3, e, i: tilt * D, lan: 0, argp: 0, M0: M0 * D, epoch: 0 };
 }
 
+/**
+ * A pole given as J2000 equatorial right ascension and declination (degrees,
+ * as in the IAU reports) to the game's ecliptic `tilt` and `node` (degrees),
+ * and the pole as a unit vector in ecliptic J2000 axes.
+ */
+export function poleFromRaDec(raDeg: number, decDeg: number): { tilt: number; node: number; pole: Vec3 } {
+  const eps = 23.4392911 * D; // obliquity of the ecliptic at J2000 (IAU 1980; the frame the planets' elements use)
+  const a = raDeg * D, d = decDeg * D;
+  const x = Math.cos(d) * Math.cos(a), y = Math.cos(d) * Math.sin(a), z = Math.sin(d);
+  // Equatorial to ecliptic: a turn of -eps about x.
+  const pole = { x, y: Math.cos(eps) * y + Math.sin(eps) * z, z: -Math.sin(eps) * y + Math.cos(eps) * z };
+  // Rz(node) Rx(tilt) z = (sin node sin tilt, -cos node sin tilt, cos tilt).
+  const tilt = Math.acos(pole.z) / D;
+  const node = Math.atan2(pole.x, -pole.y) / D;
+  return { tilt, node: (node + 360) % 360, pole };
+}
+
+/**
+ * Saturn's pole, IAU (Archinal et al. 2018): right ascension 40.589 deg,
+ * declination 83.537 deg at J2000 (their slow drift, -0.036 and -0.004 deg a
+ * century, is left out, as the planets' elements are held fixed). About 28.05
+ * deg from the ecliptic pole (26.73 deg from the pole of Saturn's own orbit).
+ */
+export const SATURN_POLE = poleFromRaDec(40.589, 83.537);
+/** Saturn's 1-bar radii, m: equatorial 60,268 km, polar 54,364 km (flattening 0.098). */
+export const SATURN_RADII = { equatorial: 6.0268e7, polar: 5.4364e7 };
+
+/** A moon in its planet's equatorial plane for a planet with a real pole: tilt and node as the planet's (deg). */
+function satPole(tilt: number, node: number, aKm: number, e: number, M0: number): Elements {
+  return { ...sat(tilt, aKm, e, M0), lan: node * D };
+}
+
 const km = 1e3;
-const MARS = 25.19, JUP = 3.13, SAT = 26.73, URA = 97.77, NEP = 28.32, PLU = 122.53;
+const MARS = 25.19, JUP = 3.13, SAT = SATURN_POLE.tilt, SATN = SATURN_POLE.node, URA = 97.77, NEP = 28.32, PLU = 122.53;
 
 export const SOL: BodyDef[] = [
   { tilt: 7.25, dayHours: 609.12, spin0: 0, id: 'sun', name: 'Sun', kind: 'star', mu: 1.32712440018e20, radius: 6.957e8, color: 0xfff2d0 },
@@ -93,9 +135,12 @@ export const SOL: BodyDef[] = [
     elements: planet(1.52371034, 0.0933941, 1.84969142, -4.55343205, -23.94362959, 49.55953891) },
   { tilt: 3.13, dayHours: 9.925, spin0: 0, id: 'jupiter', name: 'Jupiter', kind: 'planet', parent: 'sun', mu: 1.26686534e17, radius: 6.9911e7, color: 0xc9a77c,
     elements: planet(5.202887, 0.04838624, 1.30439695, 34.39644051, 14.72847983, 100.47390909) },
-  { tilt: 26.73, dayHours: 10.656, spin0: 0, id: 'saturn', name: 'Saturn', kind: 'planet', parent: 'sun', mu: 3.7931187e16, radius: 5.8232e7, color: 0xdcc793,
+  // Saturn: the real pole (SATURN_POLE) and oblate shape; `radius` is the equatorial radius, so nothing flies through
+  // the drawn cloud tops (the crash and safety tests in ship.ts and autopilot.ts are spheres of `radius`).
+  { tilt: SAT, node: SATN, dayHours: 10.656, spin0: 0, id: 'saturn', name: 'Saturn', kind: 'planet', parent: 'sun', mu: 3.7931187e16,
+    radius: SATURN_RADII.equatorial, polar: SATURN_RADII.polar, color: 0xdcc793,
     elements: planet(9.53667594, 0.05386179, 2.48599187, 49.95424423, 92.59887831, 113.66242448),
-    rings: { inner: 7.45e7, outer: 1.4022e8, color: 0xbfae86 } },
+    rings: { inner: 6.69e7, outer: 1.414e8 } },
   { tilt: 97.77, dayHours: 17.24, spin0: 0, id: 'uranus', name: 'Uranus', kind: 'planet', parent: 'sun', mu: 5.793939e15, radius: 2.5362e7, color: 0x9fd6dc,
     elements: planet(19.18916464, 0.04725744, 0.77263783, 313.23810451, 170.9542763, 74.01692503) },
   { tilt: 28.32, dayHours: 16.11, spin0: 0, id: 'neptune', name: 'Neptune', kind: 'planet', parent: 'sun', mu: 6.836529e15, radius: 2.4622e7, color: 0x4a6fd8,
@@ -113,14 +158,14 @@ export const SOL: BodyDef[] = [
   { id: 'callisto', name: 'Callisto', kind: 'moon', parent: 'jupiter', mu: 7.1793e12, radius: 2.4103e6, color: 0x6e645a, elements: sat(JUP, 1882700, 0.0074, 270) },
   { id: 'himalia', name: 'Himalia', kind: 'moon', parent: 'jupiter', mu: 2.8e8, radius: 70 * km, color: 0x8c8780, elements: sat(28, 11461000, 0.16, 40) },
 
-  { id: 'mimas', name: 'Mimas', kind: 'moon', parent: 'saturn', mu: 2.5026e9, radius: 198.2 * km, color: 0xc8c8c8, elements: sat(SAT, 185539, 0.0196, 20) },
-  { id: 'enceladus', name: 'Enceladus', kind: 'moon', parent: 'saturn', mu: 7.2103e9, radius: 252.1 * km, color: 0xf2f4f6, elements: sat(SAT, 238042, 0.0047, 110) },
-  { id: 'tethys', name: 'Tethys', kind: 'moon', parent: 'saturn', mu: 4.1209e10, radius: 531.1 * km, color: 0xdcdcda, elements: sat(SAT, 294672, 0.0001, 200) },
-  { id: 'dione', name: 'Dione', kind: 'moon', parent: 'saturn', mu: 7.3111e10, radius: 561.4 * km, color: 0xd0d0cc, elements: sat(SAT, 377415, 0.0022, 290) },
-  { id: 'rhea', name: 'Rhea', kind: 'moon', parent: 'saturn', mu: 1.5394e11, radius: 763.8 * km, color: 0xc6c4be, elements: sat(SAT, 527068, 0.001, 60) },
-  { id: 'titan', name: 'Titan', kind: 'moon', parent: 'saturn', mu: 8.9781e12, radius: 2.5747e6, color: 0xd9a54a, elements: sat(SAT, 1221870, 0.0288, 0) },
-  { id: 'hyperion', name: 'Hyperion', kind: 'moon', parent: 'saturn', mu: 3.7e8, radius: 135 * km, color: 0xb0a48c, elements: sat(SAT, 1481009, 0.123, 150) },
-  { id: 'iapetus', name: 'Iapetus', kind: 'moon', parent: 'saturn', mu: 1.205e11, radius: 734.5 * km, color: 0x8a7a66, elements: sat(SAT - 15.5, 3560820, 0.0283, 240) },
+  { id: 'mimas', name: 'Mimas', kind: 'moon', parent: 'saturn', mu: 2.5026e9, radius: 198.2 * km, color: 0xc8c8c8, elements: satPole(SAT, SATN, 185539, 0.0196, 20) },
+  { id: 'enceladus', name: 'Enceladus', kind: 'moon', parent: 'saturn', mu: 7.2103e9, radius: 252.1 * km, color: 0xf2f4f6, elements: satPole(SAT, SATN, 238042, 0.0047, 110) },
+  { id: 'tethys', name: 'Tethys', kind: 'moon', parent: 'saturn', mu: 4.1209e10, radius: 531.1 * km, color: 0xdcdcda, elements: satPole(SAT, SATN, 294672, 0.0001, 200) },
+  { id: 'dione', name: 'Dione', kind: 'moon', parent: 'saturn', mu: 7.3111e10, radius: 561.4 * km, color: 0xd0d0cc, elements: satPole(SAT, SATN, 377415, 0.0022, 290) },
+  { id: 'rhea', name: 'Rhea', kind: 'moon', parent: 'saturn', mu: 1.5394e11, radius: 763.8 * km, color: 0xc6c4be, elements: satPole(SAT, SATN, 527068, 0.001, 60) },
+  { id: 'titan', name: 'Titan', kind: 'moon', parent: 'saturn', mu: 8.9781e12, radius: 2.5747e6, color: 0xd9a54a, elements: satPole(SAT, SATN, 1221870, 0.0288, 0) },
+  { id: 'hyperion', name: 'Hyperion', kind: 'moon', parent: 'saturn', mu: 3.7e8, radius: 135 * km, color: 0xb0a48c, elements: satPole(SAT, SATN, 1481009, 0.123, 150) },
+  { id: 'iapetus', name: 'Iapetus', kind: 'moon', parent: 'saturn', mu: 1.205e11, radius: 734.5 * km, color: 0x8a7a66, elements: satPole(SAT - 15.5, SATN, 3560820, 0.0283, 240) },
 
   { id: 'miranda', name: 'Miranda', kind: 'moon', parent: 'uranus', mu: 4.3e9, radius: 235.8 * km, color: 0xb8b8b8, elements: sat(URA, 129900, 0.0013, 30) },
   { id: 'ariel', name: 'Ariel', kind: 'moon', parent: 'uranus', mu: 8.35e10, radius: 578.9 * km, color: 0xc4c2be, elements: sat(URA, 190900, 0.0012, 120) },

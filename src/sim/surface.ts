@@ -97,10 +97,17 @@ export function bodyFrame(body: Body, t: number): BodyFrame {
   const tilt = (body.def.tilt ?? 0) * D;
   const s = spinAngle(body, t), rate = spinRate(body, t);
   const ct = Math.cos(tilt), st = Math.sin(tilt), cs = Math.cos(s), ss = Math.sin(s);
-  // Columns of Rx(tilt) Rz(spin).
-  const x = vec3(cs, ct * ss, st * ss);
-  const y = vec3(-ss, ct * cs, st * cs);
-  const z = vec3(0, -st, ct);
+  // Columns of Rx(tilt) Rz(spin)...
+  let x = vec3(cs, ct * ss, st * ss);
+  let y = vec3(-ss, ct * cs, st * cs);
+  let z = vec3(0, -st, ct);
+  const node = (body.def.node ?? 0) * D;
+  if (node) {
+    // ...then Rz(node) for a pole that does not lean along -y (sol.ts `node`; Saturn's real pole).
+    const cn = Math.cos(node), sn = Math.sin(node);
+    const turn = (a: Vec3) => vec3(cn * a.x - sn * a.y, sn * a.x + cn * a.y, a.z);
+    x = turn(x); y = turn(y); z = turn(z);
+  }
   return { x, y, z, w: mul(z, rate), spin: s };
 }
 
