@@ -22,7 +22,23 @@ export interface Observer {
   /** System-frame position and velocity of the flown ship now. */
   p: Vec3;
   v: Vec3;
+  /**
+   * How far her sensors reach, m (sensorRange: a sound suite sees all of Sol;
+   * a damaged one less, sim/damage.ts sensorFactor). A ship under drive is
+   * seen BURN_SEEN times as far. Unset: no limit.
+   */
+  range?: number;
 }
+
+/** A sound sensor suite sees a coasting hull this far, m (all of Sol: no stealth in space). */
+export const SENSOR_RANGE = 60 * 1.495978707e11;
+/** A torch burning is seen this many times farther than a hull coasting. */
+export const BURN_SEEN = 4;
+/** Her sensors' reach for coasting ships, m, from their share left (damage.ts sensorFactor). */
+export const sensorRange = (share: number): number => SENSOR_RANGE * Math.max(0, share);
+/** Is a ship at distance d (burning or not) within the observer's reach? */
+export const inReach = (obs: Observer, d: number, burning: boolean): boolean =>
+  obs.range === undefined || d <= obs.range * (burning ? BURN_SEEN : 1);
 
 export interface Sighting {
   ship: NpcShip;
@@ -121,6 +137,8 @@ export function contactList(
       if (w.at !== port && w.from !== port && w.to !== port) continue;
     }
     const d = Math.hypot(tmp.x - obs.p.x, tmp.y - obs.p.y, tmp.z - obs.p.z);
+    // Beyond her sensors' reach (with a margin for the light-time correction).
+    if (obs.range !== undefined && d > obs.range * BURN_SEEN * 1.05 + 1e5) continue;
     // Margins: light time can move a fast ship's seen position a little, or her drive on or off.
     if (filter.kind === 'near' && d > filter.range * 1.05 + 1e5) continue;
     if (filter.kind === 'burning' && !w.burning && !(w.state === 'under way')) continue;
@@ -131,6 +149,7 @@ export function contactList(
   const out: Sighting[] = [];
   for (const c of cand.slice(0, extra)) {
     const x = sighting(traffic, c.s, obs, t);
+    if (!inReach(obs, x.dist, x.burning)) continue;
     if (filter.kind === 'near' && x.dist > filter.range) continue;
     if (filter.kind === 'burning' && !x.burning) continue;
     out.push(x);

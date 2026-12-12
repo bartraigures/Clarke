@@ -9,6 +9,8 @@
 //   #trade-qty, #trade-qbuy, #trade-qsell        a typed quantity of the selected good (click a row to select it)
 //   #trade-fuel10, #trade-fuelfill               fuel: +10% of tanks, fill
 //   #trade-rep10, #trade-repfull                 repairs: +10% of hull, to full
+//   #trade-parts                                 her parts (src/sim/damage.ts), shown when any is damaged: a line each,
+//   #trade-reppart-<part>, #trade-repall         repair that part to full; repair everything (as Full)
 //   #trade-gearfit, #trade-gearoff               mining gear: fit, take off (src/sim/mining.ts)
 //   #trade-grapplefit, #trade-grappleoff         rock grapple: fit, take off (src/sim/grapple.ts)
 //   #trade-arms                                   arms (src/sim/arms.ts), for a hull with hardpoints: a line per kind of mount,
@@ -22,8 +24,9 @@
 import type { Ship } from '../sim/ship';
 import {
   GOODS, PACKET_TANK, accountSummary, bestSells, bestTrades, buy, buyRepair, marketView, maxBuy, quoteBuy, quoteSell,
-  repairQuote, sell, type Economy, type GoodId,
+  buyPartRepair, partRepairQuote, repairQuote, sell, type Economy, type GoodId,
 } from '../sim/trade';
+import { SUBSYSTEMS, isSubId, partLines } from '../sim/damage';
 import { shipFuel, type HullTanks } from '../sim/loading';
 import { MINING_GEAR, fitGear, gearById, gearSoldAt, removeGear, shipLoad } from '../sim/mining';
 import { GRAPPLE, fitGrapple, grappleById, removeGrapple } from '../sim/grapple';
@@ -101,6 +104,8 @@ export function createTradeUi(hooks: TradeHooks) {
     <div class="sub">SHIP SERVICES</div>
     <div class="row"><span id="trade-fuel" class="grow"></span><button id="trade-fuel10">+10%</button><button id="trade-fuelfill">Fill</button></div>
     <div class="row"><span id="trade-hull" class="grow"></span><button id="trade-rep10">+10%</button><button id="trade-repfull">Full</button></div>
+    <div id="trade-parts" style="display: none">${SUBSYSTEMS.map((p) => `<div class="row"><span id="trade-part-${p}" class="grow"></span><button id="trade-reppart-${p}">Repair</button></div>`).join('')}
+      <div class="row"><span class="grow"></span><button id="trade-repall">Repair all</button></div></div>
     <div class="row"><span id="trade-gear" class="grow"></span><button id="trade-gearfit">Fit</button><button id="trade-gearoff">Remove</button></div>
     <div class="row"><span id="trade-grapple" class="grow"></span><button id="trade-grapplefit">Fit</button><button id="trade-grappleoff">Remove</button></div>
     <div id="trade-arms"></div>
@@ -213,7 +218,13 @@ export function createTradeUi(hooks: TradeHooks) {
       return q.ok ? { ok: true, text: id === 'trade-grapplefit' ? `Fit ${GRAPPLE.name}: costs ${fmtCr(q.credits)}, ${GRAPPLE.mass} t` : `Take the grapple off: the yard pays ${fmtCr(q.credits)}` } : { ok: false, text: q.reason ?? 'Not possible' };
     }
     if (id.startsWith('trade-arm')) return armQuote(id, false);
-    if (id === 'trade-rep10' || id === 'trade-repfull') {
+    if (id.startsWith('trade-reppart-')) {
+      const part = id.slice('trade-reppart-'.length);
+      if (!isSubId(part)) return null;
+      const q = partRepairQuote(econ, at.id, t, ship.parts, part);
+      return q.ok ? { ok: q.cost > 0, text: q.cost > 0 ? `Repair the ${partName(part)}: ${Math.round(q.from * 100)}% → 100%, ${fmtCr(q.cost)}` : `The ${partName(part)} is sound` } : { ok: false, text: q.reason ?? 'Not possible' };
+    }
+    if (id === 'trade-rep10' || id === 'trade-repfull' || id === 'trade-repall') {
       const plus = id === 'trade-rep10';
       return repairLine(repairQuote(econ, at.id, t, ship.hull, hullTarget(plus)), plus ? 'Repair +10%' : 'Repair in full');
     }
@@ -244,6 +255,12 @@ export function createTradeUi(hooks: TradeHooks) {
       const m = fuelLine(q, plus ? 'Bought fuel' : 'Filled');
       if (q.ok && q.caloricTonnes > 0) ship.dvSpent = q.dvSpent;
       last = m;
+    } else if (id.startsWith('trade-reppart-')) {
+      const part = id.slice('trade-reppart-'.length);
+      if (isSubId(part)) {
+        const q = buyPartRepair(econ, at.id, t, ship.parts, part);
+        last = q.ok ? { ok: q.cost > 0, text: q.cost > 0 ? `Repaired the ${partName(part)} for ${fmtCr(q.cost)}; now ${fmtCr(econ.account.credits)}` : `The ${partName(part)} is sound` } : { ok: false, text: q.reason ?? 'Not possible' };
+      }
     } else {
       const plus = id === 'trade-rep10';
       const q = buyRepair(econ, at.id, t, ship.hull, hullTarget(plus));
@@ -253,6 +270,7 @@ export function createTradeUi(hooks: TradeHooks) {
         if (q.hull >= 1) ship.legsLost = false; // a full repair fits new legs where the air tore them off
       }
       if (q.ok && q.hull >= 1) ship.renewBuiltShield(); // and re-lines a built-in ablative shield (an air lander's), in the labour
+      if (q.ok && q.hull >= 1) ship.casualties = 0; // and the yard makes her crew up again
       last = m;
     }
     refresh();
@@ -305,6 +323,23 @@ export function createTradeUi(hooks: TradeHooks) {
       if (off) off.style.display = yard && n > 0 ? '' : 'none';
     }
   }
+
+  /** Her parts, a line each with its condition, effect and repair price, when any is damaged (src/sim/damage.ts). */
+  function drawParts(at: { id: string }) {
+    const box = $('trade-parts');
+    const damaged = SUBSYSTEMS.some((p) => ship.parts[p] < 1 - 1e-9);
+    box.style.display = damaged ? '' : 'none';
+    if (!damaged) return;
+    const econ = hooks.econ(), t = hooks.now();
+    for (const l of partLines(ship.parts)) {
+      const q = partRepairQuote(econ, at.id, t, ship.parts, l.id);
+      const line = box.querySelector<HTMLElement>(`#trade-part-${l.id}`)!, btn = box.querySelector<HTMLElement>(`#trade-reppart-${l.id}`)!;
+      const bad = l.condition < 0.5;
+      line.innerHTML = `&nbsp;&nbsp;${esc(l.name)} <b${bad ? ' class="bad"' : ''}>${Math.round(l.condition * 100)}%</b>   ${esc(l.effect)}${l.condition < 1 && q.cost > 0 ? `   ${fmtCr(q.cost)}` : ''}`;
+      btn.style.display = l.condition < 1 - 1e-9 && (q.ok || q.cost > 0) ? '' : 'none'; // (none on a carrier: its workshop only patches)
+    }
+  }
+  const partName = (p: string) => (partLines(ship.parts).find((l) => l.id === p)?.name ?? p).toLowerCase();
 
   /** The quote for whatever the pointer is over, or the last result. */
   function showQuote() {
@@ -402,6 +437,7 @@ export function createTradeUi(hooks: TradeHooks) {
       (fill.to - fill.from < 1e-6 ? 'tanks full' : fill.ok ? `fill ${fmtCr(fill.cost)}` : esc(fill.reason ?? ''));
     const rep = repairQuote(econ, at.id, t, ship.hull, 1);
     hullOut.innerHTML = `Hull <b>${(ship.hull * 100).toFixed(1)}%</b>   ${fmtCr(rep.perPercent)} per %   ` + (rep.percent > 0 ? `full ${fmtCr(rep.cost)}` : 'sound');
+    drawParts(at);
     const fitted = gearById(econ.account.gear), yard = gearSoldAt(econ, at.id);
     gearOut.innerHTML = fitted ? `Mining gear: <b>${esc(fitted.name)}</b> fitted (${fitted.mass} t)` :
       `Mining gear: none${yard ? `   ${esc(MINING_GEAR.name)}, ${MINING_GEAR.mass} t, ${fmtCr(MINING_GEAR.price)}` : '   (no yard here fits it)'}`;
@@ -511,6 +547,12 @@ export function createTradeUi(hooks: TradeHooks) {
       if (!station()) return false;
       setOpen(!open);
       return true;
+    },
+    /** Repair everything at the yard she is docked at (as the Full button): what it says. */
+    repairAll(): string {
+      if (!station()) return 'Not docked';
+      service('trade-repfull');
+      return last?.text ?? '';
     },
     /** Every frame: opens on docking, closes on undocking, keeps the figures fresh while open. */
     update() {

@@ -16,9 +16,10 @@ export interface LandingMark {
 }
 
 export interface LandingFlags {
-  /** Main drive throttle 0..1, and her drive's push against local gravity at full throttle. */
+  /** Main drive throttle 0..1; her drive's acceleration at full throttle, and the local pull, m/s² (driveVsWeight). */
   throttle: number;
-  twr: number;
+  accel: number;
+  g: number;
   gear: boolean;
   hold: boolean;
   /** Nose lean, as east and north components of the nose's tilt from vertical, degrees. */
@@ -32,6 +33,21 @@ export interface LandingFlags {
   bodyRadius: number;
   /** A warning to show (inside a protected zone). */
   warn?: string;
+}
+
+/**
+ * The drive line's figure: her drive's push against her weight here, at full
+ * throttle. Over a world that pull is what matters ("2.3x weight"). Over a
+ * rock of a few tonnes (a ring piece taken with the grapple) or a small
+ * asteroid her drive outweighs its pull a million to a billion times over,
+ * and the ratio says nothing: show the pull itself, in units that fit.
+ */
+export function driveVsWeight(accel: number, g: number): string {
+  if (!(g > 0) || !Number.isFinite(g)) return 'weightless';
+  const twr = accel / g;
+  if (twr < 1000) return `${twr.toFixed(twr < 10 ? 1 : 0)}× weight`;
+  const pull = g >= 0.01 ? `${g.toFixed(2)} m/s²` : g >= 1e-3 ? `${(g * 1e3).toPrecision(2)} mm/s²` : `${(g * 1e6).toPrecision(2)} µm/s²`;
+  return `pull ${pull}: weightless`;
 }
 
 const fmtM = (m: number) => (Math.abs(m) < 10000 ? `${m.toFixed(0)} m` : `${(m / 1000).toFixed(1)} km`);
@@ -124,7 +140,7 @@ export function createLandingDisplay() {
           `across ${ok(!low || h.vHoriz <= TOUCHDOWN.side, `${h.vHoriz.toFixed(1)} m/s`)} to ${h.track.toFixed(0).padStart(3, '0')}°   tilt ${ok(h.tilt <= TOUCHDOWN.tilt * 180 / Math.PI, `${h.tilt.toFixed(1)}°`)}`,
           `impact ${fmtS(h.timeToImpact)}   burn ${h.burnIn <= 0 ? '<b>NOW</b>' : `in ${fmtS(h.burnIn)}`} (${fmtM(h.burnHeight)})`,
           near ? `${near.site.name}${near.pad ? ` pad ${near.pad.id}` : ''}  ${fmtM(near.range)}  brg ${near.bearing.toFixed(0).padStart(3, '0')}°` : 'no landing field near: open ground',
-          `drive <b>${(f.throttle * 100).toFixed(0)}%</b> (${f.twr.toFixed(1)}× weight)   gear ${f.gear ? 'down' : '<b>UP</b>'}   hold ${f.hold ? 'on' : '<b>OFF</b>'}`,
+          `drive <b>${(f.throttle * 100).toFixed(0)}%</b> (${driveVsWeight(f.accel, f.g)})   gear ${f.gear ? 'down' : '<b>UP</b>'}   hold ${f.hold ? 'on' : '<b>OFF</b>'}`,
           `takes ${TOUCHDOWN.down} m/s down, ${TOUCHDOWN.side} across, ${(TOUCHDOWN.tilt * 180 / Math.PI).toFixed(0)}°`,
         ];
     if (f.auto) lines.push(`<b>AUTO</b> ${f.auto}`);

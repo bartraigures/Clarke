@@ -26,6 +26,8 @@ import type { AirRating } from './worldground';
 import { SLOTS, type CradleSlot } from './cradles';
 import { BARQUE, BARQUE_PORT } from './barque';
 import { LUGGER, PRIVATEER, PRIVATEER_YARDS, RAIDER_YARD_NOTE } from './raiders';
+import { PACKET_LAYOUT, layoutForHull, type PartLayout } from './damage';
+import { heatClassOf, type HeatClass } from './heat';
 
 export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'privateer' | 'lugger';
 
@@ -549,7 +551,20 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): voi
     if (s.shield?.material !== 'ablator') s.skin.abl = s.builtAbl;
   }
   if (!c.legs) s.gear = false;
+  // Her parts' places, her crew, her heat figures (sim/damage.ts, sim/heat.ts).
+  s.partLayout = partLayoutOf(c);
+  s.crew = c.crew;
+  s.casualties = Math.min(s.casualties, c.crew);
+  s.heatClass = heatOf(c);
   setClassLoaded(s, c, loadTonnes, rockKg);
+}
+
+/** Where a class's parts are (sim/damage.ts): the Packet's own, others strung along their length. */
+export const partLayoutOf = (c: ShipClass): PartLayout => (c.id === 'packet' ? PACKET_LAYOUT : layoutForHull(c.length, c.noseTip, c.port.pos));
+
+/** A class's heat figures (sim/heat.ts): her radiators, and her drive's heat at full thrust. */
+export function heatOf(c: ShipClass): HeatClass {
+  return heatClassOf(c.id, { thrust: c.accel * (c.dryTonnes + propellantOf(c)) * 1000, exhaust: c.tank.exhaustVelocity, dryTonnes: c.dryTonnes, crew: c.crew });
 }
 
 /** Resale at a yard: 70% of the new price, less the hull's damage (in proportion). */

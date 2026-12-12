@@ -3,9 +3,9 @@ import { elementsFromState, stateAt, vec3, type Vec3 } from './kepler';
 import { BoulderCatalogue, spinRefusal, type FieldBoulder } from './boulderfield';
 import {
   Captures, DELIVER, HAUL_PRICE, cappedStores, deliveryRefusal, dugKg, haulBuyers, haulRun, haulValue, isGone, massNow, newLedger,
-  oreLeftT, recordTaken, restoreLedger, rockGrade, rockSite, snapshotLedger, type Haul,
+  oreLeftT, recordTaken, restoreLedger, rockGrade, rockSite, snapshotLedger, WHOLE_MAX_KG, wholeSaleRefusal, type Haul,
 } from './capture';
-import { G, GRAPPLE, moveRock, movedRocks, polePoint, pushRule, restoreMovedRocks, rockMass, unmoveRock } from './grapple';
+import { G, GRAPPLE, clampRefusal, moveRock, movedRocks, polePoint, pushRule, restoreMovedRocks, rockMass, unmoveRock } from './grapple';
 import { generatedGround } from './landings';
 import { MINING_GEAR, mineTo, newMining, startMining, type OreStore } from './mining';
 import { Ship, predict } from './ship';
@@ -297,5 +297,27 @@ describe('a pushed rock carried into a planet\'s sphere of influence', () => {
     const fb = cat.all[0];
     const kg = 0.5 * fb.boulder.mass;
     expect(G * kg).toBeCloseTo(fb.def.mu / 2, 12);
+  });
+});
+
+describe('clamped to a named asteroid (Bennu): clamped, but not for sale whole', () => {
+  it('a body the grapple takes that no capture source owns is still a clamped rock, refused sale for its size', () => {
+    const sys = new System(SOL);
+    const captures = new Captures<ReturnType<System['get']>>();
+    captures.add({ name: 'field', owns: (b) => b.def.id.startsWith('boulder:'), haul: () => ({ id: 'x', name: 'x', rock: 'C', kg: 1, grade: 0 }), remove: () => {} });
+    for (const id of ['bennu', 'apophis', 'eros', 'phobos']) {
+      const b = sys.get(id);
+      // The grapple takes it, so the HUD must treat it as a clamped rock...
+      expect(clampRefusal(b), id).toBeNull();
+      // ... though no capture source sells it whole: the reason is its size, never "not clamped".
+      expect(captures.haul(b), id).toBeNull();
+      const why = wholeSaleRefusal(b.def.name, rockMass(b));
+      expect(rockMass(b), id).toBeGreaterThan(WHOLE_MAX_KG);
+      expect(why, id).toMatch(new RegExp(`^${b.def.name} is [\\d,]+ t: far too big to sell whole`));
+      expect(why).not.toMatch(/not clamped/i);
+    }
+    expect(wholeSaleRefusal('Bennu', rockMass(sys.get('bennu')))).toMatch(/^Bennu is 7\d,\d{3},\d{3} t/);
+    // Something small that is still no source's: refused, with a reason, not "not clamped".
+    expect(wholeSaleRefusal('Pebble', 5e6)).toBe('Pebble is not a rock a station buys whole: dig it for ore instead');
   });
 });

@@ -9,6 +9,7 @@ import type { Ship } from './ship';
 import type { Body } from './system';
 import { SCRAPE, WRECK, fromStation, layout } from './collision';
 import { carrier, isCarrier } from './carrier';
+import { dockRefusal } from './damage';
 import { RAMA_PORTS, fromBody, isVisitor, spinVector, spinVelocity } from './rama';
 
 /** A docking port: where it is from its owner's centre, and the direction it faces. A ship's is in ship axes; a station's in system axes. */
@@ -228,7 +229,8 @@ export function contact(ship: Ship, station: Body, only?: Port): Contact {
   if (ap.range > CAPTURE.reach) return null;
   if (ap.closing < -0.02) return null; // backing away: just undocked, or already rebounding
   const now = portNow(station, ap.port, ship.t);
-  if (ap.speed <= CAPTURE.speed && ap.angle <= CAPTURE.angle && ap.turnError <= CAPTURE.turn) {
+  // A port damaged past holding (sim/damage.ts dockRefusal): the latches do not catch, and she bounces off.
+  if (ap.speed <= CAPTURE.speed && ap.angle <= CAPTURE.angle && ap.turnError <= CAPTURE.turn && !dockRefusal(ship.parts)) {
     // Latches pull the two faces square and together.
     const n = now.axis;
     const nose = vec3(-n.x, -n.y, -n.z);
@@ -254,8 +256,8 @@ export function contact(ship: Ship, station: Body, only?: Port): Contact {
     ship.v.x += k * n.x; ship.v.y += k * n.y; ship.v.z += k * n.z;
     // A port rammed too hard is damaged like any other part of the hull.
     if (into >= SCRAPE) {
-      ship.hull = Math.max(0, ship.hull - (into / WRECK) ** 2);
-      if (ship.hull <= 0) ship.wreck(station.def.name);
+      ship.hitAt(portOf(ship).pos, (into / WRECK) ** 2);
+      if (ship.hull <= 1e-12) ship.wreck(station.def.name);
     }
   }
   return 'bumped';

@@ -30,6 +30,11 @@ import {
   type AirCtx, type AirSample, type Attitude, type Push, type Skin,
 } from './airflight';
 import type { AirRating } from './worldground';
+import {
+  PACKET_LAYOUT, cleanParts, driveFactor, hitAt, hitPart, hullOf, leakRate, rcsFactor, radiatorFactor, setHull, soundParts, uniformParts, casualtiesFrom,
+  type Conditions, type HitReport, type PartLayout, type SubId,
+} from './damage';
+import { PACKET_HEAT, coldHeat, heatInputs, stepHeat, sunlightAt, type HeatClass, type HeatState } from './heat';
 
 /** A planned burn: a time, and a delta-v in the orbit's own frame, m/s. */
 export interface ManeuverNode {
@@ -58,6 +63,16 @@ export interface ManeuverNode {
   window?: number;
   /** A push's direction by name, for the plan panel (d is resolved from it on the pair's orbit at t). */
   aim?: PushDirName;
+  /**
+   * Steered: flown along its direction fixed in space, as any burn, except
+   * that she never thrusts down at the world she is round: while that
+   * direction points below her horizon, its downward part is left out (she
+   * pitches up to the horizon). A long burn fixed in direction and centred on
+   * its node points down in its first half, and from a low orbit sags into
+   * the air; steered she holds her height instead (autopilot.ts airGuard).
+   * Times and Δv as unsteered: the drive delivers nodeMagnitude in all.
+   */
+  steer?: boolean;
 }
 
 /**
@@ -66,7 +81,13 @@ export interface ManeuverNode {
  * fire (`from`: whole windows only), and whether its last window has been
  * trimmed to what is left (`last`); see shapePush.
  */
-export interface PushBurn { dir: Vec3; remaining: number; window?: number; from?: number; last?: boolean }
+export interface PushBurn {
+  dir: Vec3; remaining: number; window?: number; from?: number; last?: boolean;
+  /** A steered burn (ManeuverNode.steer): its direction fixed in space; dir is where she points now. */
+  steer?: Steer;
+}
+/** A steered burn (ManeuverNode.steer): its direction fixed in space (unit), whose part below her horizon is left out. */
+export interface Steer { d: Vec3 }
 
 /** 'air': she falls through her parent's air top (aero.ts), and is flown through the air from there. */
 type EventKind = 'orbit' | 'exit' | 'enter' | 'impact' | 'air';
@@ -265,14 +286,33 @@ function nodeDirection(parent: Body, el: Elements, node: ManeuverNode, tMin: num
 
 const k1 = vec3(), k2 = vec3(), k3 = vec3(), k4 = vec3();
 
-/** One RK4 step of two-body gravity plus constant thrust along dir. Mutates r and v. */
-function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: number): void {
+/** The thrust direction for a steered burn at r: its fixed direction, less any part of it towards the world's centre. */
+function steerDir(st: Steer, rx: number, ry: number, rz: number, out: Vec3): Vec3 {
+  const d = st.d, rm = Math.hypot(rx, ry, rz);
+  const down = Math.min(0, (d.x * rx + d.y * ry + d.z * rz) / rm);
+  let x = d.x - (down * rx) / rm, y = d.y - (down * ry) / rm, z = d.z - (down * rz) / rm;
+  const m = Math.hypot(x, y, z);
+  if (m < 1e-9) { x = rx / rm; y = ry / rm; z = rz / rm; } // (straight down: straight up instead... never planned so)
+  else { x /= m; y /= m; z /= m; }
+  out.x = x; out.y = y; out.z = z;
+  return out;
+}
+
+const dS = vec3();
+/**
+ * One RK4 step of two-body gravity plus constant thrust along dir (or, for a
+ * steered burn, along its direction as it is at each stage's position: a
+ * function of the state, so the step size changes only the integration
+ * error, not the path). Mutates r and v.
+ */
+function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: number, steer?: Steer): void {
   const acc = (x: number, y: number, z: number, out: Vec3) => {
     const rm = Math.hypot(x, y, z);
     const k = -mu / (rm * rm * rm);
-    out.x = k * x + a * dir.x;
-    out.y = k * y + a * dir.y;
-    out.z = k * z + a * dir.z;
+    const d = steer ? steerDir(steer, x, y, z, dS) : dir;
+    out.x = k * x + a * d.x;
+    out.y = k * y + a * d.y;
+    out.z = k * z + a * d.z;
   };
   const h = dt / 2;
   acc(r.x, r.y, r.z, k1);
@@ -288,6 +328,13 @@ function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: numb
   v.x += (dt / 6) * (k1.x + 2 * k2.x + 2 * k3.x + k4.x);
   v.y += (dt / 6) * (k1.y + 2 * k2.y + 2 * k3.y + k4.y);
   v.z += (dt / 6) * (k1.z + 2 * k2.z + 2 * k3.z + k4.z);
+  // A steered burn's direction now, for her attitude and the readouts.
+  if (steer) steerDir(steer, r.x, r.y, r.z, dir);
+}
+
+/** A burn's steering, if its node is flown steered, given its direction (unit, fixed in space). */
+export function steerOf(node: ManeuverNode, dir: Vec3): Steer | undefined {
+  return node.steer && !node.push ? { d: { x: dir.x, y: dir.y, z: dir.z } } : undefined;
 }
 
 const rcsDir = vec3(1, 0, 0), noseAxis = vec3(1, 0, 0), noseDir = vec3(), pushDir = vec3();
@@ -331,6 +378,10 @@ export interface ShipSnapshot {
   /** Her skin and her flying in air (aero.ts; absent in older saves: cold, untrimmed). */
   /** ablKept: skin.abl is the built-in shield's own (saves from before it was tracked lack it: theirs is renewed). */
   air?: { skin: Skin; trim: AirTrim | null; shield: string | null; legsLost: boolean; ablKept?: boolean };
+  /** Her parts' conditions and the lives lost (save version 7; absent in older saves: hull spread evenly). */
+  damage?: { parts: Partial<Conditions>; casualties: number };
+  /** Her heat store (version 7; absent: cold, radiators out). */
+  heat?: HeatState;
 }
 
 /** With the legs stowed she comes down on her drive bell's rim, 56.25 m aft of her origin. */
@@ -381,12 +432,13 @@ function rehome(s: FlightState, skip: Body | null = null): boolean {
  * more than dvMax. Follows the ship across SOI boundaries. Returns the
  * delta-v delivered.
  */
-function thrustAdvance(s: FlightState, dir: Vec3, accel: number, dvMax: number, dtMax: number): number {
+function thrustAdvance(s: FlightState, dir: Vec3, accel: number, dvMax: number, dtMax: number, steer?: Steer): number {
   const mu = s.parent.def.mu;
   const dt = Math.min(thrustDt(mu, Math.hypot(s.r.x, s.r.y, s.r.z)), dtMax, dvMax / accel);
-  thrustStep(mu, s.r, s.v, dir, accel, dt);
+  thrustStep(mu, s.r, s.v, dir, accel, dt, steer);
   s.t += dt;
-  rehome(s);
+  // (Into another world's sphere, "down" is towards that world.)
+  if (rehome(s) && steer) steerDir(steer, s.r.x, s.r.y, s.r.z, dir);
   return accel * dt;
 }
 
@@ -402,7 +454,8 @@ interface Trace {
  * Fly a whole burn from the given state, which is updated in place. Optionally
  * record the path. Returns the lowest height above any surface on the way, m.
  */
-export function flyBurn(s: FlightState, dir: Vec3, dv: number, accel: number, trace?: Trace[]): number {
+export function flyBurn(s: FlightState, dir: Vec3, dv: number, accel: number, trace?: Trace[], steer?: Steer): number {
+  if (!(accel > 0)) return heightOver(s.parent.def, s.r); // no drive: nothing is flown
   const every = dv / accel / 240;
   let seg: Trace | null = null, tMark = -Infinity;
   let lowest = Infinity;
@@ -413,7 +466,7 @@ export function flyBurn(s: FlightState, dir: Vec3, dv: number, accel: number, tr
       trace.push(seg);
       tMark = s.t;
     }
-    remaining -= thrustAdvance(s, dir, accel, remaining, Infinity);
+    remaining -= thrustAdvance(s, dir, accel, remaining, Infinity, steer);
     if (seg && seg.parent === s.parent && (s.t - tMark >= every || remaining <= 1e-9)) {
       seg.pts.push(s.r.x, s.r.y, s.r.z);
       seg.t1 = s.t;
@@ -434,7 +487,7 @@ export function simulateBurn(
   const dir = nodeDirection(parent, el, node, tStart, vec3());
   const s: FlightState = { parent, r: vec3(), v: vec3(), t: tStart };
   stateAt(el, parent.def.mu, tStart, s.r, s.v);
-  const lowest = flyBurn(s, dir, nodeMagnitude(node), accel, trace);
+  const lowest = flyBurn(s, dir, nodeMagnitude(node), accel, trace, steerOf(node, dir));
   return { parent: s.parent, el: elementsFromState(s.r, s.v, s.parent.def.mu, s.t), tStart, tEnd: s.t, lowest };
 }
 
@@ -449,8 +502,25 @@ export class Ship {
   readonly r = vec3();
   readonly v = vec3();
 
-  /** Main drive acceleration, m/s^2. Held constant (the drive throttles down as the ship lightens). */
-  accel = 9.81;
+  /** Her drive as built and loaded (her class and load set it), m/s^2, before damage and heat. */
+  private accelBuilt = 9.81;
+  /**
+   * Main drive acceleration, m/s^2. Held constant (the drive throttles down as
+   * the ship lightens). Read: what she can do now, the built figure times her
+   * drive's condition (sim/damage.ts driveFactor) and any heat limit
+   * (sim/heat.ts: a full heat store throttles the drive). Set: the built figure.
+   * So the autopilot plans, and burns fly, with what a damaged drive gives.
+   */
+  get accel(): number {
+    return this.accelBuilt * driveFactor(this.parts) * this.heatThrottle;
+  }
+  set accel(a: number) {
+    this.accelBuilt = a;
+  }
+  /** Her drive's figure before damage and heat, m/s^2. */
+  get accelRated(): number {
+    return this.accelBuilt;
+  }
   /**
    * True for a drive of fixed thrust (the landers' reaction-mass engines at
    * 10 km/s, whose propellant is a large share of their mass): her
@@ -493,8 +563,46 @@ export class Ship {
   hullSpheres: readonly { at: Vec3; r: number }[] | null = null;
   /** What the ship was wrecked against, if it was a structure and not a planet. */
   wreckedOn: string | null = null;
-  /** Hull integrity, 1 sound to 0 destroyed. Knocks against structures wear it down; a station yard repairs it, for a price (src/sim/trade.ts). */
-  hull = 1;
+  /**
+   * Her parts' conditions, 1 sound to 0 gone (src/sim/damage.ts): drive,
+   * radiators, sensors, thrusters fore and aft, tanks, hold, crew decks,
+   * docking port and structure. Each has its effect (thrust, heat rejection,
+   * sensor range, thruster rates, leaks, spilled cargo, casualties, docking).
+   */
+  parts: Conditions = soundParts();
+  /** Where her parts are, ship axes (her class's: shipclass.ts fitClass). */
+  partLayout: PartLayout = PACKET_LAYOUT;
+  /** Crew aboard in service (her class's), and lives lost so far (a running figure; a yard's full repair makes the crew up again). */
+  crew = 12;
+  casualties = 0;
+  /** Share of her cargo spilled by hits to the hold since main.ts last looked (it takes it off the hold). */
+  cargoSpill = 0;
+  /**
+   * Hull integrity, 1 sound to 0 destroyed: the weighted mean of her parts.
+   * Knocks against structures wear it down; a station yard repairs it, for a
+   * price (src/sim/trade.ts). Setting it spreads the change over the parts in
+   * proportion (damage.ts setHull).
+   */
+  get hull(): number {
+    return hullOf(this.parts);
+  }
+  set hull(h: number) {
+    setHull(this.parts, h);
+  }
+
+  // ----- heat (src/sim/heat.ts) -----
+  /** Her class's heat figures (fitClass sets them; the Packet's by default). */
+  heatClass: HeatClass = PACKET_HEAT;
+  /** Heat-sink capacity fitted (sim/arms.ts), J. */
+  heatSink = 0;
+  /** The heat store, the radiators out or folded, and when it was brought up to date. */
+  heat: HeatState = coldHeat(0);
+  /** Share of her drive the heat allows (1 unless the store is full). */
+  heatThrottle = 1;
+  /** Heat coming in on top of the drive, sun and hotel load, W (weapons, later). */
+  heatExtra = 0;
+  /** Sunlight: distance from her star, m, and its luminosity, Suns; and when they were worked out. */
+  private sun = { d: 1.496e11, L: 1, t: -Infinity, parent: null as Body | null };
   /** Bumps whenever the orbit changes, so views know to redraw. */
   version = 0;
 
@@ -516,10 +624,23 @@ export class Ship {
   q: Quat = [0, 0, 0, 1];
   /** Rate of turn about the ship's own x (roll), y (pitch) and z (yaw) axes, rad/s. */
   readonly w = vec3();
-  /** Thruster push available along any ship axis, m/s^2. */
-  rcsAccel = 0.25;
-  /** Thruster turning authority about any ship axis, rad/s^2. */
-  rcsAngular = 0.06;
+  /** Thrusters as built (her class sets them). */
+  private rcsBuilt = 0.25;
+  private rcsTurnBuilt = 0.06;
+  /** Thruster push available along any ship axis, m/s^2: as built, times the thrusters' condition (damage.ts rcsFactor). */
+  get rcsAccel(): number {
+    return this.rcsBuilt * rcsFactor(this.parts);
+  }
+  set rcsAccel(a: number) {
+    this.rcsBuilt = a;
+  }
+  /** Thruster turning authority about any ship axis, rad/s^2: as built, times the thrusters' condition. */
+  get rcsAngular(): number {
+    return this.rcsTurnBuilt * rcsFactor(this.parts);
+  }
+  set rcsAngular(a: number) {
+    this.rcsTurnBuilt = a;
+  }
   /**
    * Hand controls. thrust and torque are -1..1 along the ship's axes; fine
    * cuts both to a tenth; hold fires the thrusters to stop any turn the pilot
@@ -635,6 +756,7 @@ export class Ship {
     this.t = t;
     stateAt(el, parent.def.mu, t, this.r, this.v);
     this.event = findEvent(parent, el, t);
+    this.heat = coldHeat(t);
   }
 
   get dvLeft(): number {
@@ -750,7 +872,7 @@ export class Ship {
 
   /** When the next planned burn ignites. */
   burnStart(): number {
-    return this.node ? ignitionTime(this.node, this.accelNow) : Infinity;
+    return this.node && !this.driveOut ? ignitionTime(this.node, this.accelNow) : Infinity;
   }
 
   /** Unit direction of the next planned burn, in the parent's frame (the rock's parent's while clamped). */
@@ -1273,8 +1395,105 @@ export class Ship {
     this.r.x += offset.x; this.r.y += offset.y; this.r.z += offset.z;
   }
 
+  // ----- damage and heat -----
+
+  /**
+   * A blow struck at `at` (ship axes: the hull sphere that touched), of
+   * `amount` of hull figure: onto the parts nearest it (damage.ts hitAt). The
+   * hull falls by exactly `amount`. Lives and cargo lost are counted.
+   */
+  hitAt(at: Vec3, amount: number): HitReport {
+    return this.took(hitAt(this.parts, this.partLayout, at, amount));
+  }
+
+  /** A blow to one part: it loses `amount` of its condition (damage.ts hitPart). */
+  hitPart(part: SubId, amount: number): HitReport {
+    return this.took(hitPart(this.parts, part, amount));
+  }
+
+  private took(rep: HitReport): HitReport {
+    if (rep.lost.crew) this.casualties = Math.min(this.crew, this.casualties + casualtiesFrom(this.crew, rep.lost.crew));
+    if (rep.cargo > 0) this.cargoSpill = 1 - (1 - this.cargoSpill) * (1 - rep.cargo);
+    return rep;
+  }
+
+  /** Her drive is out (shot away, or the heat allows none): no burn can be flown. */
+  get driveOut(): boolean {
+    return !(this.accel > 0);
+  }
+
+  /** The drive share asked for now (before heat): a planned burn's full thrust, or the hand throttle under way. */
+  private driveAsked(): number {
+    if (this.crashed || this.docked || this.dvLeft <= 0) return 0;
+    if (this.burn) return 1;
+    if (this.controls.main > 0 && (this.free || this.landed || this.habLanded || this.airNow)) return Math.min(1, this.controls.main);
+    return 0;
+  }
+
+  /** Her heat inputs now (heat.ts heatInputs), for the HUD and the hooks. */
+  heatNow() {
+    const sun = this.sunNow();
+    return heatInputs(this.heatClass, {
+      throttle: this.driveAsked(), driveShare: driveFactor(this.parts), radiators: radiatorFactor(this.parts),
+      extended: this.heat.extended, sink: this.heatSink, sunD: sun.d, sunL: sun.L, extra: this.heatExtra,
+    });
+  }
+
+  /** Distance from her star and its luminosity (refreshed every ten minutes of her clock, or on a new parent). */
+  private sunNow(): { d: number; L: number } {
+    const s = this.sun;
+    if (s.parent !== this.parent || Math.abs(this.t - s.t) > 600) {
+      const x = sunlightAt(this.parent, this.r, this.t);
+      s.d = x.d; s.L = x.L; s.t = this.t; s.parent = this.parent;
+    }
+    return s;
+  }
+
+  /**
+   * Bring her heat store and her tanks' leak up to tTarget, exactly (heat.ts
+   * stepHeat; a leak is exponential), with the inputs as they are now: so the
+   * same at any warp. Sets the drive's heat limit for the step; overheating
+   * burns out the radiators, then hurts the crew.
+   */
+  private stepHeatAndLeak(tTarget: number): void {
+    const dt = tTarget - this.heat.t;
+    if (!(dt > 0)) {
+      if (dt < 0) this.heat.t = tTarget; // her clock was set back (a load): start from here
+      return;
+    }
+    this.heat.t = tTarget;
+    if (this.crashed) {
+      this.heatThrottle = 1;
+      return;
+    }
+    const inp = this.heatNow();
+    const step = stepHeat(this.heat.H, inp, dt, this.parts.radiators);
+    this.heat.H = step.H;
+    this.heatThrottle = step.throttle;
+    if (step.radiatorLoss > 0) this.parts.radiators = Math.max(0, this.parts.radiators - step.radiatorLoss);
+    if (step.crewLoss > 0) this.took(hitPart(this.parts, 'crew', step.crewLoss));
+    const k = leakRate(this.parts);
+    if (k > 0 && this.dvSpent < this.dvCapacity) {
+      const f = this.propellant * Math.exp(-k * dt);
+      const lo = Math.exp(-this.dvCapacity / this.exhaustVelocity);
+      const e = Math.min(1, Math.max(0, f)) * (1 - lo) + lo;
+      this.dvSpent = Math.min(this.dvCapacity, Math.max(this.dvSpent, -this.exhaustVelocity * Math.log(e)));
+    }
+  }
+
+  /** Set her parts (a save, or a test), and the casualties so far. */
+  setParts(parts: unknown, hull?: number): void {
+    this.parts = parts ? cleanParts(parts) : uniformParts(hull ?? 1);
+  }
+
   /** Move the ship forward to time tTarget, handling SOI changes and burns on the way. */
   advance(tTarget: number): void {
+    this.stepHeatAndLeak(tTarget);
+    // No drive (shot away, or held to nothing by heat): a burn in progress stops, and planned ones wait.
+    if (this.burn && this.driveOut && !this.landed?.clamped) {
+      this.burn = null;
+      this.armed = false;
+    }
     if (this.landed?.clamped && !this.crashed) {
       this.advanceClamped(tTarget);
       return;
@@ -1563,7 +1782,8 @@ export class Ship {
       this.burn = { dir, remaining: nodeMagnitude(node), window };
       return;
     }
-    this.burn = { dir, remaining: nodeMagnitude(this.node!) };
+    const steer = steerOf(this.node!, dir);
+    this.burn = steer ? { dir, remaining: nodeMagnitude(this.node!), steer } : { dir, remaining: nodeMagnitude(this.node!) };
   }
 
   // ----- clamped to a rock (src/sim/grapple.ts) -----
@@ -1844,7 +2064,7 @@ export class Ship {
   private thrust(dtMax: number): void {
     const burn = this.burn!;
     // `this` has the shape of a FlightState, so the shared integrator moves the ship directly.
-    const dv = thrustAdvance(this, burn.dir, this.accelNow, Math.min(burn.remaining, this.dvLeft), dtMax);
+    const dv = thrustAdvance(this, burn.dir, this.accelNow, Math.min(burn.remaining, this.dvLeft), dtMax, burn.steer);
     burn.remaining -= dv;
     this.dvSpent += dv;
     const ground = this.ground;
@@ -1893,6 +2113,8 @@ export class Ship {
         skin: { T: { ...this.skin.T }, Q: { ...this.skin.Q }, abl: this.skin.abl, t: this.skin.t },
         trim: this.airTrim ? { ...this.airTrim } : null, shield: this.shield?.id ?? null, legsLost: this.legsLost, ablKept: true,
       },
+      damage: { parts: { ...this.parts }, casualties: this.casualties },
+      heat: { ...this.heat },
     };
   }
 
@@ -1911,7 +2133,14 @@ export class Ship {
     this.q = [s.q[0], s.q[1], s.q[2], s.q[3]];
     Object.assign(this.w, s.w);
     this.dvSpent = s.dvSpent;
-    this.hull = s.hull;
+    // Her parts (save version 7); an older save's hull figure spread evenly over them (sound if it was sound).
+    this.setParts(s.damage?.parts, s.hull);
+    this.casualties = Math.max(0, s.damage?.casualties ?? 0);
+    this.cargoSpill = 0;
+    // Her heat store (version 7); older saves: cold, radiators out.
+    this.heat = s.heat && Number.isFinite(s.heat.H) ? { H: Math.max(0, s.heat.H), extended: s.heat.extended !== false, t: Number.isFinite(s.heat.t) ? s.heat.t : s.t } : coldHeat(s.t);
+    this.heatThrottle = 1;
+    this.sun.t = -Infinity;
     this.crashed = s.crashed;
     this.wreckedOn = s.wreckedOn;
     this.free = s.free;
@@ -2007,7 +2236,8 @@ export function predictFrom(
 ): Patch[] {
   const patches: Patch[] = [];
   let { parent, el, t } = start;
-  const nodes = nodeList.filter((n) => nodeMagnitude(n) > 0);
+  // No drive (damage.ts, heat.ts): planned burns cannot be flown, so none are drawn.
+  const nodes = accel > 0 ? nodeList.filter((n) => nodeMagnitude(n) > 0) : [];
   let planned = false;
   const r = vec3(), v = vec3();
 
@@ -2240,9 +2470,11 @@ export function predict(ship: Ship): Patch[] {
   if (!ship.burn) return predictFrom(ship, ship.nodes, ship.accelNow, 12, air);
   // Mid-burn: fly out the rest of the burn in progress, then the remaining plan.
   const b = ship.burn;
+  const d = b.steer?.d ?? b.dir;
   const rest: ManeuverNode = {
     t: ship.t, prograde: 0, normal: 0, radial: 0,
-    inertial: vec3(b.dir.x * b.remaining, b.dir.y * b.remaining, b.dir.z * b.remaining),
+    inertial: vec3(d.x * b.remaining, d.y * b.remaining, d.z * b.remaining),
+    ...(b.steer ? { steer: true } : {}),
   };
   return predictFrom(ship, [rest, ...ship.nodes.slice(1)], ship.accelNow, 12, air);
 }

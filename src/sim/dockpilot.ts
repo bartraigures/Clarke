@@ -11,6 +11,7 @@
 // then tracks the moving point over the port on the port's line, matching its
 // motion (thrusting toward the axis to keep pace round the circle) and, with
 // attitude hold set to match the spin, its roll; then comes straight down.
+import { dockRefusal } from './damage';
 import { vec3, type Vec3 } from './kepler';
 import { CAPTURE, approach, contact, portNow, stationPorts, type Approach, type Port } from './docking';
 import { RAMA_HULL, RAMA_OMEGA, RAMA_TOP, isVisitor, spinVector, visitorBasis } from './rama';
@@ -41,6 +42,8 @@ export class DockPilot {
   /** `port`: the station's port to use (as stationPorts numbers them from 0); by default the nearest. */
   constructor(readonly ship: Ship, readonly station: Body, port?: number | null) {
     if (ship.parent !== station.parent) throw new Error('Docking needs the ship and station to orbit the same body');
+    const broken = dockRefusal(ship.parts);
+    if (broken) throw new Error(broken);
     const ports = stationPorts(station);
     this.port = port != null && ports[port] ? ports[port] : approach(ship, station).port;
     ship.setFree(true);

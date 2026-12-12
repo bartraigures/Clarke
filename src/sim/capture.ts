@@ -134,6 +134,25 @@ export function deliveryRefusal(gap: number, speed: number, stationName: string)
   return null;
 }
 
+/**
+ * The most a station takes whole, kg (100,000 t: the boulder fields' biggest,
+ * 32,000 t, with room to spare). A rock bigger than that is a mine, not cargo.
+ */
+export const WHOLE_MAX_KG = 1e8;
+
+/**
+ * Why a body she is clamped to cannot be sold whole, when it is no capture
+ * source's rock (sim/grapple.ts clampRefusal lets her clamp to any small
+ * lumpy body: a named asteroid such as Bennu, a small moon). She is clamped
+ * all the same: pushing, the pair autopilot and digging work as on any rock;
+ * only the sale at a station is refused, and this says why.
+ */
+export function wholeSaleRefusal(name: string, kg: number): string {
+  const t = (x: number) => `${Math.round(x / 1000).toLocaleString('en-GB')} t`;
+  if (kg > WHOLE_MAX_KG) return `${name} is ${t(kg)}: far too big to sell whole (stations take up to ${t(WHOLE_MAX_KG)}). Dig it for ore, or clamp a boulder from a field`;
+  return `${name} is not a rock a station buys whole: dig it for ore instead`;
+}
+
 // ------------------------------------------------------------------ mining a rock away
 
 /**

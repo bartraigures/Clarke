@@ -28,7 +28,7 @@ import { CAPTURE, portOf, stationPorts } from './docking';
 import { REACTION_MAX, caloricFraction, cargoMass, dvSpentAt, goodById, type Account, type CargoLot, type GoodId } from './trade';
 import { offsetLatLon, type Landed } from './surface';
 import { fittedMass, gearById } from './mining';
-import { armsResale, cleanArms } from './arms';
+import { armsResale, armsState, cleanArms } from './arms';
 import { grappleById, rockMass } from './grapple';
 import { SHIP_CLASSES, applyClassLoad, fitClass, isClassId, massNow, propellantOf, resaleOf, type ClassId } from './shipclass';
 import { CRADLE, slotOrigin, slotsOf, type CradleSlot } from './cradles';
@@ -116,7 +116,7 @@ const cr = (n: number) => `${Math.round(n).toLocaleString('en-GB')} cr`;
 
 /** A ship's build and figures, which a snapshot does not hold. */
 interface Build {
-  accel: number; dvCapacity: number; exhaustVelocity: number; clampMass: number;
+  accel: number; heatSink: number; dvCapacity: number; exhaustVelocity: number; clampMass: number;
   grapple: Ship['grapple'];
 }
 
@@ -280,6 +280,7 @@ export class Fleet {
     this.markCradles();
     const st = this.storesOf(fs);
     fs.ship.grapple = SHIP_CLASSES[fs.cls].fits.grapple ? grappleById(st.grapple) : null;
+    fs.ship.heatSink = armsState(fs.cls, st.arms ?? {}).sink; // a heat sink fitted (sim/heat.ts)
     applyClassLoad(fs.ship, SHIP_CLASSES[fs.cls], this.loadOf(fs), Fleet.rockKg(fs.ship));
   }
 
@@ -288,6 +289,7 @@ export class Fleet {
     const st = this.storesOf(fs);
     fitClass(fs.ship, SHIP_CLASSES[fs.cls], this.loadOf(fs), Fleet.rockKg(fs.ship));
     fs.ship.grapple = SHIP_CLASSES[fs.cls].fits.grapple ? grappleById(st.grapple) : null;
+    fs.ship.heatSink = armsState(fs.cls, st.arms ?? {}).sink;
   }
 
   // ------------------------------------------------------------ time
@@ -404,7 +406,7 @@ export class Fleet {
   private take(s: Ship): { snap: ShipSnapshot; build: Build; touchdown: Ship['touchdown'] } {
     return {
       snap: s.snapshot(),
-      build: { accel: s.accel, dvCapacity: s.dvCapacity, exhaustVelocity: s.exhaustVelocity, clampMass: s.clampMass, grapple: s.grapple },
+      build: { accel: s.accelRated, heatSink: s.heatSink, dvCapacity: s.dvCapacity, exhaustVelocity: s.exhaustVelocity, clampMass: s.clampMass, grapple: s.grapple },
       touchdown: s.touchdown,
     };
   }
