@@ -18,7 +18,7 @@ import { airDip, airDipText, airMargin, airSafeRadius } from './airsafe';
 import { lowestHeight } from './spheroid';
 import {
   exitFrame, flyBurn, ignitionTime, nodeFromDeltaV, nodeMagnitude, predictFrom, simulateBurn,
-  type FlightState, type ManeuverNode, type Ship,
+  type FlightState, type ManeuverNode, type Patch, type Ship,
 } from './ship';
 import { isUnbound, isVisitor, VISITOR_STANDOFF } from './rama';
 import type { Body } from './system';
@@ -202,13 +202,18 @@ function solve3(c0: Vec3, c1: Vec3, c2: Vec3, b: Vec3): Vec3 | null {
 /**
  * Adjust a burn at tNode, starting from the guess dv0, until the ship passes
  * through `aim` at the target time. Returns the burn and the remaining miss.
+ * Steered (airGuard), the node may be moved a little round the orbit first
+ * (steeredGuess): the burn returned carries its own time.
  */
 function shoot(
-  start: Start, accel: number, tNode: number, dv0: Vec3, aim: Vec3, propagate: Propagate, tol: number,
+  start: Start, accel: number, tNode: number, dv0: Vec3, aim: Vec3, propagate: Propagate, tol: number, again = false,
 ): { node: ManeuverNode; dv: Vec3; miss: number; state: { r: Vec3; v: Vec3 } } | null {
+  // (`again`: the guess is an earlier shot's answer, steered already.)
+  if (steering && !again) ({ tNode, dv: dv0 } = steeredGuess(start, accel, tNode, dv0));
   const at = stateOf(start.parent, start.el, tNode);
   const evalAt = (dv: Vec3) => {
-    const node = nodeFromDeltaV(at.r, at.v, dv, tNode);
+    const node: ManeuverNode = nodeFromDeltaV(at.r, at.v, dv, tNode);
+    if (steering) node.steer = true;
     const b = simulateBurn(start.parent, start.el, node, accel, start.t);
     const state = propagate(b.el, b.tEnd);
     return state ? { node, state, err: sub(state.r, aim) } : null;
@@ -239,6 +244,58 @@ function shoot(
     cur = better.e;
   }
   return { node: cur.node, dv: x, miss: len(cur.err), state: cur.state };
+}
+
+/**
+ * Which way an orbit is turned round its world, in the plane normal to h:
+ * an escape's way out (its asymptote), else the direction of its low point.
+ * Null for an orbit too round to say.
+ */
+function wayOut(parent: Body, el: Elements, t: number, h: Vec3): Vec3 | null {
+  const mu = parent.def.mu, s = stateOf(parent, el, t);
+  const r = len(s.r);
+  const e = mul(sub(mul(s.r, dot(s.v, s.v) - mu / r), mul(s.v, dot(s.r, s.v))), 1 / mu);
+  const em = len(e);
+  if (em < 0.05) return null;
+  return em > 1 ? rotate(mul(e, 1 / em), h, Math.acos(-1 / em)) : e;
+}
+
+/**
+ * A steered burn (ship.ts ManeuverNode.steer) leaves her on a different orbit
+ * from the same burn fixed in direction: climbing, not sagging, she gains a
+ * little more or less energy, and the orbit it makes (an escape's way out
+ * with it) is turned a few degrees. The guesses the legs make are for burns
+ * fixed in direction, so first scale the burn to give the fixed burn's
+ * energy, then move the node on round the orbit by the angle between the
+ * two, its burn turned with it, before shooting: otherwise, aimed months
+ * ahead, the shooting starts too far off to close.
+ */
+function steeredGuess(start: Start, accel: number, tNode: number, dv: Vec3): { tNode: number; dv: Vec3 } {
+  if (!(start.el.e < 1)) return { tNode, dv };
+  const P = start.parent, n = meanMotion(start.el.a, P.def.mu);
+  const at = stateOf(P, start.el, tNode);
+  const h = unit(cross(at.r, at.v));
+  const node = (k: number): ManeuverNode => nodeFromDeltaV(at.r, at.v, mul(dv, k), tNode);
+  const f = simulateBurn(P, start.el, node(1), accel, start.t);
+  if (f.parent !== P) return { tNode, dv };
+  const steered = (k: number) => simulateBurn(P, start.el, { ...node(k), steer: true }, accel, start.t);
+  // Energy as 1/a (negative for an escape), matched by the secant method on the burn's size.
+  let k0 = 1, s0 = steered(1);
+  if (s0.parent !== P) return { tNode, dv };
+  let g0 = 1 / s0.el.a - 1 / f.el.a;
+  let k1 = 1.02, s1 = steered(k1), g1 = 1 / s1.el.a - 1 / f.el.a;
+  for (let it = 0; it < 8 && s1.parent === P && Math.abs(g1) > 1e-4 / start.el.a && g1 !== g0; it++) {
+    const k2 = Math.min(1.5, Math.max(0.67, k1 - (g1 * (k1 - k0)) / (g1 - g0)));
+    k0 = k1; g0 = g1;
+    k1 = k2; s1 = steered(k1); g1 = 1 / s1.el.a - 1 / f.el.a;
+  }
+  if (s1.parent !== P) return { tNode, dv };
+  const ef = wayOut(P, f.el, f.tEnd, h), es = wayOut(P, s1.el, s1.tEnd, h);
+  if (!ef || !es) return { tNode, dv: mul(dv, k1) };
+  const turn = Math.atan2(dot(cross(es, ef), h), dot(es, ef));
+  if (!Number.isFinite(turn)) return { tNode, dv };
+  // On a round orbit, the same burn a little later is the same burn turned by the angle she has moved through.
+  return { tNode: tNode + turn / n, dv: rotate(mul(dv, k1), h, turn) };
 }
 
 /** Stay in the same frame and coast to time t2. */
@@ -312,14 +369,16 @@ function aimTransfer(
   // point sinks her below it. If they would dip, aim the pass higher by the
   // shortfall and try again.
   const safe = airSafeRadius(G.def);
-  let dv = dv0;
+  let dv = dv0, again = false;
   for (let tries = 0; tries < 4; tries++) {
     let b = impactParameter(rpWant, speed, G.def.mu);
     let best: { node: ManeuverNode; el: Elements } | null = null;
     for (let outer = 0; outer < 7; outer++) {
-      const s = shoot(start, accel, tNode, dv, add(g.r, mul(side, b)), propagate, tol);
+      const s = shoot(start, accel, tNode, dv, add(g.r, mul(side, b)), propagate, tol, again);
       if (!s) break;
       dv = s.dv;
+      tNode = s.node.t;
+      again = true;
       const leg = predictFrom(start, [s.node], accel).find((p) => p.planned && p.end !== 'burn' && p.parent === G);
       if (!leg) break;
       best = { node: s.node, el: leg.el };
@@ -375,7 +434,8 @@ function planDirect(ship: Ship, G: Body): LegPlan {
   const h = unit(cross(now.r, now.v));
   const rpWant = park(G);
 
-  let best: { t1: number; tof: number; dv: Vec3; vinf: Vec3; cost: number } | null = null;
+  type Cand = { i: number; j: number; t1: number; tof: number; dv: Vec3; vinf: Vec3; cost: number };
+  const found: Cand[] = [];
   const NT = 160, NF = 30;
   for (let i = 0; i < NT; i++) {
     const t1 = tMin + (window * i) / NT;
@@ -388,24 +448,34 @@ function planDirect(ship: Ship, G: Body): LegPlan {
       if (!L) continue;
       // Reject transfers that dive into the body we are leaving.
       if (dot(s.r, L.v1) < 0 && lowestHeight(P.def, elementsFromState(s.r, L.v1, mu, t1), mu) < 50e3) continue;
+      // Steered (airGuard: a long burn from low over the air), only paths that leave climbing: one that
+      // heads down first has her burn steering her down into the air too.
+      if (steering && dot(s.r, L.v1) < 0) continue;
       const dv = sub(L.v1, s.v), vinf = sub(L.v2, g.v);
       // Delta-v, plus a small charge for waiting (1 m/s an hour) so that a
       // slightly cheaper burn days away does not beat a good one now.
       const cost = len(dv) + (G.soi > 0 ? captureCost(len(vinf), G.def.mu, rpWant) : len(vinf)) + ((t1 - tMin + tof) / 3600) * timeCost;
-      if (!best || cost < best.cost) best = { t1, tof, dv, vinf, cost };
+      found.push({ i, j, t1, tof, dv, vinf, cost });
     }
   }
-  if (!best) return failed(`No transfer to ${G.def.name} found`);
+  if (!found.length) return failed(`No transfer to ${G.def.name} found`);
+  found.sort((a, b) => a.cost - b.cost);
 
-  const t2 = best.t1 + best.tof;
   // Aim within a kilometre; at something small with a near berth (one of your own ships), within a quarter of the berth's distance.
   const tol = G.soi > 0 ? 1e3 : Math.min(1e3, 0.25 * (reachOf(G) + standoff));
-  const nodes = aimedTransfer(start, ship.accel, best.t1, best.dv, t2, G, best.vinf, coastTo(P, t2), tol);
-  if (!nodes) return failed(`Could not converge on a transfer to ${G.def.name}`);
-  return planned(
-    `To ${G.def.name}: burn in ${fmtT(best.t1 - ship.t)}, ${fmtT(best.tof)} flight, ${fmtV(nodes.reduce((s, n) => s + nodeMagnitude(n), 0))}`,
-    nodes,
-  );
+  // The cheapest; steered, the next few cheapest too (not near neighbours of one tried) if it will not close.
+  const tried: Cand[] = [];
+  const kept = new Picks();
+  for (const best of found) {
+    if (tried.length >= (steering ? 4 : 1)) break;
+    if (tried.some((q) => Math.abs(q.i - best.i) + Math.abs(q.j - best.j) < 4)) continue;
+    tried.push(best);
+    const t2 = best.t1 + best.tof;
+    const nodes = aimedTransfer(start, ship.accel, best.t1, best.dv, t2, G, best.vinf, coastTo(P, t2), tol);
+    if (nodes && kept.add(nodes, t2 - tMin, `To ${G.def.name}: burn in ${fmtT(nodes[0].t - ship.t)}, ${fmtT(best.tof)} flight, ${fmtV(nodes.reduce((s, n) => s + nodeMagnitude(n), 0))}`)) break;
+  }
+  if (kept.best) return kept.best;
+  return failed(`Could not converge on a transfer to ${G.def.name}`);
 }
 
 /**
@@ -501,6 +571,7 @@ function planViaParent(ship: Ship, G: Body, mode: PlanMode): LegPlan {
   // the next cheapest that is not a near neighbour of one already tried.
   found.sort((a, b) => a.cost - b.cost);
   const tried: typeof found = [];
+  const kept = new Picks();
   for (const c of found) {
     if (tried.length >= 6) break;
     if (tried.some((q) => Math.abs(q.i - c.i) + Math.abs(q.j - c.j) < 4)) continue;
@@ -508,13 +579,10 @@ function planViaParent(ship: Ship, G: Body, mode: PlanMode): LegPlan {
     const t2 = c.t1 + c.tof;
     const guess = escapeBurnGuess(ship, c.t1, c.vinfD);
     const nodes = aimedTransfer(start, ship.accel, guess.tNode, guess.dv, t2, G, c.vinfA, escapeTo(P, t2), 2e4);
-    if (nodes) {
-      return planned(
-        `To ${G.def.name}: burn in ${fmtT(guess.tNode - ship.t)}, ${fmtT(c.tof)} flight, ${fmtV(nodes.reduce((s, n) => s + nodeMagnitude(n), 0))}`,
-        nodes,
-      );
-    }
+    // (Chosen on delta-v alone, as the candidates are ranked here.)
+    if (nodes && kept.add(nodes, 0, `To ${G.def.name}: burn in ${fmtT(nodes[0].t - ship.t)}, ${fmtT(c.tof)} flight, ${fmtV(nodes.reduce((s, n) => s + nodeMagnitude(n), 0))}`)) break;
   }
+  if (kept.best) return kept.best;
   if (mode === 'now') {
     // Nothing workable leaving at once (often a burn too long to make from low orbit): wait for a better window.
     const later = planViaParent(ship, G, 'cheapest');
@@ -659,6 +727,12 @@ function planFast(ship: Ship, B: Body): LegPlan {
   let last = failed(`No fast transfer to ${B.def.name} found`);
   for (let k = 0; k < 8; k++) {
     last = planFastAt(ship, B, ship.t + 120 + (k * P) / 8);
+    // (Asked again by airGuard, a start whose path dips into the air is passed over for the next:
+    // a torch burn is not steered, but from where its fixed direction points up she climbs from the start.)
+    if (last.status === 'planned' && steering && !steerOk(last.nodes)) {
+      last = failed(`No fast transfer to ${B.def.name} found that keeps out of the air`);
+      continue;
+    }
     if (last.status === 'planned' || !P || /tanks/.test(last.message)) break;
   }
   return last;
@@ -834,19 +908,70 @@ function planReshape(ship: Ship, rpW: number, raW: number): LegPlan | null {
  * finish in when the target is a planet or moon.
  */
 export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arrival?: Arrival): LegPlan {
-  return airGuard(ship, target, planLegRaw(ship, target, mode, arrival));
+  const steered = (ok: (nodes: ManeuverNode[]) => boolean) => {
+    steering = true;
+    steerOk = ok;
+    try {
+      return planLegRaw(ship, target, mode, arrival);
+    } finally {
+      steering = false;
+      steerOk = () => true;
+    }
+  };
+  return airGuard(ship, target, planLegRaw(ship, target, mode, arrival), steered, (from) => planLegRaw(from, target, mode, arrival));
+}
+
+/**
+ * Plan the departure burns steered (ship.ts ManeuverNode.steer: never
+ * thrusting down at the world), so a long burn from a low orbit holds its
+ * height. Set only while airGuard plans again for a leg that would sag into
+ * the air; `steerOk` is then its check of a leg against the air.
+ */
+let steering = false;
+/** airGuard's remedies: `steer` false leaves only the climb first (as before steering; for tests comparing the two). */
+export const AIR_GUARD = { steer: true };
+let steerOk: (nodes: ManeuverNode[]) => boolean = () => true;
+
+/**
+ * The transfers a leg has closed on. Unsteered, the first is taken (as the
+ * legs always have). Steered, the cheapest of those tried that keeps out of
+ * the air (delta-v, plus the leg's usual charge for time): pitching up
+ * costs some transfers far more than others.
+ */
+class Picks {
+  best: LegPlan | null = null;
+  private cost = Infinity;
+  /** Offer a transfer taking `span` s from now (0: delta-v alone decides); true when the search may stop. */
+  add(nodes: ManeuverNode[], span: number, message: string): boolean {
+    if (!steering) {
+      this.best = planned(message, nodes);
+      return true;
+    }
+    if (!steerOk(nodes)) return false;
+    const c = nodes.reduce((s, n) => s + nodeMagnitude(n), 0) + (span / 3600) * timeCost;
+    if (c < this.cost) {
+      this.cost = c;
+      this.best = planned(message, nodes);
+    }
+    return false;
+  }
 }
 
 /**
  * Every leg the autopilot hands back keeps clear of every world's air
  * (airsafe.ts), with a quarter of its margin to spare (the aims keep all of
  * it; a finite burn can sag below its aim a little): a leg that would dip into it
- * is refused with the reason. One remedy is tried first: leaving a low orbit
- * on a long burn (a burn centred on its node is fixed in direction, so it
- * pushes her down at the start), she first climbs to an orbit twice as high,
- * from which the burn is gentler, and plans again from there.
+ * is refused with the reason. Two remedies are tried first, for leaving a low
+ * orbit on a long burn (a burn centred on its node is fixed in direction, so
+ * it pushes her down at the start): the same leg planned again with its burns
+ * steered (held in the orbit's frame, so she climbs from the first second;
+ * no dearer, often cheaper, than the fixed burn); and only if that still
+ * dips, a climb first to an orbit twice as high, from which the burn is
+ * gentler (about 2.2 km/s more from a 400 km Earth orbit).
  */
-function airGuard(ship: Ship, target: Body, plan: LegPlan): LegPlan {
+function airGuard(
+  ship: Ship, target: Body, plan: LegPlan, steered: (ok: (nodes: ManeuverNode[]) => boolean) => LegPlan, replan: (from: Ship) => LegPlan,
+): LegPlan {
   if (plan.status !== 'planned' || !plan.nodes.length) return plan;
   const P = ship.parent;
   const top = airTopRadius(P.def);
@@ -865,11 +990,41 @@ function airGuard(ship: Ship, target: Body, plan: LegPlan): LegPlan {
   // Sagging on the way out of this orbit (during or soon after the first burn): climb first.
   const n0 = plan.nodes[0];
   const leaving = dip.body === P && dip.t < ignitionTime(n0, ship.accel) + 2 * nodeMagnitude(n0) / ship.accel + 0.25 * period(ship.el.a, P.def.mu);
-  if (leaving && ship.el.e < SETTLED_E && apoapsis(ship.el) < 0.12 * P.soi) {
+  if (!leaving) return failed(`Refused: ${airDipText(dip)}. ${plan.message}`);
+  const sum = (nodes: ManeuverNode[]) => nodes.reduce((a, n) => a + nodeMagnitude(n), 0);
+  // The same leg, its burns steered so as never to thrust down at the world.
+  const s = AIR_GUARD.steer ? steered((nodes) => !check(nodes)) : null;
+  const steer = s && s.status === 'planned' && s.nodes.length && !check(s.nodes) ? s : null;
+  // Or a climb first, priced with the leg she would plan from the orbit it leaves her in.
+  let climb: LegPlan | null = null, climbCost = Infinity;
+  if (ship.el.e < SETTLED_E && apoapsis(ship.el) < 0.12 * P.soi) {
     const raise = raiseOrbit(ship, Math.min(2 * ship.el.a, 0.25 * P.soi));
-    if (raise && !check(raise.nodes)) return { ...raise, prelude: true, message: `${raise.message} (${airDipText(dip)} from here)` };
+    if (raise && !check(raise.nodes)) {
+      climb = { ...raise, prelude: true, message: `${raise.message} (${airDipText(dip)} from here)` };
+      if (steer) {
+        const then = afterwards(ship, predictFrom(start, raise.nodes, ship.accel), sum(raise.nodes));
+        const next = then && replan(then);
+        if (next?.status === 'planned') climbCost = sum(raise.nodes) + sum(next.nodes);
+      }
+    }
   }
+  // Steering, unless climbing first is cheaper all told (from very low over a world whose pull is near her thrust).
+  if (steer && !(climbCost < sum(steer.nodes))) return steer;
+  if (climb) return climb;
   return failed(`Refused: ${airDipText(dip)}. ${plan.message}`);
+}
+
+/**
+ * A stand-in for the ship as she would be after flying a predicted path to
+ * its end (a whole orbit after its last burn), for planning only: never flown.
+ */
+function afterwards(ship: Ship, path: Patch[], dv: number): Ship | null {
+  const last = path[path.length - 1];
+  if (!last || last.end !== 'orbit') return null;
+  const s = stateOf(last.parent, last.el, last.t0);
+  const then = Object.create(ship) as Ship;
+  Object.assign(then, { parent: last.parent, el: last.el, t: last.t0, r: s.r, v: s.v, dvSpent: ship.dvSpent + dv });
+  return then;
 }
 
 /** Two burns to a round orbit of radius r about her parent: raise the far side at the next periapsis, round it off there. */
@@ -948,7 +1103,7 @@ function planLegInner(ship: Ship, target: Body, mode: PlanMode): LegPlan {
     const near = target.parent === ship.parent && len(sub(ship.r, berth(target, ship.t).r)) < 500e3;
     if (!near) {
       const fast = planFast(ship, target);
-      if (fast.status === 'planned') return fast;
+      if (fast.status === 'planned' || steering) return fast; // (asked again by airGuard: Fast or nothing; it climbs first otherwise)
       const slow = planLegInner(ship, target, 'now');
       return { ...slow, message: `${fast.message}. Economy instead. ${slow.message}` };
     }
@@ -959,7 +1114,7 @@ function planLegInner(ship: Ship, target: Body, mode: PlanMode): LegPlan {
     const B = target.soi > 0 ? target : target.parent!;
     if (B !== ship.parent && B.parent) {
       const fast = planFast(ship, B);
-      if (fast.status === 'planned') return fast;
+      if (fast.status === 'planned' || steering) return fast; // (as above)
       const slow = planLegInner(ship, target, 'now');
       return { ...slow, message: `${fast.message}. Economy instead. ${slow.message}` };
     }

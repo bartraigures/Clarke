@@ -58,6 +58,16 @@ export interface ManeuverNode {
   window?: number;
   /** A push's direction by name, for the plan panel (d is resolved from it on the pair's orbit at t). */
   aim?: PushDirName;
+  /**
+   * Steered: flown along its direction fixed in space, as any burn, except
+   * that she never thrusts down at the world she is round: while that
+   * direction points below her horizon, its downward part is left out (she
+   * pitches up to the horizon). A long burn fixed in direction and centred on
+   * its node points down in its first half, and from a low orbit sags into
+   * the air; steered she holds her height instead (autopilot.ts airGuard).
+   * Times and Δv as unsteered: the drive delivers nodeMagnitude in all.
+   */
+  steer?: boolean;
 }
 
 /**
@@ -66,7 +76,13 @@ export interface ManeuverNode {
  * fire (`from`: whole windows only), and whether its last window has been
  * trimmed to what is left (`last`); see shapePush.
  */
-export interface PushBurn { dir: Vec3; remaining: number; window?: number; from?: number; last?: boolean }
+export interface PushBurn {
+  dir: Vec3; remaining: number; window?: number; from?: number; last?: boolean;
+  /** A steered burn (ManeuverNode.steer): its direction fixed in space; dir is where she points now. */
+  steer?: Steer;
+}
+/** A steered burn (ManeuverNode.steer): its direction fixed in space (unit), whose part below her horizon is left out. */
+export interface Steer { d: Vec3 }
 
 /** 'air': she falls through her parent's air top (aero.ts), and is flown through the air from there. */
 type EventKind = 'orbit' | 'exit' | 'enter' | 'impact' | 'air';
@@ -265,14 +281,33 @@ function nodeDirection(parent: Body, el: Elements, node: ManeuverNode, tMin: num
 
 const k1 = vec3(), k2 = vec3(), k3 = vec3(), k4 = vec3();
 
-/** One RK4 step of two-body gravity plus constant thrust along dir. Mutates r and v. */
-function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: number): void {
+/** The thrust direction for a steered burn at r: its fixed direction, less any part of it towards the world's centre. */
+function steerDir(st: Steer, rx: number, ry: number, rz: number, out: Vec3): Vec3 {
+  const d = st.d, rm = Math.hypot(rx, ry, rz);
+  const down = Math.min(0, (d.x * rx + d.y * ry + d.z * rz) / rm);
+  let x = d.x - (down * rx) / rm, y = d.y - (down * ry) / rm, z = d.z - (down * rz) / rm;
+  const m = Math.hypot(x, y, z);
+  if (m < 1e-9) { x = rx / rm; y = ry / rm; z = rz / rm; } // (straight down: straight up instead... never planned so)
+  else { x /= m; y /= m; z /= m; }
+  out.x = x; out.y = y; out.z = z;
+  return out;
+}
+
+const dS = vec3();
+/**
+ * One RK4 step of two-body gravity plus constant thrust along dir (or, for a
+ * steered burn, along its direction as it is at each stage's position: a
+ * function of the state, so the step size changes only the integration
+ * error, not the path). Mutates r and v.
+ */
+function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: number, steer?: Steer): void {
   const acc = (x: number, y: number, z: number, out: Vec3) => {
     const rm = Math.hypot(x, y, z);
     const k = -mu / (rm * rm * rm);
-    out.x = k * x + a * dir.x;
-    out.y = k * y + a * dir.y;
-    out.z = k * z + a * dir.z;
+    const d = steer ? steerDir(steer, x, y, z, dS) : dir;
+    out.x = k * x + a * d.x;
+    out.y = k * y + a * d.y;
+    out.z = k * z + a * d.z;
   };
   const h = dt / 2;
   acc(r.x, r.y, r.z, k1);
@@ -288,6 +323,13 @@ function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: numb
   v.x += (dt / 6) * (k1.x + 2 * k2.x + 2 * k3.x + k4.x);
   v.y += (dt / 6) * (k1.y + 2 * k2.y + 2 * k3.y + k4.y);
   v.z += (dt / 6) * (k1.z + 2 * k2.z + 2 * k3.z + k4.z);
+  // A steered burn's direction now, for her attitude and the readouts.
+  if (steer) steerDir(steer, r.x, r.y, r.z, dir);
+}
+
+/** A burn's steering, if its node is flown steered, given its direction (unit, fixed in space). */
+export function steerOf(node: ManeuverNode, dir: Vec3): Steer | undefined {
+  return node.steer && !node.push ? { d: { x: dir.x, y: dir.y, z: dir.z } } : undefined;
 }
 
 const rcsDir = vec3(1, 0, 0), noseAxis = vec3(1, 0, 0), noseDir = vec3(), pushDir = vec3();
@@ -381,12 +423,13 @@ function rehome(s: FlightState, skip: Body | null = null): boolean {
  * more than dvMax. Follows the ship across SOI boundaries. Returns the
  * delta-v delivered.
  */
-function thrustAdvance(s: FlightState, dir: Vec3, accel: number, dvMax: number, dtMax: number): number {
+function thrustAdvance(s: FlightState, dir: Vec3, accel: number, dvMax: number, dtMax: number, steer?: Steer): number {
   const mu = s.parent.def.mu;
   const dt = Math.min(thrustDt(mu, Math.hypot(s.r.x, s.r.y, s.r.z)), dtMax, dvMax / accel);
-  thrustStep(mu, s.r, s.v, dir, accel, dt);
+  thrustStep(mu, s.r, s.v, dir, accel, dt, steer);
   s.t += dt;
-  rehome(s);
+  // (Into another world's sphere, "down" is towards that world.)
+  if (rehome(s) && steer) steerDir(steer, s.r.x, s.r.y, s.r.z, dir);
   return accel * dt;
 }
 
@@ -402,7 +445,7 @@ interface Trace {
  * Fly a whole burn from the given state, which is updated in place. Optionally
  * record the path. Returns the lowest height above any surface on the way, m.
  */
-export function flyBurn(s: FlightState, dir: Vec3, dv: number, accel: number, trace?: Trace[]): number {
+export function flyBurn(s: FlightState, dir: Vec3, dv: number, accel: number, trace?: Trace[], steer?: Steer): number {
   const every = dv / accel / 240;
   let seg: Trace | null = null, tMark = -Infinity;
   let lowest = Infinity;
@@ -413,7 +456,7 @@ export function flyBurn(s: FlightState, dir: Vec3, dv: number, accel: number, tr
       trace.push(seg);
       tMark = s.t;
     }
-    remaining -= thrustAdvance(s, dir, accel, remaining, Infinity);
+    remaining -= thrustAdvance(s, dir, accel, remaining, Infinity, steer);
     if (seg && seg.parent === s.parent && (s.t - tMark >= every || remaining <= 1e-9)) {
       seg.pts.push(s.r.x, s.r.y, s.r.z);
       seg.t1 = s.t;
@@ -434,7 +477,7 @@ export function simulateBurn(
   const dir = nodeDirection(parent, el, node, tStart, vec3());
   const s: FlightState = { parent, r: vec3(), v: vec3(), t: tStart };
   stateAt(el, parent.def.mu, tStart, s.r, s.v);
-  const lowest = flyBurn(s, dir, nodeMagnitude(node), accel, trace);
+  const lowest = flyBurn(s, dir, nodeMagnitude(node), accel, trace, steerOf(node, dir));
   return { parent: s.parent, el: elementsFromState(s.r, s.v, s.parent.def.mu, s.t), tStart, tEnd: s.t, lowest };
 }
 
@@ -1563,7 +1606,8 @@ export class Ship {
       this.burn = { dir, remaining: nodeMagnitude(node), window };
       return;
     }
-    this.burn = { dir, remaining: nodeMagnitude(this.node!) };
+    const steer = steerOf(this.node!, dir);
+    this.burn = steer ? { dir, remaining: nodeMagnitude(this.node!), steer } : { dir, remaining: nodeMagnitude(this.node!) };
   }
 
   // ----- clamped to a rock (src/sim/grapple.ts) -----
@@ -1844,7 +1888,7 @@ export class Ship {
   private thrust(dtMax: number): void {
     const burn = this.burn!;
     // `this` has the shape of a FlightState, so the shared integrator moves the ship directly.
-    const dv = thrustAdvance(this, burn.dir, this.accelNow, Math.min(burn.remaining, this.dvLeft), dtMax);
+    const dv = thrustAdvance(this, burn.dir, this.accelNow, Math.min(burn.remaining, this.dvLeft), dtMax, burn.steer);
     burn.remaining -= dv;
     this.dvSpent += dv;
     const ground = this.ground;
@@ -2240,9 +2284,11 @@ export function predict(ship: Ship): Patch[] {
   if (!ship.burn) return predictFrom(ship, ship.nodes, ship.accelNow, 12, air);
   // Mid-burn: fly out the rest of the burn in progress, then the remaining plan.
   const b = ship.burn;
+  const d = b.steer?.d ?? b.dir;
   const rest: ManeuverNode = {
     t: ship.t, prograde: 0, normal: 0, radial: 0,
-    inertial: vec3(b.dir.x * b.remaining, b.dir.y * b.remaining, b.dir.z * b.remaining),
+    inertial: vec3(d.x * b.remaining, d.y * b.remaining, d.z * b.remaining),
+    ...(b.steer ? { steer: true } : {}),
   };
   return predictFrom(ship, [rest, ...ship.nodes.slice(1)], ship.accelNow, 12, air);
 }
