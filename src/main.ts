@@ -10,6 +10,8 @@ import { Ship, predict, type Patch } from './sim/ship';
 import { parkingRadius, planLeg, type PlanMode } from './sim/autopilot';
 import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
 import { buildRcs } from './render/ships/rcs';
+import { createFx } from './render/fx';
+import { attachExhaust, carrierDrive } from './render/plume';
 import { createPlanPanel, type ArrivalChoice, type Destination } from './ui/plan';
 import { createSky } from './render/sky';
 import { buildStation, spinStation } from './render/station';
@@ -138,6 +140,8 @@ scene.add(sky.mesh);
 
 const sunLight = new THREE.PointLight(0xffffff, 3.2, 0, 0); // decay 0: constant with distance
 scene.add(sunLight, new THREE.AmbientLight(0xffffff, 0.02));
+// ---------- fx (render/fx.ts): HDR pipeline, bloom, exposure, glare, glows; window.space.fx ----------
+const fx = createFx(renderer, scene, camera, sunLight);
 
 // ---------- views ----------
 interface View {
@@ -592,7 +596,15 @@ function makeView(target: Target): View {
 const views: View[] = targets.map(makeView);
 const viewOfBody = new Map(views.filter((v) => v.target.body).map((v) => [v.target.body!, v]));
 const shipView = views[views.length - 1];
-const plume = shipView.object.getObjectByName('plume')!;
+// The main drive's exhaust (render/plume.ts), in place of the model's 'plume' cone; and fx dressing:
+// the stars' glare and HDR globes, limb glow on worlds with air.
+const plume = attachExhaust(shipView.object, 'packet');
+const plumeUp = new THREE.Vector3(), plumeGround = new THREE.Vector3();
+for (const v of views) {
+  const d = v.target.body?.def;
+  if (d?.kind === 'star') fx.dressStar(v.object, d.radius);
+  else if (d) fx.dressAtmosphere(v.object, d.id, d.radius);
+}
 const rcs = buildRcs(); // manoeuvring-thruster gas puffs, in the hull's design units
 shipView.object.add(rcs.group);
 // Fittings placed in metres (the hull itself is modelled in design units).
@@ -626,11 +638,14 @@ for (const y of [-2.4, 2.4]) {
   floods.add(lamp, lamp.target, lens);
 }
 fittings.add(floods);
-// Running lights: red to port, green to starboard, white at the stern.
+for (const lamp of lamps) fx.addBeam(lamp, 40); // fx: a faint beam near each lamp, and a glow on its lens
+for (const lens of lenses) fx.addGlow(lens, 0xfff2dc, { size: 3, minPx: 2, maxDist: 20e3, brightness: 5 });
+// Running lights: red to port, green to starboard, white at the stern (with fx glows; the white one strobes).
 for (const [color, x, y, z] of [[0xff3020, 0, 12.2, 0], [0x30ff60, 0, -12.2, 0], [0xffffff, -44, 0, 9.5]] as const) {
   const light = new THREE.Mesh(new THREE.SphereGeometry(0.35, 10, 8), new THREE.MeshBasicMaterial({ color }));
   light.position.set(x, y, z);
   fittings.add(light);
+  fx.addGlow(light, color, { size: 2.5, minPx: 1.5, maxDist: 30e3, brightness: 3, blink: color === 0xffffff ? 1.3 : 0 });
 }
 
 // The view out of the docking port, and the small outside view shown with it.
@@ -2828,16 +2843,19 @@ renderer.setAnimationLoop(() => {
     if (v.orbit) v.orbit.visible = state.orbits;
     if (b?.def.kind === 'station') {
       spinStation(v.object, b, state.t);
-      const flame = isCarrier(b) && v.object.getObjectByName('drive');
-      if (flame) flame.visible = b === cross.carrier && !!cross.ship && cross.ship.throttle > 0.02;
     }
   }
   placeWorld(cx, cy, cz);
   updateRocks(); // the rocks near the eye, on the patch just placed
   updateSkins((b) => viewOfBody.get(b)!.object);
-  // The lamps stay in the scene and are dimmed to nothing when off.
-  for (const lamp of lamps) lamp.intensity = flight.lights ? FLOOD_POWER : 0;
+  // The lamps stay in the scene and are dimmed to nothing when off; on, fx dims them as the lit station comes close.
+  fx.floods(lamps, flight.lights, near ? near.range : Infinity, FLOOD_POWER, dt);
   for (const lens of lenses) lens.visible = flight.lights;
+  // The carriers' drives (render/plume.ts), lit while the one being ridden accelerates.
+  for (const v of views) {
+    const b = v.target.body;
+    if (b?.def.kind === 'station' && isCarrier(b)) carrierDrive(v.object).update(dt, b === cross.carrier && cross.ship ? cross.ship.throttle : 0, camera);
+  }
 
   // Ship attitude. It holds whatever attitude it has (as a real ship would),
   // except that the flight computer swings the nose onto a burn that is firing or imminent.
@@ -2855,7 +2873,15 @@ renderer.setAnimationLoop(() => {
     attitudeSet = true;
   }
   shipView.object.quaternion.set(ship.q[0], ship.q[1], ship.q[2], ship.q[3]);
-  plume.visible = !!ship.burn || (ship.free && ship.controls.main > 0.005 && ship.dvLeft > 0); // or the main drive in free flight (landing)
+  // The main drive: a planned burn, or the hand throttle in free flight (landing). Low over ground the
+  // exhaust is cut off at the ground and lights it (the surface code may refine this with plume.setGround).
+  if (sread && !cross.ship && sread.altitude < 3000) {
+    const rl = Math.hypot(ship.r.x, ship.r.y, ship.r.z) || 1;
+    plumeUp.set(ship.r.x / rl, ship.r.y / rl, ship.r.z / rl);
+    plumeGround.copy(shipView.object.position).addScaledVector(plumeUp, -(sread.altitudeMean - (sread.ground - ship.parent.def.radius)));
+    plume.setGround(plumeUp, plumeGround);
+  } else plume.setGround(null);
+  plume.update(dt, ship.burn ? 1 : ship.free && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
   rcs.update(ship, performance.now() / 1000);
 
   const showDock = !!near && (near.range < 20e3 || !!ship.docked);
@@ -2868,10 +2894,13 @@ renderer.setAnimationLoop(() => {
   }
   const showLand = drawLanding(showDock); // the landing display, low over known ground
 
-  if (starMap.open) starMap.render(dt);
-  else {
+  if (starMap.open) {
+    fx.plain();
+    starMap.render(dt);
+  } else {
     starUi.update();
-    renderer.render(scene, camera);
+    fx.update(dt, sunLight.intensity / 3.2); // exposure, glows, glare
+    fx.render(); // render/fx.ts: through the HDR pipeline, or plain renderer.render if that is off or failed
   }
   insetFrame.style.display = reticle.style.display = flight.portView ? '' : 'none';
   if (flight.portView && !starMap.open) {
@@ -2987,3 +3016,4 @@ renderer.setAnimationLoop(() => {
 
 // For poking at from the console.
 Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi } });
+(window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings

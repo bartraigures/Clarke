@@ -2,6 +2,7 @@
 // its temperature and sized by its brightness. The camera always sits at the
 // scene's origin, so quads on a huge sphere facing inward are always face-on.
 import * as THREE from 'three/webgpu';
+import { starLook } from './fxmath';
 import { starTemperature, temperatureColour, type Catalogue, type Star, PARSEC } from '../sim/stars';
 
 const SKY_RADIUS = 2e13; // m; far beyond anything in the system, inside the camera's far plane
@@ -37,8 +38,9 @@ export function createSky(cat: Catalogue, camera: THREE.PerspectiveCamera) {
   function draw() {
     cat.stars.forEach((s, i) => {
       const m = mags[i], d = dirs[i];
-      const px = Math.min(11, Math.max(2.2, 8.5 - 1.15 * m));
-      const glow = Math.min(1.5, Math.max(0.16, 1.3 - 0.17 * m));
+      // Brightness spread wide enough that the bright stars (and so the constellations) stand out;
+      // the brightest are HDR and catch a little bloom (render/fxmath.ts starLook).
+      const { px, glow } = starLook(m);
       o.position.set(d[0], d[1], d[2]).multiplyScalar(SKY_RADIUS);
       o.lookAt(0, 0, 0);
       o.scale.setScalar(px * PIXEL * SKY_RADIUS);
