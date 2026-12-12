@@ -246,6 +246,8 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     if (ship.burn || ship.crashed || (ship.landed && !ship.clampedTo)) return;
     // Clamped to a rock: a push along her axis, all that the pair can do.
     ship.nodes = [ship.clampedTo ? { t: now() + 600, prograde: 0, normal: 0, radial: 0, inertial: { x: 0, y: 0, z: 0 }, push: true } : { t: now() + 600, prograde: 0, normal: 0, radial: 0 }];
+    // A push starts at 1 m/s rather than nothing, so there is something to arm (a 0 m/s push cannot be armed).
+    if (ship.clampedTo) setPush(ship.nodes[0], 1);
     ship.armed = false;
   };
 
