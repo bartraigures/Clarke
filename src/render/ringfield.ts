@@ -6,21 +6,25 @@
 // optical depth the drawn pieces leave out (RingField.unresolvedTau). Nothing
 // pops and nothing is counted twice.
 //
-//   Meshes:  pieces of 32 cm and up within K_MESH x s (at most ~64,000), as
-//            lumpy ice in 6 shapes x 3 levels of detail (18 draw calls). The
+//   Meshes:  pieces of 32 cm and up within kMesh x s (by quality; at most
+//            ~10,000 at medium), as rounded snowball aggregates of ice in 6
+//            shapes x 3 levels of detail (18 draw calls). The
 //            CPU lists them (cells cached; rebuilt when the field has moved a
 //            few metres); the GPU moves them along their orbits.
 //   Sprites: every piece of 1 cm and up within kRes x s, made on the GPU from
-//            the same hash as the CPU's (one draw call, 0.5 - 1.5 M instance
-//            slots by quality, most of them empty outside the densest ring).
+//            the same hash as the CPU's (one draw call, 0.33 / 0.54 / 1.5 M
+//            instance slots by quality; empty slots stop after the hash).
 //            Each instance slot is a (class, lane, row, slot) round the eye.
 //   Haze:    a sphere round the eye whose fragments march the view ray
 //            through the layer (Gaussian in height, the profile's tau by
 //            radius, less what the pieces draw at that distance), with sunlight
 //            dimmed by the layer above (self-shadowing), the planet's shadow,
-//            Saturnshine, and the ring photometry's phase function. Near the
-//            layer it takes over from R1's disc (render/rings.ts), which fades
-//            out below 20 km from the ring plane.
+//            Saturnshine, the sheet's diffuse glow on the unlit side, and the
+//            ring photometry's phase function. It marches each ray all the way
+//            across the rings (to the far side and the planet), so near the
+//            layer it replaces R1's disc (render/rings.ts) entirely, which
+//            fades out below 20 km from the ring plane. Heights along the ray
+//            come from the eye's float64 height, not from float32 positions.
 //
 // Positions: every piece's place is computed on the GPU relative to the eye,
 // in a frame at the eye's longitude (x out, y along the orbit, z north), from
@@ -34,7 +38,7 @@ import * as TSL from 'three/tsl';
 import type { BodyDef } from '../sim/sol';
 import { PHASE_G, planetShine, regionAt, ringChannels, ringReflectance, type Rings } from '../sim/rings';
 import {
-  BLOCK, CLASSES, DISPERSION, FADE_IN, FADE_MID, K_MESH, LANE, MESH_CLASS, QUALITY_K, S0, SLOTS, X_TRUNC,
+  BLOCK, CLASSES, DISPERSION, FADE_IN, FADE_MID, K_MESH, LANE, MESH_CLASS, QUALITY_HAZE, QUALITY_K, QUALITY_MESH, S0, SLOTS, X_TRUNC,
   RingField, radialCap, ringBasis, rowLength, sigmaMax, windowOf, type RingPiece, type RingQuality,
 } from '../sim/ringfield';
 import { rng } from '../sim/paintcore';
@@ -43,7 +47,7 @@ import { rng } from '../sim/paintcore';
 type N = any;
 // The node graph is built loosely typed: TSL's types cannot follow the integer and bit operations here.
 const {
-  Fn, Loop, abs, attribute, clamp, cos, dot, exp, float, floor, int, ivec2, instanceIndex, length, log, max, min, mix, normalWorld,
+  Break, Fn, If, Loop, abs, attribute, clamp, cos, dot, exp, float, floor, int, ivec2, instanceIndex, length, log, max, min, mix, normalWorld,
   normalize, positionLocal, positionWorld, pow, select, sin, smoothstep, sqrt, step, textureLoad, uint, uniformArray,
   varyingProperty, vec3, vec4,
 } = TSL as any;
@@ -55,8 +59,6 @@ const X_TAIL = 1 - Math.exp(-0.5 * X_TRUNC * X_TRUNC);
 const LANE_TEX = 64, LANES = LANE_TEX * LANE_TEX;
 /** The haze sphere's radius round the eye, m (beyond every piece drawn). */
 const HAZE_RADIUS = 30e3;
-/** Haze samples along each view ray. */
-const HAZE_STEPS = 12;
 /** Furthest the haze looks, m (past the far side of the rings). */
 const HAZE_FAR = 4e8;
 /** The near field is on within this height of the ring plane, m; the haze replaces R1's disc below HAZE_FULL. */
@@ -64,10 +66,12 @@ export const NEAR_HEIGHT = 25e3, HAZE_FULL = 6e3;
 const PLANET_ALBEDO: Record<string, number> = { saturn: 0.47 };
 
 /** Mesh levels of detail: icosphere subdivision, instances each of the 6 shapes holds, out to this many radii. */
-const LODS = [{ detail: 2, max: 1024, upTo: 40 }, { detail: 1, max: 3072, upTo: 110 }, { detail: 0, max: 8192, upTo: Infinity }] as const;
+const LODS = [{ detail: 3, max: 512, upTo: 30 }, { detail: 2, max: 2048, upTo: 90 }, { detail: 1, max: 8192, upTo: Infinity }] as const;
 const SHAPES = 6;
 /** Most time a frame may spend listing meshes, ms (a fresh field takes a few frames; then a list is a few ms, when the field has moved). */
 const REBUILD_BUDGET = 5;
+/** Meshes aimed at, by quality (the reach shrinks in a dense ring to keep near this). */
+const MESH_BUDGET = { low: 4000, medium: 10000, high: 36000 } as const;
 
 /** Per planet: the uniform R1's disc multiplies its alpha by (1 far from the ring plane, 0 in the haze). */
 const fades = new Map<string, N>();
@@ -78,18 +82,19 @@ export function discFade(id: string): N {
 }
 
 /**
- * A lump of ring ice: an icosphere pushed out by a few broad lumps and many
- * small ones (an aggregate of frost-mantled pieces), smooth-shaded and indexed,
- * in the unit sphere's size (radius about 1). A vertex colour darkens hollows.
+ * A lump of ring ice: a rounded snowball aggregate (a few broad, soft lobes
+ * merged into one body and a gentle swell of smaller ones; no sharp knobs or
+ * pits), smooth-shaded and indexed, in the unit sphere's size (mean radius 1).
+ * A vertex colour only slightly darkens the creases between lobes.
  */
 export function iceGeometry(shape: number, detail: number): THREE.BufferGeometry {
   const r = rng(0x1ce + 131 * shape);
-  const lump = (n: number, k0: number, k1: number, pw: number) => Array.from({ length: n }, () => {
+  const lump = (n: number, k0: number, k1: number, p0: number, p1: number) => Array.from({ length: n }, () => {
     const z = 2 * r() - 1, a = 2 * Math.PI * r(), q = Math.sqrt(1 - z * z);
-    return { d: [q * Math.cos(a), q * Math.sin(a), z], k: k0 + (k1 - k0) * r(), pw };
+    return { d: [q * Math.cos(a), q * Math.sin(a), z], k: k0 + (k1 - k0) * r(), pw: p0 + (p1 - p0) * r() };
   });
-  const lumps = [...lump(5, 0.08, 0.22, 3), ...lump(14, 0.03, 0.08, 24)];
-  const stretch = [1 + 0.3 * r(), 0.85 + 0.2 * r(), 0.75 + 0.2 * r()];
+  const lumps = [...lump(4, 0.1, 0.24, 1.5, 4), ...lump(7, 0.025, 0.05, 5, 9)];
+  const stretch = [1 + 0.25 * r(), 0.9 + 0.15 * r(), 0.8 + 0.15 * r()];
   const src = new THREE.IcosahedronGeometry(1, detail);
   const p = src.getAttribute('position');
   // Weld the corners (the icosahedron comes unindexed) so the shape shades smoothly.
@@ -101,7 +106,7 @@ export function iceGeometry(shape: number, detail: number): THREE.BufferGeometry
       j = pos.length / 3;
       seen.set(key, j);
       const v = new THREE.Vector3(p.getX(k), p.getY(k), p.getZ(k)).normalize();
-      let rad = 0.82;
+      let rad = 0.8;
       for (const l of lumps) rad += l.k * Math.pow(Math.max(0, v.x * l.d[0] + v.y * l.d[1] + v.z * l.d[2]), l.pw);
       pos.push(v.x * rad * stretch[0], v.y * rad * stretch[1], v.z * rad * stretch[2]);
     }
@@ -112,7 +117,7 @@ export function iceGeometry(shape: number, detail: number): THREE.BufferGeometry
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setIndex(index);
   geo.computeVertexNormals();
-  // Normalise to a mean radius of 1 (a piece's radius is its size), and darken the hollows a little.
+  // Normalise to a mean radius of 1 (a piece's radius is its size); creases a touch darker.
   let mean = 0;
   for (let k = 0; k < pos.length; k += 3) mean += Math.hypot(pos[k], pos[k + 1], pos[k + 2]);
   mean /= pos.length / 3;
@@ -121,7 +126,7 @@ export function iceGeometry(shape: number, detail: number): THREE.BufferGeometry
   for (let k = 0; k < P.count; k++) {
     const x = P.getX(k) / mean, y = P.getY(k) / mean, z = P.getZ(k) / mean;
     P.setXYZ(k, x, y, z);
-    const ao = Math.min(1, Math.max(0.6, 0.55 + 0.45 * Math.hypot(x, y, z)));
+    const ao = Math.min(1, Math.max(0.84, 0.72 + 0.3 * Math.hypot(x, y, z)));
     col[3 * k] = col[3 * k + 1] = col[3 * k + 2] = ao;
   }
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
@@ -129,23 +134,33 @@ export function iceGeometry(shape: number, detail: number): THREE.BufferGeometry
   return geo;
 }
 
+/** Ring pieces' colour against the region's: nearly pure water ice, so whiter and slightly creamy (the albedo is kept). */
+const ICE_CREAM = [1.03, 1.0, 0.93];
+const ICE_WHITEN = 0.6;
+
 /** The field's profile as float textures read texel by texel (no filtering, so the GPU's tau is the CPU's). */
 export function fieldTextures(F: RingField): { prof: THREE.DataTexture; law: THREE.DataTexture } {
   const R = F.R, n = R.tau.length, { colour, dust } = ringChannels(R);
-  const a = new Float32Array(n * 2 * 4);
+  const a = new Float32Array(n * 3 * 4);
   for (let i = 0; i < n; i++) {
     a.set([R.tau[i], F.lawIndex[i], dust[i], 0], 4 * i);
     const w = Math.max(1e-3, (colour[3 * i] + colour[3 * i + 1] + colour[3 * i + 2]) / 3);
     a.set([colour[3 * i], colour[3 * i + 1], colour[3 * i + 2], w], 4 * (n + i));
+    // Row 2: the pieces' own colour (the region's albedo, tinted towards clean ice).
+    const ice = [0, 1, 2].map((c) => w * ((1 - ICE_WHITEN) * (colour[3 * i + c] / w) + ICE_WHITEN * ICE_CREAM[c]));
+    a.set([ice[0], ice[1], ice[2], 0], 4 * (2 * n + i));
   }
-  const prof = new THREE.DataTexture(a, n, 2, THREE.RGBAFormat, THREE.FloatType);
-  const nl = F.laws.length, b = new Float32Array(nl * 4 * 4);
+  const prof = new THREE.DataTexture(a, n, 3, THREE.RGBAFormat, THREE.FloatType);
+  const nl = F.laws.length, b = new Float32Array(nl * 5 * 4);
   for (let j = 0; j < nl; j++) {
     for (let k = 0; k < CLASSES; k++) b[4 * (Math.floor(k / 4) * nl + j) + (k % 4)] = F.perTau[j][k];
     const L = F.laws[j];
     b.set([L.q, L.sMin, L.sMax, Math.min(F.caps[j], 1e30)], 4 * (3 * nl + j));
+    // Row 4: the tau share's powers (sim/ringfield.ts tauShareBelow; q = 3 taken as 3 - 1e-4), so the GPU needs one pow.
+    const e = Math.abs(3 - L.q) < 1e-4 ? 1e-4 : 3 - L.q;
+    b.set([e, Math.pow(L.sMin, e), Math.pow(L.sMax, e), 0], 4 * (4 * nl + j));
   }
-  const law = new THREE.DataTexture(b, nl, 4, THREE.RGBAFormat, THREE.FloatType);
+  const law = new THREE.DataTexture(b, nl, 5, THREE.RGBAFormat, THREE.FloatType);
   for (const t of [prof, law]) {
     t.magFilter = t.minFilter = THREE.NearestFilter;
     t.generateMipmaps = false;
@@ -197,11 +212,13 @@ export class RingNear {
     zEye: uniform(0), rEye: uniform(1e8), laneOff: uniform(0), laneEye: uniform(2048), L0hi: uniform(0), L0lo: uniform(0), xBase: uniform(0),
     sun: uniform(new THREE.Vector3(1, 0, 0)), sunI: uniform(3.2), sunAng: uniform(0.0005), pe: uniform(new THREE.Vector3(1e8, 0, 0)),
     camR: uniform(new THREE.Vector3(1, 0, 0)), camU: uniform(new THREE.Vector3(0, 1, 0)), pix: uniform(1e-3),
-    kRes: uniform(400), kMesh: uniform(K_MESH), shine: uniform(0), toPlanet: uniform(new THREE.Vector3(-1, 0, 0)), fill: uniform(0),
+    kRes: uniform(400), kMesh: uniform(K_MESH), shine: uniform(0), toPlanet: uniform(new THREE.Vector3(-1, 0, 0)), fillLit: uniform(0), fillUnlit: uniform(0),
     sigEye: uniform(4), haze: uniform(0),
   };
   private sprites: THREE.Mesh | null = null;
-  private readonly haze: THREE.Mesh;
+  private haze: THREE.Mesh | null = null;
+  /** Layers switched on (space.rings.parts, for measuring what costs). */
+  readonly parts = { haze: true, sprites: true, meshes: true };
   private readonly banks: Bank[] = [];
   /** The bank drawn. */
   private front = 0;
@@ -241,8 +258,6 @@ export class RingNear {
     };
     this.group.name = 'ring-near';
     this.group.visible = false;
-    this.haze = this.buildHaze();
-    this.group.add(this.haze);
     this.buildMeshes();
     this.setQuality(quality);
   }
@@ -268,7 +283,12 @@ export class RingNear {
     const near = clamp(int(floor(x.add(0.5))), int(0), int(n - 1));
     const a = textureLoad(this.tex.prof, ivec2(near, int(0)));
     const c = textureLoad(this.tex.prof, ivec2(near, int(1)));
-    return { tau: mix(t0, t1, f).mul(inside).toVar(), law: int(a.y), dust: a.z, col: c.xyz, w: c.w };
+    return { tau: mix(t0, t1, f).mul(inside).toVar(), law: int(a.y).toVar(), dust: a.z, col: c.xyz, w: c.w, near };
+  }
+
+  /** The pieces' own colour (albedo) at a profile sample. */
+  private iceColour(near: N): N {
+    return textureLoad(this.tex.prof, ivec2(near, int(2))).xyz;
   }
 
   /** A law's (q, sMin, sMax, cap). */
@@ -284,21 +304,20 @@ export class RingNear {
     return dot(v, vec4(one(0), one(1), one(2), one(3)));
   }
 
-  /** tau share below radius s under a law row (sim/ringfield.ts tauShareBelow; q = 3 taken as 3 - 1e-4). */
-  private static share(lr: N, s: N): N {
-    const a0 = float(3).sub(lr.x);
-    const a = select(abs(a0).lessThan(1e-4), float(1e-4), a0);
-    const sc = clamp(s, lr.y, lr.z);
-    const lo = pow(lr.y, a);
-    return clamp(pow(sc, a).sub(lo).div(pow(lr.z, a).sub(lo)), 0, 1);
+  /** A law's tau-share powers: (3 - q, sMin^(3-q), sMax^(3-q), 0). */
+  private lawPow(law: N): N {
+    return textureLoad(this.tex.law, ivec2(law, int(4)));
   }
 
-  /** Optical depth an eye d metres away does not see as pieces (sim/ringfield.ts unresolvedTau). */
-  private unresolved(tau: N, lr: N, d: N): N {
-    const top = S0 * Math.pow(2, CLASSES);
+  /**
+   * Optical depth an eye d metres away does not see as pieces (sim/ringfield.ts
+   * unresolvedTau; every law's largest piece is under the largest class, so the
+   * share above it is 0). lr: the law's row, lp: its powers.
+   */
+  private unresolved(tau: N, lr: N, lp: N, d: N): N {
     const made = min(tau, lr.w);
-    const sCut = clamp(d.div(this.u.kRes.mul(FADE_MID)), S0, top);
-    const share = min(RingNear.share(lr, sCut).add(float(1).sub(RingNear.share(lr, float(top)))), 1);
+    const sCut = clamp(d.div(this.u.kRes.mul(FADE_MID)), lr.y, lr.z);
+    const share = clamp(pow(sCut, lp.x).sub(lp.y).div(lp.z.sub(lp.y)), 0, 1);
     return made.mul(share).add(tau.sub(made));
   }
 
@@ -313,12 +332,37 @@ export class RingNear {
     return select(tc.lessThanEqual(0), float(1), smoothstep(pen.negate().add(eq), pen.add(eq), miss));
   }
 
-  /** Sunlight left after the layer between height z and the sunlit face: exp(-tau Q(z/sigma)/mu0) (Q by a logistic fit). */
-  private selfShadow(tau: N, z: N, sigma: N): N {
+  /** Share of the layer's optical depth between height z and the sunlit face (the Gaussian's tail, by a logistic fit). */
+  private above(z: N, sigma: N): N {
     const mu0s = dot(this.u.sun, this.u.eZ);
     const zs = z.mul(select(mu0s.greaterThanEqual(0), float(1), float(-1)));
-    const above = float(1).div(exp(clamp(zs.div(sigma).mul(1.702), -30, 30)).add(1));
-    return exp(tau.mul(above).negate().div(max(abs(mu0s), 0.02)));
+    return float(1).div(exp(clamp(zs.div(sigma).mul(1.702), -30, 30)).add(1));
+  }
+
+  /** Sunlight left after the layer between height z and the sunlit face: exp(-tau Q(z/sigma)/mu0). */
+  private selfShadow(tau: N, z: N, sigma: N): N {
+    return exp(tau.mul(this.above(z, sigma)).negate().div(max(abs(dot(this.u.sun, this.u.eZ)), 0.02)));
+  }
+
+  /** The sheet's own glow at height z (I/F): the lit face's on the sunlit side, the unlit face's on the other, blended through the layer. */
+  private glow(z: N, sigma: N): N {
+    return mix(this.u.fillLit, this.u.fillUnlit, this.above(z, sigma));
+  }
+
+  /**
+   * Frosty ice's response to a light from direction l (cosine to the normal mu0)
+   * seen from direction v (cosine mu), per unit irradiance x albedo: half a
+   * softened Lambert (light wraps a little round the terminator, as in a
+   * porous, translucent regolith), half Lommel-Seeliger (the flat, bright-limbed
+   * look of snow and regolith), and a faint forward-scattered rim when the
+   * piece is lit from behind (cosPhase < 0).
+   */
+  private static frost(mu0: N, mu: N, cosPhase: N): N {
+    const wrap = clamp(mu0.add(0.2).div(1.2), 0, 1);
+    const m0 = max(mu0, 0);
+    const ls = min(m0.mul(2).div(m0.add(max(mu, 0.05))), 1.6);
+    const rim = pow(float(1).sub(clamp(mu, 0, 1)), 3).mul(max(cosPhase.negate(), 0)).mul(0.25);
+    return wrap.mul(wrap).mul(0.55).add(ls.mul(0.45)).add(rim);
   }
 
   /** Gaussian layer density (per m) at height z. */
@@ -326,14 +370,19 @@ export class RingNear {
     return exp(z.mul(z).div(sigma.mul(sigma).mul(-2))).div(sigma.mul(Math.sqrt(2 * Math.PI)));
   }
 
-  /** The ring photometry's source in I/F units (render/rings.ts): w/4 (P + H H - 1) sunlight + Saturnshine. */
-  private source(w: N, dust: N, mu: N, cosPhase: N, sunT: N): N {
+  /**
+   * The ring photometry's source in I/F units (render/rings.ts): w/4 (P + H H - 1)
+   * sunlight + Saturnshine, and where the direct sunlight has gone (the unlit
+   * side of the layer), the sheet's diffuse glow scattered on (glow, I/F).
+   * hgP, hgD: the two phase functions, when the caller has them per ray.
+   */
+  private source(w: N, dust: N, mu: N, cosPhase: N, sunT: N, glow: N, hgP?: N, hgD?: N): N {
     const hg = (g: number) => float(1 - g * g).div(pow(float(1 + g * g).add(cosPhase.mul(2 * g)), 1.5)); // -cosPhase is the scattering cosine
     const H = (m: N) => m.mul(2).add(1).div(m.mul(2).mul(sqrt(max(float(1).sub(w), 0))).add(1));
     const mu0 = max(abs(dot(this.u.sun, this.u.eZ)), 0.02);
-    const P = mix(hg(PHASE_G.particles), hg(PHASE_G.dust), dust);
+    const P = mix(hgP ?? hg(PHASE_G.particles), hgD ?? hg(PHASE_G.dust), dust);
     const M = P.add(H(mu).mul(H(mu0))).sub(1);
-    return w.div(4).mul(M.mul(sunT).add(this.u.shine));
+    return w.div(4).mul(M.mul(sunT).add(this.u.shine).add(glow.mul(float(1).sub(sunT)).mul(4)));
   }
 
   /**
@@ -358,14 +407,23 @@ export class RingNear {
   }
 
   /** Fog between the eye and a piece d away at height z: transmittance and in-scattered radiance (vec3). */
-  private fog(d: N, z: N, tau: N, lr: N, col: N, w: N, dust: N, sigma: N, cosPhase: N, lit: N): { T: N; S: N } {
+  private fog(d: N, z: N, tau: N, lr: N, lp: N, col: N, w: N, dust: N, sigma: N, cosPhase: N, lit: N): { T: N; S: N } {
     const zMid = z.add(this.u.zEye).mul(0.5);
-    const tu = this.unresolved(tau, lr, d.mul(0.5));
-    const t = tu.mul(RingNear.layer(zMid, sigma)).mul(d);
-    const T = exp(t.negate());
+    const tu = this.unresolved(tau, lr, lp, d.mul(0.5));
+    const t = tu.mul(RingNear.slab(this.u.zEye, z, d, sigma));
+    const T = exp(t.negate()).toVar();
     // (A mean slant of 0.5 for the short paths to pieces.)
-    const S = col.div(w).mul(this.source(w, dust, float(0.5), cosPhase, this.selfShadow(tau, zMid, sigma).mul(lit))).mul(this.u.sunI.div(Math.PI));
+    const S = col.div(w).mul(this.source(w, dust, float(0.5), cosPhase, this.selfShadow(tau, zMid, sigma).mul(lit), this.glow(zMid, sigma))).mul(this.u.sunI.div(Math.PI));
     return { T, S: S.mul(float(1).sub(T)) };
+  }
+
+  /** Path length weighted by the layer's density (per unit tau, so tau x this is the optical depth) between heights z1 and z2, d apart: exact for the Gaussian. */
+  private static slab(z1: N, z2: N, d: N, sigma: N): N {
+    const Phi = (z: N) => float(1).div(exp(clamp(z.div(sigma).mul(-1.702), -30, 30)).add(1));
+    const dz = z2.sub(z1);
+    const steep = d.mul(Phi(z2).sub(Phi(z1)).div(select(abs(dz).lessThan(1e-6), float(1e-6), dz)));
+    const flat = RingNear.layer(z1.add(z2).mul(0.5), sigma).mul(d);
+    return select(abs(dz).greaterThan(sigma.mul(0.1)), steep, flat);
   }
 
   // ---------- the sprites ----------
@@ -404,68 +462,77 @@ export class RingNear {
       const col = int(cell.mod(cols)), row = int(cell.div(cols));
       const idx = int(U.laneEye).sub(int(cols.div(uint(2)))).add(col).toVar();
       const rowRel = row.sub(int(rows.div(uint(2))));
-      const ln = this.lane(idx);
-      const len = uLen.element(k);
-      const fl = floor(ln.y.div(len));
+      const ln = this.lane(idx).toVar();
+      const len = uLen.element(k).toVar();
+      const fl = floor(ln.y.div(len)).toVar();
       // The cell's seed (sim/ringfield.ts cellSeed): lane and row as 32-bit integers.
       const L = uint(U.L0hi).mul(uint(65536)).add(uint(U.L0lo)).add(uint(idx));
       const R = uint(ln.x).mul(uint(uBlk.element(k))).add(uint(fl)).add(uint(rowRel));
       const salt = uint(k.add(int(1))).mul(uint(0x9e3779b9));
       const seed = RingNear.pcg(RingNear.pcg(L.bitXor(salt)).bitXor(R));
-      const h0 = RingNear.pcg(seed.add(slot));
+      const h0 = RingNear.pcg(seed.add(slot)).toVar();
       // Where the lane is in the profile: its optical depth and size law.
       const pr = this.profile(U.xBase.add(float(idx).mul(LANE / step_)));
-      const lr = this.lawRow(pr.law);
+      const lr = this.lawRow(pr.law).toVar();
       const p = this.perTau(pr.law, k).mul(min(pr.tau, lr.w)).mul(len.mul(LANE / SLOTS));
       const exists = RingNear.unit(h0).lessThan(p).and(idx.greaterThanEqual(int(0))).and(idx.lessThan(int(LANES)));
-      const h1 = RingNear.pcg(h0), h2 = RingNear.pcg(h1), h3 = RingNear.pcg(h2), h4 = RingNear.pcg(h3), h5 = RingNear.pcg(h4), h6 = RingNear.pcg(h5), h7 = RingNear.pcg(h6);
-      const sk = float(S0).mul(pow(float(2), float(k)));
-      const lo = max(sk, lr.y), hi = min(sk.mul(2), lr.z), q1 = float(1).sub(lr.x);
-      const lo1 = pow(lo, q1), hi1 = pow(max(hi, lo), q1);
-      const s = pow(lo1.add(RingNear.unit(h1).mul(hi1.sub(lo1))), float(1).div(q1)).toVar();
-      const dU = float(rowRel).mul(len).add(RingNear.unit(h2).mul(len)).sub(ln.y.sub(fl.mul(len)));
-      const a0 = U.rEye.add(U.laneOff).add(float(idx).mul(LANE));
-      const nOrb = sqrt(float(this.field.mu).div(a0.mul(a0).mul(a0)));
-      const sz = float(DISPERSION).div(nOrb), sr = min(sz, uCap.element(k));
-      const X = sr.mul(sqrt(log(float(1).sub(RingNear.unit(h3).mul(X_TAIL))).mul(-2)));
-      const Z = sz.mul(sqrt(log(float(1).sub(RingNear.unit(h5))).mul(-2)));
-      const pl = this.place(idx, dU, X, RingNear.unit(h4).mul(2 * Math.PI), Z, RingNear.unit(h6).mul(2 * Math.PI), ln.z);
-      const d = length(pl.rel).toVar();
-      // Drawn from the mesh reach (for the classes meshes take) to kRes s, fading over the last fifth.
-      const reach = U.kRes.mul(s);
-      const fade = float(1).sub(smoothstep(reach.mul(FADE_IN), reach, d));
-      const meshTakes = select(k.greaterThanEqual(int(MESH_CLASS)), step(d, U.kMesh.mul(s)), float(0));
-      const vis = select(exists, fade.mul(float(1).sub(meshTakes)), float(0)).toVar();
-      // A sprite never smaller than a pixel and a half across: what it lacks in size it gives up in alpha (same cross-section).
-      const rDraw = max(s, U.pix.mul(d).mul(0.75));
-      const cover = s.div(rDraw).mul(s.div(rDraw));
-      // Light: the Sun (planet's shadow, the layer above), Saturnshine, the sheet's glow; fog to the eye.
-      const pp = U.pe.add(pl.rel);
-      const lit = this.sunlit(pp);
-      const sunT = this.selfShadow(pr.tau, pl.z, sz).mul(lit);
-      const shade = float(0.85).add(RingNear.unit(RingNear.pcg(h7)).mul(0.3)); // as the CPU's (the meshes' o3.x)
-      const alb = pr.col.mul(shade);
-      const back = pl.rel.negate().div(max(d, 1e-3));
-      const toCam = (v: N) => vec3(dot(v, U.camR), dot(v, U.camU), dot(v, back));
-      const cosPhase = dot(U.sun, back);
-      const fg = this.fog(d, pl.z, pr.tau, lr, pr.col, pr.w, pr.dust, sz, cosPhase, lit);
-      const E = U.sunI.div(Math.PI);
-      v0.assign(vec4(attribute('position', 'vec3').xy, vis.mul(cover), fg.T));
-      v1.assign(toCam(U.sun));
-      v2.assign(alb.mul(sunT).mul(E));
-      v3.assign(toCam(U.toPlanet));
-      v4.assign(alb.mul(U.shine).mul(E));
-      v5.assign(alb.mul(U.fill).mul(E).mul(0.5).mul(fg.T).add(fg.S));
-      const corner = attribute('position', 'vec3');
-      const off = U.camR.mul(corner.x).add(U.camU.mul(corner.y)).mul(rDraw).mul(step(1e-6, vis));
-      return pl.rel.add(off);
+      // Most slots are empty (about 70% in the A ring, more elsewhere): those stop here, as a point off nowhere.
+      const out = vec3(0).toVar();
+      v0.assign(vec4(0));
+      v1.assign(vec3(0)); v2.assign(vec3(0)); v3.assign(vec3(0)); v4.assign(vec3(0)); v5.assign(vec3(0));
+      If(exists, () => {
+        const h1 = RingNear.pcg(h0), h2 = RingNear.pcg(h1), h3 = RingNear.pcg(h2), h4 = RingNear.pcg(h3), h5 = RingNear.pcg(h4), h6 = RingNear.pcg(h5), h7 = RingNear.pcg(h6);
+        const sk = float(S0).mul(pow(float(2), float(k)));
+        const lo = max(sk, lr.y), hi = min(sk.mul(2), lr.z), q1 = float(1).sub(lr.x);
+        const lo1 = pow(lo, q1), hi1 = pow(max(hi, lo), q1);
+        const s = pow(lo1.add(RingNear.unit(h1).mul(hi1.sub(lo1))), float(1).div(q1)).toVar();
+        const dU = float(rowRel).mul(len).add(RingNear.unit(h2).mul(len)).sub(ln.y.sub(fl.mul(len)));
+        const a0 = U.rEye.add(U.laneOff).add(float(idx).mul(LANE));
+        const nOrb = sqrt(float(this.field.mu).div(a0.mul(a0).mul(a0)));
+        const sz = float(DISPERSION).div(nOrb), sr = min(sz, uCap.element(k));
+        const X = sr.mul(sqrt(log(float(1).sub(RingNear.unit(h3).mul(X_TAIL))).mul(-2)));
+        const Z = sz.mul(sqrt(log(float(1).sub(RingNear.unit(h5))).mul(-2)));
+        const pl = this.place(idx, dU, X, RingNear.unit(h4).mul(2 * Math.PI), Z, RingNear.unit(h6).mul(2 * Math.PI), ln.z);
+        const d = length(pl.rel).toVar();
+        // Light: the Sun (planet's shadow, the layer above), Saturnshine, the sheet's glow; fog to the eye.
+        const lit = this.sunlit(U.pe.add(pl.rel));
+        const back = pl.rel.negate().div(max(d, 1e-3));
+        const cosPhase = dot(U.sun, back);
+        const fg = this.fog(d, pl.z, pr.tau, lr, this.lawPow(pr.law), pr.col, pr.w, pr.dust, sz, cosPhase, lit);
+        // Drawn from the mesh reach (for the classes meshes take) to kRes s, fading over the last fifth; not when the fog hides it.
+        const reach = U.kRes.mul(s);
+        const fade = float(1).sub(smoothstep(reach.mul(FADE_IN), reach, d));
+        const meshTakes = select(k.greaterThanEqual(int(MESH_CLASS)), step(d, U.kMesh.mul(s)), float(0));
+        const vis = fade.mul(float(1).sub(meshTakes)).mul(step(0.015, fg.T)).toVar();
+        // A sprite never smaller than a pixel and a half across: what it lacks in size it gives up in alpha (same cross-section).
+        const rDraw = max(s, U.pix.mul(d).mul(0.75));
+        const cover = s.div(rDraw).mul(s.div(rDraw));
+        const sunT = this.selfShadow(pr.tau, pl.z, sz).mul(lit);
+        const shade = float(0.92).add(RingNear.unit(RingNear.pcg(h7)).mul(0.16)); // as the CPU's (the meshes' o3.x)
+        const alb = this.iceColour(pr.near).mul(shade);
+        const toCam = (v: N) => vec3(dot(v, U.camR), dot(v, U.camU), dot(v, back));
+        const E = U.sunI.div(Math.PI);
+        v0.assign(vec4(attribute('position', 'vec3').xy, vis.mul(cover), fg.T));
+        v1.assign(toCam(U.sun));
+        v2.assign(alb.mul(sunT).mul(E));
+        v3.assign(toCam(U.toPlanet));
+        v4.assign(alb.mul(U.shine).mul(E));
+        v5.assign(alb.mul(this.glow(pl.z, sz)).mul(E).mul(0.6).mul(fg.T).add(fg.S));
+        const corner = attribute('position', 'vec3');
+        const off = U.camR.mul(corner.x).add(U.camU.mul(corner.y)).mul(rDraw).mul(step(1e-6, vis));
+        out.assign(pl.rel.add(off));
+      });
+      return out;
     })();
     mat.colorNode = Fn(() => {
       const q = v0.xy;
       const r2 = dot(q, q);
-      const cov = float(1).sub(smoothstep(0.8, 1, r2));
+      const cov = float(1).sub(smoothstep(0.7, 1, r2));
       const nrm = vec3(q.x, q.y, sqrt(max(float(1).sub(r2), 0)));
-      const c = v2.mul(max(dot(nrm, v1), 0)).add(v4.mul(max(dot(nrm, v3), 0))).mul(v0.w).add(v5);
+      // Frosty ice: the eye looks along +z in the sprite's frame; v1.z is the phase angle's cosine.
+      const sunR = RingNear.frost(dot(nrm, v1), nrm.z, v1.z);
+      const shineR = RingNear.frost(dot(nrm, v3), nrm.z, v3.z);
+      const c = v2.mul(sunR).add(v4.mul(shineR)).mul(v0.w).add(v5);
       return vec4(c, v0.z.mul(cov));
     })();
     // One triangle round the unit circle per instance (its corners 2 from the centre: the circle is inscribed).
@@ -499,26 +566,30 @@ export class RingNear {
       const pl = this.place(idx, dU, o2.x, o2.y, o2.z, o2.w, ln.z);
       const s = o1.w;
       const d = length(pl.rel);
-      const vis = step(d, U.kMesh.mul(s));
       const pr = this.profile(U.xBase.add(float(idx).mul(LANE / step_)));
       const lr = this.lawRow(pr.law);
       const a0 = U.rEye.add(U.laneOff).add(float(idx).mul(LANE));
       const sz = float(DISPERSION).div(sqrt(float(this.field.mu).div(a0.mul(a0).mul(a0))));
       const lit = this.sunlit(U.pe.add(pl.rel));
       const back = pl.rel.negate().div(max(d, 1e-3));
-      const fg = this.fog(d, pl.z, pr.tau, lr, pr.col, pr.w, pr.dust, sz, dot(U.sun, back), lit);
-      const alb = pr.col.mul(o3.x);
+      const fg = this.fog(d, pl.z, pr.tau, lr, this.lawPow(pr.law), pr.col, pr.w, pr.dust, sz, dot(U.sun, back), lit);
+      // Out past the mesh reach the sprites draw it; deep in the fog nothing does.
+      const vis = step(d, U.kMesh.mul(s)).mul(step(0.01, fg.T));
+      const alb = this.iceColour(pr.near).mul(o3.x);
       const E = U.sunI.div(Math.PI);
       vSun.assign(alb.mul(this.selfShadow(pr.tau, pl.z, sz).mul(lit)).mul(E));
       vShine.assign(alb.mul(U.shine).mul(E));
-      vAdd.assign(alb.mul(U.fill).mul(E).mul(0.5).mul(fg.T).add(fg.S));
+      vAdd.assign(alb.mul(this.glow(pl.z, sz)).mul(E).mul(0.6).mul(fg.T).add(fg.S));
       vT.assign(fg.T);
       return positionLocal.mul(vis).add(pl.rel);
     })();
     mat.colorNode = Fn(() => {
       const nrm = normalize(normalWorld);
+      const view = normalize(positionWorld).negate(); // the eye is at the origin
+      const mu = dot(nrm, view);
       const ao = attribute('color', 'vec3');
-      const c = vSun.mul(max(dot(nrm, U.sun), 0)).add(vShine.mul(max(dot(nrm, U.toPlanet), 0))).mul(vT).add(vAdd);
+      const cp = dot(U.sun, view), cs = dot(U.toPlanet, view);
+      const c = vSun.mul(RingNear.frost(dot(nrm, U.sun), mu, cp)).add(vShine.mul(RingNear.frost(dot(nrm, U.toPlanet), mu, cs))).mul(vT).add(vAdd);
       return vec4(c.mul(ao), 1);
     })();
     // Two banks of the 18 meshes: one drawn while the other's lists are made, over as many frames as that takes.
@@ -557,52 +628,61 @@ export class RingNear {
 
   // ---------- the haze ----------
 
-  private buildHaze(): THREE.Mesh {
+  private buildHaze(steps: number): THREE.Mesh {
     const U = this.u, R = this.field.R, eq = this.eq, kq = eq / this.pol - 1;
     const mat = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, side: THREE.BackSide, fog: false });
     mat.colorNode = Fn(() => {
       const dir = normalize(positionWorld).toVar();
-      const uz = dot(dir, U.eZ).toVar();
+      // The ray in the eye's frame (out, along, north): heights and radii from the eye's own (float64-made) height
+      // and radius, never from the planet-centred position (float32 holds that only to 8 m, as thick as the layer).
+      const uz = dot(dir, U.eZ).toVar(), ua = dot(dir, U.eR).toVar(), ub = dot(dir, U.eL).toVar();
       const ze = U.zEye;
       const zc = float(4 * sigmaMax(R, this.field.mu)); // the layer's edge for every radius (its sigma is largest outermost)
+      const inside = abs(ze).lessThan(zc);
       // Where the ray is inside the layer (|z| < 4 sigma).
       const uzs = select(abs(uz).lessThan(1e-7), float(1e-7), uz);
       const dA = zc.negate().sub(ze).div(uzs), dB = zc.sub(ze).div(uzs);
       const d0 = max(min(dA, dB), 0.25).toVar();
       const d1 = min(max(dA, dB), HAZE_FAR).toVar();
-      // ...and short of the planet (its spheroid stretched to a sphere along the pole).
+      // ...and short of the planet (its spheroid stretched to a sphere along the pole; km are enough here).
       const pq = U.pe.add(U.eZ.mul(dot(U.pe, U.eZ).mul(kq)));
       const dq = dir.add(U.eZ.mul(uz.mul(kq)));
       const qa = dot(dq, dq), qb = dot(pq, dq), qc = dot(pq, pq).sub(eq * eq);
       const disc = qb.mul(qb).sub(qa.mul(qc));
       const tHit = qb.negate().sub(sqrt(max(disc, 0))).div(qa);
       d1.assign(select(disc.greaterThan(0).and(tHit.greaterThan(0)), min(d1, tHit), d1));
-      const ok = d1.greaterThan(d0);
-      const ratio = max(d1.div(d0), 1.000001);
-      const mu = max(abs(uz), 0.02);
-      const cosPhase = dot(U.sun, dir.negate());
-      // The planet's shadow, taken once per ray at a point typical of what it sees.
-      const dm = min(sqrt(d0.mul(d1)), 5000);
-      const lit = this.sunlit(U.pe.add(dir.mul(dm)));
       const T = float(1).toVar(), acc = vec3(0).toVar();
-      Loop(HAZE_STEPS, ({ i }: { i: N }) => {
-        const fa = float(i).div(HAZE_STEPS), fb = float(i).add(1).div(HAZE_STEPS), fm = float(i).add(0.5).div(HAZE_STEPS);
-        const t = d0.mul(pow(ratio, fm));
-        const ds = d0.mul(pow(ratio, fb).sub(pow(ratio, fa)));
-        const P = U.pe.add(dir.mul(t));
-        const z = dot(P, U.eZ);
-        const rr = length(P.sub(U.eZ.mul(z)));
-        const pr = this.profile(rr.sub(R.inner).div(R.step));
-        const lr = this.lawRow(pr.law);
-        const sig = float(DISPERSION).div(sqrt(float(this.field.mu).div(rr.mul(rr).mul(rr))));
-        const dt = this.unresolved(pr.tau, lr, t).mul(RingNear.layer(z, sig)).mul(ds);
-        const S = this.source(pr.w, pr.dust, mu, cosPhase, this.selfShadow(pr.tau, z, sig).mul(lit));
-        const e = exp(dt.negate());
-        acc.addAssign(pr.col.div(pr.w).mul(S).mul(T.mul(float(1).sub(e))));
-        T.mulAssign(e);
+      // Rays that miss the layer (half the sky, from above it) cost nothing more.
+      If(d1.greaterThan(d0), () => {
+        const ratio = max(d1.div(d0), 1.000001).toVar();
+        const mu = max(abs(uz), 0.02).toVar();
+        const cosPhase = dot(U.sun, dir.negate()).toVar();
+        const hg = (g: number) => float(1 - g * g).div(pow(float(1 + g * g).add(cosPhase.mul(2 * g)), 1.5));
+        const hgP = hg(PHASE_G.particles).toVar(), hgD = hg(PHASE_G.dust).toVar();
+        // Steps: from inside the layer, spaced geometrically (metres near, kilometres far); from outside, evenly
+        // across the crossing (even in height, which is what the Gaussian needs).
+        const at = (f: N) => select(inside, d0.mul(pow(ratio, f)), mix(d0, d1, f));
+        Loop(steps, ({ i }: { i: N }) => {
+          const ta = at(float(i).div(steps)), tb = at(float(i).add(1).div(steps));
+          const tm = ta.add(tb).mul(0.5);
+          const za = ze.add(uz.mul(ta)), zb = ze.add(uz.mul(tb)), zm = za.add(zb).mul(0.5);
+          const x = U.rEye.add(ua.mul(tm)), y = ub.mul(tm);
+          const rr = sqrt(x.mul(x).add(y.mul(y)));
+          const pr = this.profile(rr.sub(R.inner).div(R.step));
+          const lr = this.lawRow(pr.law), lp = this.lawPow(pr.law);
+          const sig = float(DISPERSION).div(sqrt(float(this.field.mu).div(rr.mul(rr).mul(rr))));
+          const dt = this.unresolved(pr.tau, lr, lp, tm).mul(RingNear.slab(za, zb, tb.sub(ta), sig));
+          // The planet's shadow at each sample (the far ring can be in it when the near ring is not; km are enough here).
+          const lit = this.sunlit(U.pe.add(dir.mul(tm)));
+          const S = this.source(pr.w, pr.dust, mu, cosPhase, this.selfShadow(pr.tau, zm, sig).mul(lit), this.glow(zm, sig), hgP, hgD);
+          const e = exp(dt.negate());
+          acc.addAssign(pr.col.div(pr.w).mul(S).mul(T.mul(float(1).sub(e))));
+          T.mulAssign(e);
+          If(T.lessThan(0.003), () => { Break(); });
+        });
       });
-      const alpha = select(ok, float(1).sub(T), float(0)).mul(U.haze);
-      const rad = select(ok, acc, vec3(0)).mul(U.sunI.div(Math.PI)).mul(U.haze);
+      const alpha = float(1).sub(T).mul(U.haze);
+      const rad = acc.mul(U.sunI.div(Math.PI)).mul(U.haze);
       return vec4(rad.div(max(alpha, 1e-5)), alpha);
     })();
     const mesh = new THREE.Mesh(new THREE.SphereGeometry(HAZE_RADIUS, 48, 24), mat);
@@ -614,7 +694,7 @@ export class RingNear {
 
   // ---------- per frame ----------
 
-  /** Change the sprite budget: 'low' (about 0.5 M slots), 'medium' (0.9 M), 'high' (1.5 M). */
+  /** Change the budgets: sprites (kRes), mesh reach and haze samples. Low: about 0.3 M sprite slots, medium 0.54 M, high 1.5 M. */
   setQuality(q: RingQuality): void {
     this.quality = q;
     this.u.kRes.value = QUALITY_K[q];
@@ -627,6 +707,14 @@ export class RingNear {
     }
     this.sprites = this.buildSprites();
     this.group.add(this.sprites);
+    if (this.haze) {
+      this.group.remove(this.haze);
+      this.haze.geometry.dispose();
+      (this.haze.material as THREE.Material).dispose();
+    }
+    this.haze = this.buildHaze(QUALITY_HAZE[q]);
+    this.group.add(this.haze);
+    this.built = null; // the mesh reach changed: list again
     this.L0 = NaN; // the windows changed: re-centre the lane table
   }
 
@@ -704,13 +792,18 @@ export class RingNear {
     U.shine.value = planetShine(this.scratch.eyeP, sunP, this.eq, PLANET_ALBEDO[this.def.id] ?? 0.4).share;
     const tau = this.field.tau(rho);
     const reg = regionAt(R, rho);
-    U.fill.value = tau > 0 ? ringReflectance(tau, reg?.albedo ?? 0.5, reg?.dust ?? 0, sunP.z, 0.5, 0).iof : 0;
+    // The sheet's glow on its two faces (I/F, seen at 60 degrees from the plane's normal): pieces and haze take the one of their side.
+    const mu0s = sunP.z === 0 ? 1e-3 : sunP.z;
+    U.fillLit.value = tau > 0 ? ringReflectance(tau, reg?.albedo ?? 0.5, reg?.dust ?? 0, mu0s, Math.sign(mu0s) * 0.5, 0).iof : 0;
+    U.fillUnlit.value = tau > 0 ? ringReflectance(tau, reg?.albedo ?? 0.5, reg?.dust ?? 0, mu0s, -Math.sign(mu0s) * 0.5, 0).iof : 0;
     // Haze in, R1's disc out, as the eye comes down to the plane.
     const h = Math.abs(pz);
     const hz = 1 - smooth(HAZE_FULL, 20e3, h);
     U.haze.value = hz;
     discFade(this.def.id).value = 1 - hz;
-    this.haze.visible = hz > 0;
+    this.haze!.visible = hz > 0 && this.parts.haze;
+    this.sprites!.visible = this.parts.sprites;
+    for (const m of this.banks[this.front]) m.mesh.visible = this.parts.meshes;
     this.stats.haze = hz;
     this.stats.region = reg?.name ?? 'outside the rings';
     this.stats.tau = tau;
@@ -763,8 +856,9 @@ export class RingNear {
     // Mesh reach: K_MESH, less in a dense ring so the meshes stay within their buffers.
     const lr = F.lawAt(rho);
     let est = 0;
-    for (let k = MESH_CLASS; k < CLASSES; k++) est += F.perTau[lr.index][k] * F.tauMade(rho) * Math.PI * Math.pow(K_MESH * 1.5 * S0 * Math.pow(2, k), 2);
-    const kMesh = Math.min(K_MESH, K_MESH * Math.sqrt(40000 / Math.max(1, est)));
+    const kq = QUALITY_MESH[this.quality];
+    for (let k = MESH_CLASS; k < CLASSES; k++) est += F.perTau[lr.index][k] * F.tauMade(rho) * Math.PI * Math.pow(kq * 1.5 * S0 * Math.pow(2, k), 2);
+    const kMesh = Math.min(kq, kq * Math.sqrt(MESH_BUDGET[this.quality] / Math.max(1, est)));
     const back = this.banks[1 - this.front];
     for (const m of back) m.n = 0;
     this.job = { t, lambda, rho, z, kMesh, L0: this.L0, k: CLASSES - 1, L: NaN, drawn: 0, ms: 0, frames: 0 };
@@ -835,7 +929,7 @@ export class RingNear {
         m.mesh.instanceMatrix.needsUpdate = true;
         m.o1.needsUpdate = m.o2.needsUpdate = m.o3.needsUpdate = true;
       }
-      m.mesh.visible = true;
+      m.mesh.visible = this.parts.meshes;
     }
     for (const m of this.banks[this.front]) m.mesh.visible = false;
     this.front = 1 - this.front;
@@ -856,7 +950,7 @@ export class RingNear {
   /** Draw calls the near field makes now. */
   drawCalls(): number {
     if (!this.group.visible) return 0;
-    return 1 + (this.haze.visible ? 1 : 0) + this.banks[this.front].filter((m) => m.mesh.count > 0).length;
+    return (this.sprites?.visible ? 1 : 0) + (this.haze?.visible ? 1 : 0) + this.banks[this.front].filter((m) => m.mesh.visible && m.mesh.count > 0).length;
   }
 }
 

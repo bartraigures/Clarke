@@ -164,7 +164,7 @@ export interface RingPiece {
   phi: number;
   Z: number;
   psi: number;
-  /** Shape (0..5), and a brightness factor (about 0.85 - 1.15). */
+  /** Shape (0..5), and a brightness factor (0.92 - 1.08). */
   shape: number;
   shade: number;
   /** Three more hash values, for orientation (renderer). */
@@ -299,7 +299,7 @@ export class RingField {
         Z: sz * Math.sqrt(-2 * Math.log(1 - unit(h5))),
         psi: TAU * unit(h6),
         shape: h7 % 6,
-        shade: 0.85 + 0.3 * unit(pcg(h7)),
+        shade: 0.92 + 0.16 * unit(pcg(h7)),
         h: [pcg(h7 ^ 0x51ed27), pcg(h7 ^ 0x2c1b3c6d), pcg(h7 ^ 0x297a2d39)],
       });
     }
@@ -411,7 +411,11 @@ export class RingField {
 }
 
 /** Sprite resolution factors by quality: a piece of radius s is drawn out to kRes s (then haze). */
-export const QUALITY_K = { low: 300, medium: 400, high: 550 } as const;
+export const QUALITY_K = { low: 220, medium: 300, high: 550 } as const;
+/** Mesh reach by quality: a piece of 32 cm and up is a mesh out to kMesh s (at most K_MESH), then a sprite. */
+export const QUALITY_MESH = { low: 90, medium: 140, high: 300 } as const;
+/** Haze samples along each view ray, by quality. */
+export const QUALITY_HAZE = { low: 6, medium: 8, high: 12 } as const;
 export type RingQuality = keyof typeof QUALITY_K;
 
 /**
@@ -432,5 +436,5 @@ export function windowOf(k: number, kRes: number, sigmaMax: number): { cols: num
 /** Rings' largest sigma (m): DISPERSION over the slowest mean motion in the profile. */
 export const sigmaMax = (R: Rings, mu: number) => DISPERSION / Math.sqrt(mu / Math.pow(R.outer, 3));
 
-/** Mesh reach: a piece of radius s is a mesh out to kMesh s. */
+/** Mesh reach at most (high quality): a piece of radius s is a mesh out to kMesh s. */
 export const K_MESH = 300;
