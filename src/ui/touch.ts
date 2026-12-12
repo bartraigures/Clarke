@@ -31,6 +31,8 @@ body.mapopen #touchpad { display: none; }
   bottom: calc(120px + env(safe-area-inset-bottom)) !important; max-height: 50vh; z-index: 22; }
 #starinfo .close { position: sticky; top: 0; float: right; min-width: 44px; min-height: 44px; font-size: 22px;
   background: rgba(18, 33, 31, 0.95); border: 1px solid #2c4a45; border-radius: 6px; color: #fff; z-index: 1; }
+/* Touch screens in any orientation: long HUD lines wrap instead of running off the edge. */
+#hud { white-space: pre-wrap; max-width: calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)); }
 /* Phones (narrow): a smaller HUD and smaller buttons so it all fits. */
 @media (max-width: 600px) {
   #hud { font-size: 9px; line-height: 1.35; top: calc(4px + env(safe-area-inset-top)) !important; left: 6px !important; white-space: pre-wrap; max-width: calc(100vw - 12px); }
