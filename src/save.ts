@@ -33,8 +33,11 @@ import { isClassId } from './sim/shipclass';
  *      `slot` (which of her host's cradles); saves without one are read as
  *      slot 0, the Packet's one cradle (sim/fleet.ts settleSlots), so the
  *      version stays 5.
+ *   6: arms (src/sim/arms.ts, docs/privateer.md P0). Each stored ship's `stores`
+ *      gains `arms` (hardpoint id to item id); the flown ship's are in the
+ *      `arms` section (main.ts). Older saves have none fitted.
  */
-export const SAVE_VERSION = 5;
+export const SAVE_VERSION = 6;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -126,6 +129,13 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
   3: (s) => ({ ...s, version: 4, moved: [] }),
   // Version 4 had one ship, the Packet: a fleet of one.
   4: (s) => ({ ...s, version: 5, fleet: fleetOfOne() }),
+  // Version 5 had no arms: every stored ship's fittings gain an empty set.
+  5: (s) => ({
+    ...s, version: 6,
+    fleet: s.fleet && Array.isArray(s.fleet.ships)
+      ? { ...s.fleet, ships: s.fleet.ships.map((x: any) => (x && x.stores ? { ...x, stores: { ...x.stores, arms: {} } } : x)) }
+      : s.fleet,
+  }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */
@@ -315,6 +325,7 @@ function check(s: any): void {
       for (const l of arr(st.hold, `${w}.stores.hold`)) { str(obj(l, `${w}.stores.hold`).good, `${w}.stores.hold`); num(l.units, `${w}.stores.hold`); num(l.paid, `${w}.stores.hold`); }
       if (st.gear !== null && typeof st.gear !== 'string') fail(`${w}.stores.gear`);
       if (st.grapple !== null && typeof st.grapple !== 'string') fail(`${w}.stores.grapple`);
+      if (st.arms !== undefined) for (const v of Object.values(obj(st.arms, `${w}.stores.arms`))) if (typeof v !== 'string') fail(`${w}.stores.arms`);
     }
     if (x.carriedBy !== null) str(x.carriedBy, `${w}.carriedBy`);
     // (A cradle slot, since the barque: missing in older saves, which had the Packet's one cradle.)

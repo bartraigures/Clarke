@@ -537,6 +537,8 @@ export interface Account {
   gear: string | null;
   /** Fitted rock grapple (src/sim/grapple.ts GRAPPLE's id), or null/absent. A separate fitting at the nose: it goes with the mining gear. */
   grapple?: string | null;
+  /** Fitted arms (src/sim/arms.ts): hardpoint id to item id. Their mass counts in the ship's (mining.ts shipLoad). */
+  arms?: Record<string, string>;
 }
 
 export interface MarketState {
@@ -557,7 +559,7 @@ export interface Economy {
 
 export function createEconomy(opts: { credits?: number; holdCapacity?: number; hold?: CargoLot[]; gear?: string | null; grapple?: string | null } = {}): Economy {
   const econ: Economy = {
-    account: { credits: opts.credits ?? START_CREDITS, holdCapacity: opts.holdCapacity ?? PACKET_HOLD_TONNES, hold: (opts.hold ?? []).map((l) => ({ ...l })), gear: opts.gear ?? null, grapple: opts.grapple ?? null },
+    account: { credits: opts.credits ?? START_CREDITS, holdCapacity: opts.holdCapacity ?? PACKET_HOLD_TONNES, hold: (opts.hold ?? []).map((l) => ({ ...l })), gear: opts.gear ?? null, grapple: opts.grapple ?? null, arms: {} },
     markets: new Map(),
     sites: new Map(),
     profiles: new Map(),

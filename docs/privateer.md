@@ -1,6 +1,6 @@
 # The privateer: an armed raider that boards and takes prizes: ideas
 
-Status 2026-12-12: **ideas document only, nothing built.** Everything below "Owner's words" is a proposal by Claude, for the owner to pick from. Numbers were worked out by hand or in a throwaway script (not committed), using the game's own figures where they exist (`sim/shipclass.ts`, `sim/npcclass.ts`, `sim/grapple.ts`, `sim/trade.ts`). Sources are listed at the end.
+Status 2026-12-12: **stage P0 built** (the privateer and lugger classes, `sim/raiders.ts`, `sim/shipclass.ts`; arms as fitted items, `sim/arms.ts`; models `render/ships/privateer.ts`, `lugger.ts`, `packetarms.ts` on `raiderkit.ts`; save version 6). Nothing fires yet. **For P4:** both classes are built only at High Dock and Mars Roads (`sim/raiders.ts PRIVATEER_YARDS`) until letters of marque exist; P4 must turn that list into "yards whose authority issues letters". The rest of this document is still ideas. Everything below "Owner's words" is a proposal by Claude, for the owner to pick from. Numbers were worked out by hand or in a throwaway script (not committed), using the game's own figures where they exist (`sim/shipclass.ts`, `sim/npcclass.ts`, `sim/grapple.ts`, `sim/trade.ts`). Sources are listed at the end.
 
 Companion plans: `docs/npcs.md` (the traffic, factions, the revenue cutters, stages N3 contacts, N5 reputation, N6 hostile NPCs), `docs/mining.md` (fitted items, the grapple), `docs/atmospheres.md`, `docs/giants.md`.
 
@@ -375,7 +375,7 @@ A trader player must have answers:
 
 ### Stages (rough sizes)
 
-- **P0: the class and the fittings, no fighting** (about 800 lines plus the model). Privateer and lugger classes, `arms.ts` fittings with mass and price, yards, concept render first, model with a browser pass (budget two). Tests: class figures, fitted mass reduces acceleration.
+- **P0: the class and the fittings, no fighting** (BUILT 2026-12-12; about 800 lines plus the model). Privateer and lugger classes, `arms.ts` fittings with mass and price, yards, concept render first, model with a browser pass (budget two). Tests: class figures, fitted mass reduces acceleration.
 - **P1: subsystems and heat** (about 900 lines). `damage.ts`, `heat.ts`, collisions hitting subsystems, repairs per subsystem, heat bar. Tests: closed-form heat is warp-invariant; a cut radiator throttles the drive.
 - **P2: weapons against a dummy** (about 1,500 lines). `combat.ts`: lasers with diffraction and light-time, slugs, shot, drones, PD; a moored derelict hulk as a target. Tests: hit odds against range and jink match the tables in section 4; same fight at any frame step.
 - **P3: boarding and prizes** (about 1,200 lines). Hull clamp, boarding resolution, prize crews, sailing and towing a prize, prize court and black market, prize into the fleet. Needs NPC ships near the player (N2).

@@ -154,7 +154,7 @@ const last = new WeakMap<Ship, { station: Body; t: number; x: number; y: number;
 /** The deepest-buried hull sphere with the ship's centre at (cx, cy, cz) from the station, or null if clear. */
 function deepest(ship: Ship, station: Body, cx: number, cy: number, cz: number) {
   let worst = 0, at: Vec3 | null = null;
-  for (const s of HULL) {
+  for (const s of ship.hullSpheres ?? HULL) {
     qrotate(ship.q, s.at, p);
     const d = stationClearance(station, cx + p.x, cy + p.y, cz + p.z, ship.t) - s.r;
     if (d < worst) {

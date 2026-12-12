@@ -25,8 +25,12 @@ import { aeroShapeOf, type AeroShape } from './aero';
 import type { AirRating } from './worldground';
 import { SLOTS, type CradleSlot } from './cradles';
 import { BARQUE, BARQUE_PORT } from './barque';
+import { LUGGER, PRIVATEER, PRIVATEER_YARDS, RAIDER_YARD_NOTE } from './raiders';
 
-export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque';
+export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'privateer' | 'lugger';
+
+/** A hull sphere for station collisions (sim/collision.ts): centre in ship axes, m, and radius, m. */
+export interface HullSphere { at: Vec3; r: number }
 
 export interface ShipClass {
   id: ClassId;
@@ -81,6 +85,16 @@ export interface ShipClass {
   entry?: EntryShape;
   /** A built-in ablative shield's ablator when new, kg/m^2 of its face (the air lander's). */
   builtAblator?: number;
+  /** Crew aboard in normal service, as a number (docs/privateer.md: named officers maybe later). */
+  crew: number;
+  /** Extra berths for prize crews (a privateer's: each prize she takes needs some of them to sail her home). */
+  prizeCrew?: number;
+  /** Her hull as spheres for station collisions; unset: the Packet's (sim/collision.ts HULL). */
+  hull?: readonly HullSphere[];
+  /** Built only at these stations' yards (ids); unset: any yard. */
+  yards?: readonly string[];
+  /** Why only those yards, for the refusal. */
+  yardNote?: string;
   /** New from a yard, credits. */
   price: number;
   /** Hired from a station, credits a day (null: not for hire). */
@@ -342,6 +356,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     // Titan's slow, deep air: she enters tail first on her bare hull (docs/atmospheres.md 2.5); never Earth (1 g in 1 g).
     airRating: 'mild',
     cradleRefusal: 'The Packet carries landers; she does not ride on a cradle',
+    crew: 12,
     price: 1_500_000, hirePerDay: null,
   },
   hoy: {
@@ -356,6 +371,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     port: { pos: vec3(TUG_LAYOUT.port.pos.x, 0, 0), axis: vec3(1, 0, 0) },
     fits: { gear: false, grapple: true }, cradles: [], airRating: 'thin',
     cradleRefusal: 'A hoy is 41 m and 450 t fuelled: no cradle takes her',
+    crew: 3,
     price: 180_000, hirePerDay: null,
   },
   lander: {
@@ -375,6 +391,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     // Foil, bare tanks and legs: thin air under power only.
     fits: { gear: false, grapple: false }, cradles: [], airRating: 'thin',
     cradleRefusal: null,
+    crew: 2,
     price: 45_000, hirePerDay: 150,
   },
   lighter: {
@@ -399,6 +416,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     aero: LIGHTER_AERO, entry: LIGHTER_ENTRY,
     // Her ablative shield: 14 t over the 201 m^2 face, about 70 kg/m^2 when new; it wears, and a yard's full repair re-lines it.
     builtAblator: LIGHTER_ABLATOR_TONNES * 1000 / LIGHTER_ENTRY.endOn,
+    crew: 2,
     price: 120_000, hirePerDay: 400,
   },
   barque: {
@@ -417,7 +435,43 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     cradleRefusal: 'A barque is 180 m and 5,000 t fuelled: she carries landers, and no cradle takes her',
     landRefusal: 'A barque never lands: 180 m of open truss and a spinning ring, no legs. Launch a lander from her cradles',
     yardMinRadius: 1500, greatBerth: true,
+    crew: 40,
     price: BARQUE_FIGURES.price, hirePerDay: null,
+  },
+  privateer: {
+    // docs/privateer.md 3.1; her layout and the reasoning in sim/raiders.ts.
+    id: 'privateer', name: 'Privateer',
+    blurb: 'Armed raider: 96 m of open truss with a spinal coilgun, two laser turret mounts, point defence, a drone rack bay and a boarding clamp at the bow. ' +
+      '900 t dry, 10,000 km/s, 2.5 g (2.35 g with her 150 t hold full); a crew of 40 and berths for 20 more as prize crews. Weapons are fitted at a yard. Never lands.',
+    length: PRIVATEER.length, radius: 34,
+    dryTonnes: PRIVATEER.dryTonnes, holdTonnes: PRIVATEER.holdTonnes,
+    tank: { dvCapacity: PRIVATEER.dvCapacity, dvSpent: 0, exhaustVelocity: 1e7 }, accel: PRIVATEER.accel, fixedThrust: false,
+    // Big thruster clusters at bow and stern on a light, long hull: she turns quickly for her size.
+    rcsAccel: 0.4, rcsAngular: 0.08,
+    legs: null, belly: { foot: -PRIVATEER.stern, span: 4 }, noseTip: PRIVATEER.bow, port: PRIVATEER.port,
+    fits: { gear: false, grapple: false }, cradles: [], airRating: 'thin',
+    cradleRefusal: 'A privateer is 96 m and 2,450 t fuelled: no cradle takes her',
+    landRefusal: 'A privateer never lands: an open truss, a shadow shield and a clamp at the bow, no legs',
+    crew: PRIVATEER.crew, prizeCrew: PRIVATEER.prizeCrew, hull: PRIVATEER.hull,
+    yards: PRIVATEER_YARDS, yardNote: RAIDER_YARD_NOTE,
+    price: PRIVATEER.price, hirePerDay: null,
+  },
+  lugger: {
+    // docs/privateer.md 3.7: the small, cheap first privateer.
+    id: 'lugger', name: 'Lugger',
+    blurb: 'Small privateer: 60 m, an open truss round four foil tanks, a patched crew module, one turret mount, one point-defence mount and a boarding clamp at the nose. ' +
+      '360 t dry, 8,000 km/s, 2 g; a 60 t hold; a crew of 15 and berths for 5 more. Never lands.',
+    length: LUGGER.length, radius: 22,
+    dryTonnes: LUGGER.dryTonnes, holdTonnes: LUGGER.holdTonnes,
+    tank: { dvCapacity: LUGGER.dvCapacity, dvSpent: 0, exhaustVelocity: 1e7 }, accel: LUGGER.accel, fixedThrust: false,
+    rcsAccel: 0.5, rcsAngular: 0.15,
+    legs: null, belly: { foot: -LUGGER.stern, span: 3 }, noseTip: LUGGER.bow, port: LUGGER.port,
+    fits: { gear: false, grapple: false }, cradles: [], airRating: 'thin',
+    cradleRefusal: 'A lugger is 60 m and 800 t fuelled: no cradle takes her',
+    landRefusal: 'A lugger never lands: an open truss round her tanks, no legs',
+    crew: LUGGER.crew, prizeCrew: LUGGER.prizeCrew, hull: LUGGER.hull,
+    yards: PRIVATEER_YARDS, yardNote: RAIDER_YARD_NOTE,
+    price: LUGGER.price, hirePerDay: null,
   },
 };
 
@@ -481,6 +535,7 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): voi
   s.noLanding = c.landRefusal ?? null;
   s.greatBerth = !!c.greatBerth;
   s.rcsAngular = c.rcsAngular;
+  s.hullSpheres = c.hull ?? null;
   s.dryKg = c.dryTonnes * 1000;
   s.fixedThrust = c.fixedThrust;
   s.propKg = propellantOf(c) * 1000;

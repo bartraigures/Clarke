@@ -489,6 +489,8 @@ export class Ship {
   noLanding: string | null = null;
   /** Too big for a carrier's ordinary berths: she docks only at its great berths (sim/carrier.ts). */
   greatBerth = false;
+  /** Her hull as spheres for station collisions (her class's, sim/shipclass.ts hull); null: the Packet's (sim/collision.ts HULL). */
+  hullSpheres: readonly { at: Vec3; r: number }[] | null = null;
   /** What the ship was wrecked against, if it was a structure and not a planet. */
   wreckedOn: string | null = null;
   /** Hull integrity, 1 sound to 0 destroyed. Knocks against structures wear it down; a station yard repairs it, for a price (src/sim/trade.ts). */

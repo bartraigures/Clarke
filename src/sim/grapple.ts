@@ -152,6 +152,7 @@ export function fitGrapple(econ: Economy, stationId: string, commit = true, g: G
   const no = (reason: string): GrappleDeal => ({ ok: false, reason, credits: 0, balance: a.credits });
   if (!grappleSoldAt(econ, stationId)) return no('No yard here fits a grapple');
   if (a.grapple) return no(`${grappleById(a.grapple)?.name ?? 'A grapple'} is already fitted`);
+  if (Object.values(a.arms ?? {}).includes('clamp')) return no('The nose takes the rock grapple or the boarding clamp, not both: take the clamp off first');
   if (g.price > a.credits) return no(`${g.name} costs ${g.price.toLocaleString('en-GB')} cr; you have ${Math.round(a.credits).toLocaleString('en-GB')} cr`);
   if (commit) {
     a.credits -= g.price;

@@ -28,6 +28,7 @@ import { CAPTURE, portOf, stationPorts } from './docking';
 import { REACTION_MAX, caloricFraction, cargoMass, dvSpentAt, goodById, type Account, type CargoLot, type GoodId } from './trade';
 import { offsetLatLon, type Landed } from './surface';
 import { fittedMass, gearById } from './mining';
+import { armsResale, cleanArms } from './arms';
 import { grappleById, rockMass } from './grapple';
 import { SHIP_CLASSES, applyClassLoad, fitClass, isClassId, massNow, propellantOf, resaleOf, type ClassId } from './shipclass';
 import { CRADLE, slotOrigin, slotsOf, type CradleSlot } from './cradles';
@@ -40,6 +41,8 @@ export interface Stores {
   hold: CargoLot[];
   gear: string | null;
   grapple: string | null;
+  /** Fitted arms (sim/arms.ts): hardpoint id to item id. Saves before version 6 have none. */
+  arms: Record<string, string>;
 }
 
 /** A lander hired from a station: where from, the day rate, and since when (home clock, s). */
@@ -107,8 +110,8 @@ export interface CradleApproach {
 const DAY = 86400;
 const cross = (a: Vec3, b: Vec3): Vec3 => vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
 const accountOf = (s: Stores): Account => ({ credits: 0, ...s });
-const copyStores = (s: Stores): Stores => ({ holdCapacity: s.holdCapacity, hold: s.hold.map((l) => ({ ...l })), gear: s.gear ?? null, grapple: s.grapple ?? null });
-const emptyStores = (cls: ClassId): Stores => ({ holdCapacity: SHIP_CLASSES[cls].holdTonnes, hold: [], gear: null, grapple: null });
+const copyStores = (s: Stores): Stores => ({ holdCapacity: s.holdCapacity, hold: s.hold.map((l) => ({ ...l })), gear: s.gear ?? null, grapple: s.grapple ?? null, arms: { ...(s.arms ?? {}) } });
+const emptyStores = (cls: ClassId): Stores => ({ holdCapacity: SHIP_CLASSES[cls].holdTonnes, hold: [], gear: null, grapple: null, arms: {} });
 const cr = (n: number) => `${Math.round(n).toLocaleString('en-GB')} cr`;
 
 /** A ship's build and figures, which a snapshot does not hold. */
@@ -204,7 +207,7 @@ export class Fleet {
   storesOf(fs: FleetShip): Stores {
     if (fs === this.current) {
       const a = this.account();
-      return { holdCapacity: a.holdCapacity, hold: a.hold, gear: a.gear, grapple: a.grapple ?? null };
+      return { holdCapacity: a.holdCapacity, hold: a.hold, gear: a.gear, grapple: a.grapple ?? null, arms: a.arms ?? {} };
     }
     return fs.stores;
   }
@@ -385,12 +388,13 @@ export class Fleet {
     to.ship = cockpit;
     // Holds and fittings: the account carries the flown ship's.
     const acc = this.account();
-    from.stores = copyStores({ holdCapacity: acc.holdCapacity, hold: acc.hold, gear: acc.gear, grapple: acc.grapple ?? null });
+    from.stores = copyStores({ holdCapacity: acc.holdCapacity, hold: acc.hold, gear: acc.gear, grapple: acc.grapple ?? null, arms: acc.arms ?? {} });
     const st = copyStores(to.stores);
     acc.holdCapacity = st.holdCapacity;
     acc.hold = st.hold;
     acc.gear = st.gear;
     acc.grapple = st.grapple;
+    acc.arms = st.arms;
     this.active = i;
     if (from.carriedBy) this.ride(from);
     this.markCradles();
@@ -483,6 +487,7 @@ export class Fleet {
   static yardRefusal(cls: ClassId, station: Body): string | null {
     const c = SHIP_CLASSES[cls], min = c.yardMinRadius;
     if (min && station.def.radius < min) return `${station.def.name}'s yard is too small to build a ${c.name.toLowerCase()}: only stations ${min / 1e3} km across and more do`;
+    if (c.yards && !c.yards.includes(station.def.id)) return `${station.def.name}'s yard does not build them: ${c.yardNote ?? `${c.name}s are built elsewhere`}`;
     return null;
   }
 
@@ -562,7 +567,7 @@ export class Fleet {
     if (fs.hire) credits = -Fleet.hireBill(fs.hire, t);
     else {
       const g = gearById(fs.stores.gear), gr = grappleById(fs.stores.grapple);
-      credits = resaleOf(SHIP_CLASSES[fs.cls], fs.ship.hull) + (g ? Math.round(g.price * g.resale) : 0) + (gr ? Math.round(gr.price * gr.resale) : 0);
+      credits = resaleOf(SHIP_CLASSES[fs.cls], fs.ship.hull) + (g ? Math.round(g.price * g.resale) : 0) + (gr ? Math.round(gr.price * gr.resale) : 0) + armsResale(fs.stores.arms ?? {});
     }
     if (!commit) return { ok: true, credits };
     a.credits += credits;
@@ -1022,6 +1027,7 @@ export class Fleet {
       }
       const stores = f.stores ? copyStores(f.stores) : emptyStores(f.cls);
       stores.hold = stores.hold.filter((l) => goodById(l.good as GoodId) && l.units > 0);
+      stores.arms = cleanArms(f.cls, stores.arms);
       ships.push({ id: f.id, name: f.name, cls: f.cls, ship, stores, carriedBy: f.carriedBy, slot: f.carriedBy ? f.slot ?? null : null, hire: f.hire ? { ...f.hire } : null });
     });
     this.ships = ships;

@@ -48,6 +48,7 @@
 // gear, so the ore dug by time t is exact in closed form (mineTo): a frame of
 // time warp gives the same tonnes as many small frames, and the hold fills at
 // the rate the power allows, never at once.
+import { armsMass } from './arms';
 import type { BodyDef } from './sol';
 import { COMPOSITION } from './tug';
 import { grappleMass } from './grapple';
@@ -191,8 +192,8 @@ export const MINING_GEAR: MiningGear = {
 const GEARS = new Map([[MINING_GEAR.id, MINING_GEAR]]);
 export const gearById = (id: string | null | undefined): MiningGear | null => (id ? GEARS.get(id) ?? null : null);
 
-/** Mass of what is fitted, tonnes: the mining gear and the rock grapple (src/sim/grapple.ts), which go together. */
-export const fittedMass = (account: Account): number => (gearById(account.gear)?.mass ?? 0) + grappleMass(account);
+/** Mass of what is fitted, tonnes: the mining gear, the rock grapple (src/sim/grapple.ts) and any arms (src/sim/arms.ts). */
+export const fittedMass = (account: Account): number => (gearById(account.gear)?.mass ?? 0) + grappleMass(account) + armsMass(account);
 
 /**
  * Everything the ship carries beyond her dry mass, tonnes: the hold's cargo

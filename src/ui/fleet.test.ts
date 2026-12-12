@@ -46,4 +46,12 @@ describe('the fleet panel', () => {
     expect(html).toContain('Lighter for hire');
     expect(html).toMatch(/data-act="hire" data-cls="lighter" disabled/);
   });
+  it('shows each class\'s crew, and a privateer\'s prize-crew berths', () => {
+    const html = fleetHtml([row({})], {
+      station: 'High Dock', hire: [], sell: [],
+      buy: [{ cls: 'privateer', name: 'Privateer', price: 900000, blurb: 'raider', ok: true, crew: 40, prizeCrew: 20 }, { cls: 'hoy', name: 'Hoy', price: 180000, blurb: 'tug', ok: true, crew: 3 }],
+    });
+    expect(html).toContain('crew 40 + 20 prize');
+    expect(html).toMatch(/Hoy <span class="dim">crew 3<\/span>/);
+  });
 });
