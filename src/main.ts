@@ -91,6 +91,9 @@ import { siteGroundJob, siteTable, tranquilityJob, type SiteGround, type Tranqui
 import { LINES as LINE_NAMES, Traffic, solPorts, type NpcShip } from './sim/traffic';
 import { createTrafficView, npcLabel } from './render/traffic';
 import { NPC_CLASSES } from './sim/npcclass';
+import { contactList, type ContactFilter, type Observer } from './sim/contacts';
+import { stateIn } from './sim/legestimate';
+import { createContactsPanel } from './ui/contacts';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
 const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
@@ -824,6 +827,36 @@ function trafficBoard(id: string, limit = 10): string[] {
     return `${l.kind === 'inbound' ? 'In ' : l.kind === 'in port' ? 'Out' : 'Off'}  ${npcLabel(l.ship)} (${LINE_NAMES[l.ship.line]}) ${what}${cargo.length ? `: ${cargo.join(', ')}` : ''}`;
   });
 }
+
+// The contacts panel (key 7; sim/contacts.ts, ui/contacts.ts): other ships as the flown ship sees them, light-time and all.
+const observer: Observer = { p: shipTarget.pos, v: vec3() };
+function observe(): Observer {
+  let root = ship.parent;
+  while (root.parent) root = root.parent;
+  stateIn(ship.parent, root, state.t, vec3(), observer.v);
+  observer.v.x += ship.v.x; observer.v.y += ship.v.y; observer.v.z += ship.v.z;
+  return observer;
+}
+function homePort(): string | null {
+  const id = ship.docked?.station.def.id ?? landedMarket()?.id;
+  if (id && traffic.ports.some((p) => p.id === id)) return id;
+  let best: string | null = null, bd = Infinity;
+  for (const p of traffic.ports) {
+    if (p.kind === 'site') continue;
+    const b = p.body.pos, d = Math.hypot(b.x - shipTarget.pos.x, b.y - shipTarget.pos.y, b.z - shipTarget.pos.z);
+    if (d < bd) { bd = d; best = p.id; }
+  }
+  return best;
+}
+const contactsPanel = createContactsPanel({
+  list: (f: ContactFilter) => (inSol() ? contactList(traffic, observe(), state.t, f, 40, true) : null),
+  ports: () => traffic.ports.map((p) => ({ id: p.id, name: p.kind === 'site' ? `${p.name} (workings)` : p.name })),
+  homePort,
+  board: (id) => (inSol() ? trafficBoard(id, 30) : []),
+  pick: (id) => { const s = traffic.byId(id); if (s && inSol()) focusNpc(s); },
+  labels: (range) => (trafficView.wide = range > 0 ? { range, centre: shipTarget.pos } : null),
+  now: () => state.t,
+});
 
 /** Bring a star's planets and stations into being, the first time anyone goes there. */
 function ensureSystem(s: Star): Sys {
@@ -1888,6 +1921,7 @@ addEventListener('keydown', (e) => {
   }
   if (key === '4') return void toggleMining(); // mining, while landed
   if (key === '6') return void fleetPanel.toggle(); // the fleet (k is taken: hand control's slide down)
+  if (key === '7') return void contactsPanel.toggle(); // other ships, as seen (sim/contacts.ts)
   if (surfaceKey(key, e.shiftKey)) return e.preventDefault(); // landing: throttle, legs, lift-off, landing autopilot
   if (flight.on) {
     if (key === 't') return void (ship.controls.hold = !ship.controls.hold);
@@ -3734,6 +3768,11 @@ const npcApi = {
   warmStart: () => traffic.restart(state.t),
   /** Labels and glints on or off. */
   show: (on = true) => (trafficView.on = on),
+  /** The contacts panel (key 7): open it, set its filter ('all' | 'near' | 'burning' | 'port'), range index, port, labels (range index or false). */
+  contacts: (o: { filter?: string; range?: number; port?: string; labels?: number | false } = {}) => { contactsPanel.setOpen(true); contactsPanel.set(o); },
+  /** The contacts list as text, as the panel computes it. */
+  seen: (filter: ContactFilter = { kind: 'all' }, limit = 10) => contactList(traffic, observe(), state.t, filter, limit)
+    .map((c) => `${c.ship.id} ${npcLabel(c.ship)} ${fmtDist(c.dist)} closing ${fmtSpeed(c.closing)} seen ${c.age.toFixed(1)} s ago ${c.state}${c.burning ? ' burning' : ''}`),
 };
 
 /** window.space.fleet: for the console and test scripts. */
@@ -4649,6 +4688,7 @@ renderer.setAnimationLoop(() => {
   boulderTick(); // boulders near her into the world, far ones out; a hop to one
   tradeUi.update(); // opens on docking, closes on undocking
   fleetPanel.update();
+  contactsPanel.update();
   // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
   const flying = ship.nodes.length > 0 || !!ship.burn || !!auto.target || !!surface;
   if (wasFlying && !flying) state.warp = 0;

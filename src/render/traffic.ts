@@ -18,6 +18,10 @@ import { NPC_CLASSES } from '../sim/npcclass';
 import type { NpcShip, NpcWhere, Traffic } from '../sim/traffic';
 
 export const MAX_LABELS = 24;
+/** Label slots with the wide switch on (src/ui/contacts.ts). */
+export const MAX_WIDE = 64;
+/** Labels closer than this on screen are decluttered, px. */
+const CLEAR_X = 90, CLEAR_Y = 13;
 export const MAX_GLINTS = 48;
 /** Ships refreshed in the rough pass each frame. */
 const SWEEP = 100;
@@ -66,7 +70,7 @@ export function createTrafficView(h: TrafficViewHooks) {
     glints.push(s);
   }
   const labels: { el: HTMLDivElement; ship: NpcShip | null; x: number; y: number; z: number }[] = [];
-  for (let i = 0; i < MAX_LABELS; i++) {
+  for (let i = 0; i < MAX_WIDE; i++) {
     const el = document.createElement('div');
     el.className = 'label npc';
     el.style.display = 'none';
@@ -97,12 +101,15 @@ export function createTrafficView(h: TrafficViewHooks) {
   }
 
   const near: { i: number; d: number }[] = [];
+  const placed: number[] = [];
   const burners: { i: number; d: number }[] = [];
   const pos = { x: 0, y: 0, z: 0 };
 
   return {
     /** Off: nothing drawn (another star system, say). */
     on: true,
+    /** The contacts panel's switch: label every ship under way within `range` of `centre` (a live system-frame position). */
+    wide: null as { range: number; centre: Vec3 } | null,
     /** Her system-frame position now, into out. */
     position(s: NpcShip, t: number, out: Vec3): Vec3 {
       place(s, t, out);
@@ -118,13 +125,15 @@ export function createTrafficView(h: TrafficViewHooks) {
       shown = 0;
       if (!show || !this.on) return;
       if (!seeded) { roughPass(t, N); seeded = true; } else roughPass(t, SWEEP);
-      const reach = Math.max(6 * dist, 2e7);
+      const wide = this.wide;
+      const reach = wide ? wide.range : Math.max(6 * dist, 2e7);
+      const c = wide ? wide.centre : focus;
       near.length = burners.length = 0;
       for (let i = 0; i < N; i++) {
         const x = rough[3 * i], y = rough[3 * i + 1], z = rough[3 * i + 2];
         if (flags[i] & 1) {
-          const d = Math.hypot(x - focus.x, y - focus.y, z - focus.z);
-          if (d < reach) near.push({ i, d });
+          const d = Math.hypot(x - c.x, y - c.y, z - c.z);
+          if (d < reach) near.push({ i, d: wide ? Math.hypot(x - cam.x, y - cam.y, z - cam.z) : d });
         }
         if (flags[i] & 2) burners.push({ i, d: Math.hypot(x - cam.x, y - cam.y, z - cam.z) });
       }
@@ -142,8 +151,9 @@ export function createTrafficView(h: TrafficViewHooks) {
         sp.scale.setScalar(Math.hypot(x, y, z) * pxAngle * 3);
         sp.visible = true;
       }
+      const most = wide ? MAX_WIDE : MAX_LABELS;
       for (const n of near) {
-        if (shown >= MAX_LABELS) break;
+        if (shown >= most) break;
         const s = traffic.ships[n.i];
         const ww = place(s, t, pos);
         if (ww.state !== 'under way') continue;
@@ -154,10 +164,18 @@ export function createTrafficView(h: TrafficViewHooks) {
     },
     /** After the render: the labels, projected as main.ts projects the others. */
     labels(project: (x: number, y: number, z: number, out: { x: number; y: number; visible: boolean }) => void) {
-      for (let k = 0; k < MAX_LABELS; k++) {
+      placed.length = 0;
+      for (let k = 0; k < MAX_WIDE; k++) {
         const L = labels[k];
         if (k >= shown) { if (L.el.style.display !== 'none') L.el.style.display = 'none'; continue; }
         project(L.x, L.y, L.z, screen);
+        // Nearest first: a label overlapping one already placed is dropped.
+        if (screen.visible) {
+          for (let j = 0; j < placed.length; j += 2) {
+            if (Math.abs(placed[j] - screen.x) < CLEAR_X && Math.abs(placed[j + 1] - screen.y) < CLEAR_Y) { screen.visible = false; break; }
+          }
+          if (screen.visible) placed.push(screen.x, screen.y);
+        }
         L.el.style.display = screen.visible ? '' : 'none';
         if (screen.visible) L.el.style.transform = `translate(${screen.x.toFixed(1)}px, ${screen.y.toFixed(1)}px) translateY(-50%)`;
       }

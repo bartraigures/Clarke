@@ -169,6 +169,28 @@
       #fleet button:hover { background: #1c3632; color: #fff; }
       #fleet button:disabled { opacity: 0.4; cursor: default; }
       #fleet #fleet-note { color: #b9d7c8; margin-top: 6px; min-height: 1.2em; white-space: pre-wrap; }
+      /* Contacts (src/ui/contacts.ts) */
+      #contacts {
+        position: fixed; left: 50%; transform: translateX(-50%); top: 70px; width: 980px; max-width: calc(100vw - 40px); max-height: calc(100vh - 140px); overflow-y: auto; padding: 10px 12px;
+        background: rgba(8, 14, 18, 0.9); border: 1px solid #24383a; border-radius: 3px; z-index: 5;
+      }
+      body.mapopen #contacts { display: none !important; }
+      #contacts .row { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+      #contacts .title, #contacts .sub { color: #ffcf8a; font-weight: 600; letter-spacing: 0.08em; }
+      #contacts .sub { margin: 10px 0 2px; }
+      #contacts .grow { flex: 1; }
+      #contacts .dim { color: #6f8a7e; }
+      #contacts .close { background: none !important; border: none !important; color: #9fb5ab; font-size: 16px; padding: 0 4px; cursor: pointer; }
+      #contacts select { font: inherit; color: #b9d7c8; background: #12211f; border: 1px solid #2c4a45; border-radius: 2px; }
+      #contacts label { color: #b9d7c8; }
+      #contacts table { border-collapse: collapse; width: 100%; }
+      #contacts th { color: #6f8a7e; font-weight: 400; text-align: right; padding: 1px 4px; border-bottom: 1px solid #24383a; }
+      #contacts td { text-align: right; padding: 1px 4px; white-space: nowrap; }
+      #contacts .name { text-align: left; }
+      #contacts tbody tr { cursor: pointer; }
+      #contacts tbody tr:hover td { background: #12211f; color: #fff; }
+      #contacts tr.on td { color: #fff; }
+      #contacts #contacts-board { white-space: pre; color: #b9d7c8; }
       /* Station services (src/ui/trade.ts) */
       #trade {
         position: fixed; left: 14px; top: 236px; width: 760px; max-height: calc(100vh - 280px); overflow-y: auto; padding: 10px 12px;

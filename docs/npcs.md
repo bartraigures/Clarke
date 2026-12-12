@@ -14,7 +14,16 @@ Status 2026-12-12: **N0 and N1 built** (below); N2 onwards planned. The owner as
 - **Seen:** labels ("brig Mary Tregarthen") on ships under way near the camera's focus (24 nearest), drive glints on every burning ship in the system (48 nearest), a TRAFFIC list on the station services panel, `space.npc` hooks. No models yet (N2).
 - **Saved:** `npcs` section: seed and the time events have run to (44 bytes).
 - **Cost:** 0.21 ms a frame at x10,000,000 and 120 fps (64 events), 0.04 ms at x1,000,000; 0.4 ms budget a frame (1.5 ms when a month behind); after more than a year away the queue starts again 120 days back.
-- **Simplified for now:** ships on the ground stand at the world's mean radius; a ship delivers what she planned to load even if the port ran short (about 4% of loadings); glints are drawn where the ship is, not where she was a light-time ago (N3).
+- **Simplified for now:** ships on the ground stand at the world's mean radius; a ship delivers what she planned to load even if the port ran short (about 4% of loadings); glints and labels are drawn where the ship is, not where she was a light-time ago (the contacts list is light-time correct).
+
+### Built: N3, the contacts part (no hailing yet)
+
+Owner (2026-12-12): "can i view traffic when i'm out and about?"
+- **Contacts panel, key 7** (`ui/contacts.ts`, `sim/contacts.ts`), anywhere in Sol: ships nearest first, with class, owner (her line), range, closing speed, how old the sighting is, what she is doing (bound for, docked or landed at, sails in, burning) and her cargo when under way. Positions are retarded: where she was when the light now arriving left her (|P(t - tau) - O| = c tau, by fixed-point iteration); velocity, state and drive as of then. Filters: all, near me (1,000 km to 5 AU), burning, by port. Clicking a row puts the camera on her (`c` back).
+- **Any port's board from afar:** the panel's port list (stations, bases and workings) shows that port's arrivals and departures.
+- **Labels switch:** every ship under way within a chosen range of the flown ship (up to 64), nearest to the camera first; labels that would overlap on screen are dropped (applies to the usual near-focus labels too).
+- **Cost:** a pre-pass on present positions picks candidates, only the 40 listed get the light-time solution; about 1-3 ms a refresh, 2.5 refreshes a second while open.
+- Debug: `space.npc.contacts({filter, range, port, labels})`, `space.npc.seen(filter, n)`.
 
 ## Owner's words (the only fixed requirements)
 
@@ -227,7 +236,7 @@ Sizes: small (one agent job), medium (one job plus a browser pass), large (sever
 - **N0: class table hook.** Wait for or share the ship-ownership class table; add NPC fields (role, typical routes). Small. Tests: every class has mass, hold, tanks, acceleration.
 - **N1: voyage records that move markets** (medium; sim only). `fleet.ts`, `legestimate.ts`, event queue, warm start, NPC trades through `trade.ts`, save. Tests: determinism (same history at different step sizes and warps), records' positions continuous across legs, estimator conics hit the destination within tolerance, the 20-year balance test, event cost under budget, save round trip.
 - **N2: promoted ships near the player** (large). `npcpilot.ts`, promotion and demotion with hysteresis, T2 port tracks, berth allocation, NPC models through the class builder (Packet and hoy models exist; other classes appear as Packet variants until their models are built), labels and glints. Tests: promote then demote returns a record within tolerance of the original arrival; no two ships given one port; canned tracks obey thruster and capture limits. Browser pass at High Dock and Port Tranquil (budget two, as for every graphics job).
-- **N3: contacts panel and hailing** (medium). Transponders, drive flares, close sensing, light-time positions, message log with delayed replies, port control. Tests: retarded positions, reply times.
+- **N3: contacts panel and hailing** (medium; the contacts panel is built, see above). Transponders, drive flares, close sensing, light-time positions, message log with delayed replies, port control. Tests: retarded positions, reply times.
 - **N4: contracts** (medium). Cargo, passengers, tows, rescue; feasibility checks against real transfers; people at stations. Tests: every offered contract is feasible; pay against the balance figures.
 - **N5: reputation, factions, port rules and fines** (medium). Tests: fines from collision events and drive firing in the zone.
 - **N6: hostile NPCs** (large; with the combat stage). Privateers, gunnery, boarding, prizes. Planned with combat.
