@@ -98,6 +98,7 @@ import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, 
 import { paintedTypeOf, worldOf, seaAt, seaColour, siteMarket, systemSites, type GeneratedSite } from './sim/worldground';
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type TerrainPatch } from './render/worldrelief';
 import { releaseGeometryAfterUpload, releaseTextureAfterUpload, released } from './render/release';
+import { MemBudget, budgetBytes, geometryBytes, memOverride, objectBytes, pixelsSoon, poolCaps, sphereBytes, textureBytes, type PoolCaps } from './render/membudget';
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
 import { DETAIL_PERIOD, GROUND_FLOOR, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
 import { ShipShadows, airFill, shadowSwitch, sunAngle, type ShadowInput } from './render/shadows';
@@ -118,7 +119,7 @@ import { siteGroundJob, siteTable, tranquilityJob, type SiteGround, type Tranqui
 import { LINES as LINE_NAMES, Traffic, solPorts, type NpcShip } from './sim/traffic';
 import { createTrafficView, npcLabel } from './render/traffic';
 import { NPC_CLASSES } from './sim/npcclass';
-import { NearField } from './sim/nearfield';
+import { CAP as NEAR_CAP, NearField, STILL_CAP as NEAR_STILL_CAP, nearCaps } from './sim/nearfield';
 import { contactList, type ContactFilter, type Observer } from './sim/contacts';
 import { stateIn } from './sim/legestimate';
 import { createContactsPanel } from './ui/contacts';
@@ -201,6 +202,11 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 document.body.prepend(renderer.domElement);
 await renderer.init();
+// The graphics memory budget (render/membudget.ts): desktop about 1.5 GB, phones and tablets about 450 MB, `?mem=` (MB) to test.
+const mem = new MemBudget(
+  budgetBytes({ small: SMALL_DEVICE, deviceMemoryGB: (navigator as { deviceMemory?: number }).deviceMemory, overrideMB: memOverride(location.search) }),
+  { now: () => performance.now() / 1000, measured: () => (renderer.info.memory as unknown as { total?: number }).total ?? 0 },
+);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x000000);
@@ -357,10 +363,28 @@ interface Skin {
   smooth?: THREE.BufferGeometry;
   relief?: THREE.BufferGeometry;
   normal?: THREE.Texture;
+  /** The small map's GPU copy was let go under memory pressure (its picture stays: pixelsOf reads it). */
+  loGone?: boolean;
+  /** Priority (render/membudget.ts): pixels its globe covers in radius now, or will in a few seconds at its closing speed. */
+  pri?: number;
+  /** That figure for a few seconds ahead, the distance it was worked from, and when (s). */
+  soon?: number;
+  prevD?: number;
+  prevT?: number;
+  /** No new try at the full-size map before this time (s): the budget said no. */
+  retry?: number;
+  terrainBusy?: boolean;
+  normalBusy?: boolean;
+  noTerrain?: boolean;
 }
 const skins: Skin[] = [];
 /** Surface maps that exist only in black and white; these are tinted with the body's own colour. */
 const GREY_MAPS = new Set(['europa', 'ganymede', 'callisto', 'titan', 'charon']);
+/** Photographs that also come at 16k (public/textures/<name>_16k.jpg): the budget is asked for that much before one is fetched. */
+const HAS_16K = new Set(['earth', 'moon', 'pluto']);
+const BYTES_16K = textureBytes(16384, 8192), BYTES_8K = textureBytes(8192, 4096);
+/** Pixels (in radius) at which a globe's full-size map is wanted (P), and below which it goes by itself. */
+const SKIN_LOAD = 90, SKIN_DROP = 25;
 
 function showSkin(k: Skin, map: THREE.Texture) {
   (k.material as THREE.MeshStandardMaterial)[k.slot] = map;
@@ -369,41 +393,113 @@ function showSkin(k: Skin, map: THREE.Texture) {
   k.mesh.visible = true;
 }
 
+/** Show the best map the skin has on the GPU: the full one, the small one, or none (the flat colour; no clouds). */
+function skinShow(k: Skin) {
+  const t = k.hi ?? (k.loGone ? undefined : k.lo);
+  if (t) return showSkin(k, t);
+  const m = k.material as THREE.MeshStandardMaterial;
+  m[k.slot] = null;
+  if (k.slot === 'map') m.color.set(k.body.def.color);
+  else k.mesh.visible = false;
+  m.needsUpdate = true;
+}
+
 function addSkin(k: Skin) {
   skins.push(k);
+  const owner = k.body.def.id, priority = () => k.pri ?? 0;
+  // The small map: under pressure a body far off (a dot) shows its flat colour; its picture stays in memory, so it comes back without a fetch.
+  // Worth four times its globe's pixels: the fallback goes after the full map of the same globe, never before.
+  mem.register({
+    name: `lo:${k.name}`, owner, kind: 'lo', bytes: textureBytes(2048, 1024), resident: false, loadAt: 2, priority: () => 4 * priority(),
+    evict: () => { k.loGone = true; k.lo?.dispose(); if (!k.hi) skinShow(k); },
+  });
+  mem.register({ name: `map:${k.name}`, owner, kind: 'map', bytes: BYTES_8K, resident: false, loadAt: SKIN_LOAD, priority, evict: () => evictFull(k) });
+  if (k.terrain) {
+    mem.register({
+      name: `normal:${k.name}`, owner, kind: 'normal', bytes: textureBytes(5760, 2880), resident: false, loadAt: SKIN_LOAD, priority,
+      evict: () => dropNormal(k),
+    });
+    mem.register({
+      name: `relief:${k.name}`, owner, kind: 'relief', bytes: sphereBytes(RELIEF_SEGMENTS.w, RELIEF_SEGMENTS.h), resident: false, loadAt: SKIN_LOAD, priority,
+      evict: () => {
+        if (k.relief && k.mesh.geometry === k.relief && k.smooth) k.mesh.geometry = k.smooth;
+        k.relief?.dispose(); // built again from the height map (kept) when wanted
+        k.relief = undefined;
+      },
+    });
+  }
   loadMap(`lo/${k.name}.jpg`, (map) => {
     if (!map) return void (k.noHi = true);
     k.lo = map;
+    const img = map.image as { width: number; height: number };
+    mem.loaded(`lo:${k.name}`, textureBytes(img.width, img.height));
     if (!k.hi) showSkin(k, map);
   });
 }
 
-function loadFull(k: Skin) {
+/**
+ * Ask the budget for the full-size map and fetch it: the 16k one where the
+ * card can take it and the budget has room, else the 8k one; neither, try
+ * again in a second.
+ */
+function wantFull(k: Skin): void {
+  const now = performance.now() / 1000;
+  if (now < (k.retry ?? 0)) return;
+  const name = `map:${k.name}`;
+  if (MAX_TEXTURE >= 16384 && HAS_16K.has(k.name) && mem.admit(name, BYTES_16K)) return loadFull(k, [`${k.name}_16k.jpg`, `${k.name}.jpg`], BYTES_16K);
+  if (mem.admit(name, BYTES_8K)) return loadFull(k, [`${k.name}.jpg`], BYTES_8K);
+  k.retry = now + 1;
+}
+
+function loadFull(k: Skin, files: string[], bytes: number) {
   k.busy = true;
-  const files = MAX_TEXTURE >= 16384 ? [`${k.name}_16k.jpg`, `${k.name}.jpg`] : [`${k.name}.jpg`];
+  const name = `map:${k.name}`;
+  mem.loaded(name, bytes); // held for it while it comes
   const attempt = (i: number) =>
     loadMap(files[i], (map) => {
       if (!map && i + 1 < files.length) return attempt(i + 1);
       k.busy = false;
-      if (!map) return void (k.noHi = true);
+      if (!map) return void (k.noHi = true, mem.dropped(name));
+      if (!mem.entry(name)?.resident) return void map.dispose(); // the budget took it back while it came
+      const img = map.image as { width: number; height: number };
+      mem.loaded(name, textureBytes(img.width, img.height));
       k.hi = releaseTextureAfterUpload(map); // the full-size picture goes once on the GPU (the small one stays: pixelsOf reads it)
       showSkin(k, map);
     });
   attempt(0);
-  if (k.terrain) loadTerrain(k);
+  if (k.terrain) {
+    void loadTerrain(k);
+    loadNormal(k);
+  }
 }
 
-function dropFull(k: Skin) {
-  if (k.lo) showSkin(k, k.lo);
+/** The full-size map goes (pressure): back to the small one. Fetched again from the file when wanted (it was released). */
+function evictFull(k: Skin) {
   k.hi?.dispose();
   k.hi = undefined;
-  if (k.terrain && k.smooth) {
-    k.mesh.geometry = k.smooth;
-    const m = k.material as THREE.MeshStandardMaterial;
+  skinShow(k);
+}
+
+function dropNormal(k: Skin) {
+  const m = k.material as THREE.MeshStandardMaterial;
+  if (m.normalMap) {
     m.normalMap = null;
     m.needsUpdate = true;
-    k.normal?.dispose();
-    k.normal = undefined;
+  }
+  k.normal?.dispose();
+  k.normal = undefined;
+}
+
+/** Looks small again: the full-size map and the normal map go; the relief geometry is swapped out but kept on the GPU (the budget may take it). */
+function dropFull(k: Skin) {
+  k.hi?.dispose();
+  k.hi = undefined;
+  skinShow(k);
+  mem.dropped(`map:${k.name}`);
+  if (k.terrain) {
+    if (k.smooth) k.mesh.geometry = k.smooth;
+    dropNormal(k);
+    mem.dropped(`normal:${k.name}`);
   }
 }
 
@@ -465,12 +561,17 @@ function groundFor(b: Body): Ground | null {
 /** True while a body's real ground is still on its way. */
 const groundPending = (b: Body) => TERRAIN_BODIES.has(b.def.id) && !grounds.has(b.def.id);
 
-/** Real relief: push the globe's surface in and out by measured heights, and light it with measured slopes. */
+/** Real relief: push the globe's surface in and out by measured heights (the normal map, loadNormal, lights it with measured slopes). */
 async function loadTerrain(k: Skin) {
+  if (k.terrainBusy || k.noTerrain) return;
+  k.terrainBusy = true;
   try {
     if (!k.relief) {
+      if (!mem.admit(`relief:${k.name}`)) return;
+      mem.loaded(`relief:${k.name}`); // held for it while it is built
       const map = await heightMap(k.name);
-      if (!map) return; // no terrain data installed
+      if (!map) return void (k.noTerrain = true, mem.dropped(`relief:${k.name}`)); // no terrain data installed
+      if (!mem.entry(`relief:${k.name}`)?.resident) return; // the budget took it back meanwhile
       const R = k.body.def.radius;
       // Levelled under surface sites exactly as the physics' ground is (groundFor).
       const vr = levelled((u, y) => heightMapRadius(map, u, y), levelledFor(k.body.def.id), R);
@@ -478,22 +579,37 @@ async function loadTerrain(k: Skin) {
       const geo = reliefSphere(RELIEF_SEGMENTS.w, RELIEF_SEGMENTS.h, (u, y) => vr(u, y) / R);
       geo.computeBoundingSphere();
       k.relief = geo;
-      k.smooth = k.mesh.geometry;
+      if (k.mesh.geometry !== geo) k.smooth = k.mesh.geometry;
+      mem.loaded(`relief:${k.name}`, geometryBytes(geo));
     }
     if (!k.hi && !k.busy) return; // moved away while loading
     k.mesh.geometry = k.relief;
     releaseGeometryAfterUpload(k.mesh, true); // its vertices go once drawn; the index stays (the terrain patch's hole is cut in it)
-    loadMap(`${k.name}_normal.jpg`, (map) => {
-      if (!map) return;
-      if (!k.hi && !k.busy) return map.dispose();
-      k.normal = releaseTextureAfterUpload(map);
-      const m = k.material as THREE.MeshStandardMaterial;
-      m.normalMap = map;
-      m.needsUpdate = true;
-    }, false);
   } catch {
     // no terrain data installed
+  } finally {
+    k.terrainBusy = false;
   }
+}
+
+/** The measured slopes as a normal map, if the budget lets it in. */
+function loadNormal(k: Skin) {
+  const name = `normal:${k.name}`;
+  if (k.normal || k.normalBusy || !mem.admit(name)) return;
+  k.normalBusy = true;
+  mem.loaded(name); // held for it while it comes
+  loadMap(`${k.name}_normal.jpg`, (map) => {
+    k.normalBusy = false;
+    if (!map) return void mem.dropped(name);
+    if (!mem.entry(name)?.resident) return void map.dispose(); // the budget took it back while it came
+    if (!k.hi && !k.busy) return void (map.dispose(), mem.dropped(name));
+    const img = map.image as { width: number; height: number };
+    mem.loaded(`normal:${k.name}`, textureBytes(img.width, img.height));
+    k.normal = releaseTextureAfterUpload(map);
+    const m = k.material as THREE.MeshStandardMaterial;
+    m.normalMap = map;
+    m.needsUpdate = true;
+  }, false);
 }
 
 /** Small moons and asteroids waiting to be given their lumpy shape. */
@@ -513,6 +629,39 @@ interface Paint {
   lo?: SurfaceTextures;
   hi?: SurfaceTextures;
   clouds?: THREE.Mesh;
+  /** Pixels its globe covers in radius (the budget's priority), and no new painting before `retry` (s). */
+  pri?: number;
+  retry?: number;
+  registered?: boolean;
+}
+/** Bytes of a painted surface's textures (render/membudget.ts). */
+const paintBytes = (t: SurfaceTextures) =>
+  [t.map, t.normal, t.emissive, t.roughness, t.clouds].reduce((n, x) => n + (x ? textureBytes((x.image as { width: number }).width, (x.image as { height: number }).height) : 0), 0);
+/** The budget's entries for a painted globe: the 2048 surface (back to the 1024 one) and the 1024 one (back to the flat colour). */
+function paintEntries(k: Paint) {
+  if (k.registered) return;
+  k.registered = true;
+  const owner = k.body.def.id, priority = () => k.pri ?? 0;
+  mem.register({
+    name: `paint:${owner}`, owner, kind: 'paint', bytes: 4 * textureBytes(2048, 1024), resident: false, loadAt: 350, priority,
+    evict: () => {
+      if (painting?.k === k && painting.size > 1024) painting = null;
+      if (!k.hi) return;
+      showPaint(k, k.lo);
+      disposeSurface(k.hi);
+      k.hi = undefined;
+    },
+  });
+  mem.register({
+    name: `paintlo:${owner}`, owner, kind: 'paint', bytes: 4 * textureBytes(1024, 512), resident: false, loadAt: 8, priority,
+    evict: () => {
+      if (painting?.k === k && painting.size <= 1024) painting = null;
+      if (!k.lo) return;
+      if (!k.hi) showPaint(k, undefined);
+      disposeSurface(k.lo);
+      k.lo = undefined;
+    },
+  });
 }
 const paints: Paint[] = [];
 let painting: { k: Paint; size: number; job: Generator<void, SurfaceImages, void> } | null = null;
@@ -544,23 +693,32 @@ function showPaint(k: Paint, t: SurfaceTextures | undefined) {
 
 function updatePaints(pxOf: (b: Body) => number) {
   let want: Paint | null = null, wantSize = 0, wantPx = 0;
+  const now = performance.now() / 1000;
   for (const k of paints) {
-    const px = pxOf(k.body);
+    const px = (k.pri = pxOf(k.body));
     if (k.hi && px < 200) {
       showPaint(k, k.lo);
       disposeSurface(k.hi);
       k.hi = undefined;
+      mem.dropped(`paint:${k.body.def.id}`);
     }
     if (k.lo && px < 2) {
       showPaint(k, undefined);
       disposeSurface(k.lo);
       k.lo = undefined;
+      mem.dropped(`paintlo:${k.body.def.id}`);
     }
     if (painting?.k === k && px < (painting.size > 1024 ? 250 : 4)) painting = null; // no longer worth finishing
     const size = !k.lo ? (px > 8 ? 1024 : 0) : !k.hi && px > 350 ? 2048 : 0;
-    if (size && px > wantPx) [want, wantSize, wantPx] = [k, size, px];
+    if (size && px > wantPx && now >= (k.retry ?? 0)) [want, wantSize, wantPx] = [k, size, px];
   }
-  if (!painting && want) painting = { k: want, size: wantSize, job: paintSurface(want.spec, wantSize) };
+  if (!painting && want) {
+    const w: Paint = want;
+    paintEntries(w);
+    // The budget first (render/membudget.ts): no room, try again in a second.
+    if (mem.admit(`${wantSize > 1024 ? 'paint' : 'paintlo'}:${w.body.def.id}`)) painting = { k: w, size: wantSize, job: paintSurface(w.spec, wantSize) };
+    else w.retry = now + 1;
+  }
   if (!painting) return;
   const end = performance.now() + PAINT_MS;
   while (performance.now() < end) {
@@ -571,6 +729,7 @@ function updatePaints(pxOf: (b: Body) => number) {
     const tex = surfaceTextures(step.value);
     if (size > 1024) k.hi = tex;
     else k.lo = tex;
+    mem.loaded(`${size > 1024 ? 'paint' : 'paintlo'}:${k.body.def.id}`, paintBytes(tex));
     showPaint(k, tex);
     break;
   }
@@ -594,6 +753,9 @@ interface Relief {
   relief?: THREE.BufferGeometry;
   /** A height-map body (the Moon): its relief mesh is loadTerrain's, not rebuilt here; only the hole is used. */
   fixed?: boolean;
+  /** Pixels its globe covers in radius (the budget's priority), and no new build before `retry` (s). */
+  pri?: number;
+  retry?: number;
 }
 const reliefs = new Map<Body, Relief>();
 let reliefJob: { k: Relief; job: Generator<void, THREE.BufferGeometry, void> } | null = null;
@@ -603,20 +765,37 @@ const reliefSegments = (R: number) => Math.min(1536, Math.max(768, 128 * Math.ro
 
 function updateReliefs(pxOf: (b: Body) => number) {
   let want: Relief | null = null, wantPx = 0;
+  const now = performance.now() / 1000;
   for (const k of reliefs.values()) {
     if (k.fixed) continue;
     const px = pxOf(k.body);
     if (reliefJob?.k === k && px < 120) reliefJob = null; // no longer worth finishing
+    k.pri = px;
     if (k.relief && px < 120) {
       if (k.smooth) k.mesh.geometry = k.smooth;
       k.relief.dispose();
       k.relief = undefined;
+      mem.dropped(`relief:${k.body.def.id}`);
     }
-    if (!k.relief && px > 300 && px > wantPx) [want, wantPx] = [k, px];
+    if (!k.relief && px > 300 && px > wantPx && now >= (k.retry ?? 0)) [want, wantPx] = [k, px];
   }
   if (!reliefJob && want) {
-    const w: Relief = want, seg = reliefSegments(w.body.def.radius);
-    reliefJob = { k: w, job: globeJob(w.body.def, sitesOn(w.body.def.id), seg, seg / 2) };
+    const w: Relief = want, seg = reliefSegments(w.body.def.radius), id = w.body.def.id;
+    if (!mem.entry(`relief:${id}`)) {
+      // The budget's entry (render/membudget.ts): under pressure back to the smooth sphere, built again when wanted.
+      mem.register({
+        name: `relief:${id}`, owner: id, kind: 'relief', bytes: sphereBytes(seg, seg / 2), resident: false, loadAt: 300, priority: () => w.pri ?? 0,
+        evict: () => {
+          if (reliefJob?.k === w) reliefJob = null;
+          if (!w.relief) return;
+          if (w.smooth) w.mesh.geometry = w.smooth;
+          w.relief.dispose();
+          w.relief = undefined;
+        },
+      });
+    }
+    if (mem.admit(`relief:${id}`)) reliefJob = { k: w, job: globeJob(w.body.def, sitesOn(id), seg, seg / 2) };
+    else w.retry = now + 1;
   }
   if (!reliefJob) return;
   const end = performance.now() + RELIEF_MS;
@@ -628,6 +807,7 @@ function updateReliefs(pxOf: (b: Body) => number) {
     k.smooth = k.mesh.geometry;
     k.relief = step.value;
     k.mesh.geometry = step.value;
+    mem.loaded(`relief:${k.body.def.id}`, geometryBytes(step.value));
     releaseGeometryAfterUpload(k.mesh, true); // its vertices go once drawn; the index stays (the terrain patch's hole is cut in it)
     break;
   }
@@ -660,11 +840,65 @@ function updateSkins(view: (b: Body) => THREE.Object3D) {
     k.built = true;
     break; // one a frame is plenty
   }
+  const now = performance.now() / 1000;
   for (const k of skins) {
-    const px = (k.body.def.radius / Math.max(1, view(k.body).position.length())) * pxPerRadian;
-    if (px > 90 && !k.hi && !k.busy && !k.noHi) loadFull(k);
-    else if (px < 25 && k.hi && !k.busy) dropFull(k);
+    const R = k.body.def.radius, d = view(k.body).position.length();
+    const px = (R / Math.max(1, d)) * pxPerRadian;
+    // Once a second: where it will be a few seconds from now at the closing speed seen on screen (warp included), so maps come in ahead.
+    const sample = k.prevT === undefined || now - k.prevT >= 1;
+    if (sample) {
+      k.soon = pixelsSoon(R, d, k.prevD, now - (k.prevT ?? now), pxPerRadian);
+      k.prevD = d;
+      k.prevT = now;
+    }
+    const pri = (k.pri = Math.max(px, k.soon ?? 0));
+    if (k.loGone && k.lo && pri >= 2 && mem.admit(`lo:${k.name}`)) {
+      // The small map back on the GPU from its picture (never released: pixelsOf reads it).
+      k.loGone = false;
+      k.lo.needsUpdate = true;
+      mem.loaded(`lo:${k.name}`);
+      if (!k.hi) showSkin(k, k.lo);
+    }
+    if (pri > SKIN_LOAD && !k.hi && !k.busy && !k.noHi) wantFull(k);
+    else if (pri < SKIN_DROP && k.hi && !k.busy) dropFull(k);
+    // Relief or normal map taken by the budget while the full map stayed: back when there is room.
+    if (sample && k.terrain && k.hi && !k.busy) {
+      if (!k.relief) void loadTerrain(k);
+      else if (k.mesh.geometry !== k.relief) k.mesh.geometry = k.relief;
+      if (!k.normal) loadNormal(k);
+    }
   }
+  if (now - memTickAt >= 1) {
+    memTickAt = now;
+    memTick();
+  }
+}
+
+// ---------- the graphics memory budget (render/membudget.ts) ----------
+let memTickAt = 0, modelsAt = -Infinity;
+const FULL_CAPS: PoolCaps = { moving: NEAR_CAP, still: NEAR_STILL_CAP };
+/** Once a second: priorities, evictions over budget, the NPC near field's caps; every 5 s the models' sizes (counted, not evicted). */
+function memTick() {
+  const now = performance.now() / 1000;
+  if (now - modelsAt >= 5) {
+    modelsAt = now;
+    for (const v of views) {
+      const b = v.target.body;
+      if (b && b.def.kind !== 'station') continue; // globes: their maps are entries of their own
+      const name = `model:${v.target.name}`;
+      if (!mem.entry(name)) mem.register({ name, owner: b?.def.id ?? 'ship', kind: 'model', bytes: 0, resident: false, loadAt: 0 });
+      if (v.object.visible) mem.loaded(name, objectBytes(v.object));
+      else mem.dropped(name);
+    }
+    // The NPC pool: its models share their templates, so count the whole set once.
+    const npcs = scene.children.filter((o) => o.name.startsWith('npc-model'));
+    if (!mem.entry('pool:npc')) mem.register({ name: 'pool:npc', owner: 'npc', kind: 'pool', bytes: 0, resident: false, loadAt: 0 });
+    mem.loaded('pool:npc', objectBytes({ traverse: (f) => npcs.forEach((m) => m.traverse(f)) }));
+  }
+  mem.tick();
+  const caps = poolCaps(mem.used() / mem.budget, nearCaps, FULL_CAPS);
+  nearCaps.moving = caps.moving;
+  nearCaps.still = caps.still;
 }
 
 /** Points round a body's orbit for its line: the whole ellipse, or the stretch of an unbound one within 40 AU of its star. */
@@ -6468,6 +6702,11 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
     heapMB: heap === undefined ? null : mb(heap),
     gpu: { textures: gpu.textures, texturesMB: mb(gpu.texturesSize ?? 0), geometries: gpu.geometries, attributesMB: mb((gpu.attributesSize ?? 0) + (gpu.indexAttributesSize ?? 0)) },
     released: { textures: released.textures, texturesMB: mb(released.textureBytes), geometries: released.geometries, geometryMB: mb(released.geometryBytes) },
+    // The budget (render/membudget.ts): MB; resident entries largest first, with their priority (pixels); those evicted under pressure.
+    ...(() => {
+      const r = mem.report();
+      return { budget: r.budgetMB, used: r.usedMB, tracked: r.trackedMB, resident: r.resident, evicted: r.evicted, evictions: r.evictions, nearCaps: { ...nearCaps } };
+    })(),
   };
 };
 /** window.space.rings: Saturn's rings (sim/rings.ts, render/rings.ts). view('lit'|'unlit'|'shadow'|'ringshadow'|'edge', km) puts the camera there. */

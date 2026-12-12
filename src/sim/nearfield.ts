@@ -34,6 +34,8 @@ export const PROMOTE = 200e3;
 export const DEMOTE = 400e3;
 export const CAP = 10;
 export const STILL_CAP = 30;
+/** The caps in force: lowered under graphics-memory pressure (render/membudget.ts poolCaps, set from main.ts). */
+export const nearCaps = { moving: CAP, still: STILL_CAP };
 /** Clear of the player's ship while she moves about, beyond half a ship's length, m. */
 export const KEEP = 300;
 /** Clear of the player's ship while she lies docked or landed (ports are packed closer than KEEP), m. */
@@ -188,7 +190,7 @@ export class NearField {
     let moving = 0, still = 0;
     const keep = new Set<number>();
     for (const c of cand) {
-      if (c.still ? still >= STILL_CAP : moving >= CAP) continue;
+      if (c.still ? still >= nearCaps.still : moving >= nearCaps.moving) continue;
       if (c.still) still++; else moving++;
       keep.add(c.s.idx);
       let p = this.promoted.get(c.s.idx);
