@@ -280,17 +280,17 @@ describe('autopilot', () => {
     return new Ship(sys.get('earth'), { a: 6.771e6, e: 0.0005, i: m.i, lan: m.lan, argp: 0, M0: 0, epoch: T0 }, T0);
   };
   /**
-   * Parked, then up out of the top of Earth's air: a long burn from 400 km sags
-   * into it (aero.ts air top, 393 km), so the autopilot climbs first
-   * (autopilot.ts airGuard; the owner lost a Packet that way, 2026-12-12).
+   * Parked at 400 km, just over the top of Earth's air (aero.ts, 393 km): a long
+   * burn fixed in direction from there sags into it, so the autopilot steers
+   * its departures instead (never thrusting down at Earth: ship.ts
+   * ManeuverNode.steer, autopilot.ts airGuard; the owner lost a Packet in the
+   * air, 2026-12-12). Before steering it climbed to 800 km first.
    */
-  const climbed = (sys: System) => {
+  const steeredFrom = (sys: System) => {
     const ship = parked(sys);
     const plan = planLeg(ship, sys.get('mercury'), 'now');
-    expect(plan.prelude, plan.message).toBe(true);
-    ship.nodes = plan.nodes;
-    ship.armed = true;
-    while (ship.nodes.length || ship.burn) ship.advance(ship.t + (ship.burn ? 5 : 600));
+    expect(plan.prelude, plan.message).toBeUndefined();
+    expect(plan.nodes[0].steer, plan.message).toBe(true);
     return ship;
   };
   /** Fly a destination to the end the way the game does: plan a leg, arm it, repeat. */
@@ -474,12 +474,20 @@ describe('autopilot', () => {
 
   it('finds a course to every planet, leaving now or waiting for the cheapest window', () => {
     const sys = new System(SOL);
-    const ship = climbed(sys);
+    const ship = steeredFrom(sys);
     for (const id of ['mercury', 'venus', 'mars', 'jupiter', 'saturn']) {
       for (const mode of ['now', 'cheapest'] as const) {
-        const plan = planLeg(ship, sys.get(id), mode);
+        let from = ship, plan = planLeg(ship, sys.get(id), mode);
+        if (plan.prelude) {
+          // Climbing first was the cheaper all told (airGuard prices both): climb, then the transfer.
+          from = parked(sys);
+          from.nodes = plan.nodes;
+          from.armed = true;
+          while (from.nodes.length || from.burn) from.advance(from.t + (from.burn ? 5 : 600));
+          plan = planLeg(from, sys.get(id), mode);
+        }
         expect(plan.status, `${id} ${mode}: ${plan.message}`).toBe('planned');
-        const last = predictFrom(ship, plan.nodes, ship.accel).at(-1)!;
+        const last = predictFrom(from, plan.nodes, from.accel).at(-1)!;
         expect(last.parent, `${id} ${mode}`).toBe(sys.get(id));
         // Captured. A long braking burn (20 minutes at Mercury) leaves a lopsided
         // orbit, which the autopilot rounds off with a further burn in flight.
@@ -491,8 +499,15 @@ describe('autopilot', () => {
   it('plans and flies fast torch transfers that end in orbit at the destination', () => {
     const sys = new System(SOL);
     for (const id of ['mars', 'moon', 'jupiter', 'venus']) {
-      const ship = climbed(sys), dest = sys.get(id);
-      const plan = planLeg(ship, dest, 'fast');
+      const ship = steeredFrom(sys), dest = sys.get(id);
+      let plan = planLeg(ship, dest, 'fast');
+      if (plan.prelude) {
+        // No start round the orbit whose torch burn keeps out of the air (the Moon's): she climbs first.
+        ship.nodes = plan.nodes;
+        ship.armed = true;
+        while (ship.nodes.length || ship.burn) ship.advance(ship.t + (ship.burn ? 5 : 600));
+        plan = planLeg(ship, dest, 'fast');
+      }
       expect(plan.status, `${id}: ${plan.message}`).toBe('planned');
       expect(plan.message, id).toMatch(/^Fast to/);
       const tArrive = plan.nodes[1].t + Math.hypot(plan.nodes[1].inertial!.x, plan.nodes[1].inertial!.y, plan.nodes[1].inertial!.z) / ship.accel;
