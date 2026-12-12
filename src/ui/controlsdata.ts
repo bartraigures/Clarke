@@ -1,0 +1,296 @@
+// The game's controls, in one table: the single source of truth for the
+// controls popup (ui/controls.ts) and the touch button bar (ui/touch.ts).
+// controlsdata.test.ts reads main.ts's key handler and fails if a key it
+// handles is missing here.
+//
+// No DOM here: plain data and pure functions, so the choices are testable.
+
+export type GroupId = 'camera' | 'time' | 'nav' | 'dock' | 'hand' | 'land' | 'mine' | 'fleet' | 'save' | 'map';
+
+export interface ControlEntry {
+  /** The keys, as `KeyboardEvent.key.toLowerCase()` (' ' is space). Empty for mouse or touch gestures. */
+  keys: string[];
+  /** What the key caps show, when not simply the keys (e.g. 'Shift+P', 'drag'). */
+  caps?: string[];
+  text: string;
+}
+
+export interface ControlGroup {
+  id: GroupId;
+  title: string;
+  entries: ControlEntry[];
+}
+
+export const CONTROL_GROUPS: ControlGroup[] = [
+  {
+    id: 'camera',
+    title: 'Camera and view',
+    entries: [
+      { keys: [], caps: ['drag'], text: 'look round (touch: one finger)' },
+      { keys: [], caps: ['wheel'], text: 'zoom (touch: pinch)' },
+      { keys: [], caps: ['click'], text: 'a label: focus on it; a star: its facts' },
+      { keys: ['[', ']'], text: 'focus on the previous / next body' },
+      { keys: ['c'], text: 'back to the ship' },
+      { keys: ['o'], text: 'orbits on / off' },
+      { keys: ['l'], text: 'star names: cycle' },
+      { keys: ['v'], text: 'port view (out of the docking port)' },
+      { keys: ['f'], text: 'floodlights' },
+      { keys: ['escape'], text: 'clear the selected star; close this panel' },
+      { keys: ['?', '/'], text: 'this controls panel' },
+    ],
+  },
+  {
+    id: 'time',
+    title: 'Time',
+    entries: [
+      { keys: [',', '.'], text: 'time warp down / up (also during burns)' },
+      { keys: [' '], text: 'pause' },
+    ],
+  },
+  {
+    id: 'nav',
+    title: 'Navigation and autopilot',
+    entries: [
+      { keys: [], caps: ['Go to'], text: 'autopilot panel (top right): pick a destination, then Go' },
+      { keys: ['n'], text: 'new manoeuvre node (while clamped: a push along her axis)' },
+    ],
+  },
+  {
+    id: 'dock',
+    title: 'Docking and stations',
+    entries: [
+      { keys: ['g'], text: 'dock automatically (within 20 km; a pinnace: her cradle first); again to cancel' },
+      { keys: ['u'], text: 'undock' },
+      { keys: ['b'], text: 'station services: market, fuel, repairs, yard (docked or on a pad)' },
+    ],
+  },
+  {
+    id: 'hand',
+    title: 'Hand flying',
+    entries: [
+      { keys: ['r'], text: 'hand control on / off (takes over from any autopilot)' },
+      { keys: ['w', 's'], text: 'nose down / up' },
+      { keys: ['a', 'd'], text: 'nose left / right' },
+      { keys: ['q', 'e'], text: 'roll left / right' },
+      { keys: ['i', 'k'], text: 'slide up / down' },
+      { keys: ['j', 'l'], text: 'slide left / right' },
+      { keys: ['h', 'n'], text: 'thrusters forward / back' },
+      { keys: ['shift'], text: 'hold for fine control' },
+      { keys: ['t'], text: 'attitude hold' },
+    ],
+  },
+  {
+    id: 'land',
+    title: 'Landing and surface',
+    entries: [
+      { keys: ['1'], text: 'land at a free pad (any of 1 2 3 again: autopilot off)' },
+      { keys: ['2'], text: 'land here' },
+      { keys: ['3'], text: 'climb to orbit' },
+      { keys: ['=', '-', '+', '_'], caps: ['=', '-'], text: 'main drive throttle up / down (hand control; shift: fine)' },
+      { keys: ['z'], text: 'main drive full' },
+      { keys: ['x'], text: 'main drive cut' },
+      { keys: ['y'], text: 'landing legs up / down' },
+      { keys: ['u'], text: 'lift off (landed)' },
+    ],
+  },
+  {
+    id: 'mine',
+    title: 'Mining, grapple and rocks',
+    entries: [
+      { keys: ['4'], text: 'dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away' },
+      { keys: ['5'], text: 'clamp nose-first at the nearer pole of a small rock (grapple fitted); ring pieces: take one; again to cancel' },
+      { keys: ['u'], text: 'let go of a clamped rock' },
+      { keys: ['8'], text: 'deliver a clamped rock to the station beside it (within 5 km and 5 m/s)' },
+    ],
+  },
+  {
+    id: 'fleet',
+    title: 'Fleet and contacts',
+    entries: [
+      { keys: ['6'], text: 'fleet panel: switch ship, buy, sell, hire, launch' },
+      { keys: ['7'], text: 'contacts: other ships, as seen at light speed' },
+    ],
+  },
+  {
+    id: 'save',
+    title: 'Saving',
+    entries: [
+      { keys: ['p'], text: 'quick-save' },
+      { keys: ['p'], caps: ['Shift+P'], text: 'quick-load' },
+    ],
+  },
+  {
+    id: 'map',
+    title: 'Star map',
+    entries: [
+      { keys: ['m'], text: 'star map open / close (Esc closes too)' },
+      { keys: [], caps: ['drag', 'wheel'], text: 'turn / zoom the map' },
+      { keys: [], caps: ['click'], text: 'a star: select it; double-click: centre on it' },
+      { keys: ['c'], text: 'centre on the selected star (map open)' },
+      { keys: ['z'], text: 'centre on the ship (map open)' },
+    ],
+  },
+];
+
+/** What a key cap shows. */
+export function capLabel(key: string): string {
+  if (key === ' ') return 'Space';
+  if (key === 'escape') return 'Esc';
+  if (key === 'shift') return 'Shift';
+  return key.length === 1 ? key.toUpperCase() : key;
+}
+
+/** The caps of an entry: its own, or one per key. */
+export function entryCaps(e: ControlEntry): string[] {
+  return e.caps ?? e.keys.map(capLabel);
+}
+
+/** Every key the table covers. */
+export function tableKeys(): Set<string> {
+  const s = new Set<string>();
+  for (const g of CONTROL_GROUPS) for (const e of g.entries) for (const k of e.keys) s.add(k);
+  return s;
+}
+
+/** What the ship is doing, for picking the groups and buttons that matter now. */
+export interface ControlContext {
+  mapOpen: boolean;
+  docked: boolean;
+  landed: boolean;
+  /** Within 100 km of a landable surface (the landing readout is up). */
+  nearSurface: boolean;
+  /** A landing, climbing or clamping autopilot has her. */
+  surfacePilot: boolean;
+  /** A station within 20 km, same parent. */
+  nearStation: boolean;
+  /** The docking autopilot has her. */
+  docking: boolean;
+  handFlying: boolean;
+  clamped: boolean;
+  grapple: boolean;
+  miningGear: boolean;
+  /** Flying between stars. */
+  starFlight: boolean;
+  fleetSize: number;
+}
+
+export const IDLE_CONTEXT: ControlContext = {
+  mapOpen: false, docked: false, landed: false, nearSurface: false, surfacePilot: false, nearStation: false,
+  docking: false, handFlying: false, clamped: false, grapple: false, miningGear: false, starFlight: false, fleetSize: 1,
+};
+
+const DEFAULT_ORDER: GroupId[] = ['camera', 'time', 'nav', 'dock', 'hand', 'land', 'mine', 'fleet', 'save', 'map'];
+
+/** The groups that matter most now, most relevant first (may be empty). */
+export function relevantGroups(c: ControlContext): GroupId[] {
+  const out: GroupId[] = [];
+  const add = (...ids: GroupId[]) => { for (const id of ids) if (!out.includes(id)) out.push(id); };
+  if (c.mapOpen) add('map');
+  if (c.clamped) add('mine');
+  if (c.landed) add('land', ...(c.miningGear ? (['mine'] as GroupId[]) : []));
+  if (c.docked) add('dock', 'fleet');
+  if (c.docking || (c.nearStation && !c.docked)) add('dock');
+  if (c.handFlying) add('hand');
+  if (c.nearSurface || c.surfacePilot) add('land');
+  if (c.nearSurface && c.grapple) add('mine');
+  if (c.handFlying && c.nearSurface) add('land');
+  return out;
+}
+
+/** Every group, the relevant ones first, then the rest in the usual order. */
+export function groupOrder(c: ControlContext): GroupId[] {
+  const first = relevantGroups(c);
+  return [...first, ...DEFAULT_ORDER.filter((id) => !first.includes(id))];
+}
+
+// ---------- touch buttons ----------
+
+export interface TouchButton {
+  /** Stable id (also the DOM data-id). */
+  id: string;
+  label: string;
+  /** The key it presses (handled by main.ts exactly as from the keyboard). */
+  key?: string;
+  shift?: boolean;
+  /** Held down while touched (hand-flying thrusters), not a single press. */
+  hold?: boolean;
+}
+
+const B = (id: string, label: string, key?: string, more: Partial<TouchButton> = {}): TouchButton => ({ id, label, key, ...more });
+
+/** The buttons for now: the common ones always, the rest by context. */
+export function touchButtons(c: ControlContext): TouchButton[] {
+  const time = [B('slower', '«', ','), B('pause', 'II', ' '), B('faster', '»', '.')];
+  if (c.mapOpen) {
+    return [...time, B('mapc', 'Centre', 'c'), B('mapz', 'Ship', 'z'), B('map', 'Close map', 'm'), B('help', '?', '?')];
+  }
+  const out: TouchButton[] = [...time, B('ship', 'Ship', 'c'), B('prev', '[', '['), B('next', ']', ']'), B('orbits', 'Orbits', 'o'), B('plan', 'Autopilot')];
+  // Docking and stations.
+  if (c.docked) out.push(B('services', 'Services', 'b'), B('undock', 'Undock', 'u'));
+  else if (c.docking) out.push(B('dock', 'Stop dock', 'g'));
+  else if (c.nearStation && !c.landed && !c.starFlight) out.push(B('dock', 'Dock', 'g'));
+  // Landing and surface.
+  if (c.landed) {
+    out.push(B('liftoff', c.clamped ? 'Let go' : 'Lift off', 'u'));
+    if (!c.clamped) out.push(B('services', 'Services', 'b'));
+    if (c.miningGear || c.clamped) out.push(B('dig', 'Dig', '4'));
+    out.push(B('climb', 'To orbit', '3'));
+  } else if (c.surfacePilot) {
+    out.push(B('stopland', 'Autopilot off', '2'));
+  } else if (c.nearSurface && !c.docked) {
+    out.push(B('pad', 'Land pad', '1'), B('here', 'Land here', '2'), B('climb', 'To orbit', '3'), B('legs', 'Legs', 'y'));
+    if (c.grapple) out.push(B('clamp', 'Clamp', '5'));
+  }
+  if (c.clamped && !c.landed) out.push(B('letgo', 'Let go', 'u'));
+  if (c.clamped) out.push(B('deliver', 'Deliver', '8'));
+  // Hand flying: the switch always; the throttle while flying by hand.
+  if (!c.docked && !c.starFlight) out.push(B('hand', c.handFlying ? 'Hand off' : 'Hand', 'r'));
+  if (c.handFlying) out.push(B('full', 'Drive full', 'z'), B('cut', 'Cut', 'x'), B('thr+', 'Thr +', '='), B('thr-', 'Thr -', '-'), B('hold', 'Att hold', 't'));
+  out.push(B('map', 'Star map', 'm'), B('contacts', 'Contacts', '7'));
+  if (c.fleetSize > 1 || c.docked) out.push(B('fleet', 'Fleet', '6'));
+  out.push(B('save', 'Save', 'p'), B('help', '?', '?'));
+  return dedupe(out);
+}
+
+/** The hand-flying pad: held while touched (thrusters and turning). Empty unless flying by hand. */
+export function touchFlightPad(c: ControlContext): TouchButton[] {
+  if (!c.handFlying || c.mapOpen) return [];
+  const H = (id: string, label: string, key: string) => B(id, label, key, { hold: true });
+  return [
+    H('roll-l', 'Q roll', 'q'), H('pitch-d', 'W nose dn', 'w'), H('roll-r', 'E roll', 'e'),
+    H('yaw-l', 'A left', 'a'), H('pitch-u', 'S nose up', 's'), H('yaw-r', 'D right', 'd'),
+    H('fwd', 'H fwd', 'h'), H('up', 'I up', 'i'), H('back', 'N back', 'n'),
+    H('left', 'J left', 'j'), H('down', 'K down', 'k'), H('right', 'L right', 'l'),
+  ];
+}
+
+function dedupe(list: TouchButton[]): TouchButton[] {
+  const seen = new Set<string>();
+  return list.filter((b) => (seen.has(b.id) ? false : (seen.add(b.id), true)));
+}
+
+// ---------- touch detection ----------
+
+/**
+ * Touch controls on or off: `?touch=1` / `?touch=0` force them; otherwise on for
+ * iPhone, iPod and iPad (iPadOS reports itself as a Mac: MacIntel with a touch screen).
+ */
+export function detectTouch(ua: string, platform: string, maxTouchPoints: number, search: string): boolean {
+  const q = new URLSearchParams(search).get('touch');
+  if (q === '1' || q === 'on' || q === 'true') return true;
+  if (q === '0' || q === 'off' || q === 'false') return false;
+  if (/iPad|iPhone|iPod/.test(ua)) return true;
+  return platform === 'MacIntel' && maxTouchPoints > 1;
+}
+
+// ---------- first-sessions hint ----------
+
+/** Sessions that show the "? controls" hint. */
+export const HINT_SESSIONS = 3;
+
+/** One more session: the new count, and whether the hint shows. A count at or past the limit stays put. */
+export function hintSession(stored: string | null): { count: number; show: boolean } {
+  const n = Math.max(0, Number.parseInt(stored ?? '0', 10) || 0);
+  if (n >= HINT_SESSIONS) return { count: n, show: false };
+  return { count: n + 1, show: true };
+}

@@ -10,7 +10,6 @@
       canvas { display: block; touch-action: none; }
       #hud { position: fixed; top: 12px; left: 14px; white-space: pre; text-shadow: 0 0 4px #000; pointer-events: none; }
       #hud b { color: #ffcf8a; font-weight: 600; }
-      #help { position: fixed; bottom: 10px; left: 14px; color: #6f8a7e; pointer-events: none; }
       #labels { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
       .label {
         position: absolute; left: 0; top: 0; padding: 2px 6px 2px 12px; cursor: pointer;
@@ -90,7 +89,7 @@
       #wreck .text { color: #b9d7c8; margin: 8px 0 12px; }
       #wreck .row { display: flex; gap: 8px; justify-content: center; }
       /* Star map */
-      body.mapopen #labels, body.mapopen #inset, body.mapopen #reticle, body.mapopen #dock, body.mapopen #land, body.mapopen #mine, body.mapopen #help { display: none !important; }
+      body.mapopen #labels, body.mapopen #inset, body.mapopen #reticle, body.mapopen #dock, body.mapopen #land, body.mapopen #mine { display: none !important; }
       #map { position: fixed; inset: 0; cursor: grab; touch-action: none; }
       #map:active { cursor: grabbing; }
       #map .maplayer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
@@ -259,7 +258,6 @@
     <div id="inset" style="display:none"></div>
     <div id="reticle" style="display:none"></div>
     <button id="mapbtn" title="Star map (m)">Star map</button>
-    <div id="help">drag: look &nbsp; wheel: zoom &nbsp; click a label or [ ]: focus &nbsp; c: back to the ship &nbsp; , . : time warp &nbsp; space: pause &nbsp; o: orbits &nbsp; n: new manoeuvre node &nbsp; l: star names &nbsp; click a star: facts &nbsp; m: star map (drag/wheel, click a star, double-click or c: centre on it, z: centre on ship, Esc: close)<br>g: dock automatically &nbsp; r: hand control &nbsp; then WASD QE: turn &nbsp; IJKL: slide up/left/down/right &nbsp; H N: forward/back &nbsp; shift: fine &nbsp; t: hold &nbsp; u: undock &nbsp; b: station services (docked) &nbsp; v: port view &nbsp; f: floodlights &nbsp; p: quick-save &nbsp; shift+P: quick-load<br>landing (Moon): = -: main drive up/down (hand control) &nbsp; z: full &nbsp; x: cut &nbsp; y: legs &nbsp; u: lift off (landed) &nbsp; 1: land at a free pad &nbsp; 2: land here &nbsp; 3: climb to orbit &nbsp; 4: dig ore (landed, mining gear fitted) &nbsp; b: services (on a pad) &nbsp; Go to: Midbay Hard flies there and lands</div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

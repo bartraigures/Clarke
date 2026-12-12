@@ -109,6 +109,9 @@ import { NPC_CLASSES } from './sim/npcclass';
 import { contactList, type ContactFilter, type Observer } from './sim/contacts';
 import { stateIn } from './sim/legestimate';
 import { createContactsPanel } from './ui/contacts';
+import { createControlsUi } from './ui/controls';
+import { detectTouch, type ControlContext } from './ui/controlsdata';
+import { createTouchUi } from './ui/touch';
 import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, arrivalWhy, isNpcBody, npcGoal, npcIdOf, npcStandoff, type NpcGoal } from './sim/npcmeet';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
@@ -1995,32 +1998,100 @@ document.getElementById('mapbtn')!.addEventListener('click', (e) => {
   starMap.toggle();
 });
 
-let dragging = false;
+// The camera: drag (one finger) to look, wheel or pinch (two fingers) to zoom, a click or tap picks a star.
+const pointers = new Map<number, { x: number; y: number }>();
 const pressed = { x: 0, y: 0 };
+let pinchFrom = 0, wasPinch = false;
+const pinchSpan = () => { const [a, b] = [...pointers.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+const zoomBy = (f: number) => { state.dist = Math.max(minDist(state.focus), Math.min(1e13, state.dist * f)); };
 canvas.addEventListener('pointerdown', (e) => {
-  dragging = true;
-  pressed.x = e.clientX;
-  pressed.y = e.clientY;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   canvas.setPointerCapture(e.pointerId);
+  if (pointers.size === 1) {
+    pressed.x = e.clientX;
+    pressed.y = e.clientY;
+    wasPinch = false;
+  } else if (pointers.size === 2) {
+    pinchFrom = pinchSpan();
+    wasPinch = true;
+  }
 });
+const pointerGone = (e: PointerEvent) => {
+  if (!pointers.delete(e.pointerId)) return false;
+  if (pointers.size === 2) pinchFrom = pinchSpan();
+  return true;
+};
 canvas.addEventListener('pointerup', (e) => {
-  dragging = false;
-  // A click that was not a drag picks the star under the pointer.
-  if (Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) < 4) starUi.click(e.clientX, e.clientY);
+  if (!pointerGone(e)) return;
+  // A click or tap that was not a drag (nor part of a pinch) picks the star under the pointer.
+  if (pointers.size === 0 && !wasPinch && Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) < (e.pointerType === 'touch' ? 10 : 4)) starUi.click(e.clientX, e.clientY);
 });
+canvas.addEventListener('pointercancel', (e) => void pointerGone(e));
 canvas.addEventListener('pointermove', (e) => {
-  if (!dragging) return;
-  state.yaw -= e.movementX * 0.005;
-  state.pitch = Math.max(-1.55, Math.min(1.55, state.pitch + e.movementY * 0.005));
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX;
+  p.y = e.clientY;
+  if (pointers.size >= 2) {
+    // Two fingers: pinch to zoom (spreading them brings the camera in).
+    const span = pinchSpan();
+    if (pinchFrom > 0 && span > 0) zoomBy(pinchFrom / span);
+    pinchFrom = span;
+    return;
+  }
+  if (wasPinch) return; // the finger left after a pinch: no sudden look
+  state.yaw -= dx * 0.005;
+  state.pitch = Math.max(-1.55, Math.min(1.55, state.pitch + dy * 0.005));
 });
 canvas.addEventListener(
   'wheel',
   (e) => {
     e.preventDefault();
-    state.dist = Math.max(minDist(state.focus), Math.min(1e13, state.dist * Math.exp(e.deltaY * 0.0015)));
+    zoomBy(Math.exp(e.deltaY * 0.0015));
   },
   { passive: false },
 );
+// The controls popup (? or the Controls button) and, on touch screens, the button bar (ui/controls.ts, ui/touch.ts).
+const touchOn = detectTouch(navigator.userAgent, navigator.platform, navigator.maxTouchPoints ?? 0, location.search);
+const controlsUi = createControlsUi({ touch: touchOn });
+const touchUi = touchOn
+  ? createTouchUi({
+      press: (key, shift) => void pressKey(key, shift),
+      hold: (key, down) => (down ? void pressKey(key) : void held.delete(key)),
+      action: (id) => void (id === 'plan' && document.body.classList.toggle('planhidden')),
+    })
+  : null;
+// On a phone the autopilot panel would cover most of the view: it starts tucked away (the Autopilot button shows it).
+if (touchOn && innerWidth < 700) document.body.classList.add('planhidden');
+let controlsAt = -Infinity;
+/** What she is doing, for the controls popup's order and the touch buttons (ui/controlsdata.ts). */
+function controlContext(): ControlContext {
+  const ap = ship.docked || ship.landed || cross.ship ? null : nearStation();
+  return {
+    mapOpen: starMap.open,
+    docked: !!ship.docked,
+    landed: !!ship.landed || !!ship.habLanded,
+    nearSurface: !!sread || !!ship.habitat,
+    surfacePilot: !!surface || !!habPilot,
+    nearStation: !!ap && ap.range <= 20e3,
+    docking: !!docking,
+    handFlying: flight.on,
+    clamped: !!ship.clampedTo || !!ship.landed?.clamped,
+    grapple: !!ship.grapple,
+    miningGear: !!econ.account.gear,
+    starFlight: !!cross.ship && !cross.carrier,
+    fleetSize: fleet.ships.length,
+  };
+}
+/** Each frame: a few times a second, the popup and the touch bar follow what she is doing. */
+function controlsTick(now: number): void {
+  if (now - controlsAt < 250) return;
+  controlsAt = now;
+  const c = controlContext();
+  controlsUi.update(c);
+  touchUi?.update(c);
+}
 // Buttons and menus give focus back once used, so the keyboard keeps driving the game.
 // (A menu only does so once a choice is made: letting go on the opening click would shut it.)
 for (const [type, what] of [['click', 'button'], ['change', 'select']]) {
@@ -2136,11 +2207,23 @@ addEventListener('keyup', (e) => held.delete(e.key.toLowerCase()));
 addEventListener('blur', () => held.clear());
 addEventListener('keydown', (e) => {
   if ((e.target as HTMLElement).tagName === 'INPUT') return; // typing a number
-  const key = e.key.toLowerCase();
+  if (pressKey(e.key, e.shiftKey, e.repeat) === PREVENT) e.preventDefault();
+});
+/** pressKey's answer when the browser's own use of the key is to be stopped. */
+const PREVENT = Symbol('prevent');
+/**
+ * A key pressed: from the keyboard, or from a touch button (ui/touch.ts), so both share one path.
+ * Every key handled here (and in surfaceKey) is listed in ui/controlsdata.ts; controlsdata.test.ts checks.
+ */
+function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
+  const key = rawKey.toLowerCase();
+  // The controls panel: ? (or /) toggles it, Esc closes it first.
+  if (key === '?' || key === '/') return controlsUi.toggle();
+  if (key === 'escape' && controlsUi.open) return controlsUi.close();
   // The star map: m or Esc closes it; while open only its own keys and the time-warp keys work.
-  if (key === 'm' || (starMap.open && e.key === 'Escape')) return starMap.toggle();
-  if (starMap.open && (starMap.key(key) || !(e.key === ',' || e.key === '.' || e.key === ' '))) return;
-  if (key === 'p' && !e.repeat) return e.shiftKey ? void loadSlot('quick') : quickSave(); // saved games
+  if (key === 'm' || (starMap.open && rawKey === 'Escape')) return starMap.toggle();
+  if (starMap.open && (starMap.key(key) || !(rawKey === ',' || rawKey === '.' || rawKey === ' '))) return;
+  if (key === 'p' && !repeat) return shiftKey ? void loadSlot('quick') : quickSave(); // saved games
   if ((key === 'r' || key === 'g') && cross.ship && !cross.carrier) return say('In star flight: use the Go to menu (Sol, Stop or a star), or Clear to cut the drive');
   if (key === 'r') return setFlight(!flight.on);
   if (key === 'g') {
@@ -2169,30 +2252,30 @@ addEventListener('keydown', (e) => {
   if (key === '6') return void fleetPanel.toggle(); // the fleet (k is taken: hand control's slide down)
   if (key === '7') return void contactsPanel.toggle(); // other ships, as seen (sim/contacts.ts)
   if (key === '8') return void deliverRock(); // hand a captured rock over at the station beside it (sim/capture.ts)
-  if (surfaceKey(key, e.shiftKey)) return e.preventDefault(); // landing: throttle, legs, lift-off, landing autopilot
+  if (surfaceKey(key, shiftKey)) return PREVENT; // landing: throttle, legs, lift-off, landing autopilot
   if (flight.on) {
     if (key === 't') return void (ship.controls.hold = !ship.controls.hold);
     if (key === 'shift' || FLIGHT_KEYS.has(key)) {
       held.add(key);
-      return e.preventDefault();
+      return PREVENT;
     }
   }
   // The keys step from the rate actually in use, which a burn may be holding
   // below the rate asked for, so each press has a visible effect at once.
   const limit = warpLimit(), inUse = Math.min(state.warp, limit);
-  if (e.key === '.') state.warp = inUse < limit ? inUse + 1 : Math.min(WARPS.length - 1, Math.max(state.warp, inUse + 1));
-  else if (e.key === ',') state.warp = Math.max(0, inUse - 1);
-  else if (e.key === ' ') state.paused = !state.paused;
-  else if (e.key === 'o') state.orbits = !state.orbits;
-  else if (e.key === 'l') starUi.cycleLabels();
-  else if (e.key === 'Escape') starUi.select(null);
-  else if (e.key === 'n') plan.newNode();
-  else if (e.key === 'c') setFocus(shipTarget); // back to the ship
-  else if (e.key === '[' || e.key === ']') {
-    const i = targets.indexOf(state.focus) + (e.key === ']' ? 1 : -1);
+  if (rawKey === '.') state.warp = inUse < limit ? inUse + 1 : Math.min(WARPS.length - 1, Math.max(state.warp, inUse + 1));
+  else if (rawKey === ',') state.warp = Math.max(0, inUse - 1);
+  else if (rawKey === ' ') state.paused = !state.paused;
+  else if (rawKey === 'o') state.orbits = !state.orbits;
+  else if (rawKey === 'l') starUi.cycleLabels();
+  else if (rawKey === 'Escape') starUi.select(null);
+  else if (rawKey === 'n') plan.newNode();
+  else if (rawKey === 'c') setFocus(shipTarget); // back to the ship
+  else if (rawKey === '[' || rawKey === ']') {
+    const i = targets.indexOf(state.focus) + (rawKey === ']' ? 1 : -1);
     setFocus(targets[(i + targets.length) % targets.length]);
   }
-});
+}
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
@@ -5663,6 +5746,7 @@ renderer.setAnimationLoop(() => {
   tradeUi.update(); // opens on docking, closes on undocking
   fleetPanel.update();
   contactsPanel.update();
+  controlsTick(performance.now());
   // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
   const flying = ship.nodes.length > 0 || !!ship.burn || !!auto.target || !!surface;
   if (wasFlying && !flying) state.warp = 0;
@@ -6149,7 +6233,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 /** window.space.rings: Saturn's rings (sim/rings.ts, render/rings.ts). view('lit'|'unlit'|'shadow'|'ringshadow'|'edge', km) puts the camera there. */
 /** window.space.shadows: the flown ship's shadow on the ground (render/shadows.ts); the terrain's own (terrain*) and rocks', bases' and Tranquility's (casters*) (stage 2). */
