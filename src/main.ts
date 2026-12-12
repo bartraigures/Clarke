@@ -16,6 +16,7 @@ import { FIRST_BAND_MID, buildRama, buildRamaInterior, spinRama } from './render
 import { buildPacket, SCALE as PACKET_SCALE } from './render/ships/packet';
 import { buildRcs } from './render/ships/rcs';
 import { createFx } from './render/fx';
+import { createAirSky } from './render/airsky';
 import { attachExhaust, carrierDrive } from './render/plume';
 import { createReentry, type ReentryInput } from './render/reentry';
 import { createPlanPanel, shipDestinations, type ArrivalChoice, type Destination } from './ui/plan';
@@ -66,7 +67,7 @@ import { BoulderCatalogue, berthGap, oreValue, planHop, spinRefusal } from './si
 import { Fleet, cradleOrigin, type FleetShip } from './sim/fleet';
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
-import { setLighterLegs } from './render/ships/airlander';
+import { FLAP_MAX, setEngineCovers, setFlap, setLighterLegs } from './render/ships/airlander';
 import { createFleetPanel, type FleetRow, type YardView } from './ui/fleet';
 import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
@@ -185,6 +186,21 @@ const catalogue = await loadCatalogue(`${import.meta.env.BASE_URL}data/stars.jso
 const rings = await loadRings(import.meta.env.BASE_URL); // ring profiles (render/rings.ts; public/data/rings_*.json)
 const sky = createSky(catalogue, camera);
 scene.add(sky.mesh);
+/** The sky from inside an air (render/airsky.ts): blue over Earth by day, dark above the air; the stars dimmed under it. */
+const airSky = createAirSky(scene, sky.mesh.material as THREE.Material);
+let airBodies: Body[] = [], airBodiesOf = -1;
+/** The world whose air the eye at (cx, cy, cz) is in, or null. */
+function airAround(cx: number, cy: number, cz: number): Body | null {
+  if (airBodiesOf !== sys.bodies.length) {
+    airBodies = sys.bodies.filter((b) => b.def.kind !== 'star' && !!airOf(b.def));
+    airBodiesOf = sys.bodies.length;
+  }
+  for (const b of airBodies) {
+    const top = b.def.radius + airOf(b.def)!.top;
+    if (Math.abs(b.pos.x - cx) < top && Math.abs(b.pos.y - cy) < top && Math.abs(b.pos.z - cz) < top && Math.hypot(b.pos.x - cx, b.pos.y - cy, b.pos.z - cz) < top) return b;
+  }
+  return null;
+}
 
 const sunLight = new THREE.PointLight(0xffffff, 3.2, 0, 0); // decay 0: constant with distance
 scene.add(sunLight, new THREE.AmbientLight(0xffffff, 0.02));
@@ -594,7 +610,7 @@ function makeView(target: Target): View {
       ringData ? (ringedGlobeMaterial(def, ringData, sunLight) as unknown as THREE.MeshStandardMaterial) // render/rings.ts: node material with the rings' shadow; map and colour slots as a standard one
       : def.kind === 'star'
         ? new THREE.MeshBasicMaterial({ color: def.color })
-        : landingRule(def).landable
+        : landingRule(def).ground
           // Ground a ship can land on: matte, no specular glint even at grazing views (regolith is not glossy), as the close-up patch is drawn (render/grounddetail.ts).
           ? new THREE.MeshPhysicalMaterial({ color: def.color, roughness: 1, metalness: 0, specularIntensity: 0 })
           : new THREE.MeshStandardMaterial({ color: def.color, roughness: 1, metalness: 0 });
@@ -613,10 +629,10 @@ function makeView(target: Target): View {
       if (spec) paints.push({ body, mesh: sphere, material: material as THREE.MeshStandardMaterial, spec });
       else if (!/^s\d/.test(def.id)) addSkin({ body, mesh: sphere, material, slot: 'map', name: def.id, terrain: def.id === 'moon' });
       // A world a ship can land on with generated ground: a finer globe when close, and a hole for the terrain patch.
-      if (landingRule(def).landable && !usesHeightMap(def)) {
+      if (landingRule(def).ground && !usesHeightMap(def)) {
         const m = material as THREE.MeshStandardMaterial;
         reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m, sphere) });
-      } else if (landingRule(def).landable && usesHeightMap(def)) {
+      } else if (landingRule(def).ground && usesHeightMap(def)) {
         // The Moon: its relief is loadTerrain's; the close-up patch is drawn in a hole in it as on the generated worlds.
         const m = material as THREE.MeshStandardMaterial;
         reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m, sphere), fixed: true });
@@ -2409,7 +2425,7 @@ function landAtPad(siteId?: string, padId?: string): string {
 /** Why there is no landing here, when there is none: no ground, an atmosphere, no surface. */
 function noGround(): string | null {
   if (groundFor(ship.parent)) return null;
-  const m = autopilotRefusal(ship.parent, ship.accel) ?? `No known ground on ${ship.parent.def.name}`;
+  const m = autopilotRefusal(ship.parent, ship.accel, ship.airRating) ?? `No known ground on ${ship.parent.def.name}`;
   return say(m, 7000), m;
 }
 function landHere(): string {
@@ -2912,13 +2928,13 @@ function surfaceHud(lines: string[]): void {
     if (warn) lines.push(`        <b>${warn}</b>`);
     if (groundPending(ship.parent)) lines.push('        loading the ground…');
     // Generated ground: what it is, and whether the autopilot may fly here.
-    const rule = landingRule(ship.parent.def, ship.accel);
+    const rule = landingRule(ship.parent.def, ship.accel, ship.airRating);
     const notes = [rule.thinAir ? 'thin air' : '', !rule.autopilot ? `${(rule.gravity / 9.81).toFixed(2)} g: land by hand, no autopilot` : ''].filter(Boolean);
     if (notes.length) lines.push(`        ${notes.join('   ')}`);
   } else if (!cross.ship && !ship.crashed && !ship.docked) {
     // Low over a body with no landing: say why, once she is within 100 km.
     const b = ship.parent, alt = Math.hypot(ship.r.x, ship.r.y, ship.r.z) - b.def.radius;
-    if (alt < 100e3 && b.def.kind !== 'star' && b.def.kind !== 'station' && !groundFor(b)) lines.push(`        ${autopilotRefusal(b, ship.accel) ?? `no landing on ${b.def.name}`}`);
+    if (alt < 100e3 && b.def.kind !== 'star' && b.def.kind !== 'station' && !groundFor(b)) lines.push(`        ${autopilotRefusal(b, ship.accel, ship.airRating) ?? `no landing on ${b.def.name}`}`);
   }
   if (surface) lines.push(`<b>AUTO ${surface.mode === 'land' ? 'LANDING' : surface.mode === 'clamp' ? 'CLAMPING' : 'ASCENT'}</b>   ${surface.status}   (${surface.mode === 'clamp' ? '5' : '1/2/3'} or r: take over)`);
 }
@@ -2990,8 +3006,8 @@ function systemInfo(star: string | number) {
   const bodies = sys.bodies.filter((b) => sysOf(b) === S && b.def.kind !== 'star' && b.def.kind !== 'station');
   return {
     star: S.name, index: s.index,
-    landable: bodies.filter((b) => landingRule(b.def).landable).map((b) => {
-      const L = landingRule(b.def, ship.accel);
+    landable: bodies.filter((b) => landingRule(b.def, ship.accel, ship.airRating).landable).map((b) => {
+      const L = landingRule(b.def, ship.accel, ship.airRating);
       return { id: b.def.id, name: b.def.name, g: +(L.gravity / 9.81).toFixed(3), autopilot: L.autopilot, thinAir: L.thinAir, type: L.type };
     }),
     sites: siteList(S),
@@ -3013,8 +3029,8 @@ const surfaceApi = {
   sites: () => siteList(),
   landability: (bodyId?: string) => {
     const b = bodyId ? sys.get(bodyId) : ship.parent;
-    const L = landingRule(b.def, ship.accel);
-    return { ...L, refusal: autopilotRefusal(b, ship.accel), ground: !!groundFor(b) };
+    const L = landingRule(b.def, ship.accel, ship.airRating);
+    return { ...L, refusal: autopilotRefusal(b, ship.accel, ship.airRating), hasGround: !!groundFor(b) };
   },
   patch: () => ({ shown: !!closeUp.patch?.mesh.visible, centre: closeUp.patch ? { lat: closeUp.patch.lat, lon: closeUp.patch.lon } : null, building: !!closeUp.job, body: closeUp.body?.def.id ?? null }),
   relief: () => [...reliefs.values()].map((k) => ({ body: k.body.def.id, built: !!k.relief, shown: k.mesh.geometry === k.relief, building: reliefJob?.k === k })),
@@ -3556,6 +3572,19 @@ const airApi = {
     placeShip();
     return `Two minutes short of ${b.def.name}'s air (top ${(air.top / 1e3).toFixed(0)} km), on a ${apoKm} x ${periKm} km orbit, ${mode ?? 'untrimmed'}`;
   },
+  /**
+   * Land through the air with the entry guidance (sim/entry.ts): at a base (site id; default the
+   * nearest on the body she is round), from a low orbit. The Lighter on Earth: deorbit burn, lifting
+   * entry steered by bank, airbrake on her engines, touchdown.
+   */
+  land: (siteId?: string) => landAtPad(siteId),
+  /** The entry guidance now: phase, bank (deg, flown and commanded), predicted miss (km down and across range), load and heating now and at peak. */
+  entryState: () => surface?.entryReport() ?? null,
+  /** The sky seen from inside an air (render/airsky.ts): on or off, or (no argument) its figures now. */
+  sky: (on?: boolean) => {
+    if (on !== undefined) airSky.enabled = on;
+    return { on: airSky.enabled, ...airSky.last };
+  },
   /** An entry from just above the air, the periapsis lowered to periKm. Default: Earth, 20 km, tail-first (she burns up without a shield). */
   entry: (bodyId = 'earth', periKm = 20, mode: AirTrim['mode'] | null = 'tail') => {
     const air = airOf(sys.get(bodyId).def);
@@ -3746,8 +3775,31 @@ function dressActive(dt: number): void {
   }
   if (cls === 'packet') return;
   for (const c of packetParts) c.visible = false; // (the rig, grapple and legs are shown by their own code each frame)
-  if (cls === 'lighter') setLighterLegs(altModels.get(cls)!.model, legDeploy); // her own legs, swung as the Packet's are
+  if (cls === 'lighter') {
+    const model = altModels.get(cls)!.model;
+    setLighterLegs(model, legDeploy); // her own legs, swung as the Packet's are
+    dressLighterAir(model);
+  }
   altModels.get(cls)!.plume.update(dt, ship.burn ? 1 : (ship.free || ship.clampedTo) && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
+}
+
+/**
+ * The Lighter in air: her engine covers shut while she holds an entry trim
+ * (or her base is heating with the drive off), open for the engines; her
+ * trim flaps out on the windward side, as far as the air's push leans
+ * across her axis (none in thin air).
+ */
+const flapNormals = [vec3(0, 1, 0), vec3(0, 0, 1), vec3(0, -1, 0), vec3(0, 0, -1)];
+function dressLighterAir(model: THREE.Object3D): void {
+  const a = ship.airNow;
+  setEngineCovers(model, !!ship.airTrim || (!!a && a.heat.tail > 20e3 && ship.controls.main === 0));
+  const f = a ? Math.hypot(a.accel.x, a.accel.y, a.accel.z) : 0;
+  const body = a && a.q > 50 && f > 0 ? qrotate([-ship.q[0], -ship.q[1], -ship.q[2], ship.q[3]], vec3(a.accel.x / f, a.accel.y / f, a.accel.z / f), vec3()) : null;
+  for (let i = 0; i < 4; i++) {
+    const n = flapNormals[i];
+    const lean = body ? -(body.x * n.x + body.y * n.y + body.z * n.z) : 0;
+    setFlap(model, `flap-${i + 1}`, FLAP_MAX * Math.min(1, Math.max(0, 2.5 * lean)));
+  }
 }
 
 /** Each frame, after the flown ship has moved: the others move on, and a flown pinnace may meet a cradle. */
@@ -5284,6 +5336,7 @@ renderer.setAnimationLoop(() => {
     }
   }
   placeWorld(cx, cy, cz);
+  airSky.update({ x: cx, y: cy, z: cz }, cross.ship ? null : airAround(cx, cy, cz), sunLight.position, sunLight.intensity / 3.2);
   trafficView.update(state.t, { x: cx, y: cy, z: cz }, f.pos, state.dist, inSol() && !starMap.open, camera); // other ships: glints, and who is labelled
   // Inside Rama the Sun is behind 100 m of hull: no globe or glare showing through it.
   {
