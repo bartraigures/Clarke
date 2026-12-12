@@ -8,6 +8,7 @@ import { CRADLE } from '../../sim/fleet';
 import { buildPacket, SCALE } from './packet';
 import { buildTug } from './tug';
 import { buildLander } from './lander';
+import { buildAirLander } from './airlander';
 
 let cradleMat: THREE.Material | null = null;
 
@@ -41,6 +42,7 @@ export function buildCradle(): THREE.Group {
 export function buildShipModel(cls: ClassId): THREE.Group {
   if (cls === 'hoy') return buildTug();
   if (cls === 'lander') return buildLander();
+  if (cls === 'lighter') return buildAirLander();
   const p = buildPacket();
   p.add(buildCradle());
   return p;

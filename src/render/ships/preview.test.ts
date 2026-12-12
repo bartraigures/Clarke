@@ -9,6 +9,7 @@ import * as THREE from 'three/webgpu';
 import { buildPacket } from './packet';
 import { buildTug, setGrapple } from './tug';
 import { buildLander, buildLandingLegs, setLegDeploy } from './lander';
+import { buildAirLander, previewTiles, setFins, setLighterLegs } from './airlander';
 import { inspect, summary } from './shipcheck';
 import { encodePNG, rasterise, type Shot } from './softraster';
 
@@ -66,6 +67,23 @@ describe.skipIf(!OUT)('ship previews', () => {
       low: shot([-25, 30, -35], [0, 0, 0], 30, [1, 0, 0]),
       hatch: shot([2, 5, 20], [0, 0, 4], 40, [1, 0, 0]),
       feet: shot([-8, 18, 14], [-9, 8, 6], 40, [1, 0, 0]),
+    });
+  });
+  test('lighter', () => {
+    mkdirSync(OUT!, { recursive: true });
+    previewTiles();
+    const l = buildAirLander();
+    setLighterLegs(l, Number(process.env.SHIP_PREVIEW_LEGS ?? 1));
+    setFins(l, Number(process.env.SHIP_PREVIEW_FINS ?? 0), Number(process.env.SHIP_PREVIEW_FINS ?? 0));
+    shots('lighter', l, {
+      // Standing: x is up. The shield faces -Z, the lee (windows, doors) +Z, the fins stick out along Y.
+      front: shot([4, 0, -150], [4, 0, 0], 30, [1, 0, 0]),
+      side: shot([4, 150, 0], [4, 0, 0], 30, [1, 0, 0]),
+      quarter: shot([20, 95, -110], [3, 0, 0], 30, [1, 0, 0]),
+      lee: shot([25, -70, 110], [3, 0, 0], 30, [1, 0, 0]),
+      nose: shot([34, 12, 22], [25, 0, 1], 40, [1, 0, 0]),
+      base: shot([-38, 20, -24], [-19, 0, 0], 40, [1, 0, 0]),
+      tiles: shot([0, 6, -16], [0, 2, -4], 40, [1, 0, 0]),
     });
   });
 });

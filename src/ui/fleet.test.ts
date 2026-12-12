@@ -23,11 +23,13 @@ describe('the fleet panel', () => {
     const html = fleetHtml([row({})], {
       station: 'High Dock',
       buy: [{ cls: 'hoy', name: 'Hoy', price: 180000, blurb: 'tug', ok: false, reason: 'too dear' }],
-      hire: { rate: 150, ok: true },
+      hire: [{ cls: 'lander', name: 'Pinnace', rate: 150, ok: true }, { cls: 'lighter', name: 'Lighter', rate: 400, ok: false, reason: 'No free berth' }],
       sell: [{ i: 1, name: 'Pinnace 1', credits: -450, ok: true, hired: true }],
     });
     expect(html).toContain('SHIPYARD  High Dock');
     expect(html).toMatch(/data-cls="hoy" disabled/);
     expect(html).toContain('hand back');
+    expect(html).toContain('Lighter for hire');
+    expect(html).toMatch(/data-act="hire" data-cls="lighter" disabled/);
   });
 });

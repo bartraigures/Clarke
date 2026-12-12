@@ -340,6 +340,72 @@ export function radiatorTile(seed = 41, size = 256): Tile {
   return t;
 }
 
+/**
+ * Heat-shield tiles, 6 m square: hexagonal ceramic tiles 0.5 m across the
+ * flats in staggered rows (12 across, 14 rows up the tile; true hexagons to
+ * within 1%), each a little pillowed and tilted at random, with dark 12 mm
+ * gaps between. Tones vary tile to tile (newer replacements a touch lighter,
+ * some sootier); the black coating is chipped pale at a few corners.
+ */
+export function shieldTile(seed = 51, size = 1024): Tile {
+  const M = 6, NX = 12, NY = 14; // columns; rows (even, so the stagger wraps)
+  const t = newTile(size, M);
+  const r = rng(seed);
+  const n = NX * NY;
+  const tone = new Float32Array(n), gloss = new Float32Array(n), tu = new Float32Array(n), tv = new Float32Array(n), dome = new Float32Array(n);
+  for (let k = 0; k < n; k++) {
+    const q = r();
+    tone[k] = q < 0.06 ? 0.16 + r() * 0.08 : q < 0.14 ? -0.1 - r() * 0.06 : (r() - 0.5) * 0.08; // a few replaced, a few sooty
+    gloss[k] = (r() - 0.5) * 0.16;
+    tu[k] = (r() - 0.5) * 0.006;
+    tv[k] = (r() - 0.5) * 0.006;
+    dome[k] = 0.002 + r() * 0.002;
+  }
+  const W = M / NX, H = M / NY; // column pitch and row pitch, metres
+  const grain = fbm(96, 2, seed + 1);
+  const speck = fbm(48, 3, seed + 2);
+  const chipF = fbm(24, 3, seed + 3);
+  const px = M / size;
+  const cx = (i: number, j: number) => (i + 0.5 + 0.5 * (j & 1)) * W;
+  const cy = (j: number) => (j + 0.5) * H;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = (x + 0.5) * px, v = (y + 0.5) * px;
+      // The nearest two tile centres (the Voronoi cells of a hexagonal lattice are the hexagons).
+      const j0 = Math.floor(v / H);
+      let b1 = 1e9, b2 = 1e9, k1 = 0, dx1 = 0, dy1 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+      for (let dj = -1; dj <= 1; dj++) {
+        const j = j0 + dj, jj = ((j % NY) + NY) % NY;
+        const i0 = Math.floor(u / W - 0.5 * (j & 1));
+        for (let di = -1; di <= 1; di++) {
+          const i = i0 + di, ii = ((i % NX) + NX) % NX;
+          const ccx = cx(i, j & 1 ? 1 : 0), ccy = cy(j);
+          const ddx = u - ccx, ddy = v - ccy, dd = ddx * ddx + ddy * ddy;
+          if (dd < b1) { b2 = b1; x2 = x1; y2 = y1; b1 = dd; k1 = jj * NX + ii; dx1 = ddx; dy1 = ddy; x1 = ccx; y1 = ccy; } else if (dd < b2) { b2 = dd; x2 = ccx; y2 = ccy; }
+        }
+      }
+      // Distance to the cell's edge (the bisector with the next nearest centre).
+      const edge = (b2 - b1) / (2 * Math.hypot(x2 - x1, y2 - y1));
+      const gap = 1 - sstep(0.004, 0.008, edge);
+      const rim = 1 - sstep(0.008, 0.03, edge);
+      const rr = Math.hypot(dx1, dy1) / (W * 0.58);
+      let ht = dome[k1] * (1 - rr * rr) + tu[k1] * dx1 / W + tv[k1] * dy1 / W + (grain(u / M, v / M) - 0.5) * 0.0004;
+      ht -= gap * 0.006 + rim * 0.0008;
+      const sp = speck(u / M, v / M);
+      // Chipped coating: near corners (where three tiles meet, the edge is short of the hexagon's), here and there.
+      const corner = rr > 0.93 ? 1 : 0;
+      const chip = corner * (chipF(u / M, v / M) > 0.74 ? 1 : 0) * (1 - gap);
+      const i = y * size + x;
+      t.height[i] = ht;
+      t.mask[i * 4] = 0.5 * (1 + tone[k1] + (sp - 0.5) * 0.12 - gap * 0.7 - rim * 0.1);
+      t.mask[i * 4 + 1] = sat(0.5 + gloss[k1] + (sp - 0.5) * 0.1 + gap * 0.2);
+      t.mask[i * 4 + 2] = sat(1 - gap * 0.8 - rim * 0.15);
+      t.mask[i * 4 + 3] = sat(chip * 1.2 + rim * 0.2 * sp);
+    }
+  }
+  return t;
+}
+
 /** Tangent-space normal map (RGBA, +Y = +v) from a tile's height, wrapping at the edges. */
 export function heightToNormal(t: Tile, gain = 1): Uint8Array {
   const { size, height } = t;
@@ -381,7 +447,7 @@ export function dataTexture(data: Uint8Array, w: number, h: number, o: { srgb?: 
   return t;
 }
 
-export type DetailKind = 'plating' | 'machinery' | 'foil' | 'radiator';
+export type DetailKind = 'plating' | 'machinery' | 'foil' | 'radiator' | 'tiles';
 export interface Detail { mask: THREE.DataTexture; normal: THREE.DataTexture; metres: number }
 
 const details = new Map<DetailKind, Detail>();
@@ -389,8 +455,8 @@ const details = new Map<DetailKind, Detail>();
 export function detail(kind: DetailKind): Detail {
   let d = details.get(kind);
   if (d) return d;
-  const t = kind === 'plating' ? platingTile() : kind === 'machinery' ? machineryTile() : kind === 'foil' ? foilTile() : radiatorTile();
-  const gain = kind === 'foil' ? 0.6 : 1;
+  const t = kind === 'plating' ? platingTile() : kind === 'machinery' ? machineryTile() : kind === 'foil' ? foilTile() : kind === 'tiles' ? shieldTile() : radiatorTile();
+  const gain = kind === 'foil' ? 0.6 : kind === 'tiles' ? 0.7 : 1;
   d = {
     mask: dataTexture(maskBytes(t), t.size, t.size, { name: `${kind}-mask` }),
     normal: dataTexture(heightToNormal(t, gain), t.size, t.size, { name: `${kind}-normal` }),

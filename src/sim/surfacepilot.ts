@@ -56,7 +56,7 @@ export const terrainOf = (b: Body): TerrainRange => terrainOfDef(b.def);
 export function autopilotRefusal(body: Body, accel: number): string | null {
   const rule = landingRule(body.def, accel);
   const name = body.def.name;
-  if (rule.needsAtmosphere) return `${name} has an atmosphere: entry is not modelled yet, so there is no landing guidance`;
+  if (rule.needsAtmosphere) return `${name} has thick air: entry, drag and heating are not modelled yet (atmosphere stage A), so no ship lands there yet, not even a lighter`;
   if (!rule.landable) return `No landing on ${name}: ${rule.reason}`;
   if (!rule.autopilot) return `${name} pulls ${(rule.gravity / 9.81).toFixed(2)} g, too much for the landing autopilot: fly her down by hand (r)`;
   return null;
