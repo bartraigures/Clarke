@@ -16,13 +16,13 @@
 // blurred copy), is split into brightness and chroma; the chroma is mixed half
 // (40 to 80%) to the cover's palette (dark olive, dry yellow-brown, soil brown, rock
 // grey: per world kind), the brightness is varied by the cover and by noise
-// at five scales, and the result's saturation is capped (land seen from the
+// at four scales, and the result's saturation is capped (land seen from the
 // ground is far less saturated than a map seen from orbit lifted to a floor).
 //
 // NOISE: value noise (the hash of grounddetail.ts) at
 //   1.6 km and 330 m on the globe's own uv (continuous over the whole world,
 //     wrapping at the date line; no tile to repeat),
-//   32 m, 4 m and 0.5 m on the detail coordinates (metres, taken modulo
+//   32 m and 4 m on the detail coordinates (finer grain is the detail textures') (metres, taken modulo
 //     DETAIL_PERIOD: the lattices are periodic in it, so the patch's
 //     rebuilds never move them),
 // the fine ones fading as the pixel's footprint grows past them (no shimmer).
@@ -66,7 +66,14 @@ export const SAT_OTHER = 0.5;
 /** Share of the hue taken from the palette (the rest is the map's own): on the lush cover, and on dry or bare ground. */
 export const PALETTE_LUSH = 0.4, PALETTE_BARE = 0.8;
 /** Noise scales, m: two on the globe's uv, three on the detail coordinates. */
-export const COVER_SCALES = { large: 1600, mid: 330, clump: 32, fine: 4, grain: 0.5 } as const;
+export const COVER_SCALES = { large: 1600, mid: 330, clump: 32, fine: 4 } as const;
+/**
+ * On a base's apron (the `ground` attribute's z: 1 within it, easing out over
+ * 300 m) the ground is graded, not stripped: the apron is 1.5 km across and
+ * the works take only its middle (the base model covers them). Vegetation is
+ * thinned by this share there and drier (mown, trodden); no rock outcrops.
+ */
+export const APRON_THIN = 0.3, APRON_DRY = 0.25;
 /** Snow: the world's sea-level rule (worldground.ts: T + 42 - 52 |sin lat|^1.5 < 253 K) and a lapse rate, K/m. */
 export const SNOW_LAPSE = 0.0065;
 
@@ -170,8 +177,8 @@ export const detailCells = (scale: number, period: number) => Math.max(1, Math.r
 /** How much of a noise of cell `scale` m is left at a pixel footprint `fp` m (it fades from scale / 16 to scale / 4). */
 export const coverFade = (scale: number, fp: number) => 1 - smoothJs(scale / 16, scale / 4, fp);
 
-/** The five noises at a point: globe uv (u, v; u may run past 1), detail coordinates (m), footprint (m). */
-export interface CoverNoise { large: number; mid: number; clump: number; fine: number; grain: number }
+/** The four noises at a point: globe uv (u, v; u may run past 1), detail coordinates (m), footprint (m). */
+export interface CoverNoise { large: number; mid: number; clump: number; fine: number }
 export function coverNoise(R: number, u: number, v: number, dx: number, dy: number, fp: number, period: number): CoverNoise {
   const [lu, lv] = uvCells(R, COVER_SCALES.large), [mu, mv] = uvCells(R, COVER_SCALES.mid);
   const at = (s: number, off: number) => {
@@ -185,7 +192,6 @@ export function coverNoise(R: number, u: number, v: number, dx: number, dy: numb
     mid: wrappedNoise(u * mu + 17, v * mv + 5, mu, mv),
     clump: f(COVER_SCALES.clump, at(COVER_SCALES.clump, 0)),
     fine: f(COVER_SCALES.fine, at(COVER_SCALES.fine, 31)),
-    grain: f(COVER_SCALES.grain, at(COVER_SCALES.grain, 7)),
   };
 }
 
@@ -225,23 +231,23 @@ export const snowLine = (c: GroundCover, lat: number) => (c.temp + 42 - 52 * Mat
 
 /**
  * The ground's colour (linear rgb) from the map's colour `m`, its blurred
- * colour `mb` (local mean), the noises, steepness (0..1), snow share (0..1):
- * what the shader computes (before the detail's albedo and the light).
+ * colour `mb` (local mean), the noises, steepness (0..1), snow share (0..1),
+ * a base's apron (0..1): what the shader computes (before the detail's albedo and the light).
  */
-export function coverColour(c: GroundCover, m: readonly number[], mb: readonly number[], n: CoverNoise, steep: number, snow: number): [number, number, number] {
+export function coverColour(c: GroundCover, m: readonly number[], mb: readonly number[], n: CoverNoise, steep: number, snow: number, apron = 0): [number, number, number] {
   // The photo's own variation, brought out.
   const p = [0, 1, 2].map((i) => Math.max(0, mb[i] + (m[i] - mb[i]) * c.contrast));
   const L = lumOf(p);
   const hue = capSaturation(p.map((x) => x / Math.max(L, 1e-4)), c.sat);
-  const cov = coverShare(c, greennessOf(p), n, steep);
-  const dryW = Math.max(0, Math.min(1, c.dry + 1.2 * (n.mid - 0.5) + 0.9 * (n.clump - 0.5) - 0.6 * (n.large - 0.5)));
-  const rockW = Math.max(0, Math.min(1, 2.5 * (steep - 0.35) + 3 * (n.large - 0.72) + 2 * (n.mid - 0.75)));
+  const cov = coverShare(c, greennessOf(p), n, steep) * (1 - APRON_THIN * apron);
+  const dryW = Math.max(0, Math.min(1, c.dry + 1.2 * (n.mid - 0.5) + 0.9 * (n.clump - 0.5) - 0.6 * (n.large - 0.5) + APRON_DRY * apron));
+  const rockW = Math.max(0, Math.min(1, 2.5 * (steep - 0.35) + 3 * (n.large - 0.72) + 2 * (n.mid - 0.75))) * (1 - apron);
   const t = c.tints;
   const mixT = (a: readonly number[], b: readonly number[], k: number): Tint => [0, 1, 2].map((i) => a[i] + (b[i] - a[i]) * k) as Tint;
   const coverT = mixT(t.lush, t.dry, dryW), bareT = mixT(t.soil, t.rock, rockW);
   const tint = mixT(bareT, coverT, cov);
   const tl = lumOf(tint);
-  const vary = 1 + c.vary * (0.22 * (n.clump - 0.5) + 0.3 * (n.fine - 0.5) + 0.2 * (n.grain - 0.5) + 0.12 * (n.mid - 0.5));
+  const vary = 1 + c.vary * (0.22 * (n.clump - 0.5) + 0.4 * (n.fine - 0.5) + 0.12 * (n.mid - 0.5));
   const share = PALETTE_BARE + (PALETTE_LUSH - PALETTE_BARE) * cov * (1 - dryW);
   const out = [0, 1, 2].map((i) => L * tl * vary * (hue[i] * (1 - share) + (tint[i] / Math.max(tl, 1e-4)) * share));
   const snowC = [0.8, 0.83, 0.88].map((x) => x * (0.92 + 0.16 * n.clump));

@@ -21,7 +21,7 @@ import * as THREE from 'three/webgpu';
 import {
   cameraPosition, dot, exp, materialColor, materialEmissive, vec4, float, floor, fract, length, max, mix, normalize, positionWorld, saturate, smoothstep, uniform, vec2, vec3,
 } from 'three/tsl';
-import { COVER_SCALES, HASH_FOLD, PALETTE_BARE, PALETTE_LUSH, SNOW_LAPSE, detailCells, uvCells, type GroundCover } from '../sim/groundcover';
+import { APRON_DRY, APRON_THIN, COVER_SCALES, HASH_FOLD, PALETTE_BARE, PALETTE_LUSH, SNOW_LAPSE, detailCells, uvCells, type GroundCover } from '../sim/groundcover';
 import { skyOf, skyRadiance } from './airsky';
 import type { BodyDef } from '../sim/sol';
 
@@ -166,7 +166,7 @@ export type CoverUniforms = ReturnType<typeof coverUniforms>['u'];
  * The covered ground's colour: `m` the map's colour (lifted), `mb` its local
  * mean (lifted), `uvG` the globe uv, `dxy` the detail coordinates (m), `fp`
  * the footprint (m), `steep` 0..1, `alt` height over the mean radius (m),
- * `cleared` a base's apron (graded ground, no cover), `period` the detail
+ * `cleared` a base's apron (graded ground: thinner, drier cover, no outcrops), `period` the detail
  * period. As coverColour.
  */
 export function coverColourNode(U: CoverUniforms, m: V3, mb: V3, uvG: V2, dxy: V2, fp: F, steep: F, alt: F, secShare: F, cleared: F, period: number): V3 {
@@ -178,7 +178,7 @@ export function coverColourNode(U: CoverUniforms, m: V3, mb: V3, uvG: V2, dxy: V
   const fn = (s: number, off: number) => at(s, off).sub(0.5).mul(fade(s)).add(0.5);
   const nLarge = noiseW(vec2(uvG.x.mul(U.large.x), uvG.y.mul(U.large.y)), U.large.x as unknown as F, U.large.y as unknown as F).toVar();
   const nMid = noiseW(vec2(uvG.x.mul(U.mid.x).add(17), uvG.y.mul(U.mid.y).add(5)), U.mid.x as unknown as F, U.mid.y as unknown as F).toVar();
-  const nClump = fn(COVER_SCALES.clump, 0).toVar(), nFine = fn(COVER_SCALES.fine, 31), nGrain = fn(COVER_SCALES.grain, 7);
+  const nClump = fn(COVER_SCALES.clump, 0).toVar(), nFine = fn(COVER_SCALES.fine, 31);
   // The photo's own variation, brought out.
   const p = max(mb.add(m.sub(mb).mul(U.contrast)), vec3(0)).toVar();
   const L = lum(p as unknown as V3).toVar();
@@ -186,12 +186,12 @@ export function coverColourNode(U: CoverUniforms, m: V3, mb: V3, uvG: V2, dxy: V
   const green = saturate(p.y.sub(max(p.x, p.z)).div(max(L, 1e-4)).mul(2));
   const raw = U.cover.mul(float(1).add(U.green.mul(green.sub(0.5))))
     .add(nLarge.sub(0.5).mul(1.1)).add(nMid.sub(0.5).mul(0.8)).add(nClump.sub(0.5).mul(0.55)).sub(steep.mul(1.3));
-  const cov = smoothstep(0.3, 0.7, raw).mul(float(1).sub(cleared));
-  const dryW = saturate(U.dryShare.add(nMid.sub(0.5).mul(1.2)).add(nClump.sub(0.5).mul(0.9)).sub(nLarge.sub(0.5).mul(0.6)));
+  const cov = smoothstep(0.3, 0.7, raw).mul(float(1).sub(cleared.mul(APRON_THIN)));
+  const dryW = saturate(U.dryShare.add(nMid.sub(0.5).mul(1.2)).add(nClump.sub(0.5).mul(0.9)).sub(nLarge.sub(0.5).mul(0.6)).add(cleared.mul(APRON_DRY)));
   const rockW = saturate(steep.sub(0.35).mul(2.5).add(nLarge.sub(0.72).mul(3)).add(nMid.sub(0.75).mul(2))).mul(float(1).sub(cleared));
   const tint = mix(mix(vec3(U.soil), vec3(U.rock), rockW), mix(vec3(U.lush), vec3(U.dry), dryW), cov).toVar();
   const tl = lum(tint as unknown as V3).toVar();
-  const vary = float(1).add(U.vary.mul(nClump.sub(0.5).mul(0.22).add(nFine.sub(0.5).mul(0.3)).add(nGrain.sub(0.5).mul(0.2)).add(nMid.sub(0.5).mul(0.12))));
+  const vary = float(1).add(U.vary.mul(nClump.sub(0.5).mul(0.22).add(nFine.sub(0.5).mul(0.4)).add(nMid.sub(0.5).mul(0.12))));
   const share = mix(float(PALETTE_BARE), float(PALETTE_LUSH), cov.mul(float(1).sub(dryW)));
   const out = mix(vec3(hue), tint.div(max(tl, 1e-4)), share).mul(L.mul(tl).mul(vary));
   // Snow: the body's own snow (its second ground) and above the snow line, patchy near it.

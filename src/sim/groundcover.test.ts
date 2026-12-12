@@ -86,7 +86,7 @@ describe('the cover colour (as the shader)', () => {
     for (const [name, c] of kinds) {
       for (const m of maps) {
         const mb = m.map((x) => x * (0.6 + 0.8 * rnd()));
-        const n = { large: rnd(), mid: rnd(), clump: rnd(), fine: rnd(), grain: rnd() };
+        const n = { large: rnd(), mid: rnd(), clump: rnd(), fine: rnd() };
         const col = coverColour(c, m, mb, n, rnd(), rnd() < 0.2 ? rnd() : 0);
         for (const x of col) {
           expect(Number.isFinite(x), `${name} ${m}`).toBe(true);
@@ -158,7 +158,7 @@ describe('the cover colour (as the shader)', () => {
     // The snow line falls towards the poles.
     expect(snowLine(c, 0)).toBeGreaterThan(5000);
     expect(snowLine(c, 70)).toBeLessThan(snowLine(c, 30));
-    const snowy = coverColour(c, [0.07, 0.2, 0.035], [0.07, 0.2, 0.035], { ...n, fine: 0.5, grain: 0.5 }, 0, 1);
+    const snowy = coverColour(c, [0.07, 0.2, 0.035], [0.07, 0.2, 0.035], { ...n, fine: 0.5 }, 0, 1);
     expect(lum(snowy)).toBeGreaterThan(0.6);
     expect(SAT_OTHER).toBeLessThan(SAT_VEGETATED);
   });
@@ -175,14 +175,12 @@ describe('the cover noise', () => {
       const a = coverNoise(R, 0.4, 0.5, x, y, 0.01, 4096), b = coverNoise(R, 0.4, 0.5, x + 4096, y - 8192, 0.01, 4096);
       expect(a.clump).toBeCloseTo(b.clump, 9);
       expect(a.fine).toBeCloseTo(b.fine, 9);
-      expect(a.grain).toBeCloseTo(b.grain, 9);
     }
   });
 
   it('fades the fine noise to its mean as the pixel footprint grows (no shimmer far off)', () => {
     const far = coverNoise(6.4e6, 0.4, 0.5, 123.4, 567.8, 50, 4096);
     expect(far.fine).toBe(0.5);
-    expect(far.grain).toBe(0.5);
     expect(far.clump).toBe(0.5);
   });
 

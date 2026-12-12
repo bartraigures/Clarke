@@ -7,8 +7,8 @@ import { describe, expect, it } from 'vitest';
 (globalThis as any).self = globalThis;
 import * as THREE from 'three/webgpu';
 import { SOL, type BodyDef } from '../sim/sol';
-import { groundCover } from '../sim/groundcover';
-import { groundMaterial, groundStyle, type DetailQuality } from './grounddetail';
+import { coverColour, coverNoise, groundCover } from '../sim/groundcover';
+import { groundMaterial, groundStyle, liftGround, type DetailQuality } from './grounddetail';
 import { globeHaze, hazeFigures, pathDensity } from './groundcover';
 import { RockLayer } from './rockfield';
 import { ScrubLayer, bushesIn, SCRUB_CELL } from './scrub';
@@ -231,3 +231,59 @@ describe('bush layer cost', () => {
   });
 });
 declare const process: { env: Record<string, string | undefined> };
+
+describe('Holdfast Landing, Earth (0.25 N, 9.9 E): the final ground colour', () => {
+  // The photo's own texels there (public/textures/earth.jpg, sRGB, read off the file): the site's (a coastal blend),
+  // and the forest inland of it.
+  const TEXELS: [number, number, number][] = [[72, 87, 72], [74, 89, 40], [57, 74, 32], [68, 84, 35], [63, 84, 33], [81, 98, 44]];
+  const lin = (c: number) => { const x = c / 255; return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
+  const earth = def('earth'), R = earth.radius, cover = groundCover(earth)!;
+  const site = { lat: 0.255, lon: 9.941 };
+  // As main.ts: the sun's light 3.2 (1 AU), the sky's gain 1.2 times its level; the sun 37 deg from the zenith.
+  const muSun = 0.8, I = 3.2;
+  function scene(dist: number, apron: number, haze: boolean) {
+    const f = hazeFigures(earth, 2, muSun, 1.2)!;
+    const out: [number, number, number][] = [];
+    for (const t of TEXELS) {
+      const m = liftGround(t.map(lin) as [number, number, number]);
+      for (let k = 0; k < 64; k++) {
+        // Places round the site at this distance, seen with the footprint a 2 m eye has there (1080 lines, 50 deg).
+        const a = (k / 64) * 2 * Math.PI, east = dist * Math.cos(a), north = dist * Math.sin(a);
+        const lat = site.lat + (north / R) * (180 / Math.PI), lon = site.lon + (east / (R * Math.cos((site.lat * Math.PI) / 180))) * (180 / Math.PI);
+        const fp = (dist * dist) / 2 / 1000;
+        const n = coverNoise(R, (lon + 180) / 360, (lat + 90) / 180, east, north, fp, 4096);
+        const alb = coverColour(cover, m, m, n, 0, 0, apron);
+        // The lit ground (Lambert), dimmed by the air and with its light added: what reaches the eye.
+        const L = alb.map((x) => (x * I * muSun) / Math.PI);
+        if (!haze) { out.push(L as [number, number, number]); continue; }
+        out.push(L.map((x, c) => {
+          const T = Math.exp(-f.beta[c] * dist);
+          return x * T + 0.5 * (f.toSun[c] + f.away[c]) * (1 - T);
+        }) as [number, number, number]);
+      }
+    }
+    return out;
+  }
+  it('beyond about 2 km the air\'s blue-grey takes over (aerial perspective), the land still greener than red', () => {
+    const px = scene(4000, 0, true), clear = scene(4000, 0, false);
+    const mean = (q: [number, number, number][]) => [0, 1, 2].map((c) => q.reduce((s, p) => s + p[c], 0) / q.length);
+    const m = mean(px), c = mean(clear);
+    expect(m[1]).toBeGreaterThan(m[0]);
+    expect(c[1]).toBeGreaterThan(c[2]); // the ground itself is green there; the haze makes it blue-grey
+    expect(m[2] / m[1]).toBeGreaterThan(c[2] / c[1]);
+  });
+  for (const [name, dist] of [['near', 50], ['mid', 600], ['far', 1500]] as const) {
+    for (const haze of [false, true]) for (const apron of [0, 1]) {
+      it(`is green-dominant ${name} (${dist} m), ${haze ? 'with' : 'without'} haze, ${apron ? 'on the base\'s apron' : 'off it'}`, () => {
+        const px = scene(dist, apron, haze);
+        const mean = [0, 1, 2].map((c) => px.reduce((s, p) => s + p[c], 0) / px.length);
+        const greenish = px.filter((p) => p[1] > p[0] && p[1] > p[2]).length / px.length;
+        if (process.env.TRACE) console.log(name, haze ? 'haze' : 'clear', apron ? 'apron' : 'open', 'mean', mean.map((x) => x.toFixed(4)).join(' '), 'green-dominant share', greenish.toFixed(2));
+        for (const p of px) for (const x of p) expect(Number.isFinite(x)).toBe(true);
+        expect(mean[1]).toBeGreaterThan(mean[0]);
+        expect(mean[1]).toBeGreaterThan(mean[2]);
+        expect(greenish).toBeGreaterThan(apron ? 0.6 : 0.7);
+      });
+    }
+  }
+});

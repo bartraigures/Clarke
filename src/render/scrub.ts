@@ -8,7 +8,8 @@
 // holds a bush with the probability bushDensity x its area (the cover's own
 // km- and 330 m-noise on the globe's uv, as the shader, so bushes gather where
 // the ground reads as vegetation, and a 40 m clump noise of their own), none
-// within a site's apron and 60 m beyond it, none on steep ground.
+// on a site's pads or works (onWorks; the rest of its apron is graded ground
+// that keeps its cover), none on steep ground.
 //
 // DRAWN: SCRUB_SHAPES low-poly lumpy domes (about 80 triangles), one
 // InstancedMesh each, dark olive about the map's own hue, hazed by the air;
@@ -22,6 +23,7 @@ import { hazeNodes } from './groundcover';
 import { bushDensity, uvCells, wrappedNoise, COVER_SCALES, type GroundCover } from '../sim/groundcover';
 import { hash4, remix } from '../sim/paintcore';
 import { rangeBearing, type SurfaceSite } from '../sim/surface';
+import { BASE_KEEPOUT } from '../sim/baseworks';
 import type { PatchShape } from '../sim/worldground';
 import { toLatLon } from './rockfield';
 
@@ -112,6 +114,22 @@ export function bushesIn(c: GroundCover, R: number, seed: number, J: number, I: 
     out.push({ lat, lon, size, height: size * (0.45 + 0.35 * r()), yaw: 2 * Math.PI * r(), shade: 0.7 + 0.6 * r(), shape: Math.floor(r() * SCRUB_SHAPES) });
   }
   return out;
+}
+
+/** Margin kept clear round a base's pads and works, m. */
+export const WORKS_CLEAR = 25;
+/**
+ * Is (lat, lon) on a site's works: a pad (and WORKS_CLEAR round it) or a
+ * works box (baseworks.ts BASE_KEEPOUT, and the margin)? The rest of the
+ * site's 1.5 km apron is graded ground with its cover, where bushes grow.
+ */
+export function onWorks(s: SurfaceSite, lat: number, lon: number, R: number): boolean {
+  const { range, bearing } = rangeBearing(s.lat, s.lon, lat, lon, R);
+  if (range > 3000) return false;
+  const e = range * Math.sin(bearing * D), n = range * Math.cos(bearing * D), m = WORKS_CLEAR;
+  for (const p of s.pads) if (Math.hypot(e - p.east, n - p.north) < p.radius + m) return true;
+  for (const b of BASE_KEEPOUT) if (e > b[0] - m && e < b[2] + m && n > b[1] - m && n < b[3] + m) return true;
+  return false;
 }
 
 export class ScrubLayer {
@@ -233,7 +251,7 @@ export class ScrubLayer {
     const reach = Math.sqrt(Math.max(0, SCRUB_REACH ** 2 - height ** 2)) + GATHER_MOVE + 5;
     const dl = SCRUB_CELL / R / D;
     const J0 = Math.floor((ll.lat - reach / R / D) / dl), J1 = Math.floor((ll.lat + reach / R / D) / dl);
-    const near = sites.filter((s) => s.body === body.id && rangeBearing(s.lat, s.lon, ll.lat, ll.lon, R).range < s.level.apron + 60 + reach + 100);
+    const near = sites.filter((s) => s.body === body.id && rangeBearing(s.lat, s.lon, ll.lat, ll.lon, R).range < 3000 + reach);
     const keep: Bush[] = [];
     let incomplete = false;
     for (let J = J0; J <= J1; J++) {
@@ -247,7 +265,7 @@ export class ScrubLayer {
         let list = row.get(I);
         if (!list) {
           if (performance.now() - t0 > budget) { incomplete = true; continue; }
-          list = bushesIn(cover, R, body.seed, J, I).filter((b) => !near.some((s) => rangeBearing(s.lat, s.lon, b.lat, b.lon, R).range < s.level.apron + 60));
+          list = bushesIn(cover, R, body.seed, J, I).filter((b) => !near.some((s) => onWorks(s, b.lat, b.lon, R)));
           if (this.nCells > 60000) { this.cells.clear(); this.nCells = 0; this.cells.set(J, row); }
           row.set(I, list);
           this.nCells++;
