@@ -13,6 +13,12 @@ import { ablatorTile, shieldTile } from '../hullkit';
 import { inspect, inwardFraction, strays, type ShipReport } from './shipcheck';
 import { BARQUE_FAR, buildBarque, buildBarqueFar } from './barque';
 import { BARQUE } from '../../sim/barque';
+import { PRIVATEER_FAR, PRIVATEER_SLOTS, buildPrivateer, buildPrivateerFar } from './privateer';
+import { LUGGER_FAR, LUGGER_SLOTS, buildLugger, buildLuggerFar } from './lugger';
+import { ARM_PREFIX, setArms } from './raiderkit';
+import { LUGGER, PRIVATEER } from '../../sim/raiders';
+import { armForMount, hardpointsOf } from '../../sim/arms';
+import { modelNozzles } from './nozzles';
 import { heightToNormal, machineryTile, platingTile, revolve, chamferBox } from '../hullkit';
 
 const metres = (o: THREE.Object3D) => new THREE.Group().add(o);
@@ -242,6 +248,83 @@ describe('barque', () => {
       sane(inspect(metres(buildBarque({ ...o, lod: false }))), 40);
     }
   });
+});
+
+describe('the armed ships (privateer, lugger)', () => {
+  const cases = [
+    { cls: 'privateer' as const, build: buildPrivateer, far: buildPrivateerFar, FAR: PRIVATEER_FAR, L: PRIVATEER, slots: PRIVATEER_SLOTS, tris: 60000, opts: [{ radiators: 'short' as const }, { bay: 'plated' as const }] },
+    { cls: 'lugger' as const, build: buildLugger, far: buildLuggerFar, FAR: LUGGER_FAR, L: LUGGER, slots: LUGGER_SLOTS, tris: 40000, opts: [{ radiators: 'port' as const }, { patches: 'light' as const }] },
+  ];
+  const all = (cls: 'privateer' | 'lugger') => Object.fromEntries(hardpointsOf(cls).map((h) => [h.id, armForMount(h.kind).id]));
+  for (const c of cases) {
+    describe(c.cls, () => {
+      const bare = buildShip(c);
+      const armed = buildShip(c);
+      setArms(armed, all(c.cls));
+      const rb = inspect(metres(bare)), ra = inspect(metres(armed));
+
+      test('is whole, within the Packet\'s budgets bare and fully armed, and keeps her size', () => {
+        sane(rb, 40);
+        sane(ra, 40);
+        expect(ra.triangles).toBeLessThan(c.tris);
+        const s = ra.box.getSize(new THREE.Vector3());
+        expect(s.x).toBeGreaterThan(c.L.length - 0.5);
+        expect(s.x).toBeLessThan(c.L.length + 1);
+        expect(ra.box.max.x).toBeLessThan(c.L.bow + 0.1); // nothing ahead of her docking port's face
+        expect(ra.box.min.x).toBeGreaterThan(c.L.stern - 0.5); // the bell's lip is her stern
+        expect(ra.triangles).toBeGreaterThan(rb.triangles);
+      });
+
+      test('an unfitted hardpoint shows its empty mount; each fitted item is its own group, shown by setArms', () => {
+        for (const h of hardpointsOf(c.cls)) {
+          const g = armed.getObjectByName(ARM_PREFIX + h.id);
+          expect(g, h.id).toBeTruthy();
+          expect(g!.visible).toBe(true);
+          expect(bare.getObjectByName(ARM_PREFIX + h.id)!.visible).toBe(false);
+          expect(c.slots[h.id], h.id).toBeTruthy();
+        }
+        // One turret off: its group hidden, the rest still shown.
+        const fitted = all(c.cls);
+        delete fitted.turret1;
+        setArms(armed, fitted);
+        expect(armed.getObjectByName(ARM_PREFIX + 'turret1')!.visible).toBe(false);
+        expect(armed.getObjectByName(ARM_PREFIX + 'clamp1')!.visible).toBe(true);
+        setArms(armed, all(c.cls));
+      });
+
+      test('keeps what main.ts looks up: a hidden plume at the bell, and thruster nozzles at both ends', () => {
+        const plume = bare.getObjectByName('plume')!;
+        expect(plume).toBeTruthy();
+        expect(plume.visible).toBe(false);
+        const n = modelNozzles(c.build());
+        expect(n.length).toBeGreaterThanOrEqual(40);
+        expect(Math.min(...n.map((z) => z.pos.x * 2.5))).toBeLessThan(-c.L.length / 3);
+        expect(Math.max(...n.map((z) => z.pos.x * 2.5))).toBeGreaterThan(c.L.length / 4);
+      });
+
+      test('has a far model, cheap, of the same size', () => {
+        const lodded = c.build();
+        const lod = lodded.getObjectByName(`${c.cls}-lod`) as THREE.LOD;
+        expect(lod.levels.length).toBe(2);
+        expect(lod.levels[1].distance).toBe(c.FAR);
+        const f = inspect(metres(c.far()));
+        sane(f, 12);
+        expect(f.triangles).toBeLessThan(1500);
+        expect(f.box.getSize(new THREE.Vector3()).x).toBeCloseTo(ra.box.getSize(new THREE.Vector3()).x, -1);
+      });
+
+      test('every variant builds whole', () => {
+        for (const o of c.opts) {
+          const m = (c.build as (o: object) => THREE.Group)({ ...o, lod: false });
+          setArms(m, all(c.cls));
+          sane(inspect(metres(m)), 40);
+        }
+      });
+    });
+  }
+  function buildShip(c: { build: (o: { lod: boolean }) => THREE.Group }) {
+    return c.build({ lod: false });
+  }
 });
 
 describe('hull kit', () => {

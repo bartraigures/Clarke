@@ -57,23 +57,24 @@ export const PRIVATEER = {
   /** Her docking port: the boarding tube's end, a little above her axis (the coilgun's muzzle is below it). */
   port: { pos: vec3(48, 0, 1.6), axis: vec3(1, 0, 0) },
   /** Her parts along x, m (render/ships/privateer.ts). */
-  shield: { x: -40, r: 8 },
+  shield: { x: -40, r: 8.5 },
   tanks: { x0: -37, x1: -24 },
-  drum: { x0: -24, x1: -11, r: 6 },
-  spine: { x0: -40, x1: 20, half: 3.2 },
+  drum: { x0: -24, x1: -12, r: 7 },
+  /** The open truss spine from the crew drum to the forward block; aft of the drum a thrust tube carries the tanks and the drive. */
+  spine: { x0: -24, x1: 14, half: 4.2 },
   /** The coil stack and muzzle: along her axis, below the docking tube. */
-  coil: { x0: -11, x1: 38.3, z: -2.2, r: 1.0 },
-  block: { x0: 18, x1: 38, half: 4.6 },
+  coil: { x0: -11, x1: 38.3, z: -2.3, r: 1.15 },
+  block: { x0: 12, x1: 38, half: 4.6 },
   clamp: { x: 38.6, reach: 46, z: 1.6 },
   /** Hull spheres for station collisions: drive and shield, tanks, drum, spine, the forward block, the clamp, the tube. */
   hull: [
-    { at: vec3(-42, 0, 0), r: 8 },
+    { at: vec3(-42, 0, 0), r: 8.5 },
     { at: vec3(-31, 0, 0), r: 7.5 },
-    { at: vec3(-18, 0, 0), r: 6.5 },
-    { at: vec3(-6, 0, 0), r: 5 },
-    { at: vec3(6, 0, 0), r: 5 },
-    { at: vec3(17, 0, 0), r: 5.5 },
-    { at: vec3(28, 0, 0), r: 6 },
+    { at: vec3(-18, 0, 0), r: 7.5 },
+    { at: vec3(-6, 0, 0), r: 6 },
+    { at: vec3(5, 0, 0), r: 6 },
+    { at: vec3(17, 0, 0), r: 6.5 },
+    { at: vec3(28, 0, 0), r: 6.5 },
     { at: vec3(37, 0, 0.5), r: 5 },
     { at: vec3(43.5, 0, 1.6), r: 4 },
     { at: vec3(47.2, 0, 1.6), r: 1.4 },
@@ -94,7 +95,7 @@ export const LUGGER = {
   port: { pos: vec3(30, 0, 0), axis: vec3(1, 0, 0) },
   shield: { x: -25, r: 5.5 },
   /** The open truss round the tanks: x span and half-sizes across (y) and up (z). */
-  truss: { x0: -24, x1: 2, hy: 3.2, hz: 7 },
+  truss: { x0: -24, x1: 2, hy: 3.8, hz: 7.2 },
   tanks: { xs: [-16.5, -7] as readonly number[], z: 3.4, r: 3.3 },
   module: { x0: 2, x1: 22, hy: 4, hz: 4.5 },
   clamp: { x: 24.5, reach: 28.5 },

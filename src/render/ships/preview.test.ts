@@ -11,6 +11,10 @@ import { buildTug, setGrapple } from './tug';
 import { buildLander, buildLandingLegs, setLegDeploy } from './lander';
 import { buildAirLander, previewTiles, setEngineCovers, setFlaps, setLighterLegs } from './airlander';
 import { buildBarque } from './barque';
+import { buildPrivateer } from './privateer';
+import { buildLugger } from './lugger';
+import { setArms } from './raiderkit';
+import { hardpointsOf, armForMount } from '../../sim/arms';
 import { BARQUE_CRADLES, slotOrigin } from '../../sim/cradles';
 import { SHIP_CLASSES } from '../../sim/shipclass';
 import { inspect, summary } from './shipcheck';
@@ -112,6 +116,34 @@ describe.skipIf(!OUT)('ship previews', () => {
       front: shot([230, -170, 90], [10, 0, 5], 34),
       bow: shot([110, -45, 30], [75, 0, 5], 40),
       stern: shot([-130, 50, 40], [-70, 0, 0], 40),
+    });
+  });
+  // The armed ships: fully armed, or with SHIP_PREVIEW_ARMS=0 bare (empty mounts).
+  const armAll = (cls: 'privateer' | 'lugger') =>
+    process.env.SHIP_PREVIEW_ARMS === '0' ? {} : Object.fromEntries(hardpointsOf(cls).map((h) => [h.id, armForMount(h.kind).id]));
+  test('privateer', () => {
+    mkdirSync(OUT!, { recursive: true });
+    const p = buildPrivateer({ lod: false });
+    setArms(p, armAll('privateer'));
+    shots('privateer', p, {
+      side: shot([0, -240, 0], [0, 0, 0], 30),
+      top: shot([0, 0, 240], [0, 0, 0], 30, [1, 0, 0]),
+      hero: shot([62, -95, 42], [2, 0, 0], 40), // the render's view: bow to the right, from above and ahead
+      rear: shot([-140, -90, 60], [-5, 0, 0], 34),
+      bow: shot([75, -30, 18], [40, 0, 0], 40),
+      waist: shot([8, 30, -22], [0, 0, -3], 45),
+    });
+  });
+  test('lugger', () => {
+    mkdirSync(OUT!, { recursive: true });
+    const l = buildLugger({ lod: false });
+    setArms(l, armAll('lugger'));
+    shots('lugger', l, {
+      side: shot([0, -160, 0], [0, 0, 0], 30),
+      top: shot([0, 0, 160], [0, 0, 0], 30, [1, 0, 0]),
+      hero: shot([26, -70, 22], [0, 0, 0], 40), // the render's view
+      rear: shot([-95, -60, 40], [-3, 0, 0], 34),
+      bow: shot([48, -22, 12], [24, 0, 0], 40),
     });
   });
 });

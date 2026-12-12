@@ -79,7 +79,7 @@ function checkMapping(nozzles: Nozzle[]): void {
 
 describe('every flown class declares thrusters', () => {
   test('packet', () => checkMapping(packetNozzles()));
-  for (const [cls, min] of [['barque', 60], ['hoy', 40], ['lander', 16], ['lighter', 32]] as const) {
+  for (const [cls, min] of [['barque', 60], ['hoy', 40], ['lander', 16], ['lighter', 32], ['privateer', 40], ['lugger', 40]] as const) {
     test(cls, () => {
       const model = buildShipModel(cls);
       const nozzles = modelNozzles(model);
