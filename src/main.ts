@@ -63,7 +63,7 @@ import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
-import { GOODS, addSites, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
+import { GOODS, REACTION_MAX, addSites, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { ARMS, armById, armsOf, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
 import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, isSubId, partLines, sensorFactor, spillCargo } from './sim/damage';
 import { HEAT_SHOWN, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
@@ -5171,7 +5171,7 @@ function goToShip(i: number, mode: PlanMode = 'now', arrival: ArrivalChoice = {}
 
 function fleetRows(): FleetRow[] {
   // Any ship on a cradle offers "launch"; if her host is docked or landed, the button says why not (fleet.launch).
-  // On a cradle: "refuel" while her host has water in the hold; "stow" while her host is docked.
+  // On a cradle: "refuel" for any lander whose drive runs on water (it says what to buy when the hold has none); "stow" while her host is docked.
   return fleet.list().map((r) => {
     const host = r.carried ? fleet.byId(r.carried) : undefined;
     // Clamped to a captured rock: its mass, make-up and best price too.
@@ -5179,7 +5179,7 @@ function fleetRows(): FleetRow[] {
     const best = h ? haulBuyers(econ, stations.map((b) => b.def.id), h)[0] : undefined;
     const where = h ? `${r.where} (${Math.round(h.kg / 1000).toLocaleString('en-GB')} t ${HAUL_ROCK_NAME[h.rock]}${best ? `, ~${best.credits.toLocaleString('en-GB')} cr` : ''})` : r.where;
     const cradles = r.cradles ? `${where}; cradles ${r.cradles}` : where;
-    return { ...r, where: cradles, launch: !!r.carried, refuel: !!host && fleet.waterAboard(host) > 0, stow: !!host?.ship.docked };
+    return { ...r, where: cradles, launch: !!r.carried, refuel: !!host && SHIP_CLASSES[fleet.ships[r.i].cls].tank.exhaustVelocity <= REACTION_MAX, stow: !!host?.ship.docked };
   });
 }
 /** Refuel the pinnace on the flown ship's cradle (or ship i) from the water in her host's hold, up to `tonnes`. */

@@ -160,6 +160,11 @@
       #fleet th { color: #6f8a7e; font-weight: 400; text-align: right; padding: 1px 4px; border-bottom: 1px solid #24383a; }
       #fleet td { text-align: right; padding: 1px 4px; white-space: nowrap; }
       #fleet .name { text-align: left; }
+      /* Long "where" text (cradles, rocks) wraps, so the action buttons stay in view. */
+      #fleet td.name { white-space: normal; min-width: 7em; }
+      #fleet td:last-child { white-space: normal; }
+      #fleet td:last-child button { margin: 1px 0 1px 2px; }
+      #fleet { max-width: calc(100vw - 16px); box-sizing: border-box; }
       #fleet tr.on td { color: #fff; }
       #fleet button {
         font: inherit; color: #b9d7c8; background: #12211f; border: 1px solid #2c4a45;

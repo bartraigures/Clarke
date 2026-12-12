@@ -822,7 +822,7 @@ export class Fleet {
     const room = Math.max(0, P * (1 - from));
     const water = this.waterAboard(host);
     if (room < 1e-6) return no(`${fs.name}'s tanks are full`);
-    if (water <= 0) return no(`No water in ${host.name}'s hold (Water & Volatiles)`);
+    if (water <= 0) return no(`No water in ${host.name}'s hold: buy Water & Volatiles into her hold at a station (b: station services), then refuel ${fs.name} here`);
     const take = Math.min(room, water, Math.max(0, tonnes));
     if (!(take > 0)) return no('Nothing to move');
     const caloricTonnes = take * caloricFraction(c.tank.exhaustVelocity);
