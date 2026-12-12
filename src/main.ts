@@ -3249,7 +3249,7 @@ function drawLanding(showDock: boolean): boolean {
   const rm = Math.hypot(ship.r.x, ship.r.y, ship.r.z), g = b.def.mu / (rm * rm);
   const lp = landedPad(), L = ship.landed;
   landDisplay.draw(h, marks, {
-    throttle: ship.controls.main, twr: ship.accelNow / g, gear: ship.gear, hold: ship.controls.hold,
+    throttle: ship.controls.main, accel: ship.accelNow, g, gear: ship.gear, hold: ship.controls.hold,
     leanEast: deg(nose.x * l.east.x + nose.y * l.east.y + nose.z * l.east.z),
     leanNorth: deg(nose.x * l.north.x + nose.y * l.north.y + nose.z * l.north.z),
     landed: L ? (L.clamped ? `clamped nose-first, ${fmtLatLon(L.lat, L.lon)}  u: let go` : lp ? `on ${lp.site.name} pad ${lp.pad.id}  b: services` : `on open ground, ${fmtLatLon(L.lat, L.lon)}`) : null,
