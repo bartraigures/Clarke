@@ -3935,11 +3935,31 @@ function enterRock(body: Body): string | null {
 /** window.space.boulders: for the console and test scripts. */
 const boulderApi = {
   /** The n nearest boulders: index for goto/info, id, name, rock, tonnes, diameter, turn, distance. */
-  near: (n = 8) => boulderScan(n, 1e12).map((x) => ({
-    i: x.fb.index, id: x.fb.def.id, name: x.fb.def.name, rock: x.fb.def.rock, tonnes: Math.round(x.fb.boulder.mass / 1000),
-    diameterM: +x.fb.boulder.diameter.toFixed(1), turnMin: +(x.fb.boulder.spin.period / 60).toFixed(1), km: +(x.distance / 1e3).toFixed(1),
+  /**
+   * The n nearest boulders to her: id, km (from her to its centre), t (tonnes), spinH (one turn, hours), and also
+   * i (catalogue index), name, rock, diameterM, field (the asteroid whose field it is in) and live (a body now).
+   */
+  near: (n = 8) => boulderScan(n, 1e13).map((x) => ({
+    id: x.fb.def.id, km: +(x.distance / 1e3).toFixed(1), t: Math.round(x.fb.boulder.mass / 1000), spinH: +(x.fb.boulder.spin.period / 3600).toFixed(3),
+    i: x.fb.index, name: x.fb.def.name, rock: x.fb.def.rock, diameterM: +x.fb.boulder.diameter.toFixed(1), field: x.fb.field,
     live: sys.has(x.fb.def.id),
   })),
+  /**
+   * Each field against its asteroid now: km from the asteroid to the field's nearest boulder, and whether the
+   * asteroid has been pushed off its own orbit. A field stays where its asteroid shed it: push the asteroid and it
+   * leaves its field behind (prograde pushes most: a few m/s opens up hundreds of thousands of km over decades).
+   */
+  fields: () => boulderCat.fields.map((f) => {
+    const p = findBody(f.parentDef.id), q = vec3();
+    let best = Infinity;
+    for (const fb of f.boulders) {
+      if (!p) break;
+      const live = sys.has(fb.def.id) ? sys.get(fb.def.id) : null;
+      stateAt(live?.def.elements ?? fb.def.elements!, SOL[0].mu + fb.def.mu, state.t, q);
+      best = Math.min(best, Math.hypot(q.x - p.pos.x, q.y - p.pos.y, q.z - p.pos.z));
+    }
+    return { field: f.parentDef.id, nearestKm: Number.isFinite(best) ? Math.round(best / 1e3) : null, parentMoved: !!p?.def.elements0, hillKm: Math.round(f.hill / 1e3), reachKm: Math.round(f.extent / 1e3) };
+  }),
   /** Fly to boulder i (catalogue index or id) and hold station beside it. */
   goto: (i: number | string) => {
     const fb = typeof i === 'number' ? boulderCat.all[i] : boulderCat.get(i);

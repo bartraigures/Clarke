@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { elementsFromState, stateAt, vec3, type Vec3 } from './kepler';
 import { BOULDER_FRAME, BoulderCatalogue, FIELDS, berthGap, planHop, pairDeltaV, spinRefusal, type FieldBoulder } from './boulderfield';
-import { GRAPPLE, clampRefusal, movedRocks, polePoint, pushRule, restoreMovedRocks, rockMass } from './grapple';
+import { GRAPPLE, clampRefusal, moveRock, movedRocks, polePoint, pushRule, restoreMovedRocks, rockMass } from './grapple';
 import { generatedGround } from './landings';
 import { Ship } from './ship';
 import { SHIP_CLASSES, applyClassLoad, classFigures, fitClass, propellantOf } from './shipclass';
@@ -97,6 +97,39 @@ describe('the boulder fields', () => {
         }
       }
     }
+  });
+
+  it('at any game date (2026, 2049, 2100) each field is beside its asteroid as the System places it, and near() finds it there in km that make sense', () => {
+    const sys = new System(SOL);
+    for (const year of [2026, 2049, 2100]) {
+      const t = (year - 2000) * 3.15576e7;
+      sys.update(t);
+      for (const f of cat.fields) {
+        const p = sys.get(f.parentDef.id).pos;
+        const got = cat.near(p, t, 5, 1e13);
+        expect(got.length).toBe(5);
+        for (const x of got) {
+          expect(x.fb.field).toBe(f.parentDef.id);
+          expect(x.distance).toBeGreaterThan(f.hill);
+          expect(x.distance).toBeLessThan(f.extent);
+        }
+        if (f.parentDef.id === 'bennu') expect(got[0].distance / 1e3).toBeLessThan(1200); // km
+      }
+    }
+  });
+
+  it('a field stays where its asteroid shed it: push the asteroid and it leaves the field behind', () => {
+    const sys = new System(SOL);
+    const t0 = (2027 - 2000) * 3.15576e7, t1 = (2049.7 - 2000) * 3.15576e7;
+    const p = sys.get('bennu');
+    const r = vec3(), v = vec3();
+    stateAt(p.def.elements!, p.orbitMu, t0, r, v);
+    const vm = len(v);
+    v.x += (v.x / vm) * 1; v.y += (v.y / vm) * 1; v.z += (v.z / vm) * 1; // 1 m/s prograde
+    moveRock(p, elementsFromState(r, v, p.orbitMu, t0));
+    sys.update(t1);
+    // Twenty-two years on, Bennu is far from the debris it shed (its period differs now), and the field is where it was.
+    expect(cat.near(p.pos, t1, 1, 1e13)[0].distance).toBeGreaterThan(1e8);
   });
 
   it('hold boulders of tens to tens of thousands of tonnes, with their parent\'s rock', () => {
