@@ -235,6 +235,15 @@ Rough sizes as in the other plans: one "agent job" is a few hundred to a thousan
 - **The record** of pieces out of the field (`RingRecord`: taken or knocked, with the time) is the save section `rings` (no version bump; older saves: none gone). The near field leaves them out: the meshes rebuild their lists, the sprites are told the nearest 16 by a uniform. Not done: push-aside drawing of gentle contacts, the plan-panel warning for a planned orbit crossing a dense ring fast.
 - **Hooks** `space.rings`: `cross(upMs, km, belowM)` puts her below the plane nose up, moving through it (hull mended); `enter(km, h, rel, where, upMs)`; `pieces(n, radiusM)` lists capturable pieces with ids; `take(id?)` takes one out as a body and looks at it; `gone()` lists the record.
 
+### Ring orbit: the autopilot into the rings (2026-12-12; not yet seen in a browser)
+
+Go to a ringed planet, Orbit "Ring orbit", a named place (inner and outer B ring, Cassini Division, A ring, the gaps; from the profile's regions and gaps, dusty regions left out) or a radius in km. The first press of Fast, Economy or Wait for window flies the whole trip on a stand-in and shows days, delta-v and tanks; the same again within a minute goes. `src/sim/ringorbit.ts`; hooks `space.rings.orbit(km?, body?, mode?)`, `orbitPlan(...)` (dry run), `orbitState()`, `places()`.
+
+- The plane change is made where she is slow: far out on the approach (aim the pass so its low point lies in the ring plane outside the rings, capture into a long ellipse, turn into the plane at its far end; or aim to cross the plane far out and turn into it there), or from an orbit at its farther crossing of the plane (straight in, or via a long ellipse). The cheapest by delta-v plus 0.2 m/s an hour is taken.
+- The fall is aimed (a burn of about 1 m/s, outside the rings) so its low point is 2 km (up to 8 km) over the plane and at least 500 m over the rings anywhere on the way; she is rounded off there (Newton's method on the finite burn: round, at the radius asked) and, moving with the ice, sinks to 30 m over the plane, where a last burn of a few tenths of a m/s leaves her bobbing 30 m through it at a few mm/s.
+- Figures (Packet; to the Cassini Division): from a 200,000 km orbit in the ecliptic, 8.8 km/s, 20 hours (the plain way, plane change there and Hohmann down through the rings: 10.9 km/s); from Earth, Wait for window, about 7.5 years and 18 km/s in all, 8.5 km/s of it at Saturn (plain way 16.6); Fast, 9 days.
+- Not kept across a reload (choose it again).
+
 ### R4: the moonlets and the propeller egg (one agent job, plus a browser pass)
 
 - **Moons:** Pan, Daphnis, Atlas, Prometheus, Pandora, Janus, Epimetheus as bodies (`sol.ts`, real elements and sizes; JPL data with the owner's permission, or published values), lumpy shapes in `rockshape.ts` (`KNOWN`), with the equatorial ridges of Pan, Atlas and Daphnis.
