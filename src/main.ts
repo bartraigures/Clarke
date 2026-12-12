@@ -529,7 +529,10 @@ function makeView(target: Target): View {
     const material =
       def.kind === 'star'
         ? new THREE.MeshBasicMaterial({ color: def.color })
-        : new THREE.MeshStandardMaterial({ color: def.color, roughness: 1, metalness: 0 });
+        : landingRule(def).landable
+          // Ground a ship can land on: matte, no specular glint even at grazing views (regolith is not glossy), as the close-up patch is drawn (render/grounddetail.ts).
+          ? new THREE.MeshPhysicalMaterial({ color: def.color, roughness: 1, metalness: 0, specularIntensity: 0 })
+          : new THREE.MeshStandardMaterial({ color: def.color, roughness: 1, metalness: 0 });
     const sphere = new THREE.Mesh(new THREE.SphereGeometry(1, detail, detail / 2), material);
     sphere.rotation.x = Math.PI / 2; // poles along +z; rotation.y then turns it about its axis
     sphere.scale.setScalar(def.radius);
@@ -1925,7 +1928,9 @@ function placePatch(cx: number, cy: number, cz: number): void {
   let sx = sun.x - b.pos.x - fr.origin.x, sy = sun.y - b.pos.y - fr.origin.y, sz = sun.z - b.pos.z - fr.origin.z;
   const sm = Math.hypot(sx, sy, sz) || 1;
   sx /= sm; sy /= sm; sz /= sm;
-  patchMat.sun(sx * fr.east.x + sy * fr.east.y + sz * fr.east.z, sx * fr.north.x + sy * fr.north.y + sz * fr.north.z, sx * fr.up.x + sy * fr.up.y + sz * fr.up.z);
+  const sunLocal: [number, number, number] = [sx * fr.east.x + sy * fr.east.y + sz * fr.east.z, sx * fr.north.x + sy * fr.north.y + sz * fr.north.z, sx * fr.up.x + sy * fr.up.y + sz * fr.up.z];
+  patchMat.sun(sunLocal[0], sunLocal[1], sunLocal[2], sunLight.intensity / Math.PI);
+  rockLayer.sun = sunLocal;
   // The hole: the circle where the patch has eased into the globe's own surface (the patch draws only inside it).
   if (p.mesh.visible) k.mask.show(p.lat, p.lon, p.maskRadius / b.def.radius);
   else k.mask.hide();
@@ -2318,7 +2323,7 @@ const surfaceApi = {
   relief: () => [...reliefs.values()].map((k) => ({ body: k.body.def.id, built: !!k.relief, shown: k.mesh.geometry === k.relief, building: reliefJob?.k === k })),
   /**
    * The close-up ground: patch, detail and rocks, with their costs. Draw calls
-   * added: 1 for the patch, up to 12 for the rocks (6 shapes x 2 levels of
+   * added: 1 for the patch, up to 19 for the rocks (6 shapes x 3 levels of
    * detail; empty ones are skipped).
    */
   ground: () => {

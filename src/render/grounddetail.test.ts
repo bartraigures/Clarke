@@ -7,7 +7,8 @@ import { SOL } from '../sim/sol';
 import { latticePatch, systemSites } from '../sim/worldground';
 import { rangeBearing } from '../sim/surface';
 import {
-  ANCHOR_GRID, DETAIL_LAYERS, DETAIL_PERIOD, detailAnchor, detailAtlasBytes, detailAtlasJob, detailFieldsJob, groundMaterial, groundStyle, mipChain,
+  ANCHOR_GRID, DETAIL_LAYERS, DETAIL_PERIOD, GROUND_FAMILIES, SLOPE_SOFT, cpuDetail, detailAnchor, detailAtlasBytes, detailAtlasJob, detailFieldsJob,
+  groundMaterial, groundStyle, mipChain,
 } from './grounddetail';
 import { RockLayer, rockGeometry, toLatLon } from './rockfield';
 
@@ -76,6 +77,92 @@ describe('the detail atlas', () => {
     let m = 0;
     for (let k = 0; k < S * S; k++) m += a.tex[0][4 * k];
     expect(last[0]).toBeCloseTo(m / (S * S), 5);
+  });
+});
+
+describe('the look of the detail (CPU model of the shader)', () => {
+  const F = run(detailFieldsJob()).value;
+  const mips = F.tex.map((t) => mipChain(t, F.size));
+  const D = Math.PI / 180;
+  const sunAt = (elev: number, az = 90): [number, number, number] => [Math.cos(elev * D) * Math.sin(az * D), Math.cos(elev * D) * Math.cos(az * D), Math.sin(elev * D)];
+  const pct = (a: number[], p: number) => [...a].sort((x, y) => x - y)[Math.min(a.length - 1, Math.floor(p * a.length))];
+  const stats = (fam: keyof typeof GROUND_FAMILIES, fp: number, elev: number, apron = 0) => {
+    const w = GROUND_FAMILIES[fam];
+    const vals: number[] = [], slopes: number[] = [];
+    for (let k = 0; k < 3000; k++) {
+      const x = 1000 * ((k * 0.7548776) % 1) + 0.37 * k, y = 1000 * ((k * 0.5698403) % 1) - 0.21 * k;
+      const d = cpuDetail(mips, w, x, y, fp, sunAt(elev), apron);
+      vals.push(d.light * d.albedo);
+      slopes.push(Math.hypot(d.gx, d.gy));
+    }
+    const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const sd = Math.sqrt(vals.reduce((a, b) => a + (b - mean) ** 2, 0) / vals.length);
+    return { mean, sd, p01: pct(vals, 0.01), p99: pct(vals, 0.99), min: Math.min(...vals), slope50: pct(slopes, 0.5), slope99: pct(slopes, 0.99) };
+  };
+
+  it('keeps flat ground at a low sun an even mid-tone: as bright as the globe on average, never black, never glaring', () => {
+    for (const fam of ['regolith', 'rock', 'ice', 'basalt', 'dust'] as const) {
+      for (const [fp, what] of [[0.01, 'at the feet'], [0.3, 'tens of metres off'], [3, 'a few hundred metres off'], [30, 'from km up']] as const) {
+        const st = stats(fam, fp, 19);
+        say(`${fam} ${what} (sun 19 deg): light x albedo over the flat globe's: mean ${st.mean.toFixed(2)}, sd ${st.sd.toFixed(2)}, 1% ${st.p01.toFixed(2)}, 99% ${st.p99.toFixed(2)}, min ${st.min.toFixed(2)}; slope median ${st.slope50.toFixed(3)}, 99% ${st.slope99.toFixed(3)}`);
+        expect(st.mean).toBeGreaterThan(0.9);
+        expect(st.mean).toBeLessThan(1.12);
+        expect(st.p01).toBeGreaterThan(0.35);
+        expect(st.min).toBeGreaterThan(0.15);
+        expect(st.p99).toBeLessThan(1.9);
+        expect(st.sd).toBeLessThan(0.32);
+        expect(st.slope99).toBeLessThan(SLOPE_SOFT);
+      }
+    }
+    // A higher sun: flatter still.
+    const hi = stats('regolith', 0.3, 45);
+    expect(hi.sd).toBeLessThan(0.15);
+  });
+
+  it('is quieter on an apron (compacted) but not blank', () => {
+    const open = stats('regolith', 0.3, 19), apron = stats('regolith', 0.3, 19, 1);
+    say(`apron: sd ${apron.sd.toFixed(3)} against open ground ${open.sd.toFixed(3)}`);
+    expect(apron.sd).toBeLessThan(open.sd);
+    expect(apron.sd).toBeGreaterThan(0.02);
+    expect(Math.abs(apron.mean - 1)).toBeLessThan(0.08);
+  });
+
+  it('keeps each layer\'s slopes within bounds', () => {
+    for (let n = 0; n < DETAIL_LAYERS.length; n++) {
+      const L = DETAIL_LAYERS[n];
+      // A footprint that leaves this layer on and the finer ones off.
+      const fp = n === 3 ? 0.001 : (2 * DETAIL_LAYERS[n + 1].T) / 24;
+      const st = stats('regolith', fp, 19);
+      say(`layer ${L.T} m (with the coarser): slope median ${st.slope50.toFixed(3)}, 99% ${st.slope99.toFixed(3)}`);
+      expect(st.slope50).toBeGreaterThan(0.01);
+      expect(st.slope99).toBeLessThan(SLOPE_SOFT);
+    }
+  });
+
+  it('does not repeat: the 256 m layer is not correlated with itself a tile on (stochastic tiling)', () => {
+    const w = GROUND_FAMILIES.regolith;
+    // Footprint 3 m: the 4 m and 32 m layers are off, the 256 m and 2048 m on.
+    let sig: number[] = [];
+    const line = (variants: boolean) => Array.from({ length: 9000 }, (_, k) => cpuDetail(mips, w, 2 * k, 731, 3, sunAt(19), 0, variants).gx);
+    const corr = (lag: number) => {
+      const n = sig.length - lag;
+      let ma = 0, mb = 0;
+      for (let k = 0; k < n; k++) { ma += sig[k]; mb += sig[k + lag]; }
+      ma /= n; mb /= n;
+      let ab = 0, aa = 0, bb = 0;
+      for (let k = 0; k < n; k++) { const a = sig[k] - ma, b = sig[k + lag] - mb; ab += a * b; aa += a * a; bb += b * b; }
+      return ab / Math.sqrt(aa * bb);
+    };
+    sig = line(false);
+    const plain = corr(128);
+    sig = line(true);
+    const tile = corr(128), two = corr(256), other = corr(68);
+    const worstLag = Math.max(...[1, 2, 3, 4, 5, 6, 7, 8].map((t) => Math.abs(corr(128 * t))));
+    say(`autocorrelation of the slope along 18 km: a 256 m tile on ${tile.toFixed(2)} (plain tiling: ${plain.toFixed(2)}), two tiles ${two.toFixed(2)}, worst of 1-8 tiles ${worstLag.toFixed(2)}, 137 m on ${other.toFixed(2)}`);
+    expect(plain).toBeGreaterThan(0.45); // the test can see repetition
+    expect(Math.abs(tile)).toBeLessThan(0.35);
+    expect(Math.abs(two)).toBeLessThan(0.35);
+    expect(worstLag).toBeLessThan(0.35);
   });
 });
 

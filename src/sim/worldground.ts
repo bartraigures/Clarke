@@ -1514,8 +1514,8 @@ export interface PatchShape {
   local(lat: number, lon: number, radius: number): [number, number, number];
 }
 
-/** How far the drawn patch lies under the physics' plane on a site's apron, m (the base's own apron is drawn at -0.15). */
-export const APRON_DROP = 0.5;
+/** How far the drawn patch lies under the physics' plane on a site's apron, m: just under the pads' plinths and the base's see-through apron decal (at -0.05; render/base.ts). */
+export const APRON_DROP = 0.15;
 
 /** The patch's shape (see latticePatch). Vertices are worked out when first asked for, and kept. */
 export function patchShape(def: BodyDef, lat: number, lon: number, opts: PatchOptions = {}): PatchShape {

@@ -1,6 +1,6 @@
 // Rocks and boulders drawn on the terrain patch (sim/rockfield.ts says where
-// they lie; this draws them). ROCK_SHAPES seeded shapes at two levels of
-// detail, one InstancedMesh each (12 draws), tinted by the globe's own map at
+// they lie; this draws them). ROCK_SHAPES seeded shapes at three levels of
+// detail, one InstancedMesh each (18 draws, and one for their soft contact shadows), tinted by the globe's own map at
 // each rock's place (so they are the ground's colour, a little darker or
 // lighter rock by rock), seated on the DRAWN ground (the patch's own
 // triangles, PatchShape.radiusAt), tilted half-way to its slope and sunk a
@@ -14,7 +14,8 @@
 // instance lists are rebuilt only when the eye has moved 8 m, the patch has
 // changed or new rocks have come in.
 import * as THREE from 'three/webgpu';
-import { attribute, float, fract, texture, uniform, vec2, vec4 } from 'three/tsl';
+import { attribute, float, fract, length, smoothstep, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { blankMap } from './grounddetail';
 import { rockField, rockReach, ROCK_CLASSES, ROCK_MIN, ROCK_SHAPES, type Rock, type RockField } from '../sim/rockfield';
 import type { BodyDef } from '../sim/sol';
 import type { SurfaceSite } from '../sim/surface';
@@ -22,9 +23,13 @@ import type { PatchShape } from '../sim/worldground';
 import { rng } from '../sim/paintcore';
 
 /** Instances each mesh can hold. */
-const NEAR_MAX = 2048, FAR_MAX = 6144;
+/** Levels of detail: icosphere subdivision, most instances a mesh holds. Beyond NEAR_LOD the middle one, beyond 3 x NEAR_LOD the coarsest. */
+const LODS = [{ detail: 2, max: 2048, name: 'near' }, { detail: 1, max: 4096, name: 'mid' }, { detail: 0, max: 8192, name: 'far' }] as const;
 /** Beyond this distance (m, scaled by the rock's size) the coarse shape is used. */
 const NEAR_LOD = (size: number) => 30 + 25 * size;
+/** Soft contact shadows are laid under rocks within this distance (m, scaled by size), at most SHADOW_MAX_N of them. */
+const BLOB_RANGE = (size: number) => 40 + 60 * size;
+const SHADOW_MAX_N = 4096;
 
 /**
  * A rock's shape: an icosphere pushed in and out by noise and cut by a few
@@ -69,7 +74,7 @@ export function rockGeometry(shape: number, detail: number): THREE.BufferGeometr
   for (let k = 0; k < p.count; k++) {
     const x = (p.getX(k) - cx) * s, y = (p.getY(k) - cy) * s, z = (p.getZ(k) - cz) * sz;
     p.setXYZ(k, x, y, z);
-    const ao = 0.5 + 0.5 * Math.min(1, Math.max(0, (z + 0.5) / 0.7));
+    const ao = 0.65 + 0.35 * Math.min(1, Math.max(0, (z + 0.5) / 0.7));
     col[3 * k] = col[3 * k + 1] = col[3 * k + 2] = ao;
   }
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
@@ -86,8 +91,9 @@ interface Seat {
   /** Its matrix at full size in a patch's axes, and that patch (made when first drawn on it). */
   shape?: PatchShape;
   mat?: Float32Array;
-  /** Its place in those axes. */
+  /** Its place in those axes, and its up (tilted half-way to the slope). */
   p?: [number, number, number];
+  up?: [number, number, number];
 }
 
 export interface RockLayerStats {
@@ -122,28 +128,42 @@ export class RockLayer {
   /** Per cell and size class, its rocks' rough places in the present patch's axes (for culling before seating). */
   private where = new Map<number, Float32Array>();
   enabled = true;
+  /** The sun in the patch's axes (unit; x east, y north, z up), for the contact shadows. */
+  sun: [number, number, number] = [0, 0, 1];
+  private readonly blobs: THREE.InstancedMesh;
+  private nBlobs = 0;
   readonly stats: RockLayerStats = { near: 0, far: 0, scanned: 0, cells: 0, pending: 0, rebuildMs: 0, worstMs: 0 };
 
   constructor() {
-    this.blank = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
-    this.blank.colorSpace = THREE.SRGBColorSpace;
-    this.blank.needsUpdate = true;
+    this.blank = blankMap();
     const info = attribute('rockInfo', 'vec3');
     this.map = texture(this.blank, vec2(fract(info.x), info.y));
-    const material = new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0, vertexColors: true });
-    // The ground's colour where the rock lies, a little darker rock (it is not dusted over like the ground), by its own shade.
-    material.colorNode = vec4(this.map.rgb.mul(this.tint).mul(info.z).mul(0.85), float(1));
-    for (const lod of [0, 1]) {
+    // Matte, as the ground (no specular glint).
+    const material = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0, vertexColors: true });
+    // The ground's colour where the rock lies, a little brighter (fresh rock, less weathered than the regolith), by its own shade.
+    material.colorNode = vec4(this.map.rgb.mul(this.tint).mul(info.z).mul(1.1), float(1));
+    // Soft contact shadows: a dark blur stretched away from the sun under each near rock, so it sits on the ground.
+    const blobMat = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false });
+    const r = length(uv().sub(0.5).mul(vec2(1, 1)));
+    blobMat.colorNode = vec4(vec3(0), float(1).sub(smoothstep(0.15, 0.5, r)).mul(0.55));
+    this.blobs = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), blobMat, SHADOW_MAX_N);
+    this.blobs.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.blobs.count = 0;
+    this.blobs.frustumCulled = false;
+    this.blobs.renderOrder = 1;
+    this.blobs.name = 'rock-shadows';
+    this.group.add(this.blobs);
+    for (let lod = 0; lod < LODS.length; lod++) {
       for (let s = 0; s < ROCK_SHAPES; s++) {
-        const geo = rockGeometry(s, lod === 0 ? 2 : 1);
-        const max = lod === 0 ? NEAR_MAX : FAR_MAX;
+        const geo = rockGeometry(s, LODS[lod].detail);
+        const max = LODS[lod].max;
         const infoAttr = new THREE.InstancedBufferAttribute(new Float32Array(max * 3), 3).setUsage(THREE.DynamicDrawUsage);
         geo.setAttribute('rockInfo', infoAttr);
         const mesh = new THREE.InstancedMesh(geo, material, max);
         mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
         mesh.count = 0;
         mesh.frustumCulled = false;
-        mesh.name = `rocks-${lod ? 'far' : 'near'}-${s}`;
+        mesh.name = `rocks-${LODS[lod].name}-${s}`;
         this.group.add(mesh);
         this.meshes.push({ mesh, info: infoAttr, n: 0 });
       }
@@ -167,6 +187,7 @@ export class RockLayer {
     this.keysAt = null;
     this.eye = null;
     for (const m of this.meshes) m.mesh.count = 0;
+    this.blobs.count = 0;
     this.stats.near = this.stats.far = 0;
   }
 
@@ -195,6 +216,7 @@ export class RockLayer {
     const height = ll.radius - (Number.isFinite(ground) ? ground : ll.radius);
     if (!Number.isFinite(ground) || height > 2500) {
       for (const m of this.meshes) m.mesh.count = 0;
+      this.blobs.count = 0;
       this.stats.near = this.stats.far = 0;
       this.eye = null;
       return;
@@ -250,6 +272,7 @@ export class RockLayer {
   private rebuild(f: RockField, shape: PatchShape, eye: [number, number, number], ll: { lat: number; lon: number }, height: number, until: number): number {
     let left = 0;
     for (const m of this.meshes) m.n = 0;
+    this.nBlobs = 0;
     const R = shape.r0, D = Math.PI / 180;
     let scanned = 0;
     for (const key of this.keys) {
@@ -290,10 +313,11 @@ export class RockLayer {
           if (dist > L) continue;
           const fade = Math.min(1, (L - dist) / (0.15 * L));
           if (fade < 0.15) continue;
-          const lod = dist < NEAR_LOD(r.size) ? 0 : 1;
+          const lod = dist < NEAR_LOD(r.size) ? 0 : dist < 3 * NEAR_LOD(r.size) ? 1 : 2;
           const slot = this.meshes[lod * ROCK_SHAPES + r.shape];
-          if (slot.n >= (lod === 0 ? NEAR_MAX : FAR_MAX)) continue;
+          if (slot.n >= LODS[lod].max) continue;
           (slot.mesh.instanceMatrix.array as Float32Array).set(fade === 1 ? s.mat! : this.compose(s, r, fade), 16 * slot.n);
+          if (dist < BLOB_RANGE(r.size) && this.nBlobs < SHADOW_MAX_N) this.blob(s, r, fade);
           const u = (r.lon + 180) / 360, v = (r.lat + 90) / 180;
           slot.info.setXYZ(slot.n, u, v, r.shade);
           slot.n++;
@@ -315,6 +339,10 @@ export class RockLayer {
     this.stats.near = near;
     this.stats.far = far;
     this.stats.scanned = scanned;
+    this.blobs.count = this.nBlobs;
+    this.blobs.instanceMatrix.clearUpdateRanges();
+    this.blobs.instanceMatrix.addUpdateRange(0, 16 * this.nBlobs);
+    this.blobs.instanceMatrix.needsUpdate = true;
     return left;
   }
 
@@ -327,6 +355,7 @@ export class RockLayer {
     up.set(p[0], p[1], p[2] + shape.r0).normalize();
     up.x -= 0.5 * s.ge; up.y -= 0.5 * s.gn;
     up.normalize();
+    s.up = [up.x, up.y, up.z];
     q.setFromUnitVectors(z, up);
     qy.setFromAxisAngle(z, r.yaw);
     q.multiply(qy);
@@ -338,6 +367,27 @@ export class RockLayer {
     scl.set(size, size, h);
     mat.compose(pos, q, scl);
     return new Float32Array(mat.elements);
+  }
+
+  private readonly bm = { m: new THREE.Matrix4(), x: new THREE.Vector3(), y: new THREE.Vector3(), z: new THREE.Vector3() };
+  /** A contact shadow under a rock: on the ground, stretched away from the sun by the rock's height over the sun's. */
+  private blob(s: Seat, r: Rock, fade: number): void {
+    const [sx, sy, sz] = this.sun;
+    if (sz < 0.03) return;
+    const { m, x, y, z } = this.bm;
+    z.set(s.up![0], s.up![1], s.up![2]);
+    // Away from the sun, along the ground.
+    x.set(-sx, -sy, -sz).addScaledVector(z, sx * z.x + sy * z.y + sz * z.z);
+    if (x.lengthSq() < 1e-8) x.set(1, 0, 0);
+    x.normalize();
+    y.crossVectors(z, x);
+    const size = r.size * fade, h = size * r.flat, tanElev = sz / Math.max(1e-3, Math.hypot(sx, sy));
+    const len = size * Math.min(4, Math.max(1, 0.8 + (0.7 * h) / size / tanElev));
+    const off = len / 2 - 0.35 * size, lift = 0.02 + 0.03 * len;
+    const p = s.p!;
+    m.makeBasis(x.clone().multiplyScalar(len), y.clone().multiplyScalar(0.95 * size), z);
+    m.setPosition(p[0] + x.x * off + z.x * lift, p[1] + x.y * off + z.y * lift, p[2] + x.z * off + z.z * lift);
+    this.blobs.setMatrixAt(this.nBlobs++, m);
   }
 
   /** Triangles drawn now. */

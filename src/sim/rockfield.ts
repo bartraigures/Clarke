@@ -63,7 +63,7 @@ export const HAZARD_SIZE = 2;
 export const SITE_CLEAR = 150;
 
 /** Rocks per square metre over ROCK_MIN by what the ground is made of. */
-const DENSITY: Record<Material, number> = { regolith: 0.01, rock: 0.025, ice: 0.003, lava: 0, water: 0, soil: 0.004, snow: 0.0008 };
+const DENSITY: Record<Material, number> = { regolith: 0.02, rock: 0.025, ice: 0.003, lava: 0, water: 0, soil: 0.004, snow: 0.0008 };
 /** Basalt worlds: their 'rock' is lava crust, blockier than regolith but not a cliff. */
 const BASALT = 0.015;
 /** Dusty deserts: fewer, half-buried. */
@@ -225,11 +225,13 @@ export class RockField {
     if (material === 'regolith' && slope > 30) material = 'rock';
     const rim = this.info.rim ?? 0, plain = this.info.plain;
     let A = this.dust && material === 'regolith' ? DUST : this.basalt && material === 'rock' ? BASALT : DENSITY[material];
-    A *= (0.35 + 3.15 * Math.min(1, rim)) * (1 + 2.5 * smooth(8, 30, slope)) * (1 - 0.6 * Math.min(1, plain));
+    A *= (0.5 + 2 * Math.min(1, rim)) * (1 + 2.5 * smooth(8, 30, slope)) * (1 - 0.4 * Math.min(1, plain));
     // Levelled round a site: cleared (the apron itself is kept empty rock by rock).
     for (const site of this.sites) {
       const d = rangeBearing(site.lat, site.lon, lat, lon, this.R).range;
-      if (d < site.level.fade) A *= 0.3 + 0.7 * smooth(site.level.reach, site.level.fade, d);
+      // Cleared round the base's works, as far as its rovers go; the levelled ground beyond is natural ground, rocks and all.
+      const a = site.level.apron ?? 0;
+      if (d < a + 2000) A *= 0.3 + 0.7 * smooth(a + 300, a + 2000, d);
     }
     return { material, density: A, rim, slope, plain };
   }
@@ -254,7 +256,7 @@ export class RockField {
     const lambda = cell.context.density * area * share;
     let h = hash4(I, J, c + 1, this.seed);
     const rnd = () => ((h = remix(h + 0x9e3779b9)) / 4294967296);
-    const n = poisson(lambda, rnd);
+    const n = Math.min(2048, poisson(lambda, rnd)); // (ids: 2048 a class a cell)
     const tail = 1 - Math.pow(hi / lo, -ALPHA);
     for (let k = 0; k < n; k++) {
       const fx = rnd(), fy = rnd();
@@ -262,7 +264,7 @@ export class RockField {
       const lon = -180 + (I * G + fx * G) * this.dlat;
       const size = lo * Math.pow(1 - rnd() * tail, -1 / ALPHA);
       const rock: Rock = {
-        id: key * 4096 + c * 512 + (k & 511), lat, lon, size,
+        id: key * 16384 + c * 2048 + k, lat, lon, size,
         flat: 0.45 + 0.4 * rnd(), shape: Math.floor(rnd() * ROCK_SHAPES), yaw: rnd() * 2 * Math.PI,
         shade: 0.7 + 0.55 * rnd(), sink: 0.25 + 0.15 * rnd(), ground: NaN,
       };
