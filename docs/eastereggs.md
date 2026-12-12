@@ -1,6 +1,6 @@
 # Easter eggs that obey real physics: plan
 
-Status 2026-12-12: **plan only, nothing built.** The owner asked (2026-12-12): "make a plan for some easter eggs that work with real physics. Start with Rama." Everything below is a proposal by Claude. Settle the open questions with the owner before building.
+Status 2026-12-12: **owner decisions recorded; concept renders and floor textures made; R1 (Rama seen from outside, `?rama` trigger) in progress.** The owner asked (2026-12-12): "make a plan for some easter eggs that work with real physics. Start with Rama." Everything below is a proposal by Claude. Settle the open questions with the owner before building.
 
 The rule for every egg: it must be findable and usable with the game's real physics alone. No scripted teleports or fake orbits. Caloric fuel is still the only fiction. An egg is something a curious player can find by looking, flying and landing; nothing tells the player to go there.
 
@@ -62,13 +62,15 @@ The Packet's Δv (exhaust speed 10,000 km/s) is far more than this needs. The re
 - The burn bends the outbound hyperbola so that its asymptote points at a **real catalogue star** (picked from HYG as the star nearest the new direction). The star map shows where it is going.
 - **If the player is still inside when it leaves,** they go too. At 35-odd km/s the nearest star is tens of thousands of years away. The game's star-flight code can play that out honestly: home time and ship time are almost equal at that speed, so the date jumps by millennia. The player can of course just fly out of the open axis before then.
 
-### Open questions for the owner
+### Owner's decisions (2026-12-12)
 
-1. Name: "Rama" in the game, or an astronomer's designation?
-2. When does it come? Options: (a) a fixed date, say 2028, the same for every saved game; (b) a random date within the first few game-years of each new save; (c) it comes back every N years on a new seeded path. Under (a) or (b), a save that is past the window has missed it, which is real.
-3. A reward? Options: none (the trip is the reward); samples sold to a station for a lot; or a stored find such as a large caloric cache.
-4. Air inside for the first cut, or vacuum?
-5. Who or what lives there: nothing (an empty ark), or still machinery moving slowly? Moving things cost a lot of art work.
+1. **Name: Rama.**
+2. **Trigger: a URL switch for now** (`?rama`, tidied from the address like `?credits`). Later it arrives on a fixed date. The book catalogues it as "31/439" (the 439th find of 2131), so the proposed date is **2131**; the owner first suggested 1 January 2200. Settle it when the date mode is built.
+3. **No reward.** The trip is the reward.
+4. **Air inside** (co-rotating, simple drag).
+5. **The landscape resembles the book's,** with textures made with OpenAI. Concepts: `art/concepts/rama-exterior`, `rama-interior-a` (the best match), `rama-endcap`, and `rama-interior-b` (too green; the interior is barren). Floor tiles, top-down: `rama-tex-north` (grooved field plain, block towns), `rama-tex-sea` (ring sea, walled tower island, cliff shore), `rama-tex-south` (hexagons, ribs, rings, spires, domes). Converted to `public/textures/rama/floor-*.jpg`. Prompts name no book, film or artist.
+
+Layout of the inner floor (radius 10 km, circumference 62.8 km, length 50 km): three land bands, each about 1/6 of the circumference, alternating with three light troughs of the same width. The ring sea is about 10 km wide across the middle, with the island in it; the south shore is a 500 m cliff. North of the sea: the field plain; south: the stranger plain. North end cap: three great stairways from the hub to the floor. South end cap: a great central spike ringed by six smaller ones.
 
 ---
 

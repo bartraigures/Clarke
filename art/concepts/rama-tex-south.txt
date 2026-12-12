@@ -1,0 +1,3 @@
+gpt-image-2.6-sunburst 1536x1024
+
+Strictly top-down orthographic aerial survey photograph, camera pointing straight down, no horizon, no perspective, no sky, flat soft even diffuse lighting with no strong cast shadows, photographic realism, muted natural colours, no text, no labels, no people, no logos. An artificial alien plain about 15 km by 10 km seen from 20 km up: barren dark grey and slate ground with no vegetation, covered in strange regular geometric patterns: hexagonal cells, long parallel ribs, concentric rings, tessellated tiles of slightly different tones, scattered tall thin spires casting no shadow, a few metallic lattice structures and smooth round domes. Dusty, ancient, alien engineering.
