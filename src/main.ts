@@ -45,7 +45,7 @@ import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
 // Surface landing (see the "surface" groups below).
 import {
   RELIEF_SEGMENTS, bodyFrame, enu, heightMapRadius, levelled, levelledFor, noseOf, offsetLatLon, padAt, padLatLon, pointFrame, siteFrame,
-  smoothGround, surfaceReadout, toFixedAxes,
+  UPRIGHT, smoothGround, surfaceReadout, toFixedAxes,
   type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
 } from './sim/surface';
 import { PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, parkedAt } from './sim/surfacepilot';
@@ -60,6 +60,12 @@ import { RockLayer } from './render/rockfield';
 import { HAZARD_SIZE, rocksNear } from './sim/rockfield';
 import { LANDER, buildLander, buildLandingLegs, setLegDeploy } from './render/ships/lander';
 import { createLandingDisplay, padMarks } from './ui/landing';
+// Tranquility Base, the Apollo 11 site as it is now (sim/apollo11.ts, render/apollo11.ts).
+import {
+  DISC_CENTRE, EAGLE, KEEP_OUT, LITTLE_WEST, OBJECTS, SITE_DISC, SITE_NAME, footpads, fromEagle, heritageNear, heritageObstacle, inSiteDisc,
+  siteFrameOn, siteLatLon, siteXY, type LocalFrame,
+} from './sim/apollo11';
+import { buildTranquility, siteGroundJob, siteTable, type SiteGround, type Tranquility } from './render/apollo11';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
 const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
@@ -1773,7 +1779,7 @@ let attitudeSet = false;
 // Packet's legs, the keys, the HUD lines and landing display, the landing
 // autopilot's place in the frame, and the station services of a pad.
 ship.groundOf = groundFor;
-ship.obstacle = parkedAt;
+ship.obstacle = (body, lat, lon) => parkedAt(body, lat, lon) ?? heritageObstacle(body, lat, lon);
 /** The landing (or lift-off) autopilot, while it has the ship. */
 let surface: SurfacePilot | null = null;
 /** This frame's landing figures, when within 100 km of known ground (else null). */
@@ -1814,8 +1820,11 @@ const closeUp = {
   anchorBody: null as Body | null,
   /** Last patch build: wall time from start to swap (s), and the main-thread time it took (ms). */
   lastBuild: { ms: 0, wall: 0, vertices: 0, triangles: 0 },
-  /** Debug: the eye a few metres over the ground beside the ship (space.surface.eye). */
-  eye: null as { east: number; north: number; height: number } | null,
+  /**
+   * Debug: the eye a few metres over the ground beside the ship (space.surface.eye), or at a given place (`at`)
+   * looking at a given point (`look`, `up` m over the ground) (space.apollo.view). The patch follows it.
+   */
+  eye: null as { east: number; north: number; height: number; at?: { lat: number; lon: number }; look?: { lat: number; lon: number; up: number } } | null,
 };
 function dropPatch() {
   const p = closeUp.patch;
@@ -1839,7 +1848,7 @@ function patchReady(b: Body, k: Relief): boolean {
 /** Each frame, after the landing figures: begin, carry on or drop the patch. */
 function updatePatch(): void {
   const b = ship.parent, k = reliefs.get(b);
-  const where = ship.landed ? { lat: ship.landed.lat, lon: ship.landed.lon } : sread;
+  const where = eyeOnGround() ?? (ship.landed ? { lat: ship.landed.lat, lon: ship.landed.lon } : sread);
   const low = !cross.ship && !!k && !ship.crashed && !!where && (!!ship.landed || (!!sread && sread.altitude < PATCH_ALT)) && patchReady(b, k!);
   if (!low || !where || !k) {
     if (closeUp.patch) dropPatch();
@@ -1897,6 +1906,12 @@ function updatePatch(): void {
     break;
   }
   job.ms += performance.now() - start;
+}
+/** Where the debug eye stands on the ground (space.surface.eye, space.apollo.view), if it is in use. */
+function eyeOnGround(): { lat: number; lon: number } | null {
+  const e = closeUp.eye, at = ship.landed ?? sread;
+  if (!e || state.focus !== shipTarget || !at) return null;
+  return e.at ?? offsetLatLon(at.lat, at.lon, e.east, e.north, ship.parent.def.radius);
 }
 /** Put the patch where its ground is, for a camera at (cx, cy, cz), and open the globe's hole under it. */
 function placePatch(cx: number, cy: number, cz: number): void {
@@ -2126,6 +2141,7 @@ function updateSurface(dt: number): void {
 /** Put each base where its site is, for a camera at (cx, cy, cz) (float64 here, small numbers to the GPU); seen within 400 km. */
 function placeSurface(cx: number, cy: number, cz: number): void {
   placePatch(cx, cy, cz); // the close-up ground under a low ship
+  placeApollo(cx, cy, cz); // Tranquility Base
   for (const site of knownSites()) {
     const body = sys.get(site.body);
     let base = bases.get(site.id);
@@ -2166,6 +2182,240 @@ function placeSurface(cx: number, cy: number, cz: number): void {
   }
 }
 
+// ---------- Tranquility Base (sim/apollo11.ts, render/apollo11.ts) ----------
+// The hardware is built the first time the camera comes within 30 km of it
+// (once the Moon's ground is in), drawn within 8 km, its small pieces within
+// 400 m. The finely drawn ground disc is made a few milliseconds a frame
+// while the terrain patch covers the site and the camera is within 15 km,
+// hung in the patch (whose material it shares), and fitted to each new patch.
+const apollo = {
+  hw: null as Tranquility | null,
+  frame: null as LocalFrame | null,
+  groundZ: null as ((x: number, y: number) => number) | null,
+  ground: null as SiteGround | null,
+  job: null as Generator<void, SiteGround, void> | null,
+  /** The patch (and detail anchor) the disc was last fitted to. */
+  fitted: '',
+};
+const APOLLO_DRAW = 8e3, APOLLO_SMALL = 400, APOLLO_GROUND = 15e3, APOLLO_PRINTS = 150;
+const enuDot = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) => a.x * b.x + a.y * b.y + a.z * b.z;
+const tmpBasis = new THREE.Matrix4();
+
+function placeApollo(cx: number, cy: number, cz: number): void {
+  const moon = sys.get('moon');
+  const hide = () => {
+    if (apollo.hw) apollo.hw.large.visible = apollo.hw.small.visible = false;
+    if (apollo.ground) apollo.ground.mesh.visible = false;
+    patchMat.hole(0, 0, -1);
+  };
+  if (!moon || cross.ship || sysOf(moon) !== here() || groundPending(moon)) return hide();
+  const ground = groundFor(moon);
+  if (!ground) return hide();
+  if (!apollo.frame) {
+    const f = siteFrameOn(ground);
+    apollo.frame = f.frame;
+    apollo.groundZ = f.groundZ;
+  }
+  const fr = pointFrame(moon, EAGLE.lat, EAGLE.lon, apollo.frame.r, state.t);
+  const px = moon.pos.x + fr.origin.x - cx, py = moon.pos.y + fr.origin.y - cy, pz = moon.pos.z + fr.origin.z - cz;
+  const dist = Math.hypot(px, py, pz);
+  if (dist > 30e3 && !apollo.hw) return hide();
+  if (!apollo.hw) {
+    apollo.hw = buildTranquility(apollo.groundZ!);
+    for (const g of [apollo.hw.large, apollo.hw.small]) {
+      g.frustumCulled = false;
+      scene.add(g);
+    }
+  }
+  for (const g of [apollo.hw.large, apollo.hw.small]) {
+    g.position.set(px, py, pz);
+    g.quaternion.set(fr.q[0], fr.q[1], fr.q[2], fr.q[3]);
+  }
+  apollo.hw.large.visible = dist < APOLLO_DRAW;
+  apollo.hw.small.visible = dist < APOLLO_SMALL;
+
+  // The ground disc, in the patch.
+  const p = closeUp.patch;
+  const c = siteLatLon(DISC_CENTRE.x, DISC_CENTRE.y);
+  const covered = !!p && closeUp.body === moon && p.mesh.visible && dist < APOLLO_GROUND && Number.isFinite(p.shape.radiusAt(c.lat, c.lon));
+  if (!covered) {
+    if (apollo.ground) apollo.ground.mesh.visible = false;
+    patchMat.hole(0, 0, -1);
+    return;
+  }
+  if (!apollo.ground) {
+    apollo.job ??= siteGroundJob(ground, patchMat.material);
+    const end = performance.now() + 4;
+    while (performance.now() < end) {
+      const s = apollo.job.next();
+      if (s.done) {
+        apollo.ground = s.value;
+        apollo.job = null;
+        break;
+      }
+    }
+    if (!apollo.ground) return;
+  }
+  const sg = apollo.ground;
+  if (sg.mesh.parent !== p!.mesh) p!.mesh.add(sg.mesh);
+  const key = `${p!.lat}|${p!.lon}|${closeUp.anchor?.lat}|${closeUp.anchor?.lon}`;
+  if (apollo.fitted !== key && closeUp.anchor) {
+    sg.fit(p!.shape, { lat: closeUp.anchor.lat, lon: closeUp.anchor.lon, period: DETAIL_PERIOD }, moon.def.radius);
+    apollo.fitted = key;
+  }
+  // The disc's frame in the patch's: its origin, and its east, north and up in the patch's axes.
+  const o = p!.shape.local(sg.frame.lat, sg.frame.lon, sg.frame.r);
+  const ep = enu(p!.lat, p!.lon), es = enu(sg.frame.lat, sg.frame.lon);
+  const col = (v: { x: number; y: number; z: number }) => new THREE.Vector3(enuDot(v, ep.east), enuDot(v, ep.north), enuDot(v, ep.up));
+  tmpBasis.makeBasis(col(es.east), col(es.north), col(es.up));
+  sg.mesh.position.set(o[0], o[1], o[2]);
+  sg.mesh.quaternion.setFromRotationMatrix(tmpBasis);
+  sg.mesh.visible = true;
+  sg.mesh.material = sg.prints.material = patchMat.material;
+  // Prints only from near by: the camera's distance from the disc centre's ground.
+  const cf = pointFrame(moon, sg.frame.lat, sg.frame.lon, sg.frame.r, state.t);
+  const dc = Math.hypot(moon.pos.x + cf.origin.x - cx, moon.pos.y + cf.origin.y - cy, moon.pos.z + cf.origin.z - cz);
+  sg.prints.visible = dc < SITE_DISC + APOLLO_PRINTS;
+  patchMat.hole(o[0], o[1], SITE_DISC);
+}
+
+/** Within the protected zone round Tranquility Base: the landing display's warning. */
+function heritageWarning(lat: number, lon: number): string | undefined {
+  const n = heritageNear(ship.parent.def.id, lat, lon);
+  if (!n) return undefined;
+  return `PROTECTED: ${SITE_NAME} ${fmtDist(n.range)} at ${n.bearing.toFixed(0).padStart(3, '0')}°. No landing within ${KEEP_OUT / 1000} km (autopilot refuses; by hand at your own risk)`;
+}
+
+/** The sun's elevation over Tranquility Base at time t, deg. */
+function apolloSun(t = state.t): number {
+  const moon = sys.get('moon');
+  if (t !== state.t) sys.update(t);
+  const fr = pointFrame(moon, EAGLE.lat, EAGLE.lon, MOON_GROUND_R, t);
+  const sun = SOLSYS.root.pos;
+  let sx = sun.x - moon.pos.x - fr.origin.x, sy = sun.y - moon.pos.y - fr.origin.y, sz = sun.z - moon.pos.z - fr.origin.z;
+  const m = Math.hypot(sx, sy, sz);
+  sx /= m; sy /= m; sz /= m;
+  const e = (Math.asin(Math.max(-1, Math.min(1, sx * fr.up.x + sy * fr.up.y + sz * fr.up.z))) * 180) / Math.PI;
+  if (t !== state.t) sys.update(state.t);
+  return e;
+}
+const MOON_GROUND_R = 1737400 - 1926;
+
+/** The views space.apollo.view knows: eye (site m east, north; height over the ground), and what to look at (site m; height over the ground). */
+const APOLLO_VIEWS: Record<string, { eye: [number, number, number]; look: [number, number, number]; what: string }> = (() => {
+  const v: Record<string, { eye: [number, number, number]; look: [number, number, number]; what: string }> = {};
+  const lad = footpads().find((p) => p.leg === '+Z')!;
+  v.eagle = { eye: [-11, -9, 1.7], look: [0, 0, 1.8], what: "Eagle's descent stage from the south-west" };
+  v.descent = v.eagle;
+  v['eagle-east'] = { eye: [12, 6, 1.7], look: [0, 0, 1.8], what: 'the descent stage from the east (the engine bell, the SEQ bay)' };
+  v.ladder = { eye: [lad.x * 1.9, lad.y * 1.9 - 0.6, 1.6], look: [lad.x * 0.72, lad.y * 0.72, 1.5], what: 'the ladder, the blank plate on its strut, the porch' };
+  v.plaque = { eye: [lad.x * 1.45, lad.y * 1.45, 1.55], look: [lad.x * 0.73, lad.y * 0.73, 1.55], what: 'the blank plate on the ladder strut' };
+  v.mesa = { eye: [-7, 6, 1.6], look: [-2, 1.2, 1.2], what: 'the lowered MESA, the TV cable leaving it' };
+  for (const o of OBJECTS) {
+    if (o.kind === 'descent-stage') continue;
+    const d = o.kind === 'flag' ? 4.5 : o.kind === 'psep' || o.kind === 'tv' ? 4 : o.kind === 'lrrr' ? 3 : 2.2;
+    const lookAt: [number, number] = o.kind === 'flag' ? [o.x + 1.6 * Math.sin((o.heading * Math.PI) / 180), o.y + 1.6 * Math.cos((o.heading * Math.PI) / 180)] : [o.x, o.y];
+    v[o.id] = { eye: [lookAt[0] - d * 0.7, lookAt[1] - d * 0.7, o.small ? 1.2 : 1.6], look: [lookAt[0], lookAt[1], o.kind === 'tv' ? 0.9 : 0.15], what: o.name };
+  }
+  v.experiments = { eye: [-12, -34, 2.2], look: [-3, -26, 0.3], what: 'the seismometer and the retroreflector' };
+  v['little-west'] = { eye: [LITTLE_WEST.x - LITTLE_WEST.radius - 3, LITTLE_WEST.y - 4, 1.7], look: [LITTLE_WEST.x + 4, LITTLE_WEST.y, -2.5], what: 'Little West crater from its west rim, where Armstrong stood' };
+  v.run = { eye: [-9, -25, 1.6], look: [30, -10, 0], what: "Armstrong's run east from the LRRR towards Little West" };
+  v.prints = { eye: [-7.4, -3.4, 1.1], look: [-5.4, -1.0, 0], what: 'boot prints at the foot of the ladder' };
+  v.bootprints = v.prints;
+  v['prints-run'] = { eye: [8, -19, 1.1], look: [12, -15.5, 0], what: "the prints of Armstrong's run" };
+  v.jettison = { eye: [-11.5, -5, 1.5], look: [-7.5, -1.5, 0.1], what: 'the PLSS backpacks, overshoes, bags and armrests in front of the ladder' };
+  v.blast = { eye: [-25, 18, 6], look: [0, 0, 0.5], what: 'the blast zone round the descent stage, from above' };
+  v.overview = { eye: [-45, -55, 14], look: [15, -5, 0], what: 'the whole site from the south-west, 14 m up' };
+  return v;
+})();
+
+/** window.space.apollo: Tranquility Base, for the console and screenshots. */
+const apolloApi = {
+  /** Every object and crater: offsets from the descent stage (m east, north), range, latitude, longitude, source. */
+  info: () => {
+    const g = groundFor(sys.get('moon'));
+    return {
+      site: SITE_NAME, eagle: { ...EAGLE, ground: g && !groundPending(sys.get('moon')) ? +(g(EAGLE.lat, EAGLE.lon) - 1737400).toFixed(1) : null },
+      keepOut: KEEP_OUT, objects: siteTable(),
+      built: { hardware: !!apollo.hw, ground: !!apollo.ground, groundShown: !!apollo.ground?.mesh.visible },
+      views: Object.keys(APOLLO_VIEWS),
+    };
+  },
+  /** Sun elevation over the site now, deg. */
+  sun: () => +apolloSun().toFixed(1),
+  /**
+   * The camera on the ground looking at something of the site (apollo.info().views: eagle, ladder, plaque, mesa, flag, psep, lrrr,
+   * experiments, tv, little-west, run, prints, prints-run, jettison, blast, overview, or any object id). If the ship is not landed within
+   * 5 km of the site she is first set down 2.3 km west of it, outside the protected zone (a debug move). null: the usual camera.
+   */
+  view: (name: string | null = 'eagle'): string => {
+    if (name === null) {
+      closeUp.eye = null;
+      return 'usual camera';
+    }
+    const v = APOLLO_VIEWS[name];
+    if (!v) return `No view "${name}". Views: ${Object.keys(APOLLO_VIEWS).join(', ')}`;
+    if (cross.ship) return 'In star flight';
+    const moon = sys.get('moon');
+    if (sysOf(moon) !== here()) return 'Not in the Sol system';
+    if (groundPending(moon)) {
+      groundFor(moon);
+      return "The Moon's ground is still loading: try again in a moment";
+    }
+    const L = ship.landed;
+    const near = L && L.body === 'moon' && fromEagle(L.lat, L.lon).range < 5e3;
+    if (!near) {
+      if (ship.docked) return 'Undock first';
+      if (ship.parent !== moon) {
+        const m = toOrbit('moon', 50, 120);
+        if (ship.parent !== moon) return m;
+      }
+      stopSurface();
+      auto.target = null;
+      ship.nodes = [];
+      const at = siteLatLon(-2300, 0), g = groundFor(moon)!;
+      ship.land({ body: 'moon', lat: at.lat, lon: at.lon, groundRadius: g(at.lat, at.lon), height: ship.gearNow.foot, q: UPRIGHT });
+      ship.gear = true;
+    }
+    state.focus = shipTarget;
+    state.warp = 0;
+    const eye = siteLatLon(v.eye[0], v.eye[1]), look = siteLatLon(v.look[0], v.look[1]);
+    closeUp.eye = { east: 0, north: 0, height: v.eye[2], at: eye, look: { lat: look.lat, lon: look.lon, up: v.look[2] } };
+    const sunEl = apolloSun();
+    return `${v.what}. Sun ${sunEl.toFixed(1)}° ${sunEl < 2 ? '(night: space.apollo.daylight() brings the morning)' : 'up'}. space.apollo.view(null): usual camera`;
+  },
+  /** Move time on (while she stands landed) to the next time the sun is `deg` over the site's eastern horizon. */
+  daylight: (deg = 15): string => {
+    if (!ship.landed || cross.ship) return 'Only while landed';
+    const t0 = state.t;
+    let prev = apolloSun(t0);
+    for (let t = t0 + 1800; t < t0 + 32 * 86400; t += 1800) {
+      const e = apolloSun(t);
+      if (prev < deg && e >= deg) {
+        state.t = t;
+        sys.update(t);
+        ship.advance(t);
+        return `Time moved on ${((t - t0) / 86400).toFixed(1)} days: sun ${apolloSun().toFixed(1)}° over Tranquility Base`;
+      }
+      prev = e;
+    }
+    return 'No sunrise found';
+  },
+  /** The ground at a site offset (m east, north of the descent stage), m from the mean radius: Little West's floor is about 4 m down. */
+  groundAt: (east: number, north: number) => {
+    const g = groundFor(sys.get('moon'));
+    const ll = siteLatLon(east, north);
+    return g ? +(g(ll.lat, ll.lon) - 1737400).toFixed(3) : null;
+  },
+  /** Where she is from the descent stage. */
+  where: () => {
+    const at = ship.landed ?? sread;
+    if (!at || ship.parent.def.id !== 'moon') return 'Not on or over the Moon';
+    const xy = siteXY(at.lat, at.lon), rb = fromEagle(at.lat, at.lon);
+    return { east: +xy.x.toFixed(1), north: +xy.y.toFixed(1), range: +rb.range.toFixed(1), inKeepOut: rb.range < KEEP_OUT };
+  },
+};
+
 /** The landing display, when low over known ground (and the docking display is not up). Returns whether it is shown. */
 function drawLanding(showDock: boolean): boolean {
   const h = sread;
@@ -2175,6 +2425,11 @@ function drawLanding(showDock: boolean): boolean {
   const b = ship.parent;
   const marks = padMarks(sitesOn(b.def.id), b.def.id, padLatLon, (s, p) => !!PARKED[s]?.[p]);
   if (surface?.aim && surface.mode === 'land') marks.push({ lat: surface.aim.lat, lon: surface.aim.lon, label: 'aim', radius: 20, kind: 'aim' });
+  // Tranquility Base and its protected ring.
+  if (b.def.id === 'moon' && Math.abs(h.lat - EAGLE.lat) < 2 && Math.abs(h.lon - EAGLE.lon) < 2) {
+    marks.push({ lat: EAGLE.lat, lon: EAGLE.lon, label: 'Tranquility Base', radius: 5, kind: 'keepout' });
+    marks.push({ lat: EAGLE.lat, lon: EAGLE.lon, label: '', radius: KEEP_OUT, kind: 'keepout' });
+  }
   const nose = toFixedAxes(bodyFrame(b, ship.t), noseOf(ship.q)), l = enu(h.lat, h.lon);
   const deg = (x: number) => (Math.asin(Math.max(-1, Math.min(1, x))) * 180) / Math.PI;
   const rm = Math.hypot(ship.r.x, ship.r.y, ship.r.z), g = b.def.mu / (rm * rm);
@@ -2187,6 +2442,7 @@ function drawLanding(showDock: boolean): boolean {
     auto: surface?.status ?? null,
     note: performance.now() < flight.noteUntil ? flight.note : '',
     bodyRadius: b.def.radius,
+    warn: heritageWarning(h.lat, h.lon),
   });
   return true;
 }
@@ -2201,6 +2457,8 @@ function surfaceHud(lines: string[]): void {
     lines.push(`surface alt <b>${fmtDist(h.altitude)}</b>   vertical ${fmtSpeed(h.vVert)}   across ${fmtSpeed(h.vHoriz)} to ${h.track.toFixed(0).padStart(3, '0')}°   tilt ${h.tilt.toFixed(1)}°`);
     lines.push(`        impact ${fmtDuration(h.timeToImpact)}   full-thrust burn ${h.burnIn <= 0 ? '<b>NOW</b>' : `in ${fmtDuration(h.burnIn)}`} at ${fmtDist(h.burnHeight)}   drive ${(ship.controls.main * 100).toFixed(0)}%   legs ${ship.gear ? 'down' : '<b>up</b>'}`);
     if (h.nearest) lines.push(`        ${h.nearest.site.name}${h.nearest.pad ? ` pad ${h.nearest.pad.id}` : ''}   ${fmtDist(h.nearest.range)}   bearing ${h.nearest.bearing.toFixed(0).padStart(3, '0')}°`);
+    const warn = heritageWarning(h.lat, h.lon);
+    if (warn) lines.push(`        <b>${warn}</b>`);
     if (groundPending(ship.parent)) lines.push('        loading the ground…');
     // Generated ground: what it is, and whether the autopilot may fly here.
     const rule = landingRule(ship.parent.def, ship.accel);
@@ -2899,14 +3157,19 @@ renderer.setAnimationLoop(() => {
     camera.quaternion.multiply(PORT_LOOK);
   } else if (closeUp.eye && f === shipTarget && (ship.landed || sread)) {
     // Debug (space.surface.eye): a few metres over the ground beside the ship, looking at her.
-    const b = ship.parent, at = ship.landed ?? sread!;
-    const q = offsetLatLon(at.lat, at.lon, closeUp.eye.east, closeUp.eye.north, b.def.radius);
-    const drawn = closeUp.patch && closeUp.body === b ? closeUp.patch.shape.radiusAt(q.lat, q.lon) : NaN;
+    const b = ship.parent;
+    const q = eyeOnGround()!;
+    // The drawn ground: the patch's, or within Tranquility Base's disc the physics' own (render/apollo11.ts draws that).
+    const drawn = closeUp.patch && closeUp.body === b && !inSiteDisc(b.def.id, q.lat, q.lon) ? closeUp.patch.shape.radiusAt(q.lat, q.lon) : NaN;
     const gr = Number.isFinite(drawn) ? drawn : groundFor(b)?.(q.lat, q.lon) ?? b.def.radius;
     const fr = pointFrame(b, q.lat, q.lon, gr + closeUp.eye.height, state.t);
     cx = b.pos.x + fr.origin.x; cy = b.pos.y + fr.origin.y; cz = b.pos.z + fr.origin.z;
     camera.up.set(fr.up.x, fr.up.y, fr.up.z);
-    camera.lookAt(shipTarget.pos.x - cx, shipTarget.pos.y - cy, shipTarget.pos.z - cz);
+    const lk = closeUp.eye.look;
+    if (lk) {
+      const lf = pointFrame(b, lk.lat, lk.lon, (groundFor(b)?.(lk.lat, lk.lon) ?? b.def.radius) + lk.up, state.t);
+      camera.lookAt(b.pos.x + lf.origin.x - cx, b.pos.y + lf.origin.y - cy, b.pos.z + lf.origin.z - cz);
+    } else camera.lookAt(shipTarget.pos.x - cx, shipTarget.pos.y - cy, shipTarget.pos.z - cz);
   } else {
     // Low over a surface, or standing on one, the horizon is kept level: "up" is away from the ground.
     const rl = Math.hypot(ship.r.x, ship.r.y, ship.r.z);
@@ -3104,5 +3367,5 @@ renderer.setAnimationLoop(() => {
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, apollo: apolloApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings

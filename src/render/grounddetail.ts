@@ -566,6 +566,120 @@ export function detailAnchor(R: number, lat: number, lon: number, current?: { la
 }
 
 // =====================================================================
+// Boot prints (Tranquility Base: sim/apollo11.ts, render/apollo11.ts)
+// =====================================================================
+//
+// A boot print is a small quad of the site's own ground lifted a centimetre
+// (render/apollo11.ts), drawn with this very material so its colour is the
+// ground's; its `ground` attribute marks it (w = 3 + heading / 360) and
+// carries its place in the print texture (x, y). The texture holds the
+// print's slopes and albedo (RGB) and where the print is (A): outside the
+// print the quad is discarded, so prints overlap freely. Ground drawn for a
+// site (w = 2) carries its albedo in x.
+
+/** Size of the boot-print texture (along the print, across) and of the ground it covers, m. */
+export const PRINT_TEX = { w: 128, h: 64, length: 0.4, width: 0.22 };
+/** Slopes are stored as 128 + slope * 127 / PRINT_SLOPE. */
+export const PRINT_SLOPE = 3;
+
+/**
+ * The boot print's height (m, negative: pressed in) at print coordinates:
+ * `a` along it from the heel end of the quad (0..1), `b` across (0..1).
+ * A sole 33 x 15 cm with parallel cross ribs (the lunar overshoe's), pressed
+ * about 2 cm in, the ribs' grooves 0.6 cm deeper, a low rim of pushed-up soil.
+ */
+export function printHeight(a: number, b: number, sole = { length: 0.33, width: 0.15 }): { h: number; inside: number; edge: number } {
+  const L = PRINT_TEX.length, W = PRINT_TEX.width;
+  const x = (a - 0.5) * L, y = (b - 0.5) * W;
+  const s = x / sole.length + 0.5; // heel 0 .. toe 1
+  const hw0 = sole.width / 2;
+  // Half-width along the sole: heel, a narrower waist, the ball widest, rounded at both ends.
+  const sc = Math.min(1, Math.max(0, s));
+  const shape = 0.86 + 0.1 * Math.exp(-(((sc - 0.7) / 0.16) ** 2)) - 0.08 * Math.exp(-(((sc - 0.38) / 0.12) ** 2));
+  const ends = Math.sqrt(Math.max(0, 1 - Math.abs(2 * s - 1) ** 6));
+  const hw = hw0 * shape * ends;
+  // Distance inside the outline (approx.: across, and along at the ends).
+  const dAcross = hw - Math.abs(y);
+  const dAlong = Math.min(s, 1 - s) * sole.length;
+  const inside = Math.min(dAcross, dAlong);
+  const ss = (e0: number, e1: number, v: number) => { const t = Math.max(0, Math.min(1, (v - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
+  let h = 0;
+  if (inside > 0) {
+    const ribs = Math.pow(0.5 + 0.5 * Math.cos(2 * Math.PI * 13 * s), 4);
+    h = -(0.021 + 0.006 * ribs * ss(0.006, 0.016, inside)) * ss(0, 0.012, inside);
+  } else if (inside > -0.016) {
+    const k = 1 + inside / 0.016;
+    h = 0.004 * k * k;
+  }
+  return { h, inside, edge: inside > -0.018 ? 1 : 0 };
+}
+
+/** The print texture's levels (RGBA8: slope along, slope across, albedo, coverage), largest first, box-filtered. */
+export function printPixels(): { data: Uint8Array; width: number; height: number }[] {
+  const { w, h, length, width } = PRINT_TEX;
+  const H = new Float32Array(w * h), cov = new Float32Array(w * h), ins = new Float32Array(w * h);
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+    const p = printHeight((i + 0.5) / w, (j + 0.5) / h);
+    H[j * w + i] = p.h; cov[j * w + i] = p.edge; ins[j * w + i] = p.inside;
+  }
+  const at = (i: number, j: number) => H[Math.min(h - 1, Math.max(0, j)) * w + Math.min(w - 1, Math.max(0, i))];
+  const du = length / w, dv = width / h;
+  const lv0 = new Float32Array(w * h * 4);
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+    const k = j * w + i;
+    lv0[4 * k] = (at(i + 1, j) - at(i - 1, j)) / (2 * du);
+    lv0[4 * k + 1] = (at(i, j + 1) - at(i, j - 1)) / (2 * dv);
+    // Pressed soil is a little darker; the rim a little lighter.
+    lv0[4 * k + 2] = ins[k] > 0 ? 0.88 : H[k] > 0 ? 1.03 : 1;
+    lv0[4 * k + 3] = cov[k];
+  }
+  const enc = (f: Float32Array, W2: number, H2: number) => {
+    const out = new Uint8Array(W2 * H2 * 4);
+    for (let k = 0; k < W2 * H2; k++) {
+      out[4 * k] = Math.round(Math.min(255, Math.max(0, 128 + (f[4 * k] * 127) / PRINT_SLOPE)));
+      out[4 * k + 1] = Math.round(Math.min(255, Math.max(0, 128 + (f[4 * k + 1] * 127) / PRINT_SLOPE)));
+      out[4 * k + 2] = Math.round(Math.min(255, Math.max(0, f[4 * k + 2] * 200)));
+      out[4 * k + 3] = Math.round(Math.min(255, Math.max(0, f[4 * k + 3] * 255)));
+    }
+    return { data: out, width: W2, height: H2 };
+  };
+  const levels = [enc(lv0, w, h)];
+  let cur = lv0, cw = w, ch = h;
+  while (cw > 1 || ch > 1) {
+    const nw = Math.max(1, cw >> 1), nh = Math.max(1, ch >> 1);
+    const nxt = new Float32Array(nw * nh * 4);
+    for (let j = 0; j < nh; j++) for (let i = 0; i < nw; i++) for (let c = 0; c < 4; c++) {
+      let sum = 0, n = 0;
+      for (const [di, dj] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+        const x = Math.min(cw - 1, 2 * i + di), y = Math.min(ch - 1, 2 * j + dj);
+        sum += cur[4 * (y * cw + x) + c]; n++;
+      }
+      nxt[4 * (j * nw + i) + c] = sum / n;
+    }
+    levels.push(enc(nxt, nw, nh));
+    cur = nxt; cw = nw; ch = nh;
+  }
+  return levels;
+}
+
+let printTexture: THREE.DataTexture | null = null;
+/** The boot-print texture (made on first use; shared by every ground material). */
+export function printTex(): THREE.DataTexture {
+  if (printTexture) return printTexture;
+  const mips = printPixels();
+  const t = new THREE.DataTexture(mips[0].data, mips[0].width, mips[0].height, THREE.RGBAFormat, THREE.UnsignedByteType);
+  t.mipmaps = mips as unknown as THREE.DataTexture['mipmaps'];
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  t.magFilter = THREE.LinearFilter;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = false;
+  t.anisotropy = 4;
+  t.colorSpace = THREE.NoColorSpace;
+  t.needsUpdate = true;
+  return (printTexture = t);
+}
+
+// =====================================================================
 // The material
 // =====================================================================
 
@@ -576,6 +690,13 @@ export interface GroundMaterial {
   set(tex: THREE.Texture | null, colour: THREE.Color): void;
   /** A new patch: its centre radius, mask, and detail axes. */
   patch(p: { r0: number; maskRadius: number; R: number; detailAxes: readonly number[] }): void;
+  /**
+   * A finely drawn site (render/apollo11.ts) in the patch: the patch is not
+   * drawn within `radius` of (x, y), patch axes, m; the site's own ground (its
+   * `ground` attribute's w over 1.5) only within `radius` of its own origin.
+   * A negative radius: none.
+   */
+  hole(x: number, y: number, radius: number): void;
   /** The body's families (its detail textures are remade for them, a slice at a time in step). */
   style(s: GroundStyle): void;
   /** The sun's direction in the patch's axes (x east, y north, z up), unit, and its light (three.js: intensity / pi). */
@@ -660,25 +781,36 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
   const sunDir = uniform(new THREE.Vector3(0, 0, 1));
   const sunLight = uniform(1);
   const r0 = uniform(1), tanMask = uniform(1);
+  const holeAt = uniform(new THREE.Vector2(0, 0)), holeR = uniform(-1);
   const on = uniform(0), greyOn = uniform(0);
   // Where the second texture is used: the secondary ground's share (bodies with one), else bare rock's on steep slopes.
   const secondByMaterial = uniform(0);
 
   const build = (q: DetailQuality | 'off'): THREE.MeshStandardMaterial => {
     const material = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0 });
-    // The mask first (three tests it before the rest of the shader's work is used).
+    const gnd = attribute('ground', 'vec4');
+    // A finely drawn site's ground (w 2) and its boot prints (w 3..4): see printPixels.
+    const isSite = gnd.w.greaterThan(1.5), isPrint = gnd.w.greaterThan(2.5);
+    // The mask first (three tests it before the rest of the shader's work is used): the patch inside its cone and
+    // outside a site's hole, the site's ground inside its own disc.
     const across = length(vec2(positionLocal.x, positionLocal.y));
-    material.maskNode = across.lessThan(positionLocal.z.add(r0).mul(tanMask));
-    const base = mix(mapNode.rgb.mul(tint), vec3(0.5), greyOn);
+    const patchIn = across.lessThan(positionLocal.z.add(r0).mul(tanMask))
+      .and(length(vec2(positionLocal.x, positionLocal.y).sub(holeAt)).greaterThanEqual(holeR));
+    const siteIn = across.lessThan(holeR);
+    const printUV = vec2(gnd.x, gnd.y);
+    const inPrint = q === 'off' ? isPrint.not() : isPrint.not().or(texture(printTex(), printUV).w.greaterThan(0.5));
+    material.maskNode = isSite.and(siteIn).and(inPrint).or(isSite.not().and(patchIn));
+    // The site's albedo (blast zone, trodden ground); 1 elsewhere.
+    const siteAlb = select(isSite.and(isPrint.not()), gnd.x, float(1));
+    const base = mix(mapNode.rgb.mul(tint).mul(siteAlb), vec3(0.5), greyOn);
     if (q === 'off') {
       material.colorNode = vec4(base, float(1));
       return material;
     }
     const Q = QUALITY[q];
-    const gnd = attribute('ground', 'vec4');
     const dxy = attribute('detail', 'vec2');
     const apron = gnd.z;
-    const wS = Q.second ? mix(gnd.y, gnd.x, secondByMaterial) : float(0);
+    const wS = Q.second ? select(isSite, float(0), mix(gnd.y, gnd.x, secondByMaterial)) : float(0);
     const sunH = length(vec2(sunDir.x, sunDir.y)).max(1e-4);
     const sunUV = vec2(axes.x.mul(sunDir.x).add(axes.y.mul(sunDir.y)), axes.z.mul(sunDir.x).add(axes.w.mul(sunDir.y))).div(sunH);
     const tanElev = sunDir.z.div(sunH);
@@ -760,9 +892,24 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     // To the patch's axes, then eased below SLOPE_SOFT.
     const gxL0 = gu.mul(axes.x).add(gv.mul(axes.z)).mul(on), gyL0 = gu.mul(axes.y).add(gv.mul(axes.w)).mul(on);
     const soft = float(1).div(float(1).add(gxL0.mul(gxL0).add(gyL0.mul(gyL0)).div(SLOPE_SOFT * SLOPE_SOFT)).sqrt());
-    const nLocal = normalize(normalLocal.add(vec3(gxL0.mul(soft).negate(), gyL0.mul(soft).negate(), 0))).toVar();
+    // A boot print: its own slopes (turned from the print's axes by its heading) and albedo, unsoftened (its walls are steep).
+    const pr = Fn(() => {
+      const v = vec3(0, 0, 1).toVar();
+      // Derivatives in uniform control flow; the sample in the branch uses them (WGSL allows no implicit ones there).
+      const dpx = dFdx(printUV).toVar(), dpy = dFdy(printUV).toVar();
+      If(isPrint, () => {
+        const t = texture(printTex(), printUV).grad(dpx, dpy);
+        const head = gnd.w.sub(3).mul(2 * Math.PI);
+        const sa = t.x.sub(128 / 255).mul((255 / 127) * PRINT_SLOPE), sb = t.y.sub(128 / 255).mul((255 / 127) * PRINT_SLOPE);
+        // The print's axes: along (east sin h, north cos h), across to its left (-cos h, sin h).
+        const ch = head.cos(), sh = head.sin();
+        v.assign(vec3(sa.mul(sh).sub(sb.mul(ch)), sa.mul(ch).add(sb.mul(sh)), t.z.mul(255 / 200)));
+      });
+      return v;
+    })().toVar();
+    const nLocal = normalize(normalLocal.add(vec3(gxL0.mul(soft).add(pr.x).negate(), gyL0.mul(soft).add(pr.y).negate(), 0))).toVar();
     material.normalNode = transformNormalToView(nLocal);
-    const albF = float(1).add(albedo.mul(on)).clamp(0.35, 1.9);
+    const albF = float(1).add(albedo.mul(on)).clamp(0.35, 1.9).mul(pr.z);
     // Ice and snow: bluish where they turn from the sun.
     const blueW = Q.second ? mix(blueP, blueS, wS) : blueP;
     const away = saturate(float(1).sub(dot(nLocal, sunDir).mul(3))).mul(blueW).mul(on);
@@ -817,6 +964,10 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       r0.value = p.r0;
       tanMask.value = Math.tan(p.maskRadius / p.R);
       axes.value.set(p.detailAxes[0], p.detailAxes[1], p.detailAxes[2], p.detailAxes[3]);
+    },
+    hole(x, y, radius) {
+      holeAt.value.set(x, y);
+      holeR.value = radius;
     },
     style(st) {
       if (styleKey(st) === made && !mixJob) return;
