@@ -198,6 +198,35 @@
       #contacts #contacts-note { color: #b9d7c8; margin-top: 6px; min-height: 1.2em; white-space: pre-wrap; }
       #contacts button { font: inherit; color: #b9d7c8; background: #12211f; border: 1px solid #2c4a45; border-radius: 2px; padding: 0 5px; cursor: pointer; }
       #contacts button:hover { background: #1c3632; color: #fff; }
+      /* Weapons (src/ui/combat.ts) */
+      #combat {
+        position: fixed; right: 14px; bottom: 90px; width: 560px; max-width: calc(100vw - 40px); max-height: calc(100vh - 180px); overflow-y: auto; padding: 10px 12px;
+        background: rgba(8, 14, 18, 0.9); border: 1px solid #24383a; border-radius: 3px; z-index: 5; color: #b9d7c8;
+      }
+      body.mapopen #combat { display: none !important; }
+      #combat .row { display: flex; align-items: center; gap: 6px; margin: 4px 0; flex-wrap: wrap; }
+      #combat .title, #combat .sub { color: #ffcf8a; font-weight: 600; letter-spacing: 0.08em; }
+      #combat .grow { flex: 1; }
+      #combat .dim { color: #6f8a7e; }
+      #combat .name { text-align: left; color: #fff; }
+      #combat a { color: #9fd0ff; cursor: pointer; }
+      #combat a.on { color: #fff; text-decoration: underline; }
+      #combat .close { background: none !important; border: none !important; color: #9fb5ab; font-size: 16px; padding: 0 4px; cursor: pointer; }
+      #combat select, #combat button { font: inherit; color: #b9d7c8; background: #12211f; border: 1px solid #2c4a45; border-radius: 2px; padding: 0 5px; cursor: pointer; }
+      #combat button:hover { background: #1c3632; color: #fff; }
+      #combat #combat-fire { color: #ffb08a; border-color: #6a3a2a; }
+      #combat table { border-collapse: collapse; width: 100%; margin-top: 4px; }
+      #combat th { color: #6f8a7e; font-weight: 400; text-align: right; padding: 1px 4px; border-bottom: 1px solid #24383a; }
+      #combat td { text-align: right; padding: 1px 4px; white-space: nowrap; }
+      #combat .heatbar { position: relative; display: inline-block; width: 180px; height: 8px; background: #12211f; border: 1px solid #2c4a45; }
+      #combat .heatbar span:first-child { position: absolute; left: 0; top: 0; bottom: 0; }
+      #combat .heatbar .limit { position: absolute; top: -2px; bottom: -2px; width: 1px; background: #ff6a4a; }
+      #combat .parts { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+      #combat .parts .hurt { color: #ffcf8a; }
+      #combat .parts .bad { color: #ff7a5a; }
+      #combat .parts .aimed { text-decoration: underline; }
+      #combat .log { white-space: pre-wrap; color: #8fa89c; margin-top: 6px; font-size: 0.92em; }
+      #combat #combat-note { margin-top: 6px; min-height: 1.2em; white-space: pre-wrap; }
       /* Station services (src/ui/trade.ts) */
       #trade {
         position: fixed; left: 14px; top: 236px; width: 760px; max-height: calc(100vh - 280px); overflow-y: auto; padding: 10px 12px;

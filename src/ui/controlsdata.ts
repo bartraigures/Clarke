@@ -105,10 +105,11 @@ export const CONTROL_GROUPS: ControlGroup[] = [
   },
   {
     id: 'fleet',
-    title: 'Fleet and contacts',
+    title: 'Fleet, contacts and weapons',
     entries: [
       { keys: ['6'], text: 'fleet panel: switch ship, buy, sell, hire, launch' },
       { keys: ['7'], text: 'contacts: other ships, as seen at light speed' },
+      { keys: ['9'], text: 'weapons: target, part to aim at, fire (arms fitted)' },
     ],
   },
   {
@@ -172,6 +173,8 @@ export interface ControlContext {
   /** Flying between stars. */
   starFlight: boolean;
   fleetSize: number;
+  /** Weapons fitted (sim/arms.ts: a laser, the coilgun, drones or point defence). */
+  armed?: boolean;
 }
 
 export const IDLE_CONTEXT: ControlContext = {
@@ -247,6 +250,7 @@ export function touchButtons(c: ControlContext): TouchButton[] {
   if (!c.docked && !c.starFlight) out.push(B('hand', c.handFlying ? 'Hand off' : 'Hand', 'r'));
   if (c.handFlying) out.push(B('full', 'Drive full', 'z'), B('cut', 'Cut', 'x'), B('thr+', 'Thr +', '='), B('thr-', 'Thr -', '-'), B('hold', 'Att hold', 't'));
   out.push(B('map', 'Star map', 'm'), B('contacts', 'Contacts', '7'));
+  if (c.armed && !c.mapOpen) out.push(B('weapons', 'Weapons', '9'));
   if (c.fleetSize > 1 || c.docked) out.push(B('fleet', 'Fleet', '6'));
   out.push(B('save', 'Save', 'p'), B('help', '?', '?'));
   return dedupe(out);

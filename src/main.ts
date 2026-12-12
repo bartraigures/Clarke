@@ -64,9 +64,9 @@ import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
 import { GOODS, REACTION_MAX, addSites, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
-import { ARMS, armById, armsOf, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
-import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, isSubId, partLines, sensorFactor, spillCargo } from './sim/damage';
-import { HEAT_SHOWN, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
+import { ARMS, armById, armsOf, armsSoldAt, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
+import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo } from './sim/damage';
+import { HEAT_SHOWN, WEAPON_LIMIT, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
 import { setArms } from './render/ships/raiderkit';
 import { buildPacketArms } from './render/ships/packetarms';
 import { MINING_GEAR, rockOf, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
@@ -134,6 +134,12 @@ import { createCredits } from './ui/credits';
 import { detectTouch, type ControlContext } from './ui/controlsdata';
 import { createTouchUi } from './ui/touch';
 import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, arrivalWhy, isNpcBody, npcGoal, npcIdOf, npcStandoff, type NpcGoal } from './sim/npcmeet';
+// Weapons (docs/privateer.md stage P2): the fight, ships off their timetables, the practice hulk, the panel and the effects.
+import { C_LIGHT, DRONE, Fight, LASER, SLUG, TICK, presentedSize, type CombatTarget, type HeatPort, type StateFn } from './sim/combat';
+import { LooseShips, lookAlong, npcLayout } from './sim/npcloose';
+import { HULK_PREFIX, hulkState, makeHulk, placeHulk, type Hulk } from './sim/hulk';
+import { buildHulkModel, createCombatView, type CombatDraw } from './render/combat';
+import { createCombatPanel, estimateParts } from './ui/combat';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
 const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
@@ -1268,6 +1274,8 @@ const trafficView = createTrafficView({ traffic, scene, layer: labelLayer, pick:
 // Stage N2 (sim/nearfield.ts): ships within a few hundred km fly real port tracks, at real ports and pads;
 // traffic.where places them there. The models read nearField.ships() (position, attitude, drive).
 const nearField = new NearField(traffic);
+/** Ships off their timetables (stage P2, sim/npcloose.ts): fired on, they fled or drift disabled. */
+const loose = new LooseShips(traffic, (id) => { try { return sys.get(id); } catch { return null; } });
 let nearT = state.t;
 /** The camera can follow one of them: this target is moved to her each frame. */
 const npcTarget: Target = { name: '', kind: 'ship', radius: 100, pos: vec3(), body: null };
@@ -1383,7 +1391,7 @@ function flyToNpc(id: string, mode: PlanMode = 'now'): string {
     if (!free()) return 'Into the ground';
     npcChase = { id: s.id, goal: 'orbit', port: null };
     Object.assign(auto, { target: g.body, mode, legs: 0, status: 'Plotting…', arrival: npcArrival(g) });
-    const m = `Autopilot: to ${name}, coasting for ${g.to.name} (arrives in ${when(g.arrive)}). Planned on her published timetable, not on where she is seen`;
+    const m = g.to ? `Autopilot: to ${name}, coasting for ${g.to.name} (arrives in ${when(g.arrive)}). Planned on her published timetable, not on where she is seen` : `Autopilot: to ${name}, off her timetable${traffic.loose?.attitude(s, state.t)?.phase ? ` (${traffic.loose.attitude(s, state.t)!.phase})` : ''}: planned on her orbit now`;
     return say(m, 8000), m;
   }
   const port = g.port;
@@ -2502,6 +2510,7 @@ function controlContext(): ControlContext {
     miningGear: !!econ.account.gear,
     starFlight: !!cross.ship && !cross.carrier,
     fleetSize: fleet.ships.length,
+    armed: armedNow(),
   };
 }
 /** Each frame: a few times a second, the popup and the touch bar follow what she is doing. */
@@ -2677,6 +2686,7 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
   if (key === '6') return void fleetPanel.toggle(); // the fleet (k is taken: hand control's slide down)
   if (key === '7') return void contactsPanel.toggle(); // other ships, as seen (sim/contacts.ts)
   if (key === '8') return void deliverRock(); // hand a captured rock over at the station beside it (sim/capture.ts)
+  if (key === '9') return void combatPanel.toggle(); // weapons (k is taken: hand control's slide down)
   if (surfaceKey(key, shiftKey)) return PREVENT; // landing: throttle, legs, lift-off, landing autopilot
   if (flight.on) {
     if (key === 't') return void (ship.controls.hold = !ship.controls.hold);
@@ -2715,6 +2725,7 @@ const burnDir = vec3(), nodePos = vec3();
 
 /** Highest warp that will not rush the ship into an armed burn. */
 function warpLimit(): number {
+  if (fight?.engaged) return 0; // weapons engaged: x1 (docs/privateer.md 5.5)
   // In air (sim/airflight.ts): steps of 1/32 to 8 s on a fixed grid, the same at any warp; capped only for the work per frame.
   const airRate = airWarpRate(ship, state.t);
   const airMax = () => { let i = WARPS.length - 1; while (i > 0 && WARPS[i] > airRate) i--; return i; };
@@ -4074,11 +4085,379 @@ const damageApi = {
     if (out !== undefined) ship.heat.extended = out;
     return ship.heat.extended ? 'Radiators out' : 'Radiators folded';
   },
-  /** Extra heat coming in, MW (a stand-in for weapons until stage P2). */
-  load: (mw = 0) => ((ship.heatExtra = Math.max(0, mw) * 1e6), `Extra heat ${mw} MW`),
+  /** Extra heat coming in, MW, on top of any weapons' (a test load). */
+  load: (mw = 0) => ((heatHook = ship.heatExtra = Math.max(0, mw) * 1e6), `Extra heat ${mw} MW`),
 };
-// Other ships: only the seed and how far their events have run (sim/traffic.ts); the rest is derived.
-registerSaveSection('npcs', { save: () => traffic.snapshot(), load: (d) => traffic.load(d, state.t), reset: () => traffic.restart(state.t) });
+// Other ships: the seed and how far their events have run (sim/traffic.ts), and the ships off their timetables (sim/npcloose.ts:
+// fired on, fled or adrift, with their damage). Loose ships load first, so the queue starts again without their events.
+registerSaveSection('npcs', {
+  save: () => ({ ...traffic.snapshot(), loose: loose.snapshot() }),
+  load: (d) => { loose.load((d as { loose?: unknown } | null)?.loose); traffic.load(d, state.t); },
+  reset: () => { loose.clear(); traffic.restart(state.t); },
+});
+// ---------- weapons ----------
+// docs/privateer.md stage P2: lasers, the coilgun, drones and point defence (sim/combat.ts) against a derelict hulk
+// (sim/hulk.ts, `space.combat.hulk(km)`) or the ships the near field flies (sim/nearfield.ts). A ship fired on flees off
+// her timetable for good (sim/npcloose.ts); with her drive or radiators gone she drifts, disabled. The fight runs on
+// fixed ticks of its own; while weapons are engaged warp is held at x1. Key 9: the panel (ui/combat.ts). No NPC fires
+// back yet (P5), and there is no law yet (P4: see combatIncident).
+let fight: Fight | null = null;
+let fightKey = '';
+/** Slugs and drones used since the last restock; a yard that fits arms restocks them (SLUG_PRICE and DRONE.price each). */
+const combatAmmo = { slugsUsed: 0, dronesUsed: 0 };
+const SLUG_PRICE = 40;
+registerSaveSection('combat', {
+  save: () => ({ ...combatAmmo }),
+  load: (d) => {
+    const x = d as Partial<typeof combatAmmo> | null;
+    combatAmmo.slugsUsed = Math.max(0, Number(x?.slugsUsed) || 0);
+    combatAmmo.dronesUsed = Math.max(0, Number(x?.dronesUsed) || 0);
+    fight = null;
+  },
+  reset: () => { combatAmmo.slugsUsed = combatAmmo.dronesUsed = 0; fight = null; },
+});
+/** Weapon heat since her heat store was last brought up to date, J; and the console's extra heat (damageApi.load), W. */
+let weaponHeat = 0;
+let heatHook = 0;
+let combatNote = '';
+const combatView = createCombatView(scene);
+/** The hulks placed (not saved: practice targets), each drawn as a View like one of your ships. */
+const hulks: { h: Hulk; view: View }[] = [];
+let hulkN = 0;
+/** TODO P4 (law, sim/law.ts): every shot at another ship is an incident: who fired on whom, where, when, and when each port could know. */
+interface Incident { t: number; by: string; at: string; name: string; pos: Vec3; seen: { port: string; t: number }[] }
+const incidents: Incident[] = [];
+
+const weaponHeatPort: HeatPort = {
+  allows: () => heatAllows('weapon', ship.heat.H + weaponHeat, ship.heatClass.structure + ship.heatSink),
+  add: (J) => { weaponHeat += J; },
+};
+/** A place relative to `frame` at t, as relative to the flown ship's parent. */
+function inParent(frame: Body, r: Vec3, v: Vec3, t: number, P: Body = ship.parent): void {
+  if (frame === P) return;
+  let root = P;
+  while (root.parent) root = root.parent;
+  const a = vec3(), av = vec3(), b = vec3(), bv = vec3();
+  if (frame !== root) stateIn(frame, root, t, a, av);
+  if (P !== root) stateIn(P, root, t, b, bv);
+  r.x += a.x - b.x; r.y += a.y - b.y; r.z += a.z - b.z;
+  v.x += av.x - bv.x; v.y += av.y - bv.y; v.z += av.z - bv.z;
+}
+/** The fight's frame is the flown ship's parent: her place at t, carried on from her last step. */
+const shooterState: StateFn = (t, p, v) => {
+  const dt = t - ship.t;
+  p.x = ship.r.x + ship.v.x * dt; p.y = ship.r.y + ship.v.y * dt; p.z = ship.r.z + ship.v.z * dt;
+  v.x = ship.v.x; v.y = ship.v.y; v.z = ship.v.z;
+};
+const fightGravity = (p: Vec3, out: Vec3) => {
+  const d = Math.hypot(p.x, p.y, p.z), k = d > 0 ? -ship.parent.def.mu / (d * d * d) : 0;
+  out.x = k * p.x; out.y = k * p.y; out.z = k * p.z;
+  return out;
+};
+const armedNow = () => Object.values(armsOf(econ.account)).some((id) => ['laser', 'coilgun', 'drone', 'pd'].includes(id));
+/** The fight, made afresh when her arms or her parent body change (a new grid from now). */
+function ensureFight(): Fight {
+  const arms = armsOf(econ.account);
+  const key = `${fleet.current.id}|${ship.parent.def.id}|${JSON.stringify(arms)}`;
+  if (fight && key === fightKey) return fight;
+  const old = fight;
+  fightKey = key;
+  const nC = Object.values(arms).filter((x) => x === 'coilgun').length, nD = Object.values(arms).filter((x) => x === 'drone').length;
+  fight = new Fight({
+    t: state.t, seed: (Math.floor(state.t) ^ 0x5eed) >>> 0, shooter: { state: shooterState, heat: weaponHeatPort, arms, parts: ship.parts, layout: ship.partLayout, size: presentedSize(SHIP_CLASSES[fleet.current.cls].length) },
+    gravity: fightGravity, slugs: nC ? Math.max(0, SLUG.magazine - combatAmmo.slugsUsed) : 0, drones: Math.max(0, nD - combatAmmo.dronesUsed),
+  });
+  if (old) { fight.aim = old.aim; fight.autoMin = old.autoMin; }
+  return fight;
+}
+/** The ship behind a combat id ('n12'), if an NPC. */
+const npcOf = (id: string): NpcShip | null => (id.startsWith(HULK_PREFIX) ? null : traffic.byId(id) ?? null);
+/** Her combat target: a hulk, or an NPC (before she is struck, her parts are sound and she has not seen it coming). */
+function combatTarget(id: string): CombatTarget | null {
+  const f = ensureFight();
+  const had = f.targets.get(id);
+  if (had) return had;
+  const hk = hulks.find((x) => x.h.id === id)?.h;
+  if (hk) {
+    const tg: CombatTarget = {
+      id, name: hk.name, parts: hk.parts, layout: hk.layout, length: hk.length, size: presentedSize(hk.length), pd: 0, jink: () => 0,
+      state: (t, p, v) => { hulkState(hk, t, p, v); inParent(hk.body.parent!, p, v, t); },
+      onHit: () => undefined,
+    };
+    f.add(tg);
+    return tg;
+  }
+  const s = npcOf(id);
+  if (!s) return null;
+  const c = NPC_CLASSES[s.cls];
+  const tg: CombatTarget = {
+    id, name: npcLabel(s), parts: loose.get(s)?.parts ?? soundParts(), layout: loose.get(s)?.layout ?? npcLayout(s), length: c.length, size: presentedSize(c.length), pd: 0,
+    // A fleeing ship jinks at a third of what her drive gives; adrift or unaware, not at all.
+    jink: (t) => { const l = loose.get(s); return l && l.burning(t) ? (l.rec.accel * l.shareAt(t)) / 3 : 0; },
+    state: (t, p, v) => {
+      const l = loose.get(s);
+      if (l && t >= l.rec.t0) { l.stateAt(t, p, v); inParent(l.frame, p, v, t); return; }
+      // Not yet struck: where the near field has her, carried on from its last frame.
+      const n = nearField.ships().find((x) => x.id === s.id);
+      const P = ship.parent;
+      if (n) {
+        const dt = t - nearField.t;
+        p.x = n.pos.x - P.pos.x + (n.vel.x - P.vel.x) * dt; p.y = n.pos.y - P.pos.y + (n.vel.y - P.vel.y) * dt; p.z = n.pos.z - P.pos.z + (n.vel.z - P.vel.z) * dt;
+        v.x = n.vel.x - P.vel.x; v.y = n.vel.y - P.vel.y; v.z = n.vel.z - P.vel.z;
+        return;
+      }
+      const w = traffic.where(s, t);
+      p.x = w.r.x; p.y = w.r.y; p.z = w.r.z;
+      v.x = v.y = v.z = 0;
+      inParent(w.frame, p, v, t);
+    },
+    onFire: (t, from, at) => {
+      if (loose.get(s)) return;
+      // She flees: straight away from you, at full acceleration, off her timetable for good.
+      const p = vec3(), v = vec3();
+      tg.state(t, p, v);
+      const l = loose.strike(s, t, ship.parent, p, v, vec3(at.x - from.x, at.y - from.y, at.z - from.z), 'fired on by the player');
+      tg.parts = l.parts;
+      tg.layout = l.layout;
+      combatIncident(t, s, at);
+      say(`${npcLabel(s)} is under fire: she runs, burning straight away from you`, 7000);
+    },
+    onHit: (t) => {
+      if (loose.damaged(s, t)) {
+        f.log(t, `${npcLabel(s)} disabled: drifting`);
+        say(`${npcLabel(s)} is disabled: her ${loose.get(s)!.parts.radiators < 0.1 ? 'radiators are' : 'drive is'} gone, and she drifts. (Boarding comes later)`, 9000);
+      }
+    },
+  };
+  f.add(tg);
+  return tg;
+}
+/**
+ * The incident, for stage P4 (law): who fired on whom, where, when, and when each port could have seen it (light-time).
+ * TODO P4: hand this to sim/law.ts (warrants, reputation, the bond) instead of only keeping it.
+ */
+function combatIncident(t: number, s: NpcShip, at: Vec3): void {
+  const P = ship.parent;
+  const pos = vec3(P.pos.x + at.x, P.pos.y + at.y, P.pos.z + at.z);
+  const seen = traffic.ports.filter((p) => p.kind === 'station').map((p) => ({ port: p.name, t: t + Math.hypot(p.body.pos.x - pos.x, p.body.pos.y - pos.y, p.body.pos.z - pos.z) / C_LIGHT }))
+    .sort((a, b) => a.t - b.t).slice(0, 5);
+  incidents.push({ t, by: fleet.current.name, at: s.id, name: npcLabel(s), pos, seen });
+}
+/** What can be fired on from here: the hulks round her body and the ships near her (promoted, or off their timetables nearby). */
+function combatTargets(): { id: string; name: string; range: number; closing: number; what: string }[] {
+  const out: { id: string; name: string; range: number; closing: number; what: string }[] = [];
+  const me = shipTarget.pos, P = ship.parent;
+  const mv = vec3(P.vel.x + ship.v.x, P.vel.y + ship.v.y, P.vel.z + ship.v.z);
+  const add = (id: string, name: string, pos: Vec3, vel: Vec3, what: string) => {
+    const dx = pos.x - me.x, dy = pos.y - me.y, dz = pos.z - me.z, R = Math.hypot(dx, dy, dz);
+    if (!(R <= LASER.range)) return;
+    out.push({ id, name, range: R, closing: R > 0 ? -((vel.x - mv.x) * dx + (vel.y - mv.y) * dy + (vel.z - mv.z) * dz) / R : 0, what });
+  };
+  for (const { h } of hulks) if (h.body.parent === P) add(h.id, h.name, h.body.pos, h.body.vel, 'derelict hulk');
+  if (inSol()) {
+    const seen = new Set<string>();
+    for (const n of nearField.ships()) {
+      seen.add(n.id);
+      const l = loose.get(n.ship);
+      add(n.id, npcLabel(n.ship), n.pos, n.vel, l ? (l.rec.disabled ? 'disabled, adrift' : n.phase) : `${LINE_NAMES[n.ship.line]}, ${n.phase}`);
+    }
+    for (const l of loose.map.values()) {
+      if (seen.has(l.ship.id)) continue;
+      const { r, v } = l.stateAt(state.t);
+      inParent(l.frame, r, v, state.t);
+      add(l.ship.id, npcLabel(l.ship), vec3(P.pos.x + r.x, P.pos.y + r.y, P.pos.z + r.z), vec3(P.vel.x + v.x, P.vel.y + v.y, P.vel.z + v.z), l.rec.disabled ? 'disabled, adrift' : 'fled');
+    }
+  }
+  return out.sort((a, b) => a.range - b.range);
+}
+/** Choose a target (by id), adding her to the fight. */
+function selectTarget(id: string | null): string {
+  const f = ensureFight();
+  if (id === null) { f.target = null; return 'No target'; }
+  const tg = combatTarget(id);
+  if (!tg) return `No target ${id}`;
+  if (f.target !== id) { f.cease(); f.target = id; }
+  return `Target: ${tg.name}`;
+}
+function cycleTarget(dir: 1 | -1): string {
+  const list = combatTargets();
+  if (!list.length) return 'Nothing within reach';
+  const f = ensureFight();
+  const i = list.findIndex((x) => x.id === f.target);
+  return selectTarget(list[(i + dir + list.length) % list.length].id);
+}
+/** Start firing (the lasers and the gun held on); warp drops to x1. */
+function fireWeapons(kind?: 'laser' | 'coilgun' | 'drone'): string {
+  if (!armedNow()) return 'No weapons fitted';
+  if (ship.docked || ship.landed) return 'Not while docked or landed';
+  const f = ensureFight();
+  if (!f.target) { const m = cycleTarget(1); if (!f.target) return m; }
+  state.warp = 0;
+  if (kind === 'drone') return f.launch(f.t);
+  if (!kind || kind === 'laser') f.firing.laser = f.count('laser') > 0;
+  if (!kind || kind === 'coilgun') f.firing.coilgun = f.count('coilgun') > 0;
+  return `Firing at ${f.targets.get(f.target!)?.name}: ${SUB_NAMES[f.aim].toLowerCase()}`;
+}
+/** Each frame, before her own step: restock at a yard; the fight up to now; its heat into her store. */
+function combatTick(): void {
+  // At a yard that fits arms: the magazine and the racks made up (paid for).
+  const st = ship.docked?.station;
+  if (st && (combatAmmo.slugsUsed > 0 || combatAmmo.dronesUsed > 0) && armsSoldAt(econ, st.def.id)) {
+    const cost = combatAmmo.slugsUsed * SLUG_PRICE + combatAmmo.dronesUsed * DRONE.price;
+    if (econ.account.credits >= cost) {
+      econ.account.credits -= cost;
+      say(`Magazine and drone racks restocked: ${fmtCr(cost)}`, 6000);
+      combatAmmo.slugsUsed = combatAmmo.dronesUsed = 0;
+      fight = null;
+    }
+  }
+  for (const { h, view } of hulks) {
+    placeHulk(h.body, state.t);
+    const q = lookAlong(h.body.relVel); // nose along her orbit, as she was left
+    view.object.quaternion.set(q[0], q[1], q[2], q[3]);
+  }
+  ship.heatExtra = heatHook;
+  if (!fight) return;
+  if (`${fleet.current.id}|${ship.parent.def.id}|${JSON.stringify(armsOf(econ.account))}` !== fightKey || ship.crashed) {
+    fight = null; // a new ship, a new body, other arms: the fight is over
+    return;
+  }
+  const f = fight;
+  // Out of reach, docked or landed: the guns fall silent.
+  if ((f.firing.laser || f.firing.coilgun || f.auto) && (ship.docked || ship.landed || !(f.range() <= LASER.range))) {
+    f.cease();
+    say('Target out of reach: cease fire', 5000);
+  }
+  if (f.engaged) f.advance(state.t);
+  else f.k = Math.max(f.k, Math.floor((state.t - f.t0) / TICK)); // idle: nothing to work out
+  combatAmmo.slugsUsed = (f.count('coilgun') ? SLUG.magazine : 0) - f.slugsLeft;
+  combatAmmo.dronesUsed = f.count('drone') - f.dronesLeft;
+  // The weapons' heat over this frame goes into her store as a load through her next step (heat.ts, exact at any frame).
+  if (weaponHeat > 0) {
+    const span = state.t - ship.heat.t;
+    if (span > 1e-6) ship.heatExtra = heatHook + weaponHeat / span;
+    else ship.heat.H = Math.min(ship.heatClass.structure + ship.heatSink, ship.heat.H + weaponHeat);
+    weaponHeat = 0;
+  }
+}
+/** After the render's camera is placed: beams, tracers, drones, flashes. */
+function drawCombat(cam: Vec3): void {
+  const P = ship.parent.pos, f = fight;
+  const draw: CombatDraw = { beams: [], slugs: [], drones: [], flashes: [] };
+  if (f && inFight()) {
+    const tg = f.target ? f.targets.get(f.target) : null;
+    const now = vec3(), nv = vec3();
+    if (tg) { tg.state(state.t, now, nv); now.x += P.x; now.y += P.y; now.z += P.z; }
+    const last = f.beams[f.beams.length - 1];
+    if (last && tg) draw.beams.push({ from: shipTarget.pos, to: now, age: Math.max(0, state.t - last.t - TICK) });
+    for (const s of f.slugs) {
+      if (s.done || state.t < s.t0) continue;
+      const dt = state.t - s.t0;
+      draw.slugs.push({ at: vec3(P.x + s.from.x + s.vel.x * dt, P.y + s.from.y + s.vel.y * dt, P.z + s.from.z + s.vel.z * dt), vel: s.vel });
+    }
+    for (const d of f.drones) {
+      if (!d.alive) continue;
+      const dt = state.t - f.t;
+      draw.drones.push({ at: vec3(P.x + d.pos.x + d.vel.x * dt, P.y + d.pos.y + d.vel.y * dt, P.z + d.pos.z + d.vel.z * dt), vel: d.vel, thrust: d.thrust > 0 && d.dvLeft > 0 });
+    }
+    for (const fl of f.flashes) {
+      const age = state.t - fl.t;
+      if (age < 0 || age > 0.6) continue;
+      // On the target where she is now (she moves km a second against her parent), or where a drone died.
+      const at = fl.what === 'drone-killed' || !tg ? vec3(P.x + fl.at.x, P.y + fl.at.y, P.z + fl.at.z) : now;
+      draw.flashes.push({ at, age, size: fl.what === 'laser' ? 0.4 : 1 });
+    }
+  }
+  const pxAngle = (2 * Math.tan((camera.fov * Math.PI) / 360)) / Math.max(1, innerHeight);
+  combatView.update(draw, cam, pxAngle);
+}
+const inFight = () => !!fight && (fight.engaged || fight.beams.length > 0 || fight.flashes.length > 0 || fight.slugs.length > 0 || fight.drones.length > 0);
+/** Place a hulk `km` ahead on her orbit, and take aim at it. */
+function placeHulkAhead(km: number): string {
+  if (ship.docked || ship.landed || ship.crashed) return 'Undock (or lift off) first: the hulk goes on your own orbit';
+  const h = makeHulk(++hulkN, ship.parent, ship.r, ship.v, state.t, Math.max(1, km) * 1e3);
+  const target: Target = { name: h.name, kind: 'ship', radius: h.body.def.radius, pos: h.body.pos, body: null };
+  const object = buildHulkModel();
+  scene.add(object);
+  const label = makeLabel(h.name, 'ship');
+  label.addEventListener('click', () => setFocus(target));
+  const view: View = { target, object, orbit: null, label, spin: null, screen: { x: 0, y: 0, visible: false } };
+  views.push(view);
+  targets.push(target);
+  hulks.push({ h, view });
+  placeHulk(h.body, state.t);
+  const q = lookAlong(h.body.relVel);
+  object.quaternion.set(q[0], q[1], q[2], q[3]);
+  if (armedNow()) selectTarget(h.id);
+  return `${h.name}: a gutted brig ${km} km ahead on your orbit${armedNow() ? '; targeted (9: weapons)' : ''}`;
+}
+const combatPanel = createCombatPanel({
+  view: () => {
+    const f = armedNow() ? ensureFight() : null;
+    const tl = combatTargets();
+    const tg = f?.target ? f.targets.get(f.target) ?? null : null;
+    const geo = f?.geometry() ?? null;
+    const C = ship.heatClass.structure + ship.heatSink;
+    return {
+      armed: !!f, targets: tl, target: f?.target ?? null, range: geo?.range ?? 0, closing: geo?.closing ?? 0, aim: f?.aim ?? 'radiators',
+      weapons: f ? f.weapons() : [],
+      heat: { fill: C > 0 ? (ship.heat.H + weaponHeat) / C : 0, limit: WEAPON_LIMIT, radiators: ship.parts.radiators, folded: !ship.heat.extended },
+      seen: tg && geo ? estimateParts(tg.parts, geo.range, ship.parts.sensors) : null,
+      firing: !!f && (f.firing.laser || f.firing.coilgun), auto: !!f?.auto, engaged: !!f?.engaged,
+      log: f ? f.logLines.slice(-5).map((l) => `${fmtDuration(Math.max(0, state.t - l.t))} ago: ${l.text}`) : [], note: combatNote,
+    };
+  },
+  cycle: (d) => void (combatNote = cycleTarget(d)),
+  select: (id) => void (combatNote = selectTarget(id)),
+  aim: (p) => { ensureFight().aim = p; },
+  fire: () => void (combatNote = fireWeapons()),
+  hold: () => { const f = ensureFight(); f.firing.laser = f.firing.coilgun = false; combatNote = 'Holding fire (Auto stays as set)'; },
+  cease: () => { ensureFight().cease(); combatNote = 'Cease fire'; },
+  auto: (on) => { if (!armedNow()) return; const f = ensureFight(); f.auto = on; if (on) { if (!f.target) cycleTarget(1); state.warp = 0; } combatNote = on ? `Auto: firing while the odds are ${Math.round(f.autoMin * 100)}% or better` : 'Auto off'; },
+  drone: () => (combatNote = fireWeapons('drone')),
+});
+/** window.space.combat: for the console and test scripts. */
+const combatApi = {
+  /** A derelict hulk `km` ahead on your orbit (default 50). */
+  hulk: (km = 50) => placeHulkAhead(km),
+  /** What can be fired on: id, name, km, closing m/s, what she is doing. */
+  targets: () => combatTargets().map((x) => ({ id: x.id, name: x.name, km: +(x.range / 1e3).toFixed(2), closing: +x.closing.toFixed(1), what: x.what })),
+  /** Choose a target by id ('hulk:1', 'n12'), or the nearest. */
+  target: (id?: string) => (id === undefined ? cycleTarget(1) : selectTarget(id)),
+  /** The part to aim at: drive, radiators, sensors, rcsFore, rcsAft, tanks, hold, crew, port, structure. */
+  aim: (part: string) => { if (!isSubId(part)) return `No part ${part} (${SUBSYSTEMS.join(', ')})`; ensureFight().aim = part; return `Aiming at her ${SUB_NAMES[part].toLowerCase()}`; },
+  /** Fire: everything (lasers and the gun held on), or 'laser', 'coilgun', or 'drone' (one launched). */
+  fire: (weapon?: 'laser' | 'coilgun' | 'drone') => fireWeapons(weapon),
+  hold: () => { const f = ensureFight(); f.firing.laser = f.firing.coilgun = false; return 'Holding fire'; },
+  cease: () => { ensureFight().cease(); return 'Cease fire'; },
+  /** Keep firing at the chosen part while the odds are at least `min` (0..1). */
+  auto: (on = true, min?: number) => { if (!armedNow()) return 'No weapons fitted'; const f = ensureFight(); if (min !== undefined) f.autoMin = min; f.auto = on; if (on) { if (!f.target) cycleTarget(1); state.warp = 0; } return on ? `Auto at ${Math.round(f.autoMin * 100)}%` : 'Auto off'; },
+  /** The fight: target, range, weapons, her parts, heat, ammunition, totals. */
+  state: () => {
+    const f = fight;
+    const tg = f?.target ? f.targets.get(f.target) ?? null : null;
+    const geo = f?.geometry() ?? null;
+    const C = ship.heatClass.structure + ship.heatSink;
+    const s = tg ? npcOf(tg.id) : null, l = s ? loose.get(s) : null;
+    return {
+      armed: armedNow(), engaged: !!f?.engaged, target: tg ? { id: tg.id, name: tg.name, km: geo ? +(geo.range / 1e3).toFixed(3) : null, closing: geo ? +geo.closing.toFixed(2) : null, hull: +hullOf(tg.parts).toFixed(4), parts: Object.fromEntries(SUBSYSTEMS.map((p) => [p, +tg.parts[p].toFixed(4)])), fled: !!l, disabled: !!l?.rec.disabled } : null,
+      aim: f?.aim ?? null, firing: f ? { ...f.firing, auto: f.auto, autoMin: f.autoMin } : null,
+      weapons: f ? f.weapons().map((w) => ({ ...w, odds: +w.odds.toPrecision(3), time: Number.isFinite(w.time) ? +w.time.toFixed(1) : null })) : [],
+      heat: { fill: C > 0 ? +((ship.heat.H + weaponHeat) / C).toFixed(4) : 0, allowed: weaponHeatPort.allows(state.t) },
+      ammo: { slugs: f?.slugsLeft ?? null, drones: f?.dronesLeft ?? null, ...combatAmmo },
+      stats: f ? { ...f.stats } : null, inFlight: f ? { slugs: f.slugs.filter((x) => !x.done).length, drones: f.drones.filter((x) => x.alive).length } : null,
+      warpCap: !!f?.engaged, drawn: combatView.counts(), incidents: incidents.length,
+    };
+  },
+  /** The fight's log, newest last. */
+  log: (n = 20) => (fight ? fight.logLines.slice(-n).map((l) => `${new Date((l.t + J2000_UNIX) * 1000).toISOString().slice(11, 19)} ${l.text}`) : []),
+  /** The incidents kept for stage P4 (law). */
+  incidents: () => incidents.map((x) => ({ ...x, seen: x.seen.map((s) => `${s.port} +${(s.t - x.t).toFixed(1)} s`) })),
+  /** Ships off their timetables: fled or adrift. */
+  loose: () => [...loose.map.values()].map((l) => ({ id: l.ship.id, name: npcLabel(l.ship), disabled: l.rec.disabled, burning: l.burning(state.t), struck: fmtDuration(Math.max(0, state.t - l.rec.t0)) + ' ago', hull: +hullOf(l.parts).toFixed(3) })),
+  panel: () => combatPanel.toggle(),
+  fight: () => fight,
+};
 // ---------- mining ----------
 // Digging ore while landed, with mining gear fitted (src/sim/mining.ts; the
 // panel is src/ui/mining.ts). Key 4 starts and stops it; lifting off stops it.
@@ -6344,6 +6723,7 @@ renderer.setAnimationLoop(() => {
   stepCrossing(tBefore, state.t - tBefore);
   trafficTick(); // other ships' departures and arrivals move the markets
   npcHoldTick(); // beside another ship: keep with her
+  combatTick(); // weapons: the fight up to now, its heat into her store (sim/combat.ts)
   const ringPre = ringSnap(); // where she starts this frame, for the ring pieces she may meet on the way (ringHitTick)
   if (docking) {
     if (docking.flyTo(state.t)) {
@@ -6439,6 +6819,7 @@ renderer.setAnimationLoop(() => {
   tradeUi.update(); // opens on docking, closes on undocking
   fleetPanel.update();
   contactsPanel.update();
+  combatPanel.update();
   controlsTick(performance.now());
   // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
   const flying = ship.nodes.length > 0 || !!ship.burn || !!auto.target || !!surface;
@@ -6578,6 +6959,7 @@ renderer.setAnimationLoop(() => {
     if (m > 0) skyLight.color.setRGB(r / m, g / m, bl / m, THREE.LinearSRGBColorSpace);
   }
   trafficView.update(state.t, { x: cx, y: cy, z: cz }, f.pos, state.dist, inSol() && !starMap.open, camera); // other ships: glints, and who is labelled
+  drawCombat({ x: cx, y: cy, z: cz }); // beams, tracers, drones, strikes (render/combat.ts)
   // Inside Rama the Sun is behind 100 m of hull: no globe or glare showing through it.
   {
     const rb = ramaBody();
@@ -6939,7 +7321,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 /** window.space.memory(): JS heap (Chrome), GPU objects, and the CPU copies let go after upload (render/release.ts), MB. */
 (window as unknown as { space: Record<string, unknown> }).space.memory = () => {

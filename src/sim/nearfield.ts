@@ -179,6 +179,7 @@ export class NearField {
       if (!(d0 < (held ? DEMOTE : PROMOTE) * 1.5)) { if (held) this.promoted.delete(i); continue; }
       const s = this.traffic.ships[i];
       const pr = this.promoted.get(i);
+      if (pr && pr.lag && this.traffic.isStruck(s, t)) pr.lag = 0; // off her timetable: no port track to be late on
       const pose = this.harbours.pose(s, t - (pr?.lag ?? 0), pr?.pose ?? emptyPose(this.w.frame));
       const fp = pose.frame.pos;
       const abs = vec3(fp.x + pose.r.x, fp.y + pose.r.y, fp.z + pose.r.z);
@@ -211,6 +212,7 @@ export class NearField {
   private fly(p: Promo, t: number, dt: number, player: PlayerNear): void {
     const s = p.ship, cls = NPC_CLASSES[s.cls];
     const before = p.near ? vec3(p.near.pos.x, p.near.pos.y, p.near.pos.z) : null;
+    if (this.traffic.struck.size && this.traffic.isStruck(s, t)) { p.lag = 0; p.rho = 1; }
     let pose = this.harbours.pose(s, t - p.lag, p.pose);
     if (pose.src === 'port' && !pose.still) {
       const keep = (player.docked || player.landed ? KEEP_STILL : KEEP) + 0.5 * cls.length;

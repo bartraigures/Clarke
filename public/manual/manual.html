@@ -56,7 +56,9 @@
       <li><a href="#stars">11. Between the stars</a>
         <ol><li><a href="#carriers">Carriers</a></li><li><a href="#relativity">Relativity</a></li><li><a href="#alone">Flying alone</a></li></ol>
       </li>
-      <li><a href="#others">12. Other ships</a></li>
+      <li><a href="#others">12. Other ships</a>
+        <ol><li><a href="#weapons">Weapons</a></li></ol>
+      </li>
       <li><a href="#saving">13. Saving and loading</a></li>
       <li><a href="#settings">14. Settings and performance</a></li>
       <li><a href="#credits">15. Credits</a></li>
@@ -394,7 +396,7 @@ You cannot switch away from a ship while she is under power or an autopilot is f
 </table></div>
 <p><b>Arms.</b> Weapons are fitted at a yard, in the station panel's ship services, like mining gear: a coilgun, laser turrets, point-defence turrets, drone racks, a boarding clamp and a heat sink.
 Each goes only into a mount of its own kind, and its mass slows the ship like cargo. An empty mount shows on the hull. A Packet can take one turret and one clamp (the clamp or the grapple, not both).
-A yard pays half the price back for a fitting it takes off. <b>Combat is not in the game yet:</b> nothing fires, and a fitted ship is only heavier.</p>
+A yard pays half the price back for a fitting it takes off. How to use them: <a href="#weapons">Weapons</a>.</p>
 <ul>
   <li><b>Buying:</b> docked at a yard, <b>buy</b> in the fleet panel. She waits docked at that station.</li>
   <li><b>Selling:</b> a yard pays 70% of the new price, less in proportion to hull damage.</li>
@@ -559,7 +561,29 @@ Near you, they are drawn and flown along real port tracks.</p>
     If she is under way elsewhere, you meet her at her destination.</li>
   <li>Below the list, pick any port to see its arrivals and departures board. A switch labels every ship within a range you choose.</li>
 </ul>
-<div class="limits"><p>You cannot hail or trade with other ships yet. Combat is not in the game.</p></div>
+<div class="limits"><p>You cannot hail or trade with other ships yet.</p></div>
+
+<h3 id="weapons">Weapons</h3>
+<p>A ship with arms fitted (a privateer, a lugger, or a Packet with a turret) can fire on other ships. <kbd>9</kbd> opens the weapons panel.</p>
+<ul>
+  <li><b>Target:</b> the arrows step through what is within reach: a practice hulk and the ships near you.</li>
+  <li><b>Aim at:</b> pick a part of her: drive, radiators, sensors, thrusters, tanks and so on. The guns aim themselves at it. Some shots land on the parts beside it, more so at long range.</li>
+  <li><b>Fire</b> holds the lasers and the coilgun on. <b>Hold</b> stops them for now. <b>Cease fire</b> stops everything and turns Auto off. <b>Auto</b> keeps firing at the part chosen while the odds are good.
+    <b>Drone</b> launches one drone from a rack.</li>
+  <li>The panel shows each weapon's state, its odds of landing on the part, how long the lasers need to cut it away, and the ammunition left.
+    Below that are your heat bar and her damage, as well as your sensors can make it out.</li>
+  <li>When you open fire, time drops to x1 and stays there while the weapons are busy.</li>
+</ul>
+<div class="physics">
+  <p><b>Lasers</b> work at light speed, so a target cannot dodge them. But the beam spreads with distance. Close in, two lasers cut a ship's radiators away in a few seconds. At 1,000 km it takes about a minute and a half. Beyond about 2,900 km the beam only heats and dazzles.</p>
+  <p><b>Coilgun slugs</b> fly at 5 km/s. A ship that dodges sideways moves while the slug is in flight, so slugs only hit a dodging ship at close range (a few km). They always hit a hulk or a drifting ship. One slug carries as much energy as 30 kg of explosive, so slugs wreck as well as disable.</p>
+  <p><b>Drones</b> run on hydrogen, not caloric, so they have only about 9 km/s to chase with. Point defence can shoot them down at a few hundred km.</p>
+  <p>Every shot heats your ship. When the heat bar reaches 95%, the weapons stop until the radiators have cooled her. Folded or damaged radiators make this come sooner.</p>
+</div>
+<p><b>Disabling.</b> A ship under fire runs: she burns straight away from you at full power and never returns to her timetable, so her cargo never arrives.
+Cut her drive or her radiators and she is <b>disabled</b>. She stops burning and drifts on her orbit as a derelict. The autopilot can take you to her (contacts, or the Go to menu).
+The coilgun and drones are restocked, at a price, whenever you dock at a yard that fits arms.</p>
+<div class="limits"><p>Other ships do not fight back yet, and there is no law yet: nobody minds what you shoot. Boarding a disabled ship and taking her as a prize come later.</p></div>
 
 <!-- ============================================================ 13 -->
 <h2 id="saving">13. Saving and loading</h2>
@@ -683,9 +707,10 @@ Full details: <a href="../textures/CREDITS.md">textures/CREDITS.md</a> and <a hr
   <tr><td class="k"><kbd>U</kbd></td><td>let go of a clamped rock</td></tr>
   <tr><td class="k"><kbd>8</kbd></td><td>deliver a clamped rock to the station beside it (within 5 km and 5 m/s)</td></tr>
 
-  <tr class="grp"><th colspan="2">FLEET AND CONTACTS</th></tr>
+  <tr class="grp"><th colspan="2">FLEET, CONTACTS AND WEAPONS</th></tr>
   <tr><td class="k"><kbd>6</kbd></td><td>fleet panel: switch ship, buy, sell, hire, launch</td></tr>
   <tr><td class="k"><kbd>7</kbd></td><td>contacts: other ships, as seen at light speed</td></tr>
+  <tr><td class="k"><kbd>9</kbd></td><td>weapons: target, part to aim at, fire (arms fitted)</td></tr>
 
   <tr class="grp"><th colspan="2">SAVING</th></tr>
   <tr><td class="k"><kbd>P</kbd></td><td>quick-save</td></tr>
