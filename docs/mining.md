@@ -21,9 +21,15 @@ Status 2026-12-12: **stage 1 decisions settled (see "Owner's decisions"); stage 
   - **Collection:** the Packet comes back, docks or lands beside it, and moves the dredger's ore bin into its hold.
   - **No upkeep for now:** it digs until its bin is full, then waits. Wear could come later.
 
+- **Any ship anchored to a rock can push it** (owner, 2026-12-12): once landed or clamped on an asteroid, the ship acts as a tug and moves the rock elsewhere. Real physics on the combined mass. The purpose-built tug (hoy) is just better at it (grapple, thrust, propellant).
+  - Thrust must point through the combined centre of mass, or the pair turns; a spinning rock must be despun first (`despin` in `tug.ts`); anchoring holds the ship in milligravity.
+  - The pair flies as one ship: mass = ship + propellant + rock; same autopilot, nodes and time warp. Rock mass from body `mu / G`.
+  - Rough numbers, Packet with full tanks (1,800 t dry + 2,206 t propellant, exhaust 10,000 km/s): a 20 m boulder (~8,000 t) gets about 2 km/s of Δv; Bennu (73 million t) about 300 m/s, over weeks of thrust.
+
 Consequence: today only spheres are landable (`landability()` in `worldground.ts` rejects every `kind: 'asteroid'` as lumpy). So stage 1 splits:
 - **1a** mining gear, ore, refineries, mining panel: works wherever the ship is landed (Ceres, moons, generated worlds).
 - **1b** milligravity touchdown on the lumpy asteroids (Bennu, Eros, Ida, Psyche...), matching the rendered shape.
+- **1d** pushing a rock: anchored ship + body fly as one mass; the body leaves its Kepler rails and becomes a flown object (saved); despin first; then deliver whole rocks (with stage 2's boulders) to a buyer or park them in orbit.
 - **1c** ship ownership (several ships, switch, save) and the dredger: model, buying one, unattended mining over time, transferring ore to the Packet.
 
 ## What already exists
