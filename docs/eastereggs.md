@@ -1,6 +1,6 @@
 # Easter eggs that obey real physics: plan
 
-Status 2026-12-12: **owner decisions recorded; concept renders and floor textures made; R1 (Rama seen from outside, `?rama` trigger) in progress.** The owner asked (2026-12-12): "make a plan for some easter eggs that work with real physics. Start with Rama." Everything below is a proposal by Claude. Settle the open questions with the owner before building.
+Status 2026-12-12: **owner decisions recorded; concept renders and floor textures made; R1 built and merged (`?rama`, orbit, autopilot, collision, exterior, interior visuals via `space.rama.eyeInside`); next R2 (docking at the rolling hub), then R3 (flying and landing inside).** The owner asked (2026-12-12): "make a plan for some easter eggs that work with real physics. Start with Rama." Everything below is a proposal by Claude. Settle the open questions with the owner before building.
 
 The rule for every egg: it must be findable and usable with the game's real physics alone. No scripted teleports or fake orbits. Caloric fuel is still the only fiction. An egg is something a curious player can find by looking, flying and landing; nothing tells the player to go there.
 
