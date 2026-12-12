@@ -1,5 +1,5 @@
 // Rama, the visitor (sim/rama.ts): a 50 km cylinder, 20 km across, turning
-// once in 200 s. Not human work, so none of the hull kit's foil, paint or
+// once in 240 s. Not human work, so none of the hull kit's foil, paint or
 // markings: a smooth, dull grey hull with faint seams (rings round it every
 // 5 km, lengthwise every 15 degrees), flat end caps with fine radial and
 // circular lines, a still-looking hub at the north end with three low domes

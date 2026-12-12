@@ -237,6 +237,8 @@ function thrustStep(mu: number, r: Vec3, v: Vec3, dir: Vec3, a: number, dt: numb
 
 const rcsDir = vec3(1, 0, 0), noseAxis = vec3(1, 0, 0), noseDir = vec3(), pushDir = vec3();
 const habC = { r: vec3(), v: vec3() };
+/** Attitude hold swinging the nose to an aim: rad/s per rad of error, and at most, rad/s. */
+const AIM_GAIN = 0.4, AIM_RATE = 0.05;
 
 /** A Ship's state as plain data (see Ship.snapshot). */
 export interface ShipSnapshot {
@@ -448,6 +450,8 @@ export class Ship {
   habitat: Body | null = null;
   /** Standing on the habitat's floor, or wrecked on it: her centre and attitude in its turning body axes. */
   habLanded: { pos: Vec3; q: Quat } | null = null;
+  /** Inside a habitat: where attitude hold points her nose (system axes) instead of upright. Set by an autopilot. */
+  aim: Vec3 | null = null;
   /** Set while standing on the ground: carried round by the turning body (src/sim/surface.ts). */
   landed: Landed | null = null;
   /** Landing legs deployed. Without them a touchdown is on the drive bell: damage at the least. */
@@ -522,6 +526,7 @@ export class Ship {
     this.landed = null;
     this.habitat = null;
     this.habLanded = null;
+    this.aim = null;
     this.free = false;
     this.burn = null;
     this.nodes = [];
@@ -600,12 +605,27 @@ export class Ship {
     return nodeDirection(o.parent, o.el, node, this.t, out);
   }
 
-  /** Turn the ship for dt seconds under the hand controls. */
-  private turn(dt: number): void {
+  /**
+   * Turn the ship for dt seconds under the hand controls. `aim` (system axes): attitude hold also
+   * swings her nose toward it (inside a habitat: "up", toward its axis, so she stays upright there).
+   */
+  private turn(dt: number, aim: Vec3 | null = null): void {
     const { torque, fine, hold } = this.controls;
     const w = this.w;
     // The turn attitude hold works toward: none, or the spin being matched, in her own axes.
-    const goal = this.matchSpin ? inShipAxes(this.q, this.matchSpin) : null;
+    let goal = this.matchSpin ? inShipAxes(this.q, this.matchSpin) : null;
+    if (aim && hold) {
+      // Plus a turn bringing the nose (+x) round to the aim: n x u in her axes, at most AIM_RATE.
+      const u = inShipAxes(this.q, aim), ul = Math.hypot(u.x, u.y, u.z) || 1;
+      let cy = -u.z / ul, cz = u.y / ul;
+      const m = Math.hypot(cy, cz), err = Math.acos(Math.max(-1, Math.min(1, u.x / ul)));
+      if (m > 1e-12) {
+        const rate = Math.min(AIM_RATE, AIM_GAIN * err);
+        cy = (cy / m) * rate; cz = (cz / m) * rate;
+      } else if (u.x < 0) cy = AIM_RATE; // dead astern: any way round
+      goal = goal ?? vec3();
+      goal = vec3(goal.x, goal.y + cy, goal.z + cz);
+    }
     if (dt > 30) {
       // Time is being skipped: any tumble would be a blur, so settle it.
       if (hold) Object.assign(w, goal ?? { x: 0, y: 0, z: 0 });
@@ -672,7 +692,9 @@ export class Ship {
     // Her push and nose at the start of the step and, turned through it, at the end.
     const { a, main, rcs } = this.pushNow();
     const push0 = vec3(pushDir.x * a, pushDir.y * a, pushDir.z * a), nose0 = { ...noseDir };
-    this.turn(h);
+    // Attitude hold keeps her upright here (nose toward the axis), turning with it; or on the autopilot's aim.
+    const out = axial(d, p).out;
+    this.turn(h, this.aim ?? vec3(-out.x, -out.y, -out.z));
     const e = this.pushNow();
     habStep(d, p, v, push0, nose0, this.dragMass, h, vec3(pushDir.x * e.a, pushDir.y * e.a, pushDir.z * e.a), noseDir);
     this.t += h;
@@ -1043,6 +1065,7 @@ export class Ship {
 
   /** Fix the ship to a station at its present attitude, with the ship's origin at `offset` from the station's centre. */
   dock(station: Body, offset: Vec3): void {
+    this.habitat = null;
     this.docked = isVisitor(station)
       ? { station, offset: toBody(station.def, offset.x, offset.y, offset.z, this.t), q: attitudeInBody(station.def, this.q, this.t) }
       : { station, offset: { ...offset } };

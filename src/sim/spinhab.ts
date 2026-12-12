@@ -5,7 +5,7 @@
 // 1e-7 m/s^2, and the habitat's own gravity, a few micro-g, is left out too).
 // In that frame nothing pulls on her: only her thrust and the air. The air
 // turns with the habitat (its velocity is omega x r), so a ship at rest
-// relative to the floor is really moving at 314 m/s round a 10 km circle,
+// relative to the floor is really moving at 209 m/s round an 8 km circle,
 // held there by the floor. "Gravity" (omega^2 r outward) and Coriolis are not
 // put in: they come out of plain straight-line motion seen from the turning
 // floor. A ship dropped at rest in the air flies a straight chord and meets
@@ -15,7 +15,7 @@
 //
 // The air: an isothermal column in the spin's centrifugal field,
 //   rho(r) = rho_floor * exp(-omega^2 (R^2 - r^2) / (2 R_s T)),
-// R_s T = 287 J/(kg K) * 288 K, so 1.0 kg/m^3 on the floor and 0.55 on the
+// R_s T = 287 J/(kg K) * 288 K, so 1.0 kg/m^3 on the floor and 0.77 on the
 // axis. Drag = 1/2 rho Cd A |v_rel| v_rel against the moving air.
 //
 // The Packet's drag area (Cd times frontal area): 112 m long, about 20 m
@@ -27,7 +27,7 @@ import { vec3, type Vec3 } from './kepler';
 import { qFromAxes, qrotate, type Quat } from './quat';
 import type { BodyDef } from './sol';
 import {
-  RAMA_CAP_WALL, RAMA_FLOOR, RAMA_HALF, RAMA_OMEGA, RAMA_OPENING, RAMA_TOP, carriedBy, spinVector, visitorBasis,
+  RAMA_CAP_WALL, RAMA_FLANGE_T, RAMA_FLOOR, RAMA_HALF, RAMA_OMEGA, RAMA_OPENING, RAMA_TOP, carriedBy, spinVector, visitorBasis,
 } from './rama';
 import { TOUCHDOWN, type Contact, type Gear } from './surface';
 
@@ -77,8 +77,14 @@ export function airVelocity(def: BodyDef, p: Vec3): Vec3 {
 /**
  * Is a point (from its centre, system axes; the spin does not matter, the
  * shape being round) inside: in the cavity, or in the north passage up to
- * `beyond` m past its mouth?
+ * `beyond` m past its mouth (the flange's top face; negative: short of it)?
+ * A ship comes into the air (ENTER) once her middle is below the flange, and
+ * leaves it (the default, 300 m) well clear of the mouth, so a ship docked on
+ * the flange (her middle 61 m over it) is outside.
  */
+export const ENTER = -RAMA_FLANGE_T;
+/** The eye is inside (Sun hidden) when in the cavity or the passage below the cap's outer face. */
+export const EYE_IN = RAMA_HALF - RAMA_TOP;
 export function within(def: BodyDef, p: Vec3, beyond = 300): boolean {
   const { z, r } = axial(def, p);
   if (r < RAMA_FLOOR && Math.abs(z) < RAMA_HALF - RAMA_CAP_WALL) return true;
@@ -173,14 +179,32 @@ export interface HabReadout {
   rho: number;
   /** Nose off "up" (toward the axis), degrees. */
   tilt: number;
+  /** The speed across through the air (system axes), and its parts: spinward (with the turning) and north (along the axis). */
+  acrossVec: Vec3;
+  spinward: number;
+  north: number;
+  /** The same in her own axes (for the thrusters: y left, z up when upright on the display). */
+  acrossShip: Vec3;
 }
 
 export function habReadout(def: BodyDef, p: Vec3, v: Vec3, q: Quat, w: Vec3, gear: Gear, noseTip: number): HabReadout {
   const c = floorContact(def, p, v, q, w, gear, noseTip);
-  const a = axial(def, p);
+  const a = axial(def, p), up = vec3(-a.out.x, -a.out.y, -a.out.z);
+  const u = airVelocity(def, p), rel = vec3(v.x - u.x, v.y - u.y, v.z - u.z);
+  const k = rel.x * up.x + rel.y * up.y + rel.z * up.z;
+  const across = vec3(rel.x - k * up.x, rel.y - k * up.y, rel.z - k * up.z);
+  const { ez } = visitorBasis(def);
+  const sp = spinVector(def), sl = Math.hypot(sp.x, sp.y, sp.z) || 1;
+  const n = vec3(sp.x / sl, sp.y / sl, sp.z / sl);
+  // Spinward: the way the floor moves, n x out.
+  const tw = vec3(n.y * a.out.z - n.z * a.out.y, n.z * a.out.x - n.x * a.out.z, n.x * a.out.y - n.y * a.out.x);
   return {
     height: c.height, r: a.r, along: a.z, airSpeed: Math.hypot(c.down, c.side), vertical: -c.down, across: c.side,
     g: apparentG(a.r), rho: airDensity(a.r), tilt: (c.tilt * 180) / Math.PI,
+    acrossVec: across,
+    spinward: across.x * tw.x + across.y * tw.y + across.z * tw.z,
+    north: across.x * ez.x + across.y * ez.y + across.z * ez.z,
+    acrossShip: qrotate([-q[0], -q[1], -q[2], q[3]], across, vec3()),
   };
 }
 

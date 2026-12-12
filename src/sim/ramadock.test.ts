@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { stateAt, vec3, type Vec3 } from './kepler';
 import { CAPTURE, SHIP_PORT, approach, contact, portNow, undock } from './docking';
 import { DockPilot, canDock } from './dockpilot';
-import { RAMA_HALF, RAMA_HULL, RAMA_OMEGA, RAMA_PORTS, RAMA_PORT_R, RAMA_TOP, makeRama, spinVector, visitorBasis } from './rama';
+import { RAMA_HALF, RAMA_HULL, RAMA_OMEGA, RAMA_PERIOD, RAMA_PORTS, RAMA_PORT_R, RAMA_TOP, makeRama, spinVector, visitorBasis } from './rama';
 import { qFromAxes, qrotate, type Quat } from './quat';
 import { Ship } from './ship';
 import { SOL } from './sol';
@@ -43,13 +43,13 @@ describe('Rama’s ports', () => {
     expect(canDock(rama)).toBe(true);
     const { ez } = visitorBasis(rama.def);
     for (const port of RAMA_PORTS) {
-      const a = portNow(rama, port, T0), b = portNow(rama, port, T0 + 50);
+      const a = portNow(rama, port, T0), b = portNow(rama, port, T0 + RAMA_PERIOD / 4);
       const along = a.pos.x * ez.x + a.pos.y * ez.y + a.pos.z * ez.z;
       expect(along).toBeCloseTo(RAMA_TOP + 4, 6);
       expect(Math.hypot(len(a.pos), 0) ** 2 - along ** 2).toBeCloseTo(RAMA_PORT_R ** 2, 3);
       expect(len(a.vel)).toBeCloseTo(RAMA_OMEGA * RAMA_PORT_R, 9);
       expect(a.axis.x * ez.x + a.axis.y * ez.y + a.axis.z * ez.z).toBeCloseTo(1, 12);
-      // A quarter turn in 50 s.
+      // A quarter turn in a quarter period.
       const da = vec3(a.pos.x - along * ez.x, a.pos.y - along * ez.y, a.pos.z - along * ez.z);
       const db = vec3(b.pos.x - along * ez.x, b.pos.y - along * ez.y, b.pos.z - along * ez.z);
       expect(da.x * db.x + da.y * db.y + da.z * db.z).toBeCloseTo(0, 3);
@@ -71,13 +71,13 @@ describe('Rama’s ports', () => {
     Object.assign(good.w, qrotate([-good.q[0], -good.q[1], -good.q[2], good.q[3]], spinVector(rama.def), vec3()));
     expect(approach(good, rama, port).speed).toBeLessThan(CAPTURE.speed);
     expect(contact(good, rama, port)).toBe('docked');
-    // Still against the centre, so the port sweeps past at 3 m/s: no.
+    // Still against the centre, so the port sweeps past at 2.6 m/s: no.
     const still = shipAt(sys, rama, at, vec3(-ez.x * 0.2, -ez.y * 0.2, -ez.z * 0.2));
-    expect(approach(still, rama, port).speed).toBeGreaterThan(3);
+    expect(approach(still, rama, port).speed).toBeGreaterThan(2.5);
     expect(contact(still, rama, port)).toBe('bumped');
     // Moving with it but not turning with it: the latches cannot take the twist.
     const twist = shipAt(sys, rama, at, inward(0.2));
-    expect(approach(twist, rama, port).turnError).toBeGreaterThan(1.7);
+    expect(approach(twist, rama, port).turnError).toBeCloseTo(1.5, 6);
     expect(contact(twist, rama, port)).toBe('bumped');
   });
 

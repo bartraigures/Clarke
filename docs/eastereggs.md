@@ -16,10 +16,10 @@ A huge alien cylinder falls in from interstellar space on a hyperbolic orbit, sw
 
 | Quantity | Value | Why |
 |---|---|---|
-| Size | 50 km long, 20 km across (inner floor radius 10 km) | The classic scale; dwarfs a 2 km station. |
-| Spin | Period 200 s (ω = 0.0314 rad/s) | ω²r = 9.8 m/s² on the inner floor: 1 g. |
-| Floor speed | ωr ≈ 314 m/s | What a ship must match to land inside. |
-| Hub roll rate | 1.8 °/s | Docking at the axis means matching this roll. |
+| Size | 50 km long, 20 km across (inner floor radius 8 km; the hull between is 2 km thick, the end caps 200 m) | The classic scale; dwarfs a 2 km station. |
+| Spin | Period 240 s, four minutes as in the book (ω = 0.0262 rad/s) | ω²r = 5.48 m/s² on the inner floor: 0.56 g (owner, 2026-12-12). A Packet's 1 g drive lifts her off at about 60% throttle. |
+| Floor speed | ωr ≈ 209 m/s | What a ship must match to land inside. |
+| Hub roll rate | 1.5 °/s | Docking at the axis means matching this roll. The three ports on the flange across the passage mouth are 100 m off the axis: they move at 2.6 m/s. |
 | Mass | ~1×10¹⁶ kg (GM ≈ 6.7×10⁵ m³/s²) | A hollow shell. Outside gravity is about 0.007 m/s², so the ship holds station beside it like an asteroid. |
 | Hyperbolic excess speed | 35 km/s | Between 'Oumuamua (26) and 3I/ATLAS (58). |
 | Perihelion | 0.25 AU, ~91 km/s | A Sun-dive. |
@@ -33,7 +33,7 @@ The Packet's Δv (exhaust speed 10,000 km/s) is far more than this needs. The re
 - **The orbit:** `kepler.ts` already handles hyperbolas (`a < 0`, `e > 1`). The visitor is a `BodyDef` of a new `kind: 'visitor'` with `parent: 'sun'` and hyperbolic elements. `System.update` places it like any other body. `sphereOfInfluence` needs a guard because `a < 0` gives NaN. The visitor gets no SOI, like Phobos, so ships hold station beside it.
 - **Getting there:** the autopilot treats it like a station or small moon: rendezvous, then hold station. Lambert on long hyperbolic arcs needs a test; "Fast" torch transfers should cover it. Hand flying works unchanged.
 - **Collision:** a spinning cylinder shell. `collision.ts` already has rotating rings; this is one ring 50 km wide with capped ends, plus damage.
-- **Docking:** ports on the still axis of the end cap. Docking with a rolling port (match 1.8 °/s of roll, then the ≤6° and ≤0.4 m/s capture rules) is new and is the physics puzzle of the egg. Attitude hold (`t`) gets a "match roll" mode; the dock autopilot (`g`) learns it too.
+- **Docking:** ports on the still axis of the end cap. Docking with a rolling port (match 1.5 °/s of roll, then the ≤6° and ≤0.4 m/s capture rules) is new and is the physics puzzle of the egg. Attitude hold (`t`) gets a "match roll" mode; the dock autopilot (`g`) learns it too.
 
 ### Stages
 
@@ -43,7 +43,7 @@ The Packet's Δv (exhaust speed 10,000 km/s) is far more than this needs. The re
 - Its orbit is seeded per saved game (see the open questions), and it shows up only once it is "discovered" (in range of the observatories, about 5 AU). After that it has a label and an entry under **Visitors** in the "Go to" menu.
 - The discovery is announced only by a line in the station services notices: "Observatories report a large object on an unbound orbit…". No mission, no marker beyond the label.
 - The model is built in code: a smooth grey hull, faint seams, end caps with a still central hub and fine radial structure. Clearly *not human* engineering, so it should not use the hull kit's foil, paint or markings. A concept render first, with a generic prompt that names no book, film or artist.
-- Rendezvous, station holding and collision, with the right rotation shown (its surface moves at 314 m/s).
+- Rendezvous, station holding and collision, with the right rotation shown (its hull moves at 264 m/s).
 
 **R2: docking at the axis.**
 - Hub ports on the axis; the ship must roll with the cylinder to dock.
@@ -52,7 +52,7 @@ The Packet's Δv (exhaust speed 10,000 km/s) is far more than this needs. The re
 
 **R3: inside.** This is the best of the physics, and the hardest to build.
 - **No real gravity inside, only rotation.** The ship moves in straight lines (inertial frame); the floor turns under it. Let go at the axis and you float. Drop from 1 km "up" and you land well "spinward" of the point beneath you (Coriolis). A ballistic hop curves.
-- **Landing on the floor** needs the ship to match the floor's 314 m/s. The touchdown rules are the existing ones (≤2 m/s down, ≤1 m/s across, ≤5° tilt), measured against the moving floor. Hovering "above" the floor means thrusting toward the axis to supply ω²r, which is what the player feels as weight. The readouts switch to the rotating frame (height above floor, speed over floor, apparent g).
+- **Landing on the floor** needs the ship to match the floor's 209 m/s. The touchdown rules are the existing ones (≤2 m/s down, ≤1 m/s across, ≤5° tilt), measured against the moving floor. Hovering "above" the floor means thrusting toward the axis to supply ω²r, which is what the player feels as weight. The readouts switch to the rotating frame (height above floor, speed over floor, apparent g).
 - **Air:** the interior air turns with the cylinder. A first, simple drag model (drag against the local air velocity ω×r, slow speeds, no heating) is real physics and is the groundwork for atmospheric flight (roadmap item 3). Simpler alternative for a first cut: no air.
 - **Visuals:** the landscape curves up overhead on all sides and meets itself over your head; light comes from long strips along the hull. An inner sea band, structures near the ends, a stepped end cap. Our own design, nothing copied from the book. A camera on the floor (`surface.eye`) is needed to see it properly.
 - The landing code today assumes gravity pulls toward a body's centre (`surface.ts`, `surfacepilot.ts`). Inside, "down" points **away** from the axis and comes from rotation alone. This needs a new frame (`sim/spinhab.ts`): an inertial integration against a rotating floor, plus instruments in the rotating frame. The descent autopilot (`1`, `2`) could work there later; hand landing comes first.
@@ -70,7 +70,7 @@ The Packet's Δv (exhaust speed 10,000 km/s) is far more than this needs. The re
 4. **Air inside** (co-rotating, simple drag).
 5. **The landscape resembles the book's,** with textures made with OpenAI. Concepts: `art/concepts/rama-exterior`, `rama-interior-a` (the best match), `rama-endcap`, and `rama-interior-b` (too green; the interior is barren). Floor tiles, top-down: `rama-tex-north` (grooved field plain, block towns), `rama-tex-sea` (ring sea, walled tower island, cliff shore), `rama-tex-south` (hexagons, ribs, rings, spires, domes). Converted to `public/textures/rama/floor-*.jpg`. Prompts name no book, film or artist.
 
-Layout of the inner floor (radius 10 km, circumference 62.8 km, length 50 km): three land bands, each about 1/6 of the circumference, alternating with three light troughs of the same width. The ring sea is about 10 km wide across the middle, with the island in it; the south shore is a 500 m cliff. North of the sea: the field plain; south: the stranger plain. North end cap: three great stairways from the hub to the floor. South end cap: a great central spike ringed by six smaller ones.
+Layout of the inner floor (radius 8 km, circumference 50.3 km, length 50 km): three land bands, each about 1/6 of the circumference, alternating with three light troughs of the same width. The ring sea is about 10 km wide across the middle, with the island in it; the south shore is a 500 m cliff. North of the sea: the field plain; south: the stranger plain. North end cap: three great stairways from the hub to the floor. South end cap: a great central spike ringed by six smaller ones.
 
 ---
 

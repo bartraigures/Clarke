@@ -18,13 +18,19 @@ export const RAMA_ID = 'rama';
 /** Length, m, and half of it. */
 export const RAMA_LENGTH = 50e3;
 export const RAMA_HALF = RAMA_LENGTH / 2;
-/** Radius of the inner floor, and of the outside of the hull, m. */
-export const RAMA_FLOOR = 10e3;
+/**
+ * Radius of the inner floor, and of the outside of the hull, m: the hull
+ * between them is 2 km thick (the end caps are thinner, RAMA_CAP_WALL).
+ */
+export const RAMA_FLOOR = 8e3;
 export const RAMA_HULL = 10.1e3;
-/** Thickness of each end cap's wall, m: the cavity runs to this short of each end. */
+/** Thickness of each end cap's wall, m: the cavity runs to this short of each end (and the north passage is this long, plus the hub). */
 export const RAMA_CAP_WALL = 200;
-/** Spin period, s: one gravity at the inner floor (omega^2 r = 9.87 m/s^2). */
-export const RAMA_PERIOD = 200;
+/**
+ * Spin period, s: four minutes, as in the book. At the inner floor omega^2 r
+ * = 5.48 m/s^2 (0.56 g) and the floor moves at omega r = 209 m/s; the hub rolls at 1.5 deg/s.
+ */
+export const RAMA_PERIOD = 240;
 export const RAMA_OMEGA = (2 * Math.PI) / RAMA_PERIOD;
 /** GM, m^3/s^2 (a hollow shell of about 1e16 kg). */
 export const RAMA_MU = 6.674e5;
@@ -43,8 +49,8 @@ export const RAMA_TOP = RAMA_HALF + RAMA_HUB_H + RAMA_COLLAR_H;
  * The docking flange: a ring across the mouth of the passage, flush with the
  * collar's top, narrowing the way in to RAMA_FLANGE_IN (140 m across, room
  * enough for a 20 m ship). Its three ports face out along the axis at
- * RAMA_PORT_R from it, where the flange moves at only omega r = 3.1 m/s and a
- * ship keeping pace needs omega^2 r = 0.1 m/s^2 toward the axis: within a
+ * RAMA_PORT_R from it, where the flange moves at only omega r = 2.6 m/s and a
+ * ship keeping pace needs omega^2 r = 0.07 m/s^2 toward the axis: within a
  * Packet's thrusters (0.25 m/s^2). Ports further out would not be.
  */
 export const RAMA_FLANGE_IN = 70, RAMA_FLANGE_T = 20, RAMA_PORT_R = 100;
@@ -54,7 +60,7 @@ const PORT_COLLAR = 4;
  * The inner end caps' terraces: rings whose inner edges are at these radii (m),
  * each RAMA_TERRACE_STEP nearer the middle than the one inside it.
  */
-export const RAMA_TERRACES = [2200, 4200, 6200, 8200], RAMA_TERRACE_STEP = 120;
+export const RAMA_TERRACES = [1800, 3400, 5000, 6600], RAMA_TERRACE_STEP = 120;
 /** Three domes round the north hub: distance from the axis, radius, m; the first at this angle (body axes). */
 export const RAMA_DOME_RHO = 4000, RAMA_DOME_R = 350, RAMA_DOME_A0 = Math.PI / 2;
 /** Low ridges from the hub out to each dome: half-width and height, m. */
