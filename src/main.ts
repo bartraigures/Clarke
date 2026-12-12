@@ -898,7 +898,7 @@ const tradeSites: StationSite[][] = [];
 // glinting anywhere. Only while the player is in Sol; back after a long
 // absence, the queue starts again rather than replaying years.
 const traffic = new Traffic({ sys, ports: solPorts(sys, knownSites()), econ: () => econ, t: state.t });
-const trafficView = createTrafficView({ traffic, scene, layer: labelLayer, pick: (s) => focusNpc(s) });
+const trafficView = createTrafficView({ traffic, scene, layer: labelLayer, pick: (s) => focusNpc(s), near: () => nearField.ships() });
 // Stage N2 (sim/nearfield.ts): ships within a few hundred km fly real port tracks, at real ports and pads;
 // traffic.where places them there. The models read nearField.ships() (position, attitude, drive).
 const nearField = new NearField(traffic);

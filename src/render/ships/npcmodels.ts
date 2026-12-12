@@ -16,7 +16,8 @@ import { buildTransport, transportVariant } from './transport';
 import { buildSloop, sloopVariant } from './sloop';
 import { buildCutter, cutterVariant } from './cutter';
 import { buildShipModel } from './fleetmodels';
-import { setNpcLod } from './npckit';
+import { far, farFrom, setNpcLod } from './npckit';
+import { bake } from '../hullkit';
 
 export { setNpcLod, seedOf } from './npckit';
 
@@ -47,9 +48,19 @@ export function buildNpcModel(cls: NpcClassId, seed: number): THREE.Group {
     if (m === 'sloop') return buildSloop({ seed });
     return buildCutter({ seed });
   }
-  const g = buildShipModel(m as ClassId);
-  g.userData.npc = { cls: m, variant: '', length: NPC_CLASSES[cls].length, far: Infinity };
-  return g;
+  // A player's class: her own model as the near detail, and a plain tapered prism of her length far off.
+  const L = NPC_CLASSES[m].length;
+  const root = new THREE.Group(), near = new THREE.Group(), f = new THREE.Group();
+  near.add(buildShipModel(m as ClassId));
+  far.prism(f, true, -L / 2, L * 0.09, L / 2, L * 0.05, 6);
+  root.add(near, f);
+  near.name = 'npc-near';
+  f.name = 'npc-far';
+  bake(f, 1);
+  f.visible = false;
+  root.name = `npc-${m}`;
+  root.userData.npc = { cls: m, variant: '', length: L, far: farFrom(L) };
+  return root;
 }
 
 const templates = new Map<string, THREE.Group>();
