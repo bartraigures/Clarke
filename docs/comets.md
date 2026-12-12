@@ -1,6 +1,6 @@
 # Comets: plan
 
-Status 2026-12-12: **plan only; nothing built.** The owner asked (2026-12-12): "Make a plan for comets. Accurate physics including tails when closer to the sun. Accurate periods and times and sizes and materials. Good for mining!" Everything below the "Owner's words" section is a proposal by Claude. Settle the open questions with the owner before building.
+Status 2026-12-12: **plan agreed with the owner (decisions below); C0 next.** The owner asked (2026-12-12): "Make a plan for comets. Accurate physics including tails when closer to the sun. Accurate periods and times and sizes and materials. Good for mining!" Everything below the "Owner's words" section is a proposal by Claude. Settle the open questions with the owner before building.
 
 ## Owner's words (the only fixed requirements)
 
@@ -8,6 +8,16 @@ Status 2026-12-12: **plan only; nothing built.** The owner asked (2026-12-12): "
 - Accurate periods, perihelion times, sizes and materials.
 - Good for mining.
 - The general rules in `CLAUDE.md` apply: real physics (caloric is the only fiction), open world (everything doable by hand), realistic hardware, and mining's physics rules in `docs/mining.md` (mass conserved, rates from physics, real milligravity, no instant actions).
+
+## Owner's decisions (2026-12-12)
+
+1. **Comets:** the eleven in the table below.
+2. **Ore:** separate goods, because that is accurate: water, volatiles (CO2, CO, ammonia: the nitrogen source) and organics, plus the dust left over.
+3. **Both:** dig raw ice and dust fast and haul it, or melt and separate on site slowly; both offered.
+4. **Brightness true to life:** most comets faint, a few spectacular. No exposure aid.
+5. **Non-gravitational forces: yes,** applied to the rails (JPL's A1/A2/A3).
+6. **No new comets appearing:** the existing real comets are enough. C6 shrinks to comets in other star systems (later, optional).
+7. **Download allowed:** comet elements and physical data from JPL's Small-Body Database.
 
 ## Why comets are worth it
 
@@ -35,7 +45,7 @@ Numbers below are from memory, for planning only. Stage C0 replaces every one wi
 
 2I/Borisov (interstellar comet) is already planned in `docs/eastereggs.md` (R0) and uses the same comet code for its activity.
 
-**Accuracy of the rails.** The game holds fixed Kepler elements. Jupiter-family comets are pushed around by Jupiter and by their own outgassing (non-gravitational forces, A1/A2/A3 in JPL's solutions), so fixed elements drift. Elements at an epoch near 2027 keep perihelion times right to about a day for the next decade. Tests check the period and the next perihelion date of each comet against JPL. Applying the non-gravitational terms (Encke's perihelion shifts by hours per orbit) is a later refinement; open question below.
+**Accuracy of the rails.** The game holds fixed Kepler elements. Jupiter-family comets are pushed around by Jupiter and by their own outgassing (non-gravitational forces, A1/A2/A3 in JPL's solutions), so fixed elements drift. Elements at an epoch near 2027 keep perihelion times right to about a day for the next decade. Tests check the period and the next perihelion date of each comet against JPL. The non-gravitational terms (Encke's perihelion shifts by hours per orbit) are applied too (owner): the comet's elements are corrected per orbit from JPL's A1/A2/A3, tested against JPL's perihelion dates.
 
 ## Physics of activity (sim/comet.ts, no rendering)
 
@@ -77,11 +87,11 @@ Everything is computed from the comet's distance from the Sun r, its nucleus and
 
 **What a comet is made of** (by mass, typical; per-comet values in C0): refractory dust (silicates such as olivine and pyroxene, iron sulfides, carbon-rich organics) about 50–80%; water ice most of the rest; CO2 and CO a few to 20% of the water; ammonia, methanol, HCN and others below 1%. Density 0.4–0.6 g/cm³.
 
-**Proposal (open question): one new ore, `cometice`,** bought by refineries; selling it pays for its water, nitrogen and organics. A new rock type `I` (icy) in `mining.ts`, with its own entries in `DIG_ENERGY`, `CRUSH_ENERGY` and composition. The ice-rich outer bodies (Pluto, Haumea and others, now `C`) could move to `I` too.
+**Owner: separate goods.** Raw comet ore (`cometore`, ice and dust as dug) for refineries, and, from on-site separation, `water` (exists), `volatiles` (CO2, CO, ammonia: nitrogen for habitats) and `organics`. A new rock type `I` (icy) in `mining.ts`, with its own entries in `DIG_ENERGY`, `CRUSH_ENERGY` and composition. The ice-rich outer bodies (Pluto, Haumea and others, now `C`) could move to `I` too.
 
 **Rates from physics, with the current formula** `rate = η P / (e_dig / grade + e_crush + g h)`:
 - Raw comet material is soft: e_dig of order 1 kJ/kg, crushing near zero, lifting nothing in milligravity. At 300 kW that is about 100 kg/s, the Packet's 300 t hold full in under an hour. Realistic, and it means comet mining is limited by hauling, not digging: a natural fit for the 1,000 t ore containers (mining stage 1e).
-- If the ore is to be sold as water, melting and separating it on site costs about 0.6 MJ/kg (warming from ~100 K, melting) and the rate falls to well under a tonne an hour on 300 kW. So: dig raw and haul a lot, or refine on site and haul little. *Open question which one the game offers.*
+- If the ore is to be sold as water, melting and separating it on site costs about 0.6 MJ/kg (warming from ~100 K, melting) and the rate falls to well under a tonne an hour on 300 kW. So: dig raw and haul a lot, or refine on site and haul little. Owner: both, as gear options.
 
 **Where and when to mine (the physics makes the game):**
 - **Far out (beyond ~3 AU):** cold, quiet, safe to land; but long trips and low Sun for any solar systems.
@@ -99,7 +109,7 @@ Everything is computed from the comet's distance from the Sun r, its nucleus and
 | Tails, coma, jets | new `render/comet.ts`, `fx.ts` | Volumes in world space; settings in `space.fx` (`comets`). |
 | Nucleus shape and ground | `rockshape.ts`, `rockground.ts`, `boulders.ts` | Two-lobe shapes; dark crust with ice patches. |
 | Landing | `landings.ts`, `rockpilot.ts` | Already works on lumpy rocks; add gas push and loose-ground anchoring. |
-| Mining | `mining.ts`, `trade.ts` | Rock type `I`, ore `cometice`, refinery buyers, balance test. |
+| Mining | `mining.ts`, `trade.ts` | Rock type `I`; goods `cometore`, `volatiles`, `organics`; raw and refining gear; refinery buyers, balance test. |
 | Hazards | `collision.ts` | Dust-impact damage from the dust model. |
 | Labels and Go-to | `ui/plan.ts` | A "Comets" group; star-fact-style sheet with distance, activity, next perihelion. |
 | Debug hooks | `space.comet` | `info(id)`, `activity(id)`, `view(id)`, `at(id, days)` (jump to a date for checking tails). |
@@ -112,17 +122,11 @@ Everything is computed from the comet's distance from the Sun r, its nucleus and
 - **C3: nucleus close-up and landing:** two-lobe shapes, dark crust and ice, gas push, anchoring.
 - **C4: mining comets:** rock type, ore, rates, refineries, balance test against trading and asteroid mining.
 - **C5: hazards:** dust impacts, outbursts (29P), active ground under a landed ship.
-- **C6: comets in other star systems and new comets:** generated comets in generated systems; and, in Sol, new long-period comets that appear by real statistics (isotropic orbits, a size power law, a naked-eye comet about once a year, a great one about once a decade), seeded per saved game, announced when they first light up beyond Jupiter, months before perihelion. Optional: meteor showers when Earth crosses a debris trail.
+- **C6: comets in other star systems** (later, optional): generated comets in generated systems. No new comets appear in Sol (owner). Optional: meteor showers when Earth crosses a debris trail.
 - **C7: eggs** (with `docs/eastereggs.md`): the lander and orbiter resting on 67P, the impact crater on Tempel 1, Halley's return in 2061.
 
 Order: C0 and C1 can run in parallel; C2 needs both. C4 can come straight after C1 if mining matters more than looks.
 
 ## Open questions for the owner
 
-1. **Which comets?** The table above, fewer, or more?
-2. **Ore:** one new good `cometice`, or separate goods (water, nitrogen/volatiles, organics)?
-3. **Raw or refined:** dig raw ice and dust fast and haul a lot, or melt and separate on site slowly, or both as gear options?
-4. **Brightness:** accurate brightness means most comets are faint and only a few are spectacular. Keep it true, or give the player an exposure aid (as a camera would)?
-5. **Non-gravitational forces:** worth adding to the rails later (perihelion times shift by hours per orbit), or leave pure Kepler?
-6. **New comets appearing** (C6): wanted? Random per saved game, or the same for everyone?
-7. **Data download:** may C0 fetch the comets' elements and physical data from JPL's Small-Body Database (a few kB)? Real nucleus shape models (several MB each) are optional; proposal is procedural shapes.
+All seven settled on 2026-12-12; see "Owner's decisions" above.
