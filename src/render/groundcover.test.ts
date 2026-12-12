@@ -176,7 +176,7 @@ describe('bushes', () => {
       }
     }
     expect(n).toBeGreaterThan(100);
-    expect(n).toBeLessThan(0.8 * 3600 * 25 * c.bushes);
+    expect(n).toBeLessThan(0.9 * 3600 * 25 * c.bushes);
     expect(groundCover(def('titan'))!.bushes).toBe(0);
   });
 });

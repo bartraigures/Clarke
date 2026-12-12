@@ -104,7 +104,7 @@ function makeCover(def: BodyDef): GroundCover | null {
         // Liquid water and air: plants. Lusher near 290 K, drier towards the hot end.
         const lush = Math.max(0, 1 - Math.abs(T - 292) / 40);
         return {
-          ...base, kind: 'vegetated', cover: 0.45 + 0.4 * lush, dry: Math.min(0.85, Math.max(0.15, 0.3 + (T - 292) / 40)), green: 0.5,
+          ...base, kind: 'vegetated', cover: Math.min(0.9, 0.5 + 0.4 * lush), dry: Math.min(0.85, Math.max(0.1, 0.22 + (T - 292) / 40)), green: 0.5,
           sat: SAT_VEGETATED, bushes: 0.015 * (0.4 + 0.6 * lush), rocks: 0.35,
           tints: { lush: [0.62, 0.86, 0.42], dry: [1.32, 1.12, 0.6], soil: [1.2, 0.93, 0.7], rock: [1.12, 1.08, 1.02] },
         };

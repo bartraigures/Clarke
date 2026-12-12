@@ -133,7 +133,7 @@ describe('the cover colour (as the shader)', () => {
     expect(sd / mean).toBeGreaterThan(0.12);
     // Mostly green, with dry and bare patches among it.
     expect(greener).toBeGreaterThan(0.5);
-    expect(browner).toBeGreaterThan(0.03);
+    expect(browner).toBeGreaterThan(0.01) // few bare patches: Holdfast's map is wet tropics (tuned in the browser 2026-12-12);
   });
 
   it('a desert and an icy world vary too (not one flat colour)', () => {
