@@ -517,6 +517,8 @@ export interface Account {
   hold: CargoLot[];
   /** Fitted equipment (src/sim/mining.ts MINING_GEAR's id), or null. Its mass counts in the ship's (mining.ts shipLoad). */
   gear: string | null;
+  /** Fitted rock grapple (src/sim/grapple.ts GRAPPLE's id), or null/absent. A separate fitting at the nose: it goes with the mining gear. */
+  grapple?: string | null;
 }
 
 export interface MarketState {
@@ -535,9 +537,9 @@ export interface Economy {
   profiles: Map<string, StationProfile>;
 }
 
-export function createEconomy(opts: { credits?: number; holdCapacity?: number; hold?: CargoLot[]; gear?: string | null } = {}): Economy {
+export function createEconomy(opts: { credits?: number; holdCapacity?: number; hold?: CargoLot[]; gear?: string | null; grapple?: string | null } = {}): Economy {
   const econ: Economy = {
-    account: { credits: opts.credits ?? START_CREDITS, holdCapacity: opts.holdCapacity ?? PACKET_HOLD_TONNES, hold: (opts.hold ?? []).map((l) => ({ ...l })), gear: opts.gear ?? null },
+    account: { credits: opts.credits ?? START_CREDITS, holdCapacity: opts.holdCapacity ?? PACKET_HOLD_TONNES, hold: (opts.hold ?? []).map((l) => ({ ...l })), gear: opts.gear ?? null, grapple: opts.grapple ?? null },
     markets: new Map(),
     sites: new Map(),
     profiles: new Map(),
@@ -1118,7 +1120,7 @@ export const ECONOMY_VERSION = 1;
 
 export interface EconomySnapshot {
   version: number;
-  account: { credits: number; holdCapacity: number; hold: { good: string; units: number; paid: number }[]; gear?: string | null };
+  account: { credits: number; holdCapacity: number; hold: { good: string; units: number; paid: number }[]; gear?: string | null; grapple?: string | null };
   markets: Record<string, { t: number; stock: Record<string, number> }>;
 }
 
@@ -1130,7 +1132,7 @@ export function snapshot(econ: Economy): EconomySnapshot {
     markets[id] = { t: st.t, stock };
   }
   const a = econ.account;
-  return { version: ECONOMY_VERSION, account: { credits: a.credits, holdCapacity: a.holdCapacity, hold: a.hold.map((l) => ({ ...l })), ...(a.gear ? { gear: a.gear } : {}) }, markets };
+  return { version: ECONOMY_VERSION, account: { credits: a.credits, holdCapacity: a.holdCapacity, hold: a.hold.map((l) => ({ ...l })), ...(a.gear ? { gear: a.gear } : {}), ...(a.grapple ? { grapple: a.grapple } : {}) }, markets };
 }
 
 /**
@@ -1142,7 +1144,8 @@ export function restore(snap: EconomySnapshot): Economy {
   if (!snap || snap.version !== ECONOMY_VERSION) throw new Error(`Unsupported economy save version ${snap?.version}`);
   const hold = snap.account.hold.filter((l) => goodById(l.good) && l.units > 0).map((l) => ({ good: l.good as GoodId, units: l.units, paid: l.paid }));
   const gear = typeof snap.account.gear === 'string' ? snap.account.gear : null; // older saves: none fitted
-  const econ = createEconomy({ credits: snap.account.credits, holdCapacity: snap.account.holdCapacity, hold, gear });
+  const grapple = typeof snap.account.grapple === 'string' ? snap.account.grapple : null; // older saves: none fitted
+  const econ = createEconomy({ credits: snap.account.credits, holdCapacity: snap.account.holdCapacity, hold, gear, grapple });
   for (const [id, m] of Object.entries(snap.markets)) {
     econ.markets.set(id, { t: m.t, stock: GOODS.map((g) => (typeof m.stock[g.id] === 'number' ? m.stock[g.id] : NaN)) });
   }

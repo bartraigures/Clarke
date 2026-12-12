@@ -41,6 +41,7 @@ import {
 import { anchorsHold, descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
 import { guideHover, type HoverPhase, type HoverPlan } from './rockpilot';
 import { heritageRefusal } from './apollo11';
+import { clampRefusal } from './grapple';
 
 // ---------- what stands where ----------
 
@@ -91,7 +92,10 @@ export type SurfacePhase = 'align' | DescentPhase | AscentPhase | HoverPhase;
 
 /** The autopilot's progress as plain data, for the save. */
 export interface SurfacePilotSnap {
-  mode: 'land' | 'ascend';
+  /** clamp: coming down nose first to clamp on with the rock grapple (src/sim/grapple.ts). */
+  mode: 'land' | 'ascend' | 'clamp';
+  /** For a clamp: the line she comes down along (rockpilot.ts HoverPlan.line). */
+  line?: 'radial' | 'axis';
   body: string;
   phase: SurfacePhase;
   tf: number | null;
@@ -188,11 +192,13 @@ export class SurfacePilot {
   private aligns = 0;
   /** On a small rock (landings.ts anchorsHold): the hover guidance's plan (rockpilot.ts) instead of a descent orbit. */
   private hover: HoverPlan | null = null;
+  /** For a clamp: the line she comes down along. */
+  private line: 'radial' | 'axis' = 'radial';
 
   private constructor(
     readonly ship: Ship,
     readonly body: Body,
-    readonly mode: 'land' | 'ascend',
+    readonly mode: 'land' | 'ascend' | 'clamp',
     readonly target: SurfaceTarget | null,
     phase: SurfacePhase,
   ) {
@@ -262,6 +268,33 @@ export class SurfacePilot {
     return p;
   }
 
+  /**
+   * Come down nose first on a small rock and clamp on with the grapple
+   * (src/sim/grapple.ts), at (lat, lon): along the radial line through it, or
+   * along the rock's spin axis (line 'axis': for a clamp at a pole, so the
+   * push will pass through the centre along the axis).
+   */
+  static clamp(ship: Ship, body: Body, target: { lat: number; lon: number }, line: 'radial' | 'axis' = 'radial'): SurfacePilot {
+    if (ship.crashed) throw new Error('Ship lost');
+    if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
+    if (ship.landed?.clamped) throw new Error('Already clamped on: let go first (u)');
+    if (ship.landed) throw new Error('Standing on her legs: lift off first, then come down nose first');
+    if (ship.docked) throw new Error('Undock first');
+    if (!ship.grapple) throw new Error('No grapple fitted (b: station services at a yard)');
+    const no = clampRefusal(body);
+    if (no) throw new Error(no);
+    const ground = ship.groundOf(body);
+    if (!ground) throw new Error(`No ground model for ${body.def.name}`);
+    const t: SurfaceTarget = { kind: 'point', lat: target.lat, lon: target.lon };
+    const p = new SurfacePilot(ship, body, 'clamp', t, 'approach');
+    p.aim = aimAt(target.lat, target.lon, ground);
+    p.name = resolveTarget(t, body, ship).name;
+    p.line = line;
+    p.hover = clampPlan(ship, body, p.aim, ground, line);
+    p.begin();
+    return p;
+  }
+
   /** Climb to a round orbit `height` above the mean radius (from the ground, or as an abort from low flight). */
   static ascend(ship: Ship, body: Body, height = ASCENT_HEIGHT): SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
@@ -321,6 +354,15 @@ export class SurfacePilot {
     p.tf = s.tf ?? undefined;
     p.aligns = s.aligns;
     const ground = ship.groundOf(body);
+    if (s.mode === 'clamp') {
+      if (!s.aim || !ground) throw new Error('clamp with no aim');
+      p.aim = { ...s.aim };
+      p.name = s.target ? resolveTarget(s.target, body, ship).name : '';
+      p.line = s.line ?? 'radial';
+      p.hover = clampPlan(ship, body, p.aim, ground, p.line);
+      p.begin();
+      return p;
+    }
     if (anchorsHold(body.def) && s.aim && ground) {
       p.aim = { ...s.aim };
       p.name = s.target ? resolveTarget(s.target, body, ship).name : '';
@@ -351,6 +393,7 @@ export class SurfacePilot {
       periapsis: this.descent?.periapsis ?? null,
       ascent: a ? { normal: { ...a.normal }, radius: a.radius, groundRadius: a.groundRadius, accel: a.accel } : null,
       aligns: this.aligns,
+      ...(this.mode === 'clamp' ? { line: this.line } : {}),
     };
   }
 
@@ -386,7 +429,7 @@ export class SurfacePilot {
     ship.controls.thrust.x = ship.controls.thrust.y = ship.controls.thrust.z = 0;
     if (this.phase === 'align') ship.setFree(false);
     else if (!ship.landed) ship.setFree(true);
-    this.status = this.mode === 'land' ? `Landing at ${this.name}` : `Climbing to ${this.name}`;
+    this.status = this.mode === 'land' ? `Landing at ${this.name}` : this.mode === 'clamp' ? `Clamping on at ${this.name}` : `Climbing to ${this.name}`;
   }
 
   /** Fly the ship up to time t. Returns true once finished (landed, in orbit, or given up). */
@@ -455,7 +498,7 @@ export class SurfacePilot {
       return;
     }
     this.phase = cmd.phase;
-    this.status = `${this.mode === 'land' ? this.name : 'Lift-off'}: ${cmd.status}`;
+    this.status = `${this.mode === 'ascend' ? 'Lift-off' : this.mode === 'clamp' ? `Clamping at ${this.name}` : this.name}: ${cmd.status}`;
     if (this.mode === 'land' && cmd.height < 300) ship.gear = true;
     if (this.mode === 'ascend' && cmd.height > 50) ship.gear = false;
     this.steer(cmd.nose);
@@ -467,6 +510,9 @@ export class SurfacePilot {
     if (ship.landed && this.mode === 'land') {
       this.phase = 'down';
       this.finish(ship.touchdown ? `Down: ${ship.touchdown.reason}` : `Down at ${this.name}`);
+    } else if (ship.landed && this.mode === 'clamp') {
+      this.phase = 'down';
+      this.finish(ship.landed.clamped ? `Clamped on ${this.body.def.name}: ${ship.touchdown?.reason ?? this.name}` : `Down on her legs at ${this.name}, not clamped`);
     }
   }
 
@@ -672,6 +718,15 @@ function hoverPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, climbing: b
   const safeRadius = top + 500;
   const hover = climbing ? Math.max(300, safeRadius - aim.groundRadius) : 200;
   return { body, aim, ground, gear: PACKET_GEAR, rcs: ship.rcsAccel, hover, safeRadius };
+}
+
+/**
+ * The clamp plan: as the small-rock landing, but nose down, her grapple's pads
+ * (Ship.noseReach forward of her origin) brought down to the aim along `line`.
+ */
+function clampPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, line: 'radial' | 'axis'): HoverPlan {
+  const p = hoverPlan(ship, body, aim, ground, false);
+  return { ...p, gear: { foot: ship.noseReach, span: ship.grapple?.padRadius ?? PACKET_GEAR.span }, noseDown: true, line };
 }
 
 const fmtKm = (m: number) => (m >= 2000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);

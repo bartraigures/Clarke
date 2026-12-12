@@ -17,6 +17,13 @@
 // Climbing away is the reverse: up the normal to clear the rock's long
 // ends, then a push sideways to a round orbit at that height, and she is
 // handed back on rails.
+//
+// Clamping on with the rock grapple (src/sim/grapple.ts) is the same flight
+// turned over: she comes down nose first (`noseDown`), her pads `gear.foot`
+// forward of her origin, along a line chosen so that her drive will push
+// through the rock's centre once she is on: the radial line through the aim,
+// or the rock's spin axis (`line: 'axis'`, for a clamp beside a pole, where
+// the spin does not sweep the push round).
 import { vec3, type Vec3 } from './kepler';
 import { bodyFrame, fixedDir, fromFixedAxes, groundNormal, type Aim, type Gear, type Ground } from './surface';
 import type { Body } from './system';
@@ -34,6 +41,13 @@ export interface HoverPlan {
   hover: number;
   /** Least distance from the rock's centre to pass at when going round it, m. */
   safeRadius: number;
+  /** Come down nose first, to clamp on with the grapple: `gear.foot` is then how far forward of her origin her pads are. */
+  noseDown?: boolean;
+  /**
+   * The line she comes down along: the ground's normal (landing on her legs,
+   * the default), the radial line through the aim, or the rock's spin axis.
+   */
+  line?: 'normal' | 'radial' | 'axis';
 }
 
 export interface HoverCommand {
@@ -76,6 +90,16 @@ export function siteNow(p: HoverPlan, t: number): { G: Vec3; n: Vec3; w: Vec3 } 
   return { G, n, w: f.w };
 }
 
+/** The way up the line she comes down along, unit, system axes (HoverPlan.line). */
+export function descentLine(p: HoverPlan, t: number, site = siteNow(p, t)): Vec3 {
+  if (p.line === 'radial') return unit(site.G);
+  if (p.line === 'axis') {
+    const z = bodyFrame(p.body, t).z;
+    return dot(z, site.G) >= 0 ? z : mul(z, -1);
+  }
+  return site.n;
+}
+
 /** The push that gives acceleration `want` in the turning frame at (r, vRel). */
 function pushFor(p: HoverPlan, r: Vec3, vRel: Vec3, w: Vec3, want: Vec3): Vec3 {
   const rm = len(r);
@@ -112,14 +136,18 @@ function waypoint(p: HoverPlan, r: Vec3, T: Vec3): Vec3 {
 
 /** One step of the guidance. s: time, position and velocity (body-centred, system axes). */
 export function guideHover(p: HoverPlan, phase: HoverPhase, s: { t: number; r: Vec3; v: Vec3 }): HoverCommand {
-  const { G, n, w } = siteNow(p, s.t);
+  const site = siteNow(p, s.t);
+  const { G, w } = site;
+  const n = descentLine(p, s.t, site);
+  // Feet down she points up the line; nose down, down it.
+  const noseDir = p.noseDown ? mul(n, -1) : n;
   const vRel = sub(s.v, cross(w, s.r));
   const x = sub(s.r, G);
   const height = dot(x, n) - p.gear.foot;
   const lateral = sub(x, mul(n, dot(x, n)));
   const above = add(G, mul(n, p.gear.foot + p.hover));
   const cmd = (ph: HoverCommand['phase'], want: Vec3, dist: number, status: string): HoverCommand =>
-    ({ phase: ph, push: pushFor(p, s.r, vRel, w, want), nose: n, height, dist, status });
+    ({ phase: ph, push: pushFor(p, s.r, vRel, w, want), nose: noseDir, height, dist, status });
 
   if (phase === 'approach' || phase === 'rise') {
     const T = phase === 'approach' ? above : add(G, mul(n, p.gear.foot + p.hover));

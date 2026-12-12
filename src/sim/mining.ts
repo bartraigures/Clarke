@@ -50,6 +50,7 @@
 // the rate the power allows, never at once.
 import type { BodyDef } from './sol';
 import { COMPOSITION } from './tug';
+import { grappleMass } from './grapple';
 import {
   PACKET_HOLD_TONNES, caloricCost, cargoMass, createEconomy, fullPropellant, goodById, quoteSell, refineryOres, stationProfile, tripFuel,
   PACKET_TANK, CALORIC_FRACTION, type Account, type Economy, type GoodId,
@@ -183,8 +184,8 @@ export const MINING_GEAR: MiningGear = {
 const GEARS = new Map([[MINING_GEAR.id, MINING_GEAR]]);
 export const gearById = (id: string | null | undefined): MiningGear | null => (id ? GEARS.get(id) ?? null : null);
 
-/** Mass of what is fitted, tonnes. */
-export const fittedMass = (account: Account): number => gearById(account.gear)?.mass ?? 0;
+/** Mass of what is fitted, tonnes: the mining gear and the rock grapple (src/sim/grapple.ts), which go together. */
+export const fittedMass = (account: Account): number => (gearById(account.gear)?.mass ?? 0) + grappleMass(account);
 
 /**
  * Everything the ship carries beyond her dry mass, tonnes: the hold's cargo

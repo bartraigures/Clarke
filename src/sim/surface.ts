@@ -549,6 +549,8 @@ export interface Touchdown {
   anchored?: boolean;
   /** Too fast for the anchors to bite on a small rock: she rebounds instead of standing (ship.ts). */
   bounce?: boolean;
+  /** Held nose-first by her rock grapple (src/sim/grapple.ts): she stands as settleNose has her. */
+  clamped?: boolean;
 }
 
 /** Which pad (if any) a point is on, with the whole gear footprint inside the pad's flat. */
@@ -642,6 +644,12 @@ export interface Landed {
    * is `height` along it from the ground point.
    */
   up?: Vec3;
+  /**
+   * Held nose-first by a rock grapple (src/sim/grapple.ts; settleNose), not
+   * standing on her legs: `up` is then her axis reversed (from the pads back
+   * to her origin) and `height` the distance from the pads to her origin.
+   */
+  clamped?: boolean;
 }
 
 /** Ship axes for standing upright: nose (x) up, port (y) east, roof (z) north. */
@@ -715,6 +723,24 @@ export function settleSquare(body: Body, t: number, r: Vec3, q: Quat, ground: Gr
   // Over a hump the feet may stand lower than the ground under her middle, as far as the drive bell allows
   // (its rim is 2.25 m above the feet: PACKET_GEAR); keep it 0.25 m clear.
   return { ...base, height: gear.foot + Math.max(-2, lift), q: qFromAxes(nL, portL, roofL), up: nL };
+}
+
+/**
+ * Clamped nose-first (a rock grapple, src/sim/grapple.ts): she is held as she
+ * met the ground, at the attitude she had; nothing turns her square. The
+ * grapple's pads, `reach` metres forward of her origin along her nose, sit on
+ * the ground where her axis meets it; she hangs off them, her drive pointing
+ * out into space. A pure function of her state, like settle.
+ */
+export function settleNose(body: Body, t: number, r: Vec3, q: Quat, ground: Ground, reach: number): Landed {
+  const nose = noseOf(q);
+  const f = bodyFrame(body, t);
+  const ll = latLon(toFixedAxes(f, add(r, mul(nose, reach))));
+  const fr = pointFrame(body, ll.lat, ll.lon, 0, t);
+  const back = mul(nose, -1);
+  const up = unit(vec3(dot(back, fr.east), dot(back, fr.north), dot(back, fr.up)));
+  const inv: Quat = [-fr.q[0], -fr.q[1], -fr.q[2], fr.q[3]];
+  return { body: body.def.id, lat: ll.lat, lon: ll.lon, groundRadius: ground(ll.lat, ll.lon), height: reach, q: qmul(inv, q), up, clamped: true };
 }
 
 /** Where a landed ship is at time t: position and velocity relative to the body's centre (system axes) and attitude. */

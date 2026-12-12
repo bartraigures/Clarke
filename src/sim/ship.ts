@@ -9,10 +9,11 @@ import {
 import type { Body } from './system';
 import { qrotate, qturn, type Quat } from './quat';
 import {
-  PACKET_GEAR, bodyFrame, contactState, fromFixedAxes, groundNormal, latLon, liftOff, landedState, noseOf, settle, settleSquare, toFixedAxes,
+  PACKET_GEAR, bodyFrame, contactState, fromFixedAxes, groundNormal, latLon, liftOff, landedState, noseOf, settle, settleNose, settleSquare, spinRate, toFixedAxes,
   type Contact, type Gear, type Ground, type Landed, type Touchdown,
 } from './surface';
 import { judgeLanding } from './landings';
+import { clampRefusal, judgeClamp, moveRock, pushRule, rockMass, type Grapple, type PushReport } from './grapple';
 
 /** A planned burn: a time, and a delta-v in the orbit's own frame, m/s. */
 export interface ManeuverNode {
@@ -30,6 +31,11 @@ export interface ManeuverNode {
    * three components above are ignored. Long torch burns are planned this way.
    */
   inertial?: Vec3;
+  /**
+   * A push on a clamped rock (src/sim/grapple.ts): `inertial` is then along
+   * the push axis, and only its size and time are the pilot's to set.
+   */
+  push?: boolean;
 }
 
 type EventKind = 'orbit' | 'exit' | 'enter' | 'impact';
@@ -430,6 +436,20 @@ export class Ship {
   judge: (c: Contact, body: Body, gear: Gear) => Touchdown = judgeLanding;
   /** The last touchdown and how it was judged (for the HUD), with when it happened and how she was moving (m/s, rad, rad/s). */
   touchdown: (Touchdown & { t: number; down: number; side: number; tilt: number; rate: number }) | null = null;
+  /** The rock grapple at her nose, if fitted (src/sim/grapple.ts): she may then clamp on nose-first. main.ts sets it from what is fitted. */
+  grapple: Grapple | null = null;
+  /**
+   * The rock's mass counted in accel and dvCapacity, kg (grapple.ts
+   * applyPairLoad sets both together); 0 when none. The drive will not push a
+   * rock whose mass is not the one counted.
+   */
+  clampMass = 0;
+  /** Why the drive last refused to push a clamped rock (for the HUD), and when. */
+  pushNote: { t: number; reason: string } | null = null;
+  /** Bumps whenever a pushed rock's orbit is rewritten, so views know to redraw its orbit line. */
+  rockVersion = 0;
+  /** While pushing a rock: the pair's state round the rock's parent (the rock's centre), integrated under the drive. */
+  private pair: FlightState | null = null;
 
   private event: Event;
 
@@ -546,11 +566,12 @@ export class Ship {
     return this.node ? ignitionTime(this.node, this.accel) : Infinity;
   }
 
-  /** Unit direction of the next planned burn, in the parent's frame. */
+  /** Unit direction of the next planned burn, in the parent's frame (the rock's parent's while clamped). */
   burnDirection(out: Vec3): Vec3 | null {
     const node = this.node;
     if (!node || nodeMagnitude(node) === 0) return null;
-    return nodeDirection(this.parent, this.el, node, this.t, out);
+    const o = this.flightOrbit();
+    return nodeDirection(o.parent, o.el, node, this.t, out);
   }
 
   /** Turn the ship for dt seconds under the hand controls. */
@@ -618,12 +639,17 @@ export class Ship {
     const f = bodyFrame(this.parent, this.t);
     const nose = noseOf(this.q);
     let lo = Infinity;
-    for (const k of [-this.gearNow.foot, NOSE_TIP]) {
+    for (const k of [-this.gearNow.foot, this.noseReach]) {
       const p = toFixedAxes(f, vec3(this.r.x + nose.x * k, this.r.y + nose.y * k, this.r.z + nose.z * k));
       const ll = latLon(p);
       lo = Math.min(lo, ll.radius - ground(ll.lat, ll.lon));
     }
     return lo;
+  }
+
+  /** How far forward of her origin her foremost point is: the grapple's pads if fitted, else her nose tip, m. */
+  get noseReach(): number {
+    return NOSE_TIP + (this.grapple?.reach ?? 0);
   }
 
   /** In free flight or under a planned burn over known ground: has she met it? If so, judge the touchdown. */
@@ -634,10 +660,16 @@ export class Ship {
     const cs = contactState(this.parent, this.t, this.r, this.v, this.q, this.w, ground, gear);
     const nose = noseOf(this.q);
     const f = bodyFrame(this.parent, this.t);
-    const tip = latLon(toFixedAxes(f, vec3(this.r.x + nose.x * NOSE_TIP, this.r.y + nose.y * NOSE_TIP, this.r.z + nose.z * NOSE_TIP)));
+    const reach = this.noseReach;
+    const P = vec3(this.r.x + nose.x * reach, this.r.y + nose.y * reach, this.r.z + nose.z * reach);
+    const tip = latLon(toFixedAxes(f, P));
     const tipH = tip.radius - ground(tip.lat, tip.lon);
     const low = Math.min(cs.height, tipH);
     if (low > 0) return;
+    if (tipH < cs.height && this.grapple && !clampRefusal(this.parent)) {
+      this.noseDown(ground, f, nose, P, tip.lat, tip.lon, tipH);
+      return;
+    }
     // Rising away from the ground (just lifted off): not a touchdown.
     if (cs.down < 0 && low > -3) return;
     let td: Touchdown;
@@ -674,6 +706,57 @@ export class Ship {
     }
     this.hull = Math.max(0, this.hull - td.damage);
     this.land((td.anchored ? settleSquare : settle)(this.parent, this.t, this.r, this.q, ground, gear));
+  }
+
+  /**
+   * Her grapple's pads have met a rock she may clamp to (grapple.ts
+   * clampRefusal): judged at the pads (grapple.ts judgeClamp), by how fast
+   * they move into and across the turning ground, how square she meets its
+   * face and how she turns against it. Clamped, she is held as settleNose has
+   * her; otherwise she rebounds off the pads, or is wrecked.
+   */
+  private noseDown(ground: Ground, f: ReturnType<typeof bodyFrame>, nose: Vec3, P: Vec3, lat: number, lon: number, tipH: number): void {
+    const n = fromFixedAxes(f, groundNormal(ground, lat, lon));
+    const wSys = qrotate(this.q, this.w, vec3());
+    const off = vec3(P.x - this.r.x, P.y - this.r.y, P.z - this.r.z);
+    // The pads' velocity (her own plus her turn), less the ground's under them.
+    const vp = vec3(
+      this.v.x + wSys.y * off.z - wSys.z * off.y - (f.w.y * P.z - f.w.z * P.y),
+      this.v.y + wSys.z * off.x - wSys.x * off.z - (f.w.z * P.x - f.w.x * P.z),
+      this.v.z + wSys.x * off.y - wSys.y * off.x - (f.w.x * P.y - f.w.y * P.x),
+    );
+    const vn = vp.x * n.x + vp.y * n.y + vp.z * n.z;
+    // Backing away (just let go): not a contact.
+    if (vn > 0 && tipH > -3) return;
+    const side = Math.hypot(vp.x - vn * n.x, vp.y - vn * n.y, vp.z - vn * n.z);
+    const pm = Math.hypot(P.x, P.y, P.z) || 1;
+    const clampAngle = (x: number) => Math.acos(Math.max(-1, Math.min(1, x)));
+    let td = judgeClamp({
+      down: -vn, side,
+      angle: clampAngle(-(nose.x * n.x + nose.y * n.y + nose.z * n.z)),
+      slope: clampAngle((n.x * P.x + n.y * P.y + n.z * P.z) / pm),
+      rate: Math.hypot(wSys.x - f.w.x, wSys.y - f.w.y, wSys.z - f.w.z),
+      lat, lon,
+    });
+    if (td.kind !== 'crash' && this.hull - td.damage <= 0) td = { ...td, kind: 'crash', damage: 1, reason: `${td.reason}: the damaged hull gave way` };
+    if (td.kind !== 'crash' && td.bounce) {
+      this.rebound(ground, lat, lon, td);
+      return;
+    }
+    this.touchdown = { ...td, t: this.t, down: -vn, side, tilt: 0, rate: 0 };
+    if (td.kind === 'crash') {
+      this.hull = 0;
+      this.crashed = true;
+      this.free = false;
+      this.burn = null;
+      this.nodes = [];
+      this.armed = false;
+      this.controls.main = 0;
+      this.w.x = this.w.y = this.w.z = 0;
+      this.version++;
+      return;
+    }
+    this.land(settleNose(this.parent, this.t, this.r, this.q, ground, this.noseReach));
   }
 
   /**
@@ -743,9 +826,9 @@ export class Ship {
     this.setOrbitFromState();
   }
 
-  /** While landed: is the drive pushing her up harder than the body pulls her down? */
+  /** While landed: is the drive pushing her up harder than the body pulls her down? (Never when clamped nose-first: her drive then pushes her into the rock.) */
   private liftsOff(): boolean {
-    if (!this.landed || this.dvLeft <= 0) return false;
+    if (!this.landed || this.landed.clamped || this.dvLeft <= 0) return false;
     const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
     const up = noseOf(this.q);
     const along = (up.x * this.r.x + up.y * this.r.y + up.z * this.r.z) / rm;
@@ -818,6 +901,10 @@ export class Ship {
 
   /** Move the ship forward to time tTarget, handling SOI changes and burns on the way. */
   advance(tTarget: number): void {
+    if (this.landed?.clamped && !this.crashed) {
+      this.advanceClamped(tTarget);
+      return;
+    }
     if (this.docked) {
       this.t = Math.max(this.t, tTarget);
       this.carry();
@@ -869,7 +956,159 @@ export class Ship {
       this.armed = this.armed && this.nodes.length > 0;
       return;
     }
+    if (this.clampedTo) {
+      // Clamped: the pair can only be pushed along its push axis (grapple.ts pushRule).
+      const why = this.pushRefusal();
+      const rep = why ? null : this.pushReport();
+      const off = rep ? Math.acos(Math.max(-1, Math.min(1, dir.x * rep.axis.x + dir.y * rep.axis.y + dir.z * rep.axis.z))) : 0;
+      if (why || off > 2 * Math.PI / 180) {
+        this.pushNote = { t: this.t, reason: why ?? `that burn is ${(off * 180 / Math.PI).toFixed(0)} deg off the only way she can push the rock` };
+        this.nodes = [];
+        this.armed = false;
+        this.version++;
+        return;
+      }
+      this.burn = { dir: rep!.axis, remaining: nodeMagnitude(this.node!) };
+      return;
+    }
     this.burn = { dir, remaining: nodeMagnitude(this.node!) };
+  }
+
+  // ----- clamped to a rock (src/sim/grapple.ts) -----
+
+  /** Clamped nose-first to a rock by her grapple: the rock (her parent), else null. */
+  get clampedTo(): Body | null {
+    return this.landed?.clamped ? this.parent : null;
+  }
+
+  /** The pair's state (the rock's centre) round the rock's parent at her time. */
+  private pairNow(): FlightState {
+    if (this.pair) return this.pair;
+    const rock = this.parent;
+    const s: FlightState = { parent: rock.parent!, r: vec3(), v: vec3(), t: this.t };
+    stateAt(rock.def.elements!, rock.orbitMu, this.t, s.r, s.v);
+    return s;
+  }
+
+  /**
+   * The orbit she follows: her own round her parent; while clamped, the
+   * pair's (the rock's) round the rock's parent, which is what nodes,
+   * burns and the drawn paths are planned on.
+   */
+  flightOrbit(): { parent: Body; el: Elements } {
+    const rock = this.clampedTo;
+    if (!rock?.parent || !rock.def.elements) return { parent: this.parent, el: this.el };
+    const s = this.pairNow();
+    return { parent: rock.parent, el: elementsFromState(s.r, s.v, rock.parent.def.mu, s.t) };
+  }
+
+  /** While clamped: the push rule's figures now (grapple.ts pushRule). */
+  pushReport(): PushReport | null {
+    const rock = this.clampedTo;
+    return rock ? pushRule(rock, this.landed!, this.t) : null;
+  }
+
+  /** Why the drive may not push the rock now; null if it may. */
+  pushRefusal(): string | null {
+    const rock = this.clampedTo;
+    if (!rock) return 'not clamped to a rock';
+    if (!rock.parent || !rock.def.elements) return `${rock.def.name} has no orbit to change`;
+    const M = rockMass(rock);
+    if (!(Math.abs(this.clampMass - M) <= 1e-6 * M)) return `the pair's mass is not set for ${rock.def.name}`;
+    if (this.dvLeft <= 0) return 'tanks empty';
+    const rep = this.pushReport()!;
+    return rep.ok ? null : rep.reason;
+  }
+
+  /**
+   * Clamped: she rides the rock. A planned push or the hand throttle drives
+   * the pair: the rock leaves its rails, its state round its parent is
+   * integrated under gravity and the push (her real nose, turning with the
+   * rock), and its orbit is written back (grapple.ts moveRock) at the end of
+   * the step and when the push stops. She stays clamped throughout.
+   */
+  private advanceClamped(tTarget: number): void {
+    for (let guard = 0; this.t < tTarget && !this.crashed && guard < 20000; guard++) {
+      const hand = Math.min(1, Math.max(0, this.controls.main));
+      if (this.burn || hand > 0) {
+        const why = this.pushRefusal();
+        if (why) {
+          this.pushNote = { t: this.t, reason: why };
+          this.burn = null;
+          this.nodes = [];
+          this.armed = false;
+          this.controls.main = 0;
+          this.version++;
+          continue;
+        }
+        this.pushStep(tTarget - this.t, this.burn ? 1 : hand);
+        continue;
+      }
+      const tBurn = this.armed && this.node ? Math.max(this.burnStart(), this.t) : Infinity;
+      if (tBurn <= tTarget) {
+        this.t = tBurn;
+        this.startBurn();
+      } else this.t = tTarget;
+    }
+    this.flushPair();
+    if (!this.burn && !(this.controls.main > 0)) this.pair = null;
+    this.carryLanded();
+    this.el = elementsFromState(this.r, this.v, this.parent.def.mu, this.t);
+  }
+
+  /** One step of pushing the pair, no longer than dtMax, at `level` of the push. */
+  private pushStep(dtMax: number, level: number): void {
+    const rock = this.parent;
+    const s = (this.pair ??= this.pairNow());
+    const a = this.accel * level;
+    const left = this.burn ? Math.min(this.burn.remaining, this.dvLeft) : this.dvLeft;
+    const spin = Math.abs(spinRate(rock, this.t));
+    const dt = Math.min(thrustDt(rock.parent!.def.mu, Math.hypot(s.r.x, s.r.y, s.r.z)), dtMax, left / a, spin > 0 ? 0.01 * (2 * Math.PI / spin) : Infinity);
+    // The push along her nose as it is mid-step: it turns with the rock.
+    const mid = landedState(rock, this.landed!, this.t + dt / 2);
+    const rep = pushRule(rock, this.landed!, this.t + dt / 2);
+    thrustStep(rock.orbitMu, s.r, s.v, noseOf(mid.q), a, dt);
+    s.t += dt;
+    this.t = s.t;
+    const dv = a * dt;
+    // The thrusters holding the torque of a line of thrust off the centre spend their share too.
+    this.dvSpent += dv * (1 + rep.overhead);
+    if (this.burn) this.burn.remaining -= dv;
+    const dry = this.dvLeft <= 1e-9;
+    if (this.burn && (this.burn.remaining <= 1e-9 || dry)) {
+      this.burn = null;
+      if (dry) this.nodes = [];
+      else this.nodes.shift();
+      this.armed = this.armed && this.nodes.length > 0;
+      this.flushPair();
+      this.pair = null;
+      this.version++;
+    }
+    if (dry) {
+      this.controls.main = 0;
+      this.flushPair();
+      this.pair = null;
+    }
+  }
+
+  /** Write the pushed pair's state back as the rock's orbit (it rides those rails again from here). */
+  private flushPair(): void {
+    const s = this.pair, rock = this.parent;
+    if (!s) return;
+    moveRock(rock, elementsFromState(s.r, s.v, rock.orbitMu, s.t));
+    this.rockVersion++;
+  }
+
+  /** Let go of the rock: the screws are backed out and she drifts off it at `back` m/s along her axis. */
+  release(back = 0.25): void {
+    if (!this.clampedTo || this.crashed) return;
+    this.flushPair();
+    this.pair = null;
+    this.burn = null;
+    this.nodes = [];
+    this.armed = false;
+    this.controls.main = 0;
+    this.liftOffNow(back);
   }
 
   private thrust(dtMax: number): void {
@@ -1043,8 +1282,53 @@ export function predictFrom(
   return patches;
 }
 
+/**
+ * The path of a ship clamped to a rock: the pair's, round the rock's parent,
+ * through its planned pushes (each a fixed-direction push along the axis at
+ * the pair's acceleration) to a whole orbit after the last. It never changes
+ * frame: the rock rides its parent's rails, as every body does.
+ */
+export function predictPair(ship: Ship, maxPatches = 12): Patch[] {
+  const rock = ship.parent, home = rock.parent!;
+  const mu = home.def.mu, accel = ship.accel;
+  const o = ship.flightOrbit();
+  let el = o.el, t = ship.t, planned = false;
+  const patches: Patch[] = [];
+  const nodes: ManeuverNode[] = [];
+  if (ship.burn) {
+    const b = ship.burn;
+    nodes.push({ t, prograde: 0, normal: 0, radial: 0, inertial: vec3(b.dir.x * b.remaining, b.dir.y * b.remaining, b.dir.z * b.remaining) });
+    nodes.push(...ship.nodes.slice(1));
+  } else nodes.push(...ship.nodes);
+  const r = vec3(), v = vec3(), dir = vec3();
+  for (const node of nodes) {
+    const dv = nodeMagnitude(node);
+    if (!(dv > 0) || patches.length >= maxPatches - 2) continue;
+    const t0 = Math.max(ignitionTime(node, accel), t);
+    if (t0 > t) patches.push({ parent: home, el, t0: t, t1: t0, end: 'node', next: null, planned });
+    stateAt(el, mu, t0, r, v);
+    nodeDirection(home, el, node, t0, dir);
+    const total = dv / accel, every = total / 240, pts = [r.x, r.y, r.z];
+    let tt = t0, mark = t0;
+    for (let left = dv; left > 1e-9; ) {
+      const dt = Math.min(thrustDt(mu, Math.hypot(r.x, r.y, r.z)), left / accel);
+      thrustStep(mu, r, v, dir, accel, dt);
+      tt += dt;
+      left -= accel * dt;
+      if (tt - mark >= every || left <= 1e-9) (pts.push(r.x, r.y, r.z), (mark = tt));
+    }
+    el = elementsFromState(r, v, mu, tt);
+    patches.push({ parent: home, el, t0, t1: tt, end: 'burn', next: null, planned: true, path: new Float32Array(pts) });
+    t = tt;
+    planned = true;
+  }
+  patches.push({ parent: home, el, t0: t, t1: t + (el.e < 1 ? period(el.a, mu) : YEAR), end: 'orbit', next: null, planned });
+  return patches;
+}
+
 /** The ship's own trajectory, including its planned burns. */
 export function predict(ship: Ship): Patch[] {
+  if (ship.clampedTo?.parent && ship.clampedTo.def.elements) return predictPair(ship);
   if (!ship.burn) return predictFrom(ship, ship.nodes, ship.accel);
   // Mid-burn: fly out the rest of the burn in progress, then the remaining plan.
   const b = ship.burn;

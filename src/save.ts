@@ -13,6 +13,7 @@ import type { Body, System } from './sim/system';
 import type { PlanMode } from './sim/autopilot';
 import type { ArrivalChoice } from './ui/plan';
 import type { SurfacePilotSnap } from './sim/surfacepilot';
+import { restoreMovedRocks } from './sim/grapple';
 
 /**
  * Bump when the shape changes, and add a migration from the old number below.
@@ -20,8 +21,11 @@ import type { SurfacePilotSnap } from './sim/surfacepilot';
  *      (legs out), and `surface`, the landing autopilot's progress (or null).
  *   3: visitors. `visitors`, bodies passing through on unbound orbits (Rama, from
  *      ?rama): each one's id, name, orbit and spin axis. Older saves have none.
+ *   4: moved rocks. `moved`, small bodies pushed off their own orbits by a
+ *      grappled ship (src/sim/grapple.ts): id, parent and the new orbit. Older
+ *      saves have none; the surface autopilot may be in mode 'clamp'.
  */
-export const SAVE_VERSION = 3;
+export const SAVE_VERSION = 4;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -86,6 +90,8 @@ export interface Snapshot {
   view: ViewSnap;
   /** Visitors on unbound orbits round Sol. Version 3 on. */
   visitors: VisitorSnap[];
+  /** Rocks pushed off their own orbits (src/sim/grapple.ts movedRocks). Version 4 on. */
+  moved: BodyPlace[];
   /** Extra sections, by name (see registerSaveSection). */
   sections?: Record<string, unknown>;
 }
@@ -105,6 +111,8 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
   1: (s) => ({ ...s, version: 2, ship: { ...s.ship, landed: null, gear: false }, surface: null }),
   // Version 2 had no visitors.
   2: (s) => ({ ...s, version: 3, visitors: [] }),
+  // Version 3 had no rocks moved off their orbits.
+  3: (s) => ({ ...s, version: 4, moved: [] }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */
@@ -242,12 +250,12 @@ function check(s: any): void {
   if (s.docking !== null) str(s.docking, 'docking');
   if (s.surface !== undefined && s.surface !== null) {
     const p = obj(s.surface, 'surface');
-    if (!['land', 'ascend'].includes(p.mode)) fail('surface.mode');
+    if (!['land', 'ascend', 'clamp'].includes(p.mode)) fail('surface.mode');
     str(p.body, 'surface.body');
     str(p.phase, 'surface.phase');
     numOrNull(p.tf, 'surface.tf');
     num(p.aligns, 'surface.aligns');
-    if (p.mode === 'land') {
+    if (p.mode === 'land' || p.mode === 'clamp') {
       const a = obj(p.aim, 'surface.aim');
       for (const k of ['lat', 'lon', 'groundRadius']) num(a[k], 'surface.aim');
       numOrNull(p.periapsis, 'surface.periapsis');
@@ -262,6 +270,9 @@ function check(s: any): void {
   num(v.dist, 'view.dist'); num(v.yaw, 'view.yaw'); num(v.pitch, 'view.pitch'); bool(v.orbits, 'view.orbits');
   for (const x of arr(s.visitors, 'visitors')) {
     str(obj(x, 'visitors').id, 'visitors.id'); str(x.name, 'visitors.name'); elements(x.el, 'visitors.el'); vec(x.axis, 'visitors.axis');
+  }
+  for (const m of arr(s.moved, 'moved')) {
+    str(obj(m, 'moved').id, 'moved.id'); str(m.parent, 'moved.parent'); elements(m.el, 'moved.el');
   }
   if (s.sections !== undefined) obj(s.sections, 'sections');
 }
@@ -305,16 +316,23 @@ export function resolveSnapshot(s: Snapshot, world: SaveWorld): (id: string) => 
   if (s.docking) ids.add(s.docking);
   if (s.surface) ids.add(s.surface.body);
   if (s.view.focus) ids.add(s.view.focus);
+  for (const m of s.moved) ids.add(m.id).add(m.parent);
   const missing = [...ids].filter((id) => !world.find(id));
   if (missing.length) throw new SaveError(`save names bodies that do not exist: ${missing.join(', ')}`);
   return (id: string) => world.find(id)!;
 }
 
-/** Put the carriers back where they were and the ship as she was. Run after resolveSnapshot. */
-export function applyCore(s: Snapshot, sys: System, ship: Ship, get: (id: string) => Body): void {
+/**
+ * Put the carriers back where they were, moved rocks on their new orbits (and
+ * any moved since back on their own), and the ship as she was. Run after
+ * resolveSnapshot. Returns the rocks whose orbits changed (for their lines).
+ */
+export function applyCore(s: Snapshot, sys: System, ship: Ship, get: (id: string) => Body): Body[] {
   for (const c of s.carriers) sys.reparent(get(c.id), get(c.parent), { ...c.el });
+  const moved = restoreMovedRocks(sys.bodies, s.moved, (id) => (sys.has(id) ? sys.get(id) : undefined));
   sys.update(s.t);
   ship.restore(s.ship, get);
+  return moved;
 }
 
 /** The carriers' places, for the save. */

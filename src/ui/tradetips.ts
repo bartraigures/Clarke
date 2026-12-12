@@ -85,6 +85,11 @@ A 45 t excavator rig: a boom with a cutter drum and a conveyor into the hold, dr
 Its 45 t counts against acceleration and Δv like cargo, whether digging or not. Dig rate depends on the rock: loose carbon-rich ground is fast, stony slower, metal must be milled and is slowest.`,
   gearfit: 'Fit mining gear\nBuy and fit the rig here. Point at it for the price.',
   gearoff: 'Remove the gear\nThe yard takes it back at half price and the ship is 45 t lighter.',
+  grapple: `Rock grapple
+Four lattice arms at the nose with 4 m thrust pads and ground screws. With it she can come down nose first on a small rock (Bennu, Eros, Phobos and the like; not one with a base or station) and clamp on (key 5 flies her to a pole), then push the whole rock with her drive, pointing out into space, and change its orbit.
+Its 60 t counts like cargo. It sits at the nose and the mining gear under the keel, so both can be fitted. Clamped, the rock's mass joins hers: Bennu's 73 million t leaves the pair about 300 m/s on full tanks and 0.14 mm/s² of push (the pads bear 10 MN); weeks of thrust. Push only from near a pole, along the rock's spin axis.`,
+  grapplefit: 'Fit the rock grapple\nBuy and fit it here. Point at it for the price.',
+  grappleoff: 'Remove the grapple\nThe yard takes it back at half price and the ship is 60 t lighter.',
   close: 'Close (b)\nb opens it again while docked, or landed on a pad.',
 
   // The price board (src/ui/priceboard.ts), opened by the ≡ button by a good's name.
@@ -106,7 +111,8 @@ export const TRADE_TIP_IDS: Record<string, string> = {
   'trade-account': 'account', 'trade-qty': 'qty', 'trade-qbuy': 'qbuy', 'trade-qsell': 'qsell', 'trade-quote': 'quote',
   'trade-fuel': 'fuel', 'trade-fuel10': 'fuel10', 'trade-fuelfill': 'fuelfill',
   'trade-hull': 'hull', 'trade-rep10': 'rep10', 'trade-repfull': 'repfull',
-  'trade-gear': 'gear', 'trade-gearfit': 'gearfit', 'trade-gearoff': 'gearoff', 'trade-perf': 'perf', 'trade-carrier': 'carrier', 'trade-hints': 'hints', 'trade-close': 'close',
+  'trade-gear': 'gear', 'trade-gearfit': 'gearfit', 'trade-gearoff': 'gearoff',
+  'trade-grapple': 'grapple', 'trade-grapplefit': 'grapplefit', 'trade-grappleoff': 'grappleoff', 'trade-perf': 'perf', 'trade-carrier': 'carrier', 'trade-hints': 'hints', 'trade-close': 'close',
 };
 
 /** Section headings (by their text) and their tips. */

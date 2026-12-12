@@ -26,7 +26,7 @@ export interface Body {
  * is possible, which is true of the real things; those get none, and a ship
  * can only keep station or loop alongside.
  */
-function sphereOfInfluence(def: BodyDef, parentMu: number): number {
+export function sphereOfInfluence(def: BodyDef, parentMu: number): number {
   // Something passing through on an unbound orbit (a < 0) is never anyone's home: no sphere of its own.
   if (!(def.elements!.a > 0) || !(def.elements!.e < 1)) return 0;
   const soi = def.elements!.a * Math.pow(def.mu / parentMu, 0.4);

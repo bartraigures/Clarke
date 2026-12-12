@@ -162,3 +162,23 @@ describe('mining rig', () => {
     expect(box.min.z).toBeLessThan(-6);
   });
 });
+
+describe('rock grapple', () => {
+  test('builds whole; its pads stand 6 m forward of the nose tip on an 8 m circle, as the sim has them', async () => {
+    const { buildGrapple, PAD_X } = await import('./grapple');
+    const { SCALE } = await import('./packet');
+    const g = new THREE.Group().add(buildGrapple()); // design units, as on the ship
+    g.children[0].visible = true;
+    const r = inspect(g);
+    sane(r, 8);
+    const box = r.box;
+    expect(PAD_X * SCALE).toBeCloseTo(63, 6);
+    // The pads' faces at 63 m, only the ground screws' points beyond them.
+    expect(box.max.x).toBeGreaterThan(PAD_X);
+    expect(box.max.x).toBeLessThan(PAD_X + 0.6);
+    // Out to the pads' circle (8 m) plus the pads' own radius (2 m): 10 m from the port's axis.
+    expect(box.max.y * SCALE).toBeGreaterThan(7);
+    expect(box.max.y * SCALE).toBeLessThan(10.5);
+    expect(box.min.x).toBeGreaterThan(12);
+  });
+});

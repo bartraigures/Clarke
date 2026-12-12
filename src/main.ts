@@ -38,10 +38,11 @@ import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
 import { PACKET_DRY_MASS, addSites, carrierPassage, cargoMass, createEconomy, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
-import { applyCargo, setLoaded } from './sim/loading';
 import { MINING_GEAR, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
 import { createMiningPanel } from './ui/mining';
 import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
+import { GRAPPLE, applyPairLoad, clampRefusal, grappleById, movedRocks, pairFigures, polePoint, rockMass, setPairLoaded } from './sim/grapple';
+import { buildGrapple } from './render/ships/grapple';
 import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
 // Surface landing (see the "surface" groups below).
@@ -1239,13 +1240,16 @@ scene.add(liveLine);
 let liveParent: Body | null = null;
 
 function refreshLivePath() {
-  liveParent = ship.burn && !ship.landed && !ship.crashed && !ship.docked ? ship.parent : null;
+  // (Clamped to a rock and pushing it: the pair's orbit round the rock's parent.)
+  const pushing = !!ship.clampedTo && (!!ship.burn || ship.controls.main > 0);
+  const o = ship.flightOrbit();
+  liveParent = (ship.burn && !ship.landed && !ship.crashed && !ship.docked) || pushing ? o.parent : null;
   if (!liveParent) return;
-  const mu = liveParent.def.mu;
+  const mu = liveParent.def.mu, el = o.el;
   // To the end of one lap, or where she would leave this body's sphere or meet the ground or a moon.
-  const tEnd = Math.min(findEvent(liveParent, ship.el, ship.t).t, ship.el.e < 1 ? ship.t + period(ship.el.a, mu) : Infinity);
+  const tEnd = Math.min(findEvent(liveParent, el, ship.t).t, el.e < 1 ? ship.t + period(el.a, mu) : Infinity);
   if (!(tEnd > ship.t)) { liveParent = null; return; }
-  const pts = samplePath(ship.el, mu, ship.t, tEnd, LIVE_N);
+  const pts = samplePath(el, mu, ship.t, tEnd, LIVE_N);
   const attr = liveLine.geometry.getAttribute('position') as THREE.BufferAttribute;
   (attr.array as Float32Array).set(pts.subarray(0, LIVE_N * 3));
   attr.needsUpdate = true;
@@ -1256,14 +1260,15 @@ function refreshTrajectory() {
   const n = ship.node;
   // During a burn the path ahead is redrawn twice a second, not every frame.
   const tick = ship.burn ? Math.floor(performance.now() / 500) : 0;
-  const key = `${ship.version}|${tick}|${ship.nodes.length}|${n ? `${n.t},${n.prograde},${n.normal},${n.radial}` : ''}`;
+  const key = `${ship.version}|${tick}|${ship.nodes.length}|${n ? `${n.t},${n.prograde},${n.normal},${n.radial},${n.inertial ? Math.hypot(n.inertial.x, n.inertial.y, n.inertial.z) : ''}` : ''}`;
   if (key === trajectoryKey) return;
   trajectoryKey = key;
   for (const { line } of trajectory) {
     scene.remove(line);
     line.geometry.dispose();
   }
-  patches = ship.crashed || ship.landed ? [] : predict(ship); // (landing: no orbit to draw while she stands on the ground)
+  // (landing: no orbit to draw while she stands on the ground; clamped to a rock, the pair's orbit round the rock's parent)
+  patches = ship.crashed || (ship.landed && !ship.clampedTo) ? [] : predict(ship);
   trajectory = patches.map((p) => {
     const pts = p.path ?? samplePath(p.el, p.parent.def.mu, p.t0, p.t1, 512);
     const line = makeLine(pts, p.planned ? 0x58c8ff : 0xffa040, p.planned ? 0.9 : 0.75);
@@ -1462,6 +1467,7 @@ const plan = createPlanPanel(ship, {
     const sites = landingSites(); // surface sites come after the bodies
     if (index >= destinations.length + sites.length) return orderCarrier(starOrders[index - destinations.length - sites.length].order, mode === 'fast' ? 1 : 0.5);
     if (index >= destinations.length) return goToSite(sites[index - destinations.length], mode);
+    if (ship.clampedTo) return say('Clamped to a rock: the pair can only be pushed along her axis. Plan pushes with New node (n); u lets go', 8000);
     if (ship.landed) return say('Standing on the ground: lift off first (3: climb to orbit)');
     if (away()) {
       // Aboard a carrier she goes where the carrier goes. Alone, the ship flies in to a parking orbit by the
@@ -1503,6 +1509,9 @@ const plan = createPlanPanel(ship, {
     || (!cross.ship && !ship.docked && !ship.crashed && !!groundFor(ship.parent)
       && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - ship.parent.def.radius < 600e3),
   landing: (what) => void (what === 'pad' ? landAtPad() : what === 'here' ? landHere() : climbToOrbit()),
+  grapple: () => (ship.clampedTo ? 'release' : !cross.ship && !ship.docked && !ship.crashed && !!econ.account.grapple && !clampRefusal(ship.parent)
+    && Math.hypot(ship.r.x, ship.r.y, ship.r.z) < 20 * ship.parent.def.radius + 5000 ? 'clamp' : null),
+  grappleAct: (what) => void (what === 'clamp' ? clampAtPole() : releaseRock()),
 });
 
 /** The parking orbit for a surface site, m over its body's mean radius: 50 km, or higher over tall peaks (sim/landings.ts descentFor). */
@@ -1781,7 +1790,7 @@ const burnDir = vec3(), nodePos = vec3();
 
 /** Highest warp that will not rush the ship into an armed burn. */
 function warpLimit(): number {
-  if (ship.burn) return BURN_MAX_WARP;
+  if (ship.burn || (ship.clampedTo && ship.controls.main > 0)) return BURN_MAX_WARP; // (or pushing a rock by hand)
   const sw = surfaceWarpLimit(); // low over the ground, or the landing autopilot waiting
   if (sw !== null) return sw;
   if (ship.free) return 2; // stepping real forces: x100 at most
@@ -2083,6 +2092,7 @@ function landAt(lat: number, lon: number): string {
   return startSurface(() => SurfacePilot.land(ship, ship.parent, { kind: 'point', lat, lon }));
 }
 function climbToOrbit(heightKm?: number): string {
+  if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
   if (!ship.landed && !groundFor(ship.parent)) return say('Not near any ground'), 'Not near ground';
   return startSurface(() => SurfacePilot.ascend(ship, ship.parent, heightKm === undefined ? undefined : heightKm * 1e3));
 }
@@ -2105,7 +2115,7 @@ function inertialLatLon(): { lat: number; lon: number } {
 /** The surface keys. Returns true if the key was one of them. */
 function surfaceKey(key: string, shift: boolean): boolean {
   if (key === 'y') {
-    if (ship.landed) return say('Standing on her legs: they stay down until she lifts off'), true;
+    if (ship.landed) return say(ship.landed.clamped ? 'Clamped nose-first: the legs are not in use' : 'Standing on her legs: they stay down until she lifts off'), true;
     ship.gear = !ship.gear;
     return say(ship.gear ? 'Landing legs: down' : 'Landing legs: up'), true;
   }
@@ -2115,7 +2125,12 @@ function surfaceKey(key: string, shift: boolean): boolean {
     c.main = key === 'z' ? 1 : key === 'x' ? 0 : Math.min(1, Math.max(0, Math.round((c.main + step) * 100) / 100));
     return true;
   }
+  if (key === 'u' && ship.clampedTo) return void releaseRock(), true;
   if (key === 'u' && ship.landed) return liftOffByHand(), true;
+  if (key === '5') {
+    if (surface?.mode === 'clamp') return stopSurface(), setFlight(true), say('Clamping autopilot off: you have control'), true;
+    return void clampAtPole(), true;
+  }
   if (key === '1' || key === '2' || key === '3') {
     if (surface) {
       // Any of them again: the autopilot lets go, and the pilot has her.
@@ -2177,6 +2192,8 @@ function updateSurface(dt: number): void {
       stopSurface();
       flight.on = false;
       auto.target = null;
+    } else if (td.clamped) {
+      say(`CLAMPED to ${ship.parent.def.name}: ${td.reason}. n: plan a push along her axis   u: let go`, 9000);
     } else {
       const lp = landedPad();
       say(`${td.kind === 'hard' ? 'HARD LANDING' : 'Touchdown'}: ${td.reason} (${td.down.toFixed(1)} m/s down, ${td.side.toFixed(1)} across)` +
@@ -2497,7 +2514,7 @@ function drawLanding(showDock: boolean): boolean {
     throttle: ship.controls.main, twr: ship.accel / g, gear: ship.gear, hold: ship.controls.hold,
     leanEast: deg(nose.x * l.east.x + nose.y * l.east.y + nose.z * l.east.z),
     leanNorth: deg(nose.x * l.north.x + nose.y * l.north.y + nose.z * l.north.z),
-    landed: L ? (lp ? `on ${lp.site.name} pad ${lp.pad.id}  b: services` : `on open ground, ${fmtLatLon(L.lat, L.lon)}`) : null,
+    landed: L ? (L.clamped ? `clamped nose-first, ${fmtLatLon(L.lat, L.lon)}  u: let go` : lp ? `on ${lp.site.name} pad ${lp.pad.id}  b: services` : `on open ground, ${fmtLatLon(L.lat, L.lon)}`) : null,
     auto: surface?.status ?? null,
     note: performance.now() < flight.noteUntil ? flight.note : '',
     bodyRadius: b.def.radius,
@@ -2509,7 +2526,8 @@ function drawLanding(showDock: boolean): boolean {
 /** The ship-focus HUD's surface lines. */
 function surfaceHud(lines: string[]): void {
   const L = ship.landed, h = sread;
-  if (L) {
+  if (L?.clamped) grappleHud(lines);
+  else if (L) {
     const lp = landedPad();
     lines.push(`<b>LANDED</b> ${lp ? `on ${lp.site.name}, pad ${lp.pad.id}` : 'on open ground'}, ${ship.parent.def.name}   ${fmtLatLon(L.lat, L.lon)}   ${lp ? 'b: station services   ' : ''}u: lift off   3: climb to orbit`);
   } else if (h) {
@@ -2528,7 +2546,7 @@ function surfaceHud(lines: string[]): void {
     const b = ship.parent, alt = Math.hypot(ship.r.x, ship.r.y, ship.r.z) - b.def.radius;
     if (alt < 100e3 && b.def.kind !== 'star' && b.def.kind !== 'station' && !groundFor(b)) lines.push(`        ${autopilotRefusal(b, ship.accel) ?? `no landing on ${b.def.name}`}`);
   }
-  if (surface) lines.push(`<b>AUTO ${surface.mode === 'land' ? 'LANDING' : 'ASCENT'}</b>   ${surface.status}   (1/2/3 or r: take over)`);
+  if (surface) lines.push(`<b>AUTO ${surface.mode === 'land' ? 'LANDING' : surface.mode === 'clamp' ? 'CLAMPING' : 'ASCENT'}</b>   ${surface.status}   (${surface.mode === 'clamp' ? '5' : '1/2/3'} or r: take over)`);
 }
 
 /**
@@ -2684,7 +2702,7 @@ const surfaceApi = {
 
 // ---------- station services ----------
 /** Cargo has come aboard or gone ashore: drive and tanks follow it, with the same propellant aboard. */
-const cargoChanged = () => applyCargo(ship, shipLoad(econ.account), BASE_ACCEL); // (shipLoad: the hold and any mining gear)
+const cargoChanged = () => applyPairLoad(ship, shipLoad(econ.account), clampedRockKg(), BASE_ACCEL); // (shipLoad: the hold and any fitted gear; and a rock she is clamped to)
 const tradeUi = createTradeUi({
   econ: () => econ,
   now: () => state.t,
@@ -2745,7 +2763,7 @@ registerSaveSection('trade', {
       const p = d.paidPassage;
       paidPassage = p && typeof p.carrier === 'string' && (p.star === null || Number.isInteger(p.star)) ? { carrier: p.carrier, star: p.star } : null;
       // The ship's dvSpent was saved with this cargo aboard: set the capacity to match, converting nothing.
-      setLoaded(ship, shipLoad(econ.account), BASE_ACCEL);
+      setPairLoaded(ship, shipLoad(econ.account), clampedRockKg(), BASE_ACCEL);
     } catch (e) {
       resetTrade();
       throw e;
@@ -2768,10 +2786,11 @@ let rigDeploy = 0;
 let refineryCache = { at: -Infinity, key: '', best: null as { name: string; value: number } | null };
 function miningSite() {
   const L = ship.landed, g = gearById(econ.account.gear);
-  return L && g ? siteAt(ship.parent.def, L.lat, L.lon, g) : null;
+  return L && !L.clamped && g ? siteAt(ship.parent.def, L.lat, L.lon, g) : null; // (clamped nose-first the excavator cannot reach the ground)
 }
 function startDig(): string {
   if (!ship.landed) return say('Mining: land first'), 'Not landed';
+  if (ship.landed.clamped) return say('Mining: clamped nose-first, the excavator cannot reach the ground; land on her legs'), 'Clamped';
   if (!econ.account.gear) return say('Mining: no gear fitted (b: station services at a yard)'), 'No gear';
   if (landedPad()) return say("Mining: not on a base's pad; land on open ground"), 'On a pad';
   const site = miningSite();
@@ -2844,11 +2863,125 @@ const miningApi = {
   },
 };
 
+// ---------- the rock grapple ----------
+// Clamping on nose-first to a small rock and pushing it (src/sim/grapple.ts,
+// docs/mining.md stage 1d). Key 5: the clamping autopilot to the pole nearest
+// her; u lets go. Clamped, the rock's mass is counted in her drive and tanks
+// (cargoChanged), and pushes are planned in the Manoeuvre plan (n).
+const grappleModel = buildGrapple();
+shipView.object.add(grappleModel);
+let lastClamp = '', lastRockVersion = 0, lastOrbitRedraw = 0;
+/** The mass of the rock she is clamped to, kg; 0 if none. */
+function clampedRockKg(): number {
+  const r = ship.clampedTo;
+  return r ? rockMass(r) : 0;
+}
+/** Each frame, after the ship has moved. */
+function grappleTick(): void {
+  ship.grapple = grappleById(econ.account.grapple);
+  grappleModel.visible = !!ship.grapple;
+  const id = ship.clampedTo?.def.id ?? '';
+  if (id !== lastClamp) {
+    lastClamp = id;
+    cargoChanged(); // the rock's mass in, or out, with the same propellant aboard
+    trajectoryKey = '';
+  }
+  if (ship.rockVersion !== lastRockVersion) {
+    lastRockVersion = ship.rockVersion;
+    sys.update(state.t); // the rock where its new orbit has it this frame
+    const now = performance.now();
+    const rock = ship.clampedTo;
+    if (rock && (now - lastOrbitRedraw > 500 || !ship.burn)) {
+      lastOrbitRedraw = now;
+      remakeOrbit(rock);
+    }
+  }
+  const note = ship.pushNote;
+  if (note && note.t !== lastPushNote) {
+    lastPushNote = note.t;
+    say(`Cannot push: ${note.reason}`, 9000);
+  }
+}
+let lastPushNote = -Infinity;
+/** Clamp on at the pole of this rock nearest her, by the autopilot (key 5). */
+function clampAtPole(pole?: 1 | -1): string {
+  const body = ship.parent;
+  if (ship.clampedTo) return say(`Already clamped to ${body.def.name}: u lets go`), 'Clamped';
+  if (!ship.grapple) return say('No rock grapple fitted (b: station services at a yard)'), 'No grapple';
+  const no = clampRefusal(body);
+  if (no) return say(no, 7000), no;
+  const ground = groundFor(body);
+  if (!ground) return say(`No ground model for ${body.def.name}`), 'No ground';
+  const p = pole ?? (toFixedAxes(bodyFrame(body, ship.t), ship.r).z >= 0 ? 1 : -1);
+  const at = polePoint(body, ground, p);
+  return startSurface(() => SurfacePilot.clamp(ship, body, { lat: at.lat, lon: at.lon }, 'axis'));
+}
+function clampAtPoint(lat: number, lon: number): string {
+  if (!ship.grapple) return say('No rock grapple fitted (b: station services at a yard)'), 'No grapple';
+  return startSurface(() => SurfacePilot.clamp(ship, ship.parent, { lat, lon }, 'radial'));
+}
+/** Let go of the rock (u): the screws back out and she drifts off along her axis; the pilot has her. */
+function releaseRock(): string {
+  const rock = ship.clampedTo;
+  if (!rock) return say('Not clamped to anything'), 'Not clamped';
+  stopSurface();
+  ship.release();
+  grappleTick();
+  setFlight(true);
+  say(`Let go of ${rock.def.name}: drifting off at 0.25 m/s. Hand control`, 7000);
+  return 'Released';
+}
+/** The HUD's lines while clamped. */
+function grappleHud(lines: string[]): void {
+  const L = ship.landed!, rock = ship.parent;
+  const M = rockMass(rock), fig = pairFigures(shipLoad(econ.account), M / 1000, BASE_ACCEL);
+  const rep = ship.pushReport();
+  const why = ship.pushRefusal();
+  const t = (kg: number) => `${Math.round(kg / 1000).toLocaleString('en-GB')} t`;
+  lines.push(`<b>CLAMPED</b> nose-first to ${rock.def.name}   ${fmtLatLon(L.lat, L.lon)}   u: let go`);
+  lines.push(`pair    ${t(M)} rock + ${t(fig.mass - M)} ship = ${t(fig.mass)}   push ${(fig.push / 1e6).toFixed(1)} MN   accel ${ship.accel.toExponential(2)} m/s²   Δv left ${fmtSpeed(ship.dvLeft)}`);
+  if (rep) {
+    const dir = rep.axis.z < 0 ? 'south' : 'north';
+    lines.push(why ? `push    <b>refused</b>: ${why}`
+      : `push    along the spin axis (${dir}ward)   ${(rep.offAxis * 180 / Math.PI).toFixed(1)}° off it, line ${rep.miss.toFixed(0)} m from the centre (${rep.missMax.toFixed(0)} allowed)   n: plan a push${ship.burn ? '   <b>PUSHING</b>' : ''}`);
+  }
+}
+/** window.space.grapple: for the console and test scripts. */
+const grappleApi = {
+  state: () => {
+    const rep = ship.pushReport();
+    return {
+      fitted: econ.account.grapple ?? null, clamped: ship.clampedTo?.def.id ?? null, landed: ship.landed ? { ...ship.landed } : null,
+      rockMassT: clampedRockKg() / 1000, accel: ship.accel, dvLeft: ship.dvLeft, propellant: ship.propellant,
+      push: rep ? { ok: rep.ok, reason: rep.reason, missM: +rep.miss.toFixed(2), missMaxM: +rep.missMax.toFixed(1), offAxisDeg: +(rep.offAxis * 180 / Math.PI).toFixed(2), axis: rep.axis } : null,
+      burn: ship.burn ? { remaining: ship.burn.remaining } : null,
+      rockOrbit: ship.clampedTo ? { ...ship.clampedTo.def.elements!, moved: !!ship.clampedTo.def.elements0 } : null,
+      moved: movedRocks(sys.bodies).map((m) => m.id),
+    };
+  },
+  /** Fit the grapple for nothing (testing). */
+  fit: () => ((econ.account.grapple = GRAPPLE.id), (ship.grapple = GRAPPLE), cargoChanged(), `${GRAPPLE.name} fitted (${GRAPPLE.mass} t)`),
+  unfit: () => (ship.clampedTo ? 'Let go first' : ((econ.account.grapple = null), (ship.grapple = null), cargoChanged(), 'Grapple removed')),
+  /** The clamping autopilot: to a point (degrees), coming down the radial line through it. */
+  clampAt: (lat: number, lon: number) => clampAtPoint(lat, lon),
+  /** The clamping autopilot: to the squarest face beside a pole (1 north, -1 south; default the nearer), down the spin axis. */
+  clampHere: (pole?: 1 | -1) => clampAtPole(pole),
+  release: () => releaseRock(),
+  /** Plan a push of `dvMs` m/s along her axis, `inSeconds` from now, armed. */
+  push: (dvMs: number, inSeconds = 60) => {
+    const rep = ship.pushReport();
+    if (!rep) return 'Not clamped';
+    ship.nodes = [{ t: state.t + inSeconds, prograde: 0, normal: 0, radial: 0, inertial: { x: rep.axis.x * dvMs, y: rep.axis.y * dvMs, z: rep.axis.z * dvMs }, push: true }];
+    ship.armed = true;
+    return ship.pushRefusal() ?? `Push of ${dvMs} m/s armed, ${(dvMs / ship.accel / 3600).toFixed(1)} h of thrust`;
+  },
+};
+
 function resetTrade() {
   econ = createEconomy();
   for (const s of tradeSites) addSites(econ, s);
   paidPassage = null;
-  setLoaded(ship, 0, BASE_ACCEL);
+  setPairLoaded(ship, 0, clampedRockKg(), BASE_ACCEL);
   mining = newMining();
 }
 
@@ -3014,6 +3147,7 @@ function snapshotGame(): Snapshot {
     docking: docking ? docking.station.def.id : null,
     surface: surface ? surface.snapshot() : null,
     visitors: sys.bodies.filter(isVisitor).map((b) => ({ id: b.def.id, name: b.def.name, el: { ...b.def.elements! }, axis: { ...b.def.spinAxis! } })),
+    moved: movedRocks(sys.bodies),
     view: { focus: state.focus === shipTarget ? null : state.focus.body?.def.id ?? null, dist: state.dist, yaw: state.yaw, pitch: state.pitch, orbits: state.orbits },
   });
 }
@@ -3044,7 +3178,9 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
   state.t = s.t;
   state.warp = 0;
   sys.update(state.t);
-  applyCore(s, sys, ship, get);
+  for (const b of applyCore(s, sys, ship, get)) remakeOrbit(b); // (and rocks moved, or moved back)
+  lastClamp = ship.clampedTo?.def.id ?? '';
+  lastRockVersion = ship.rockVersion;
   // Standing on generated ground: on the ground as it is made now (it is derived, not saved; the Moon's map may still be loading).
   if (ship.landed && !usesHeightMap(ship.parent.def)) {
     const g = groundFor(ship.parent);
@@ -3264,6 +3400,7 @@ renderer.setAnimationLoop(() => {
     fly();
     ship.advance(state.t);
   }
+  grappleTick(); // a rock clamped or let go, or pushed: drive, tanks and the rock's orbit
   // Structure is solid: check the ship against any station it shares an orbit with.
   if (!ship.docked && !ship.crashed && !ship.landed && !docking) {
     for (const st of visitors.length ? [...stations, ...visitors] : stations) {
@@ -3316,7 +3453,8 @@ renderer.setAnimationLoop(() => {
   // A lone node left unarmed until its time has passed moves on to the next
   // orbit. A longer plan that has gone stale is dropped.
   if (ship.node && !ship.armed && !ship.burn && ship.burnStart() < state.t) {
-    if (ship.nodes.length === 1 && ship.el.e < 1) ship.node.t += period(ship.el.a, ship.parent.def.mu);
+    const o = ship.flightOrbit();
+    if (ship.nodes.length === 1 && o.el.e < 1) ship.node.t += period(o.el.a, o.parent.def.mu);
     else ship.nodes = [];
     auto.target = null;
   }
@@ -3407,7 +3545,7 @@ renderer.setAnimationLoop(() => {
   // Ship attitude. It holds whatever attitude it has (as a real ship would),
   // except that the flight computer swings the nose onto a burn that is firing or imminent.
   const planned = ship.burn?.dir ?? (ship.armed && ship.burnStart() - state.t < 90 ? ship.burnDirection(burnDir) : null);
-  if ((planned && !flight.on && !ship.docked) || !attitudeSet) {
+  if ((planned && !flight.on && !ship.docked && !ship.landed) || !attitudeSet) {
     if (planned) fwd.set(planned.x, planned.y, planned.z);
     else fwd.set(ship.v.x, ship.v.y, ship.v.z).normalize();
     up.set(ship.r.x, ship.r.y, ship.r.z).normalize();
@@ -3428,7 +3566,7 @@ renderer.setAnimationLoop(() => {
     plumeGround.copy(shipView.object.position).addScaledVector(plumeUp, -(sread.altitudeMean - (sread.ground - ship.parent.def.radius)));
     plume.setGround(plumeUp, plumeGround);
   } else plume.setGround(null);
-  plume.update(dt, ship.burn ? 1 : ship.free && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
+  plume.update(dt, ship.burn ? 1 : (ship.free || ship.clampedTo) && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
   rcs.update(ship, performance.now() / 1000);
 
   const showDock = !!near && (near.range < 20e3 || !!ship.docked);
@@ -3565,5 +3703,5 @@ renderer.setAnimationLoop(() => {
 });
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, apollo: apolloApi, rama: ramaApi } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, apollo: apolloApi, rama: ramaApi } });
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings

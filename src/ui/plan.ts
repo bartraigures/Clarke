@@ -85,6 +85,10 @@ export interface PlanPanelHooks {
   nearSurface?: () => boolean;
   /** Landing autopilot: down on the nearest free pad, down below (on the ground track), or back up to orbit. */
   landing?: (what: 'pad' | 'here' | 'climb') => void;
+  /** Near a small rock with the grapple fitted: offer to clamp on ('clamp'), or let go ('release'); null for neither. */
+  grapple?: () => 'clamp' | 'release' | null;
+  /** Clamp on at the nearer pole (the clamping autopilot), or let go. */
+  grappleAct?: (what: 'clamp' | 'release') => void;
 }
 
 export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
@@ -128,6 +132,10 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       <button data-act="landhere" id="plan-land-here" title="Land on the ground track ahead, or below if hovering (2)">Land here</button>
       <button data-act="climb" id="plan-climb" title="Lift off and climb to a round orbit above the peaks (3)">Climb to orbit</button>
     </div>
+    <div class="row" data-for="grapple"><label>Rock</label>
+      <button data-act="clampgo" id="plan-clamp" title="Come down nose first beside the nearer pole and clamp on with the grapple, to push the rock along its spin axis (5)">Clamp at pole</button>
+      <button data-act="clamprel" id="plan-release" title="Back the screws out and drift off the rock along her axis (u)">Let go</button>
+    </div>
     <div class="out" id="plan-status"></div>
     <div class="row" style="margin-top:10px"><span class="title">MANOEUVRE PLAN</span>
       <button data-act="new">New node</button><button data-act="del">Clear</button></div>
@@ -138,8 +146,13 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
         <button data-t="5">+5s</button><button data-t="60">+1m</button><button data-t="600">+10m</button>
         <button data-act="pe">At Pe</button><button data-act="ap">At Ap</button>
       </div>
+      <div class="row" id="plan-push" title="Clamped to a rock, the pair can only be pushed one way: along her axis, which at a pole is the rock's spin axis. Set the Δv here; the buttons step by a share of the Δv the pair has left"><label>Push</label>
+        <button data-push="-0.1">−10%</button><button data-push="-0.01">−1%</button>
+        <input type="number" min="0" step="any" id="plan-pushdv" value="0"> m/s
+        <button data-push="0.01">+1%</button><button data-push="0.1">+10%</button>
+      </div>
       ${AXES.map(([ax, name]) => `
-        <div class="row"><label>${name}</label>
+        <div class="row" data-axrow="1"><label>${name}</label>
           ${steps.slice(0, 2).map((d) => `<button data-ax="${ax}" data-d="${d}">${d}</button>`).join('')}
           <input type="number" step="1" data-ax="${ax}" value="0">
           ${steps.slice(2).map((d) => `<button data-ax="${ax}" data-d="${d}">+${d}</button>`).join('')}
@@ -219,9 +232,20 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     hooks.burn(Number(dest.value), way, Math.max(0, Number(el.querySelector<HTMLInputElement>('#plan-burndv')!.value) || 0));
   });
 
+  const pushRow = el.querySelector<HTMLElement>('#plan-push')!;
+  const pushIn = el.querySelector<HTMLInputElement>('#plan-pushdv')!;
+  const axRows = [...el.querySelectorAll<HTMLElement>('[data-axrow]')];
+  /** A push node's Δv: along the pair's push axis (src/sim/grapple.ts pushRule), never negative. */
+  const setPush = (node: ManeuverNode, dv: number) => {
+    const a = ship.pushReport()?.axis;
+    if (!a) return;
+    const m = Math.max(0, dv);
+    node.inertial = { x: a.x * m, y: a.y * m, z: a.z * m };
+  };
   const newNode = () => {
-    if (ship.burn || ship.crashed || ship.landed) return;
-    ship.nodes = [{ t: now() + 600, prograde: 0, normal: 0, radial: 0 }];
+    if (ship.burn || ship.crashed || (ship.landed && !ship.clampedTo)) return;
+    // Clamped to a rock: a push along her axis, all that the pair can do.
+    ship.nodes = [ship.clampedTo ? { t: now() + 600, prograde: 0, normal: 0, radial: 0, inertial: { x: 0, y: 0, z: 0 }, push: true } : { t: now() + 600, prograde: 0, normal: 0, radial: 0 }];
     ship.armed = false;
   };
 
@@ -229,6 +253,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     const b = (e.target as HTMLElement).closest('button');
     if (!b || ship.burn) return;
     const d = b.dataset;
+    if (d.act === 'clampgo' || d.act === 'clamprel') return hooks.grappleAct?.(d.act === 'clampgo' ? 'clamp' : 'release');
     if (d.act === 'landpad' || d.act === 'landhere' || d.act === 'climb') {
       return hooks.landing?.(d.act === 'landpad' ? 'pad' : d.act === 'landhere' ? 'here' : 'climb');
     }
@@ -247,13 +272,16 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     }
     const node = ship.node;
     if (!node) return;
-    // Fixed-direction torch burns are the autopilot's; they are not hand-editable.
-    if (node.inertial && (d.t || d.ax || d.act === 'pe' || d.act === 'ap')) return;
-    if (d.t) {
+    // Fixed-direction torch burns are the autopilot's; they are not hand-editable (a push on a rock is, in size and time).
+    if (node.inertial && !node.push && (d.t || d.ax || d.act === 'pe' || d.act === 'ap')) return;
+    if (d.push && node.push) {
+      setPush(node, nodeMagnitude(node) + Number(d.push) * ship.dvLeft);
+    } else if (d.t) {
       node.t = Math.max(now() + 5, node.t + Number(d.t));
     } else if (d.act === 'pe' || d.act === 'ap') {
-      if (ship.el.e < 1) node.t = timeAtMeanAnomaly(ship.el, ship.parent.def.mu, d.act === 'pe' ? 0 : Math.PI, now() + 5);
-    } else if (d.ax) {
+      const o = ship.flightOrbit();
+      if (o.el.e < 1) node.t = timeAtMeanAnomaly(o.el, o.parent.def.mu, d.act === 'pe' ? 0 : Math.PI, now() + 5);
+    } else if (d.ax && !node.push) {
       node[d.ax as Axis] += Number(d.d);
     } else if (d.act === 'arm') {
       ship.armed = !ship.armed && nodeMagnitude(node) > 0;
@@ -264,6 +292,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
   });
   el.addEventListener('input', (e) => {
     const input = e.target as HTMLInputElement;
+    if (input === pushIn && ship.node?.push && !ship.burn) return setPush(ship.node, Number(input.value) || 0);
     if (ship.node && !ship.node.inertial && !ship.burn && input.dataset.ax) ship.node[input.dataset.ax as Axis] = Number(input.value) || 0;
   });
   // Typing in the panel must not trigger the game's keyboard shortcuts.
@@ -286,7 +315,11 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     refresh(patches: Patch[]) {
       statusOut.textContent = hooks.status();
       syncStar();
-      show('landing', !!hooks.nearSurface?.());
+      const g = hooks.grapple?.() ?? null;
+      show('landing', !!hooks.nearSurface?.() && g !== 'release');
+      show('grapple', !!g);
+      (el.querySelector('#plan-clamp') as HTMLElement).style.display = g === 'clamp' ? '' : 'none';
+      (el.querySelector('#plan-release') as HTMLElement).style.display = g === 'release' ? '' : 'none';
       const node: ManeuverNode | null = ship.node;
       body.style.display = node ? '' : 'none';
       if (!node) return;
@@ -299,11 +332,15 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       for (const input of inputs) {
         if (document.activeElement !== input) input.value = String(Math.round(node[input.dataset.ax as Axis] * 10) / 10);
       }
+      pushRow.style.display = node.push ? '' : 'none';
+      for (const r of axRows) r.style.display = node.push ? 'none' : '';
+      if (node.push && document.activeElement !== pushIn) pushIn.value = String(+nodeMagnitude(node).toPrecision(4));
       const dv = ship.burn ? ship.burn.remaining : nodeMagnitude(node);
-      dvOut.textContent = ship.burn
+      const why = node.push && !ship.burn ? ship.pushRefusal() : null;
+      dvOut.textContent = (node.push ? `Push on the rock along her axis; the pair has ${fmtSpeed(ship.dvLeft)} left${why ? `\nCannot push: ${why}` : ''}\n` : '') + (ship.burn
         ? `Δv remaining ${fmtSpeed(dv)}`
         : `Δv ${fmtSpeed(dv)}   burn ${fmtDuration(ship.burnDuration())}   ignition in ${fmtDuration(ship.burnStart() - t)}` +
-          (ship.nodes.length > 1 ? `\nthen ${ship.nodes.length - 1} more burn${ship.nodes.length > 2 ? 's' : ''}, ${fmtSpeed(ship.nodes.slice(1).reduce((a, n) => a + nodeMagnitude(n), 0))}` : '');
+          (ship.nodes.length > 1 ? `\nthen ${ship.nodes.length - 1} more burn${ship.nodes.length > 2 ? 's' : ''}, ${fmtSpeed(ship.nodes.slice(1).reduce((a, n) => a + nodeMagnitude(n), 0))}` : ''));
       // The readout is rewritten a few times a second, not every frame, and
       // sits in a fixed-height box, so nothing jumps about during a burn.
       const wall = performance.now();

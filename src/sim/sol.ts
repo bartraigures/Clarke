@@ -27,6 +27,11 @@ export interface BodyDef {
   radius: number;
   color: number;
   elements?: Elements;
+  /**
+   * The orbit it had before anything moved it (a rock pushed by a grappled
+   * ship, src/sim/grapple.ts moveRock); absent for a body on its own orbit.
+   */
+  elements0?: Elements;
   rings?: { inner: number; outer: number; color: number };
   /** For a station: which of the station designs it is built to. Default 'drum'. */
   design?: 'drum' | 'spine' | 'truss' | 'needle';

@@ -10,6 +10,7 @@
 //   #trade-fuel10, #trade-fuelfill               fuel: +10% of tanks, fill
 //   #trade-rep10, #trade-repfull                 repairs: +10% of hull, to full
 //   #trade-gearfit, #trade-gearoff               mining gear: fit, take off (src/sim/mining.ts)
+//   #trade-grapplefit, #trade-grappleoff         rock grapple: fit, take off (src/sim/grapple.ts)
 //   #trade-quote                 the live quote / last result line   #trade-account, #trade-hints, #trade-perf
 //   #trade-pb-<good>             the ≡ button by a good's name: opens the price board for it
 //   #trade-board                 the price board (src/ui/priceboard.ts)   #trade-board-close  its close button
@@ -21,6 +22,7 @@ import {
 } from '../sim/trade';
 import { shipFuel } from '../sim/loading';
 import { MINING_GEAR, fitGear, gearById, gearSoldAt, removeGear, shipLoad } from '../sim/mining';
+import { GRAPPLE, fitGrapple, grappleById, removeGrapple } from '../sim/grapple';
 import { fmtSpeed } from './format';
 import { BOARD_HEADINGS, boardCells, priceBoard, type BoardPlace, type BoardSort } from './priceboard';
 import { addTipSource, installTips } from './tips';
@@ -84,6 +86,7 @@ export function createTradeUi(hooks: TradeHooks) {
     <div class="row"><span id="trade-fuel" class="grow"></span><button id="trade-fuel10">+10%</button><button id="trade-fuelfill">Fill</button></div>
     <div class="row"><span id="trade-hull" class="grow"></span><button id="trade-rep10">+10%</button><button id="trade-repfull">Full</button></div>
     <div class="row"><span id="trade-gear" class="grow"></span><button id="trade-gearfit">Fit</button><button id="trade-gearoff">Remove</button></div>
+    <div class="row"><span id="trade-grapple" class="grow"></span><button id="trade-grapplefit">Fit</button><button id="trade-grappleoff">Remove</button></div>
     <div id="trade-perf" class="out"></div>
     <div id="trade-carrier" class="out"></div>
     <div class="sub">HINTS</div>
@@ -104,6 +107,7 @@ export function createTradeUi(hooks: TradeHooks) {
   const table = $('trade-market'), quoteOut = $('trade-quote'), qquote = $('trade-qquote'), selOut = $('trade-sel');
   const qty = $<HTMLInputElement>('trade-qty');
   const gearOut = $('trade-gear'), gearFit = $<HTMLButtonElement>('trade-gearfit'), gearOff = $<HTMLButtonElement>('trade-gearoff');
+  const grapOut = $('trade-grapple'), grapFit = $<HTMLButtonElement>('trade-grapplefit'), grapOff = $<HTMLButtonElement>('trade-grappleoff');
   const fuelOut = $('trade-fuel'), hullOut = $('trade-hull'), perfOut = $('trade-perf'), carrierOut = $('trade-carrier'), hintsOut = $('trade-hints');
   const rows = new Map<string, HTMLTableRowElement>();
   for (const tr of table.querySelectorAll<HTMLTableRowElement>('tbody tr')) rows.set(tr.dataset.good!, tr);
@@ -171,6 +175,10 @@ export function createTradeUi(hooks: TradeHooks) {
       const q = id === 'trade-gearfit' ? fitGear(econ, at.id, false) : removeGear(econ, at.id, false);
       return q.ok ? { ok: true, text: id === 'trade-gearfit' ? `Fit ${MINING_GEAR.name}: costs ${fmtCr(q.credits)}, ${MINING_GEAR.mass} t` : `Take the gear off: the yard pays ${fmtCr(q.credits)}` } : { ok: false, text: q.reason ?? 'Not possible' };
     }
+    if (id === 'trade-grapplefit' || id === 'trade-grappleoff') {
+      const q = id === 'trade-grapplefit' ? fitGrapple(econ, at.id, false) : removeGrapple(econ, at.id, false);
+      return q.ok ? { ok: true, text: id === 'trade-grapplefit' ? `Fit ${GRAPPLE.name}: costs ${fmtCr(q.credits)}, ${GRAPPLE.mass} t` : `Take the grapple off: the yard pays ${fmtCr(q.credits)}` } : { ok: false, text: q.reason ?? 'Not possible' };
+    }
     if (id === 'trade-rep10' || id === 'trade-repfull') {
       const plus = id === 'trade-rep10';
       return repairLine(repairQuote(econ, at.id, t, ship.hull, hullTarget(plus)), plus ? 'Repair +10%' : 'Repair in full');
@@ -187,6 +195,11 @@ export function createTradeUi(hooks: TradeHooks) {
       const q = fit ? fitGear(econ, at.id) : removeGear(econ, at.id);
       if (q.ok) hooks.cargoChanged(); // the gear's mass
       last = q.ok ? { ok: true, text: fit ? `Fitted ${MINING_GEAR.name} for ${fmtCr(q.credits)}; now ${fmtCr(q.balance)}` : `Gear taken off; the yard paid ${fmtCr(q.credits)}; now ${fmtCr(q.balance)}` } : { ok: false, text: q.reason ?? 'Not possible' };
+    } else if (id === 'trade-grapplefit' || id === 'trade-grappleoff') {
+      const fit = id === 'trade-grapplefit';
+      const q = fit ? fitGrapple(econ, at.id) : removeGrapple(econ, at.id);
+      if (q.ok) hooks.cargoChanged(); // the grapple's mass
+      last = q.ok ? { ok: true, text: fit ? `Fitted ${GRAPPLE.name} for ${fmtCr(q.credits)}; now ${fmtCr(q.balance)}` : `Grapple taken off; the yard paid ${fmtCr(q.credits)}; now ${fmtCr(q.balance)}` } : { ok: false, text: q.reason ?? 'Not possible' };
     } else if (id === 'trade-fuel10' || id === 'trade-fuelfill') {
       const plus = id === 'trade-fuel10';
       const q = shipFuel(econ, at.id, t, ship, fuelTarget(plus), true);
@@ -301,8 +314,13 @@ export function createTradeUi(hooks: TradeHooks) {
       `Mining gear: none${yard ? `   ${esc(MINING_GEAR.name)}, ${MINING_GEAR.mass} t, ${fmtCr(MINING_GEAR.price)}` : '   (no yard here fits it)'}`;
     gearFit.style.display = !fitted && yard ? '' : 'none';
     gearOff.style.display = fitted && yard ? '' : 'none';
+    const grap = grappleById(econ.account.grapple);
+    grapOut.innerHTML = grap ? `Rock grapple: <b>${esc(grap.name)}</b> fitted (${grap.mass} t)` :
+      `Rock grapple: none${yard ? `   ${esc(GRAPPLE.name)}, ${GRAPPLE.mass} t, ${fmtCr(GRAPPLE.price)}` : '   (no yard here fits it)'}`;
+    grapFit.style.display = !grap && yard ? '' : 'none';
+    grapOff.style.display = grap && yard ? '' : 'none';
     const cargo = shipLoad(econ.account);
-    perfOut.textContent = `Laden with ${fmtTonnes(cargo)} t${fitted ? ' (gear included)' : ''}: drive ${(ship.accel / 9.80665).toFixed(3)} g, Δv ${fmtSpeed(ship.dvCapacity)} on full tanks` +
+    perfOut.textContent = `Laden with ${fmtTonnes(cargo)} t${fitted || grap ? ' (fittings included)' : ''}: drive ${(ship.accel / 9.80665).toFixed(3)} g, Δv ${fmtSpeed(ship.dvCapacity)} on full tanks` +
       (cargo > 0 ? ` (empty hold: ${fmtSpeed(PACKET_TANK.dvCapacity)})` : '');
     if (v?.kind === 'carrier') {
       const kept = v.lines.filter((l) => l.traded).map((l) => l.name).join(', ');
@@ -336,7 +354,7 @@ export function createTradeUi(hooks: TradeHooks) {
   el.addEventListener('mouseover', (e) => {
     const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
     if (b === hover) return;
-    hover = b && (b.dataset.side || b.id.startsWith('trade-fuel') || b.id.startsWith('trade-rep') || b.id.startsWith('trade-gear')) ? b : null;
+    hover = b && (b.dataset.side || b.id.startsWith('trade-fuel') || b.id.startsWith('trade-rep') || (b.id.startsWith('trade-gear') || b.id.startsWith('trade-grapple'))) ? b : null;
     showQuote();
   });
   el.addEventListener('mouseleave', () => {
@@ -382,7 +400,7 @@ export function createTradeUi(hooks: TradeHooks) {
       if (!(n >= 1)) return show(quoteOut, (last = { ok: false, text: 'Type a whole number of units' }));
       return trade(b.id === 'trade-qbuy' ? 'buy' : 'sell', selected, n);
     }
-    if (b.id.startsWith('trade-fuel') || b.id.startsWith('trade-rep') || b.id.startsWith('trade-gear')) service(b.id);
+    if (b.id.startsWith('trade-fuel') || b.id.startsWith('trade-rep') || (b.id.startsWith('trade-gear') || b.id.startsWith('trade-grapple'))) service(b.id);
   });
   qty.addEventListener('input', typedQuote);
   qty.addEventListener('keydown', (e) => {
