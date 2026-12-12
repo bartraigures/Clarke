@@ -42,7 +42,15 @@ import { airLimits, anchorsHold, descentFor, landingRule, siteById, sitesOn, ter
 import { guideHover, type HoverPhase, type HoverPlan } from './rockpilot';
 import { heritageRefusal } from './apollo11';
 import { clampRefusal } from './grapple';
-import { AIR_RULES } from './aero';
+import { AIR_RULES, MATERIALS, SUTTON_GRAVES, airOf, density } from './aero';
+
+const STEFAN = 5.670374e-8;
+import { airSeverity, type AirRating } from './worldground';
+import {
+  ENTRY, airAscentAxial, brakeHeight, entryNeed, guideAirAscent, guideAirBrake, liftTrim, newBank, planDeorbit, rollBank, solveBank, trimAlpha,
+  type AirAscentPhase, type AirAscentPlan, type BankState, type EntryPhase, type EntryVehicle,
+  modelAir, scaledAir,
+} from './entry';
 
 // ---------- what stands where ----------
 
@@ -54,12 +62,14 @@ export const terrainOf = (b: Body): TerrainRange => terrainOfDef(b.def);
  * why not, for the pilot: no ground, an atmosphere, or gravity too strong
  * for the guidance's margin (then she can still be flown by hand).
  */
-export function autopilotRefusal(body: Body, accel: number): string | null {
-  const rule = landingRule(body.def, accel);
+export function autopilotRefusal(body: Body, accel: number, rating: AirRating = 'thin'): string | null {
+  const rule = landingRule(body.def, accel, rating);
   const name = body.def.name;
-  if (rule.needsAtmosphere) return `${name} has a thick atmosphere: landing there needs the lighter's entry guidance (atmosphere stage D), still to come`;
+  if (rule.needsAtmosphere) return `${name} has a thick atmosphere, and she is not rated for it: ${rule.reason.replace(/^[a-z]+ air: /, '')}`;
   if (!rule.landable) return `No landing on ${name}: ${rule.reason}`;
   if (!rule.autopilot) return `${name} pulls ${(rule.gravity / 9.81).toFixed(2)} g, too much for the landing autopilot: fly her down by hand (r)`;
+  // Deep, slow air (Titan): the entry guidance is tuned for fast entries (Earth). Down there by hand for now.
+  if (rule.air === 'mild') return `${name}'s deep, slow air: the landing autopilot is not tuned for it yet. Fly her down by hand (r)`;
   return null;
 }
 
@@ -108,7 +118,18 @@ export function parkedAt(bodyId: string, lat: number, lon: number): string | nul
 // ---------- the autopilot ----------
 
 export type SurfaceTarget = { kind: 'pad'; site: string; pad: string } | { kind: 'point'; lat: number; lon: number };
-export type SurfacePhase = 'align' | DescentPhase | AscentPhase | HoverPhase;
+export type SurfacePhase = 'align' | DescentPhase | AscentPhase | HoverPhase | EntryPhase | AirAscentPhase;
+
+/**
+ * Does a landing here fly an entry (entry.ts) rather than a powered descent
+ * from orbit? Air thicker than thin, for a ship with a lifting entry (rated
+ * 'thick': the lighter). Deep slow air (Titan, 'mild') is refused to the
+ * autopilot for now (autopilotRefusal): hand landing only.
+ */
+export const fliesEntry = (body: Body, ship: Ship): boolean => {
+  const sev = airSeverity(body.def);
+  return (sev === 'thick' || sev === 'mild') && ship.airRating === 'thick' && !!airOf(body.def);
+};
 
 /** The autopilot's progress as plain data, for the save. */
 export interface SurfacePilotSnap {
@@ -124,6 +145,10 @@ export interface SurfacePilotSnap {
   periapsis: number | null;
   ascent: { normal: Vec3; radius: number; groundRadius: number; accel: number } | null;
   aligns: number;
+  /** A landing through air (entry.ts): her trim angle, the bank guidance, and the airbrake's arrival time. */
+  entry?: { alpha: number; bank: BankState; planned: boolean; tf: number | null; k?: number };
+  /** A climb through air (entry.ts guideAirAscent). */
+  airAscent?: Omit<AirAscentPlan, 'body'>;
 }
 
 /** Seconds between control decisions under power. */
@@ -140,6 +165,9 @@ const MAX_PLANE_CHANGE = 10 * Math.PI / 180;
 export const ASCENT_HEIGHT = 50e3;
 
 const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
+const D = Math.PI / 180;
+/** The climb through air pitches over until her motion is this far off the vertical, rad (entry.ts guideAirAscent). */
+const AIR_KICK = 4 * D;
 const dot = (a: Vec3, b: Vec3) => a.x * b.x + a.y * b.y + a.z * b.z;
 const cross = (a: Vec3, b: Vec3) => vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
 const len = (a: Vec3) => Math.hypot(a.x, a.y, a.z);
@@ -214,6 +242,11 @@ export class SurfacePilot {
   private hover: HoverPlan | null = null;
   /** For a clamp: the line she comes down along. */
   private line: 'radial' | 'axis' = 'radial';
+  /** A landing through air (entry.ts): trim angle, bank guidance, deorbit planned yet, airbrake arrival time. */
+  /** k: the density filter, measured over modelled (her accelerometers read the air's push; the predictions scale by it). */
+  private entry: { alpha: number; bank: BankState; planned: boolean; tf: number | undefined; k?: number } | null = null;
+  /** A climb through air (entry.ts). */
+  private airAscent: AirAscentPlan | null = null;
 
   private constructor(
     readonly ship: Ship,
@@ -235,11 +268,12 @@ export class SurfacePilot {
     if (ship.landed) throw new Error('Already down: lift off first');
     if (ship.docked) throw new Error('Undock first');
     if (ship.carrying) throw new Error(cradleRefusal(ship.carrying, 'a landing'));
-    const refused = autopilotRefusal(body, ship.accel);
+    const refused = autopilotRefusal(body, ship.accel, ship.airRating);
     if (refused) throw new Error(refused);
     const ground = ship.groundOf(body);
     if (!ground) throw new Error(`No ground model for ${body.def.name}`);
     const { aim, name } = resolveTarget(target, body, ship);
+    if (fliesEntry(body, ship)) return SurfacePilot.landThroughAir(ship, body, target, aim, name);
     // Tranquility Base is protected: no autopilot landing within 2 km of it (by hand she may: sim/apollo11.ts).
     const keepOut = heritageRefusal(body.def.id, aim.lat, aim.lon);
     if (keepOut) throw new Error(keepOut);
@@ -263,8 +297,10 @@ export class SurfacePilot {
     } else {
       const el = elementsFromState(ship.r, ship.v, mu, ship.t);
       const safe = R + terrain.max + 2000;
-      if (!(el.e < 0.1 && periapsis(el) > safe && apoapsis(el) < R + 600e3)) {
-        throw new Error(`Needs a low, round orbit round ${body.def.name} (above ${((safe - R) / 1e3).toFixed(0)} km, below 600 km)`);
+      // Low: within 600 km, or (a world with deep air: Titan's reaches 1,100 km) within 600 km of its parking orbit.
+      const top = Math.max(600e3, (airLimits(body.def)?.orbit ?? 0) + 600e3);
+      if (!(el.e < 0.1 && periapsis(el) > safe && apoapsis(el) < R + top)) {
+        throw new Error(`Needs a low, round orbit round ${body.def.name} (above ${((safe - R) / 1e3).toFixed(0)} km, below ${(top / 1e3).toFixed(0)} km)`);
       }
       const need = descentNeed(body, len(ship.r));
       if (ship.dvLeft < need) throw new Error(`Not enough propellant to land on ${body.def.name}: the descent takes about ${kms(need)}, she has ${kms(ship.dvLeft)}`);
@@ -289,6 +325,63 @@ export class SurfacePilot {
     p.makeDescent(null);
     p.begin();
     return p;
+  }
+
+  /**
+   * Down through air (entry.ts): from a low, round orbit, a planned deorbit
+   * burn, a lifting entry steered by bank, the airbrake and the terminal
+   * descent; or, already low and slow, the airbrake and terminal descent
+   * from where she is.
+   */
+  private static landThroughAir(ship: Ship, body: Body, target: SurfaceTarget, aim: Aim, name: string): SurfacePilot {
+    const mu = body.def.mu, R = body.def.radius, terrain = terrainOf(body);
+    const read = surfaceReadout(body, ship.t, ship.r, ship.v, ship.q, ship.groundOf(body)!, { accel: ship.accel });
+    const alpha = trimAlpha(0.3);
+    let phase: SurfacePhase;
+    if (read.altitude < 40e3 && Math.hypot(read.vHoriz, read.vVert) < ENTRY.vLate) {
+      // Low and slow in the air: steer down to it by bank, or brake straight away.
+      const off = rangeBearing(read.lat, read.lon, aim.lat, aim.lon, R).range;
+      if (off > Math.max(3000, 0.4 * read.altitude)) throw new Error(`${name} is ${(off / 1e3).toFixed(1)} km away: too far to glide to; climb to orbit first`);
+      phase = 'entry';
+    } else {
+      const el = elementsFromState(ship.r, ship.v, mu, ship.t);
+      const safe = R + terrain.max + 2000;
+      // Low: within 600 km, or (a world with deep air: Titan's reaches 1,100 km) within 600 km of its parking orbit.
+      const top = Math.max(600e3, (airLimits(body.def)?.orbit ?? 0) + 600e3);
+      if (!(el.e < 0.1 && periapsis(el) > safe && apoapsis(el) < R + top)) {
+        throw new Error(`Needs a low, round orbit round ${body.def.name} (above ${((safe - R) / 1e3).toFixed(0)} km, below ${(top / 1e3).toFixed(0)} km)`);
+      }
+      const need = entryNeed(body, ship);
+      if (ship.dvLeft < need) throw new Error(`Not enough propellant to land on ${body.def.name}: the deorbit and the landing burn take about ${kms(need)}, she has ${kms(ship.dvLeft)}`);
+      phase = 'entry-plan';
+    }
+    const p = new SurfacePilot(ship, body, 'land', target, phase);
+    p.aim = aim;
+    p.name = name;
+    p.entry = { alpha, bank: newBank(), planned: false, tf: undefined };
+    p.makeDescent(null);
+    if (phase === 'entry-plan') {
+      const n = unit(cross(ship.r, ship.v)), z = bodyFrame(body, ship.t).z;
+      if (Math.abs(aim.lat) < 0.05) {
+        if (Math.acos(Math.min(1, Math.abs(dot(n, z)))) > EQUATORIAL) p.phase = 'align';
+      } else {
+        const off = p.offTrack(ship.t, ship.r, ship.v);
+        if (off.miss > TRACK_MISS) {
+          if (off.angle <= MAX_PLANE_CHANGE || target.kind === 'pad') p.phase = 'align';
+          else throw new Error(`${name} is ${(off.miss / 1e3).toFixed(0)} km off the ground track: it needs a plane change first`);
+        }
+      }
+    }
+    p.begin();
+    return p;
+  }
+
+  /** The vehicle for the entry guidance, as she is now. */
+  private entryVehicle(): EntryVehicle {
+    const ship = this.ship;
+    const ctx = ship.airCtx();
+    ctx.air = scaledAir(modelAir(ctx.air), this.entry!.k ?? 1);
+    return { ctx, alpha: this.entry!.alpha, brakeAccel: ship.accelNow, feet: (ship.legs ?? ship.belly).foot };
   }
 
   /**
@@ -324,7 +417,7 @@ export class SurfacePilot {
     if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
     if (ship.docked) throw new Error('Undock first');
     if (ship.carrying) throw new Error(cradleRefusal(ship.carrying, 'a lift-off'));
-    const refused = autopilotRefusal(body, ship.accel);
+    const refused = autopilotRefusal(body, ship.accel, ship.airRating);
     if (refused) throw new Error(refused.replace('fly her down by hand', 'fly her up by hand'));
     if (anchorsHold(body.def)) {
       // A small rock: up her own axis clear of its long ends, then round into an orbit (rockpilot.ts).
@@ -350,7 +443,8 @@ export class SurfacePilot {
     let lat: number, lon: number, groundRadius: number, azimuth = 90, phase: SurfacePhase = 'rise';
     if (ship.landed) {
       ({ lat, lon, groundRadius } = ship.landed);
-      const need = ascentNeed(body, h);
+      // Through thick air the heat-limited climb costs more (Earth: 9.5-9.6 km/s measured, entry.test.ts).
+      const need = fliesEntry(body, ship) ? 1.25 * Math.sqrt(body.def.mu / (body.def.radius + h)) + 100 : ascentNeed(body, h);
       if (ship.dvLeft < need) throw new Error(`Not enough propellant to reach orbit: the climb takes about ${kms(need)}, she has ${kms(ship.dvLeft)}. Refuel here first (b), if there is a base`);
     } else {
       const ground = ship.groundOf(body);
@@ -363,6 +457,22 @@ export class SurfacePilot {
       if (read && read.vHoriz > 20) azimuth = read.track;
       if (!read || read.altitude > 150) phase = 'burn';
       ship.setFree(true);
+    }
+    if (fliesEntry(body, ship)) {
+      // Up through thick air (entry.ts guideAirAscent): a gravity turn, throttled to her load limit.
+      const pa = planAscent(body, lat, lon, groundRadius, ship.t, azimuth, h, ship.accel);
+      const p = new SurfacePilot(ship, body, 'ascend', null, ship.landed ? 'rise' : 'turn');
+      const air = airOf(body.def)!;
+      const mat = MATERIALS[ship.skinOf('nose')];
+      const heat = { air, k: SUTTON_GRAVES[air.gas], rn: ship.aero.rn.nose, qMax: ENTRY.climbHeat * mat.eps * STEFAN * Math.pow(Math.min(mat.Tmax, 1800), 4) };
+      p.airAscent = { body, normal: pa.normal, radius: pa.radius, groundRadius, rise: 400, kick: AIR_KICK, gMax: ENTRY.gLimit, heat };
+      p.name = `orbit ${(h / 1e3).toFixed(0)} km`;
+      if (ship.landed) {
+        ship.controls.main = 1;
+        ship.liftOffNow();
+      }
+      p.begin();
+      return p;
     }
     const p = new SurfacePilot(ship, body, 'ascend', null, phase);
     p.ascent = { ...planAscent(body, lat, lon, groundRadius, ship.t, azimuth, h, ship.accel), airFloor: airLimits(body.def)?.periapsis };
@@ -403,6 +513,10 @@ export class SurfacePilot {
       p.aim = { ...s.aim };
       p.name = s.target ? resolveTarget(s.target, body, ship).name : '';
       p.makeDescent(s.periapsis);
+      if (s.entry) p.entry = { alpha: s.entry.alpha, bank: { ...s.entry.bank }, planned: s.entry.planned, tf: s.entry.tf ?? undefined, k: s.entry.k };
+    } else if (s.airAscent) {
+      p.airAscent = { body, ...s.airAscent, normal: { ...s.airAscent.normal } };
+      p.name = `orbit ${((s.airAscent.radius - body.def.radius) / 1e3).toFixed(0)} km`;
     } else {
       if (!s.ascent) throw new Error('ascent with no plan');
       p.ascent = { body, normal: { ...s.ascent.normal }, radius: s.ascent.radius, accel: s.ascent.accel, groundRadius: s.ascent.groundRadius, airFloor: airLimits(body.def)?.periapsis };
@@ -421,6 +535,8 @@ export class SurfacePilot {
       ascent: a ? { normal: { ...a.normal }, radius: a.radius, groundRadius: a.groundRadius, accel: a.accel } : null,
       aligns: this.aligns,
       ...(this.mode === 'clamp' ? { line: this.line } : {}),
+      ...(this.entry ? { entry: { alpha: this.entry.alpha, bank: { ...this.entry.bank }, planned: this.entry.planned, tf: this.entry.tf ?? null, k: this.entry.k ?? 1 } } : {}),
+      ...(this.airAscent ? { airAscent: (({ body: _b, ...rest }) => ({ ...rest, normal: { ...rest.normal } }))(this.airAscent) } : {}),
     };
   }
 
@@ -442,8 +558,14 @@ export class SurfacePilot {
    * from the orbit's plane: `miss` m along the ground, `angle` rad.
    */
   offTrack(t: number, r: Vec3, v: Vec3): { tb: number; miss: number; angle: number } {
-    const { wait, half } = deorbitTiming(this.descent!, { t, r, v });
-    const tb = t + wait + half;
+    let tb: number;
+    if (this.entry) {
+      // Through air: where the aim is when the flight ahead (deorbit, entry) comes down.
+      tb = planDeorbit(this.body, this.aim!, this.entryVehicle(), { t, r, v }, t + 120).end.t;
+    } else {
+      const { wait, half } = deorbitTiming(this.descent!, { t, r, v });
+      tb = t + wait + half;
+    }
     const a = fixedToSystemDir(this.body, tb, this.aim!.lat, this.aim!.lon);
     const angle = Math.abs(Math.asin(clamp(dot(unit(cross(r, v)), a), -1, 1)));
     return { tb, miss: angle * this.body.def.radius, angle };
@@ -454,7 +576,7 @@ export class SurfacePilot {
     ship.controls.hold = true;
     ship.controls.fine = false;
     ship.controls.thrust.x = ship.controls.thrust.y = ship.controls.thrust.z = 0;
-    if (this.phase === 'align') ship.setFree(false);
+    if (this.phase === 'align' || this.phase === 'entry-plan') ship.setFree(false);
     else if (!ship.landed) ship.setFree(true);
     this.status = this.mode === 'land' ? `Landing at ${this.name}` : this.mode === 'clamp' ? `Clamping on at ${this.name}` : `Climbing to ${this.name}`;
   }
@@ -472,13 +594,21 @@ export class SurfacePilot {
         this.hoverStep(t);
         continue;
       }
+      if (this.entry && (this.phase === 'entry-plan' || this.phase === 'entry' || this.phase === 'airbrake')) {
+        this.entryStep(t);
+        continue;
+      }
+      if (this.airAscent) {
+        this.airAscentStep(t);
+        continue;
+      }
       const s = { t: ship.t, r: { ...ship.r }, v: { ...ship.v }, nose: noseOf(ship.q) };
       // A fixed-thrust drive pushes harder as her tanks empty: guide with what she has now.
       if (this.descent) this.descent.accel = ship.accelNow;
       if (this.ascent) this.ascent.accel = ship.accelNow;
       let cmd;
       if (this.mode === 'land') {
-        cmd = guideDescent(this.descent!, this.phase as DescentPhase, s, this.tf);
+        cmd = guideDescent(this.descent!, this.phase as DescentPhase, ship.airNow ? { ...s, drag: { ...ship.airNow.accel } } : s, this.tf);
         this.tf = cmd.tf;
         // Legs out for the braking burn; they must be down before the ground is. In air, kept in
         // while the air presses on her hard enough to tear them off (aero.ts AIR_RULES.tearQ).
@@ -515,6 +645,142 @@ export class SurfacePilot {
     }
     if (this.done) this.letGo();
     return this.done;
+  }
+
+  /**
+   * One step down through air (entry.ts): the deorbit burn planned and
+   * flown on rails, then the lifting entry (the trim held, the bank solved
+   * every few seconds and rolled toward), then the airbrake; from its gate
+   * guideDescent's terminal descent (flyTo) has her.
+   */
+  private entryStep(t: number): void {
+    const ship = this.ship, run = this.entry!, body = this.body, aim = this.aim!;
+    const c = ship.controls;
+    c.thrust.x = c.thrust.y = c.thrust.z = 0;
+    if (this.phase === 'entry-plan') {
+      c.main = 0;
+      c.torque.x = c.torque.y = c.torque.z = 0;
+      if (ship.free) ship.setFree(false);
+      if (!ship.burn && !ship.nodes.length) {
+        if (run.planned) {
+          // The burn is done: into the entry, the trim held from now on.
+          this.phase = 'entry';
+          ship.setTrim(liftTrim(run.alpha, run.bank.now));
+          return;
+        }
+        const p = planDeorbit(body, aim, this.entryVehicle(), { t: ship.t, r: ship.r, v: ship.v }, ship.t + 120);
+        const r = vec3(), v = vec3();
+        stateAt(ship.el, body.def.mu, p.t, r, v);
+        ship.nodes = [nodeFromDeltaV(r, v, p.dv, p.t)];
+        ship.armed = true;
+        run.planned = true;
+      }
+      this.idle = ship.burn ? 0 : Math.max(0, ship.burnStart() - ship.t - 30);
+      this.status = `${this.name}: ${ship.burn ? 'deorbit burn' : `deorbit burn in ${Math.round(Math.max(0, ship.burnStart() - ship.t))} s`}`;
+      ship.advance(Math.min(t, ship.burn ? ship.t + 1 : Math.max(ship.t + 0.01, ship.burnStart())));
+      return;
+    }
+    const fr = pointFrame(body, aim.lat, aim.lon, aim.groundRadius, ship.t);
+    const rel = vec3(ship.v.x - (fr.w.y * ship.r.z - fr.w.z * ship.r.y), ship.v.y - (fr.w.z * ship.r.x - fr.w.x * ship.r.z), ship.v.z - (fr.w.x * ship.r.y - fr.w.y * ship.r.x));
+    const V = len(rel);
+    const rm = len(ship.r);
+    const gear = ship.legs ?? ship.belly;
+    const hFeet = rm - aim.groundRadius - gear.foot;
+    const s = { t: ship.t, r: { ...ship.r }, v: { ...ship.v }, nose: noseOf(ship.q) };
+    if (this.phase === 'entry') {
+      const air = ship.airNow;
+      const inAir = !!air || rm - body.def.radius < (airOf(body.def)?.top ?? 0);
+      // The bank: solved every few seconds (in the air), rolled toward at a finite rate.
+      const every = V < ENTRY.vLate ? ENTRY.everyLate : ENTRY.every;
+      // The density filter: the air's push as felt, over the model's, smoothed (from 50 Pa, where the reading is good).
+      if (air && air.q > 50) {
+        const model = density(modelAir(airOf(body.def)!), air.h);
+        const k0 = run.k ?? 1;
+        run.k = k0 + (air.rho / model - k0) * Math.min(1, 1 / 10);
+      }
+      if (ship.t - run.bank.solved >= (inAir ? every : 60)) solveBank(body, aim, this.entryVehicle(), s, run.bank);
+      // The airbrake: lit where a full burn, the air still helping, stops her over the aim.
+      const g = body.def.mu / (rm * rm);
+      const aD = air ? len(air.accel) : 0;
+      if (air && (aD <= 1.05 * g || hFeet < 3000)) {
+        const fall = Math.max(0, -air.vUp);
+        if (hFeet <= brakeHeight(fall, Math.min(aD, 3 * g), ENTRY.brakeShare * ship.accelNow - g)) {
+          this.phase = 'airbrake';
+          ship.setTrim(null);
+          ship.setFree(true);
+          run.tf = undefined;
+          this.status = `${this.name}: airbrake`;
+          return;
+        }
+      }
+      const tick = inAir ? (V < ENTRY.vLate ? 0.5 : 1) : 10;
+      const dt = Math.min(tick, Math.max(0.01, t - ship.t));
+      rollBank(run.bank, dt);
+      ship.setTrim(liftTrim(run.alpha, run.bank.now));
+      c.main = 0;
+      this.idle = 0;
+      ship.gear = false;
+      const miss = Number.isFinite(run.bank.down) ? `, ${(Math.hypot(run.bank.down, run.bank.cross) / 1e3).toFixed(1)} km off` : '';
+      this.status = `${this.name}: ${inAir ? `entry, bank ${(run.bank.now / D).toFixed(0)}°${miss}` : `coasting to the air${miss}`}`;
+      ship.advance(ship.t + dt);
+      return;
+    }
+    // The airbrake.
+    const drag = ship.airNow ? { ...ship.airNow.accel } : vec3();
+    const cmd = guideAirBrake(body, aim, gear, ship.accelNow, s, drag);
+    if (cmd.hGate < 2) {
+      this.phase = 'terminal';
+      return;
+    }
+    this.steer(cmd.dir);
+    c.main = cmd.throttle;
+    ship.gear = !((ship.airNow?.q ?? 0) > 0.5 * AIR_RULES.tearQ);
+    this.idle = 0;
+    this.status = `${this.name}: airbrake, ${hFeet.toFixed(0)} m, ${(-(ship.airNow?.vUp ?? 0)).toFixed(0)} m/s down`;
+    ship.advance(Math.min(t, ship.t + SURFACE_TICK));
+    if (ship.landed) {
+      this.phase = 'down';
+      this.finish(ship.touchdown ? `Down: ${ship.touchdown.reason}` : `Down at ${this.name}`);
+    }
+  }
+
+  /** One step of the climb through air (entry.ts guideAirAscent). */
+  private airAscentStep(t: number): void {
+    const ship = this.ship, p = this.airAscent!;
+    const s = { t: ship.t, r: { ...ship.r }, v: { ...ship.v }, nose: noseOf(ship.q) };
+    const a = ship.airNow;
+    const cmd = guideAirAscent(p, this.phase as AirAscentPhase, s, ship.accelNow, a?.q ?? 0, a ? airAscentAxial(a.accel, s.nose) : 0);
+    this.phase = cmd.phase;
+    this.status = `Lift-off: ${cmd.status}`;
+    if (cmd.phase === 'orbit') {
+      ship.controls.main = 0;
+      ship.setFree(false);
+      this.finish(`In orbit round ${this.body.def.name}, ${this.name.replace(/^orbit /, '')}`);
+      return;
+    }
+    // Legs in before the air's push can tear them off (AIR_RULES.tearQ; the climb leads nose first, so the drive does not shelter them).
+    if (!ship.landed && (cmd.phase !== 'rise' || (ship.airNow?.q ?? 0) > 300)) ship.gear = false;
+    const err = Math.acos(clamp(dot(s.nose, cmd.dir), -1, 1));
+    this.steer(cmd.dir);
+    ship.controls.main = cmd.throttle;
+    ship.controls.thrust.x = ship.controls.thrust.y = ship.controls.thrust.z = 0;
+    const turning = err > 0.5 * Math.PI / 180 || len(ship.w) > 0.002;
+    const tick = cmd.throttle > 0 ? SURFACE_TICK : turning ? 0.25 : clamp(cmd.wait, 0.25, 20);
+    this.idle = cmd.throttle > 0 || turning ? 0 : cmd.wait;
+    ship.advance(Math.min(t, ship.t + tick));
+  }
+
+  /** What the entry guidance is doing (space.air.entryState): phase, bank, predicted miss, load and heating. */
+  entryReport(): { phase: SurfacePhase; bankDeg: number; bankCmdDeg: number; missDownKm: number; missCrossKm: number; predicted: string; reversals: number; g: number; heatKw: number; peakG: number; peakHeatKw: number; predPeakG: number } | null {
+    const run = this.entry;
+    if (!run) return null;
+    const a = this.ship.airNow;
+    return {
+      phase: this.phase, bankDeg: run.bank.now / D, bankCmdDeg: run.bank.cmd / D,
+      missDownKm: run.bank.down / 1e3, missCrossKm: run.bank.cross / 1e3, predicted: run.bank.end, reversals: run.bank.reversals,
+      g: a ? Math.hypot(a.gAxial, a.gLateral) : 0, heatKw: a ? Math.max(a.heat.tail, a.heat.nose, a.heat.belly, a.heat.side) / 1e3 : 0,
+      peakG: this.ship.airPeak.g, peakHeatKw: this.ship.airPeak.heat / 1e3, predPeakG: run.bank.peakG,
+    };
   }
 
   /** One step of the small-rock guidance: the thrusters push, the nose holds square to the site. */
@@ -607,8 +873,8 @@ export class SurfacePilot {
     const z = bodyFrame(this.body, ship.t).z;
     const n = unit(cross(ship.r, ship.v));
     if (Math.acos(Math.min(1, Math.abs(dot(n, z)))) <= EQUATORIAL) {
-      this.phase = 'deorbit';
-      ship.setFree(true);
+      this.phase = this.entry ? 'entry-plan' : 'deorbit';
+      ship.setFree(!this.entry);
       return;
     }
     if (this.aligns >= 3) {
@@ -656,8 +922,8 @@ export class SurfacePilot {
     const ship = this.ship, body = this.body, mu = body.def.mu;
     const now = this.offTrack(ship.t, ship.r, ship.v);
     if (now.miss <= TRACK_MISS) {
-      this.phase = 'deorbit';
-      ship.setFree(true);
+      this.phase = this.entry ? 'entry-plan' : 'deorbit';
+      ship.setFree(!this.entry);
       return;
     }
     if (this.aligns >= 3) {

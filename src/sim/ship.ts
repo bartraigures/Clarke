@@ -29,6 +29,7 @@ import {
   NO_PUSH, airGridStep, airHeight, coldSkin, coolTo, copySample, flyAir, newSample, quatOf, sampleAt, skinStepAll,
   type AirCtx, type AirSample, type Attitude, type Push, type Skin,
 } from './airflight';
+import type { AirRating } from './worldground';
 
 /** A planned burn: a time, and a delta-v in the orbit's own frame, m/s. */
 export interface ManeuverNode {
@@ -581,6 +582,8 @@ export class Ship {
   // ----- in air (aero.ts, airflight.ts) -----
   /** Her shape for drag, lift and heating (shipclass.ts fitClass sets it; the default is the Packet's). */
   aero: AeroShape = PACKET_AERO;
+  /** The hardest air she may come down through (worldground.ts AirRating; fitClass sets it; the Packet's by default). */
+  airRating: AirRating = 'mild';
   /** Cargo and fittings aboard, kg (shipclass.ts keeps it with her load): counted in her mass in air. */
   loadKg = 0;
   /**

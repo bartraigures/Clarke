@@ -36,6 +36,7 @@
 // counted; the caps keep it rare); fuel is bought at departure, not tracked.
 import { vec3, type Vec3 } from './kepler';
 import type { Body, System } from './system';
+import { airSeverity } from './worldground';
 import type { SurfaceSite } from './surface';
 import { CALORIC_FRACTION, GOODS, goodById, listPrice, shipTraffic, type Economy, type GoodId } from './trade';
 
@@ -91,6 +92,8 @@ export function solPorts(sys: System, bases: readonly SurfaceSite[]): Port[] {
   }
   for (const s of bases) {
     if (!sys.has(s.body)) continue;
+    // Bases under fast thick air (Earth's) are served by lighters, not by the system's traffic.
+    if (airSeverity(sys.get(s.body).def) === 'thick') continue;
     out.push({ id: s.id, name: s.name, kind: 'surface', body: sys.get(s.body), lat: s.lat, lon: s.lon, ground: s.groundRadius, market: s.id });
   }
   for (const w of WORKINGS) {
