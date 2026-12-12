@@ -228,10 +228,12 @@ export class BoulderCatalogue {
   /**
    * The `n` boulders nearest heliocentric point `pos` at time t, within
    * `radius`, nearest first. `orbitOf` gives a boulder's orbit now (a moved
-   * one's new orbit; null: its own). Whole fields are skipped by their
-   * parent's distance; moved boulders are always looked at.
+   * one's new heliocentric orbit, or where it is, heliocentric, if a push
+   * has carried it round another body; null: its own; false: gone from the
+   * world, sold or mined away). Whole fields are skipped by their parent's
+   * distance; moved boulders are always looked at.
    */
-  near(pos: Vec3, t: number, n: number, radius: number, orbitOf: (fb: FieldBoulder) => Elements | null = () => null): { fb: FieldBoulder; pos: Vec3; vel: Vec3; distance: number }[] {
+  near(pos: Vec3, t: number, n: number, radius: number, orbitOf: (fb: FieldBoulder) => Elements | { pos: Vec3; vel: Vec3 } | null | false = () => null): { fb: FieldBoulder; pos: Vec3; vel: Vec3; distance: number }[] {
     const out: { fb: FieldBoulder; pos: Vec3; vel: Vec3; distance: number }[] = [];
     const pp = vec3();
     for (const f of this.fields) {
@@ -240,9 +242,10 @@ export class BoulderCatalogue {
       const skip = len(sub(pp, pos)) > f.extent + radius;
       for (const fb of f.boulders) {
         const moved = orbitOf(fb);
-        if (skip && !moved) continue;
-        const p = vec3(), v = vec3();
-        stateAt(moved ?? fb.def.elements!, SUN_MU + fb.def.mu, t, p, v);
+        if (moved === false || (skip && !moved)) continue;
+        let p = vec3(), v = vec3();
+        if (moved && 'pos' in moved) (p = { ...moved.pos }), (v = { ...moved.vel });
+        else stateAt(moved ?? fb.def.elements!, SUN_MU + fb.def.mu, t, p, v);
         const d = len(sub(p, pos));
         if (d <= radius) out.push({ fb, pos: p, vel: v, distance: d });
       }

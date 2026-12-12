@@ -15,7 +15,7 @@ import {
 import { judgeLanding } from './landings';
 import {
   PUSH_WINDOW, clampRefusal, gatedThrust, judgeClamp, pushPhase, moveRock, pushDirection, pushGate, pushRule, pushWindow, rockMass,
-  pushBudget, type Grapple, type PushBudget, type PushDirName, type PushGate, type PushReport,
+  pushBudget, rehomeRock, type Grapple, type PushBudget, type PushDirName, type PushGate, type PushReport,
 } from './grapple';
 import { RAMA_FLOOR, attitudeInBody, carriedBy, inShipAxes, isVisitor, spinVector, toBody, visitorBasis } from './rama';
 import { PACKET_DRY_KG, PACKET_PROP_KG, HAB_STEP, HAB_STEP_LOW, apparentG, axial, floorContact, habStep, within, type FloorContact } from './spinhab';
@@ -171,7 +171,7 @@ function firstEncounter(parent: Body, el: Elements, c: Body, t0: number, tMax: n
  * through the parent's air top is an event too ('air'): a ship is flown
  * through the air from there (the autopilot's planning leaves it out).
  */
-export function findEvent(parent: Body, el: Elements, t0: number, air = false): Event {
+export function findEvent(parent: Body, el: Elements, t0: number, air = false, skip: Body | null = null): Event {
   const mu = parent.def.mu;
   let best: Event = { t: t0 + (el.e < 1 ? period(el.a, mu) : 20 * YEAR), kind: 'orbit', body: null };
   if (periapsis(el) < parent.def.radius) {
@@ -188,7 +188,7 @@ export function findEvent(parent: Body, el: Elements, t0: number, air = false): 
     if (t !== null && t < best.t) best = { t, kind: 'exit', body: parent.parent };
   }
   for (const c of parent.children) {
-    if (!(c.soi > 0) || c.def.frame) continue; // stations have no gravity to be captured by; a boulder's frame is entered on request
+    if (!(c.soi > 0) || c.def.frame || c === skip) continue; // stations have no gravity to be captured by; a boulder's frame is entered on request; (skip: a pushed rock is not captured by itself)
     const t = firstEncounter(parent, el, c, t0, best.t);
     if (t !== null && t < best.t) best = { t, kind: 'enter', body: c };
   }
@@ -352,7 +352,7 @@ export interface FlightState {
 }
 
 /** Move a state across an SOI boundary if it has crossed one. Returns true if the parent changed. */
-function rehome(s: FlightState): boolean {
+function rehome(s: FlightState, skip: Body | null = null): boolean {
   const { r, v } = s;
   const d = Math.hypot(r.x, r.y, r.z);
   if (d > s.parent.soi) {
@@ -361,7 +361,7 @@ function rehome(s: FlightState): boolean {
     return true;
   }
   for (const c of s.parent.children) {
-    if (!(c.soi > 0) || c.def.frame) continue;
+    if (!(c.soi > 0) || c.def.frame || c === skip) continue;
     const ce = c.def.elements!;
     // Cheap rejection: not within the band of radii this child ever occupies.
     if (Math.abs(d - ce.a) > ce.a * ce.e + c.soi) continue;
@@ -613,6 +613,8 @@ export class Ship {
   rockVersion = 0;
   /** While pushing a rock: the pair's state round the rock's parent (the rock's centre), integrated under the drive. */
   private pair: FlightState | null = null;
+  /** While clamped and coasting: when the rock's rails next cross a sphere of influence, for the orbit it was found on. */
+  private pairEvent: { el: Elements; parent: Body; t: number; to: Body | null } | null = null;
 
   private event: Event;
 
@@ -1667,6 +1669,18 @@ export class Ship {
         continue;
       }
       const tBurn = this.armed && this.node ? Math.max(this.burnStart(), this.t) : Infinity;
+      // Coasting, the pair rides the rock's rails until they cross a sphere of influence: there it changes parent.
+      const soi = this.pairSoi();
+      if (soi && soi.t <= Math.min(tBurn, tTarget)) {
+        this.t = Math.max(this.t, soi.t);
+        const s = this.pairNow();
+        this.pair = s;
+        if (soi.to === this.parent.parent!.parent) exitFrame(s.parent, s.r, s.v, s.t), (s.parent = soi.to!);
+        else enterFrame(soi.to!, s.r, s.v, s.t), (s.parent = soi.to!);
+        this.rehomePair();
+        this.pair = null;
+        continue;
+      }
       if (tBurn <= tTarget) {
         this.t = tBurn;
         this.startBurn();
@@ -1702,6 +1716,7 @@ export class Ship {
         thrustStep(rock.orbitMu, s.r, s.v, mean, 0, dt);
         s.t += dt;
         this.t = s.t;
+        if (rehome(s, rock)) this.rehomePair();
         this.pushFiring = false;
         return;
       }
@@ -1728,6 +1743,7 @@ export class Ship {
     thrustStep(rock.orbitMu, s.r, s.v, mean, a, dt);
     s.t += dt;
     this.t = s.t;
+    if (rehome(s, rock)) this.rehomePair(); // pushed across a sphere of influence: the rock goes round its new parent
     this.pushFiring = f.on > 0;
     this.dvSpent += f.spent;
     if (burn) burn.remaining -= f.along;
@@ -1746,6 +1762,37 @@ export class Ship {
       this.flushPair();
       this.pair = null;
     }
+  }
+
+  /**
+   * The next sphere-of-influence crossing on the rock's rails while she rides
+   * it (found once per orbit): into a planet's or moon's sphere, or out of its
+   * parent's. Null if none comes before it has gone once round.
+   */
+  private pairSoi(): { t: number; to: Body | null } | null {
+    const rock = this.parent, home = rock.parent, el = rock.def.elements;
+    if (!home || !el) return null;
+    const c = this.pairEvent;
+    if (!c || c.el !== el || c.parent !== home) {
+      const ev = findEvent(home, el, this.t, false, rock);
+      const cross = (ev.kind === 'enter' || ev.kind === 'exit') && ev.body;
+      this.pairEvent = { el, parent: home, t: cross ? ev.t : Infinity, to: cross ? ev.body : null };
+    }
+    const e = this.pairEvent!;
+    return e.to ? { t: e.t, to: e.to } : null;
+  }
+
+  /**
+   * The pair's state (this.pair) has crossed into another body's sphere of
+   * influence (its parent already changed): the rock goes round that body
+   * from here (grapple.ts rehomeRock). She rides it as before.
+   */
+  private rehomePair(): void {
+    const s = this.pair!, rock = this.parent;
+    rehomeRock(rock, s.parent, elementsFromState(s.r, s.v, s.parent.def.mu + rock.def.mu, s.t));
+    this.pairEvent = null;
+    this.rockVersion++;
+    this.version++;
   }
 
   /** Write the pushed pair's state back as the rock's orbit (it rides those rails again from here). */
@@ -1930,6 +1977,7 @@ export function predictFrom(
   accel: number,
   maxPatches = 12,
   air?: AirPredict,
+  skip: Body | null = null,
 ): Patch[] {
   const patches: Patch[] = [];
   let { parent, el, t } = start;
@@ -1938,7 +1986,7 @@ export function predictFrom(
   const r = vec3(), v = vec3();
 
   while (patches.length < maxPatches) {
-    const ev = findEvent(parent, el, t, !!air);
+    const ev = findEvent(parent, el, t, !!air, skip);
     const node = nodes[0];
     if (node) {
       const tIgnite = Math.max(ignitionTime(node, accel), t);
@@ -2029,8 +2077,10 @@ function shapePush(rock: Body, L: Landed, t: number, b: PushBurn, accel: number)
  * 2,000th of the push, so a weeks-long push is drawn quickly: within a step
  * the window's pulses are spread evenly (the step's impulse is exact, only
  * its timing inside the step is smoothed; metres over a few hours, not
- * visible at an orbit's scale). It never changes frame: the rock rides its
- * parent's rails, as every body does.
+ * visible at an orbit's scale). The pushes are drawn round the rock's parent
+ * now; the coast after the last is drawn on patched conics, through the
+ * spheres of influence the pair would be carried into (Ship.advanceClamped
+ * carries the rock across them: grapple.ts rehomeRock).
  */
 export function predictPair(ship: Ship, maxPatches = 12): Patch[] {
   const rock = ship.parent, home = rock.parent!, L = ship.landed!;
@@ -2096,7 +2146,8 @@ export function predictPair(ship: Ship, maxPatches = 12): Patch[] {
     t = tt;
     planned = true;
   }
-  patches.push({ parent: home, el, t0: t, t1: t + (el.e < 1 ? period(el.a, mu) : YEAR), end: 'orbit', next: null, planned });
+  // After the last push the pair coasts on patched conics, into and out of spheres of influence as the rock would be carried.
+  for (const p of predictFrom({ parent: home, el, t }, [], accel, Math.max(1, maxPatches - patches.length), undefined, rock)) patches.push({ ...p, planned: p.planned || planned });
   return patches;
 }
 
