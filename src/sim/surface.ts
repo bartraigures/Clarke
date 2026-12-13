@@ -364,6 +364,25 @@ export function terrainRange(map: HeightMap, bodyRadius: number): TerrainRange {
 export const MOON_TERRAIN: TerrainRange = { min: -8593, max: 10448 };
 
 /**
+ * Mars's relief as installed (mars_height.bin, built by tools/mola/build.mjs
+ * from the MOLA global topography, heights over the areoid put on the mean
+ * radius), measured: lowest -8135 m (Hellas), highest +21159.5 m (Olympus Mons).
+ */
+export const MARS_TERRAIN: TerrainRange = { min: -8135, max: 21159.5 };
+
+/**
+ * Every body with a measured height map installed (public/textures/<id>_height.json
+ * + .bin, read by main.ts), with the range of its samples over the mean
+ * radius: the one list. Such a body's ground is the map (sim/landings.ts
+ * heightMapGround), its globe is drawn from the map (main.ts loadTerrain, lit
+ * by <id>_normal.jpg), and its bases are placed by hand (worldground.ts
+ * SOL_BASES `at` with a groundRadius; Midbay Hard here), since they must not
+ * depend on whether the map has arrived yet. The range is known before the
+ * map is fetched, so the safe orbits and the landing guidance never wait for it.
+ */
+export const HEIGHT_MAP_TERRAIN: ReadonlyMap<string, TerrainRange> = new Map([['moon', MOON_TERRAIN], ['mars', MARS_TERRAIN]]);
+
+/**
  * Lowest safe circular-orbit height above the MEAN radius for a body whose
  * ground reaches terrain.max: the peaks plus a margin (5 km, or 0.5% of the
  * radius if more). The ship's physics treats the body as a smooth ball; this

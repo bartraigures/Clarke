@@ -18,7 +18,8 @@ import { PACKET_TANK, fuelQuote } from './trade';
 import { shipFuel } from './loading';
 import { fmtSpeed } from '../ui/format';
 import { SurfacePilot, autopilotRefusal, choosePad } from './surfacepilot';
-import { generatedGround, registerSites, sitesOn, descentFor, terrainOf } from './landings';
+import { heightMapGround, registerSites, sitesOn, descentFor, terrainOf } from './landings';
+import { installedHeightMap } from './testmaps';
 import { systemSites, type GeneratedSite } from './worldground';
 import { MIDBAY, TOUCHDOWN, bodyFrame, levelledFor, pointFrame, terrainGround, type HeightMap } from './surface';
 
@@ -250,7 +251,7 @@ describe('the lighter, flown by the landing autopilot', () => {
     registerSites(systemSites({ defs: SOL }));
     const mars = sys.get('mars');
     const site = sitesOn('mars')[0] as GeneratedSite;
-    const ground = generatedGround(mars.def)!;
+    const ground = heightMapGround(mars.def, installedHeightMap('mars')); // MOLA's Mars, as main.ts builds it
     const height = descentFor(mars, site.groundRadius, L.accel).orbit;
     const { ship } = lighterOver(sys, mars, site.lat, site.lon, height, -2.4, t);
     ship.groundOf = (b) => (b === mars ? ground : null);

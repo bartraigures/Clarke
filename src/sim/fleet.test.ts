@@ -15,7 +15,8 @@ import { applyPairLoad } from './grapple';
 import { SHIP_PORT } from './docking';
 import { decode, encode, migrate, placesOf, resolveSnapshot, takeSnapshot, SectionRegistry, SAVE_VERSION } from '../save';
 import { SurfacePilot, ascentNeed, choosePad, descentNeed } from './surfacepilot';
-import { generatedGround, registerSites, sitesOn, descentFor, terrainOf } from './landings';
+import { heightMapGround, registerSites, sitesOn, descentFor, terrainOf } from './landings';
+import { installedHeightMap } from './testmaps';
 import { systemSites, type GeneratedSite } from './worldground';
 import { bodyFrame, pointFrame, TOUCHDOWN } from './surface';
 
@@ -321,7 +322,7 @@ describe('the pinnace on Mars, flown by the landing autopilot', () => {
     registerSites(systemSites({ defs: SOL }));
     const body = sys.get('mars');
     const site = sitesOn('mars')[0] as GeneratedSite;
-    const ground = generatedGround(body.def)!;
+    const ground = heightMapGround(body.def, installedHeightMap('mars')); // MOLA's Mars, as main.ts builds it
     const L = SHIP_CLASSES.lander;
     // A pinnace in a circular equatorial orbit over the site, nose prograde.
     const f = bodyFrame(body, t), up = pointFrame(body, site.lat, site.lon, 0, t).up, z = f.z;

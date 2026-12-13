@@ -4,8 +4,10 @@
 // guidance needs. Pure and DOM-free, like surface.ts and worldground.ts,
 // which it joins:
 //
-//   * the Moon keeps its measured height map (surface.ts terrainGround, built
-//     by main.ts once the map is fetched) and Midbay Hard;
+//   * bodies with a measured height map (surface.ts HEIGHT_MAP_TERRAIN: the
+//     Moon, Mars) have it as their ground (heightMapGround, built by main.ts
+//     once the map is fetched) and bases placed by hand (Midbay Hard,
+//     worldground.ts SOL_BASES);
 //   * every other body a ship can land on (worldground.ts landability) gets
 //     worldground's generated ground, levelled under its generated bases;
 //   * bodies that cannot be landed on yet (atmospheres, giants, the lumpy
@@ -17,7 +19,7 @@
 // nothing; the grounds are memoised per body and site list.
 import type { BodyDef } from './sol';
 import {
-  MIDBAY, MOON_TERRAIN, PACKET_GEAR, TOUCHDOWN, classifyTouchdown, minSafeOrbitHeight,
+  HEIGHT_MAP_TERRAIN, MIDBAY, PACKET_GEAR, TOUCHDOWN, classifyTouchdown, minSafeOrbitHeight,
   type Contact, type Gear, type Ground, type HeightMap, type SurfaceSite, type TerrainRange, type Touchdown,
 } from './surface';
 import type { Body } from './system';
@@ -27,8 +29,8 @@ import { deckOf, judgeDeck } from './aerostat';
 import { SUTTON_GRAVES, airOf, density, steadyLimit, suttonGraves } from './aero';
 import { attachHeightMap, descentOptions, groundFor, isLumpy, judgeTouchdown, landability, surfaceAt, terrainRangeOf, type AirRating, type Landability, type SurfaceInfo } from './worldground';
 
-/** Bodies whose ground is a measured height map (main.ts fetches it): their bases and terrain are set here by hand. */
-export const HEIGHT_MAP_BODIES = new Set(['moon']);
+/** Bodies whose ground is a measured height map (main.ts fetches it; surface.ts HEIGHT_MAP_TERRAIN): their bases are set by hand, their range is measured. */
+export const HEIGHT_MAP_BODIES: ReadonlySet<string> = new Set(HEIGHT_MAP_TERRAIN.keys());
 export const usesHeightMap = (def: BodyDef) => HEIGHT_MAP_BODIES.has(def.id);
 
 const sites = new Map<string, SurfaceSite>([[MIDBAY.id, MIDBAY]]);
@@ -62,8 +64,8 @@ export const landingRule = (def: BodyDef, accel = 9.81, rating?: AirRating): Lan
 
 /** Highest and lowest ground, m from the mean radius. */
 export function terrainOf(def: BodyDef): TerrainRange {
-  if (def.id === 'moon') return MOON_TERRAIN;
-  if (HEIGHT_MAP_BODIES.has(def.id)) return { min: 0, max: 0 };
+  const measured = HEIGHT_MAP_TERRAIN.get(def.id);
+  if (measured) return measured;
   if (isLumpy(def)) return rockRange(def.id, def.radius);
   return terrainRangeOf(def);
 }
@@ -132,21 +134,13 @@ export function judgeLanding(c: Contact, body: Body, gear: Gear = PACKET_GEAR): 
 /**
  * What the landing guidance needs on a body: the parking orbit's height over
  * the mean radius, the descent orbit's low point over the aim's ground, and
- * the share of thrust the braking is planned at. The Moon keeps the figures
- * it was tuned with (50 km, 15 km or 3 km over the peaks, 0.6); every other
+ * the share of thrust the braking is planned at. Height-map bodies keep the
+ * Moon's figures as tuned (50 km, 15 km or 3 km over the peaks, 0.6); every other
  * body worldground.ts descentOptions (sized to its peaks, gentler on small
  * slow worlds).
  */
 export function descentFor(body: Body, aimGroundRadius: number, accel: number): { orbit: number; periapsis: number; share: number } {
   const def = body.def;
-  if (HEIGHT_MAP_BODIES.has(def.id)) {
-    const terrain = terrainOf(def);
-    return {
-      orbit: Math.max(50e3, minSafeOrbitHeight(body, terrain) + 10e3),
-      periapsis: Math.max(15000, def.radius + terrain.max + 3000 - aimGroundRadius),
-      share: 0.6,
-    };
-  }
   if (isLumpy(def)) {
     // A big rock (Psyche, Vesta): as any world, but over the rock's own peaks (its long ends).
     const range = rockRange(def.id, def.radius), R = def.radius;
@@ -155,7 +149,13 @@ export function descentFor(body: Body, aimGroundRadius: number, accel: number): 
     const vp = Math.sqrt(def.mu / (aimGroundRadius + periapsis));
     return { orbit: Math.max(50e3, safe + 10e3), periapsis, share: Math.max(0.03, Math.min(0.6, (vp * vp) / (2 * accel * 4 * periapsis))) };
   }
-  const o = descentOptions(def, aimGroundRadius, accel);
+  // Over the measured peaks on a height-map body (the Moon's figures as tuned; at Mars over Olympus Mons, 21 km).
+  const measured = HEIGHT_MAP_TERRAIN.get(def.id);
+  const o = measured ? {
+    orbit: Math.max(50e3, minSafeOrbitHeight(body, measured) + 10e3),
+    periapsis: Math.max(15000, def.radius + measured.max + 3000 - aimGroundRadius),
+    share: 0.6,
+  } : descentOptions(def, aimGroundRadius, accel);
   const air = airLimits(def);
   return air ? { ...o, orbit: Math.max(o.orbit, air.orbit), periapsis: Math.max(o.periapsis, air.periapsis + def.radius - aimGroundRadius) } : o;
 }
