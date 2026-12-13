@@ -48,7 +48,7 @@ export interface LiftSurface {
   sweep: number;
   taper: number;
   tc: number;
-  /** Aerodynamic centre of the root (a fin: its foot), body axes, m. */
+  /** Aerodynamic centre of the root (a fin: its foot; a fin with y set stands there, its rudder acting the same way as a central fin's), body axes, m. */
   at: Vec3;
   /** Dihedral, rad (wing and tailplane), incidence and tip washout (twist, nose down at the tip), rad. */
   dihedral: number;
@@ -61,10 +61,18 @@ export interface LiftSurface {
   e: number;
   /** Strips each side (a fin: strips in all). */
   strips: number;
-  /** Its control surface: effectiveness tau (about 0.5 at 30% chord), largest deflection, rad, and the strips it covers (outermost `from` share of the semi-span and out). */
-  ctrl?: { tau: number; max: number; from?: number };
-  /** Flaps across the inner `flapSpan` share of the semi-span (wing only). */
+  /**
+   * Its control surface: effectiveness tau (about 0.5 at 30% chord), largest
+   * deflection, rad, and the strips it covers (outermost `from` share of the
+   * semi-span and out). A wing's with `pitch` set are elevons: they take the
+   * elevator command too (times `pitch`) mixed with the ailerons', the sum
+   * held within their stops.
+   */
+  ctrl?: { tau: number; max: number; from?: number; pitch?: number };
+  /** Flaps (or slats) across the inner `flapSpan` share of the semi-span (wing only). */
   flapSpan?: number;
+  /** Section pitching moment about the quarter chord at zero lift (reflex: positive, nose up), on its own area and chord. */
+  cm0?: number;
 }
 
 /** Flap notches (docs/wings.md 2.1): per notch its deflection, rad, the zero-lift shift (rad of alpha), the CLmax added, CD0 added and the section pitching moment (negative: nose down). */
@@ -152,51 +160,54 @@ export interface WingClass {
 }
 
 /**
- * The gig (docs/wings.md 5): 21 m long, 26 m span, 26 t, a high straight
- * wing of 70 m^2 with 3 deg dihedral and slotted flaps, a T-tail (tailplane
- * 13 m^2 at 10 m, fin 11.5 m^2 at 9.5 m), four 2.8 m ducted fans on tilting
- * nacelles at the wing, 100 MW of caloric heat. Her centre of mass is 0.5 m
- * behind the wing's aerodynamic centre: about a 10% static margin.
+ * The gig (docs/wings.md 5, art/concepts/gig-sheet.png): a tailless blended
+ * flying wing, 26 m span, 16 m long at the centre, 26 t. The planform
+ * (render/ships/gig.ts GIG_PLANFORM: 200 m^2 with the centre body) flies here
+ * as its equivalent trapezoid of the same area, span, mean chord and
+ * quarter-chord line: 33 deg of quarter-chord sweep, taper 0.12, 4 deg of
+ * washout and a reflexed section (Cm0 +0.025) so she trims with the elevons
+ * near neutral, 2 deg of dihedral. Elevons over the outer 65% of the span
+ * do pitch and roll; two tip fins with rudders (winglets, 4 m^2 each, 6.5 m
+ * behind her centre of mass) give yaw. No flaps on a tailless wing (their
+ * nose-down moment cannot be trimmed): the three notches are leading-edge
+ * slats, full span, more CLmax for little moment. Four buried lift fans and
+ * two tilting cruise fans, 100 MW of caloric heat, the same disc area as
+ * before (sim/airbreather.ts sees one thrust axis: the cruise fans' tilt).
  */
 export const GIG: WingClass = {
   id: 'gig',
   name: 'Gig',
   mass: 26000,
-  inertia: { x: 3.2e5, y: 3.9e5, z: 7.3e5 },
-  sref: 70,
-  cref: 70 / 26,
+  inertia: { x: 3.8e5, y: 4.4e5, z: 8.0e5 },
+  sref: 202,
+  cref: 9.5,
   bref: 26,
   surfaces: [
     {
-      kind: 'wing', S: 70, b: 26, sweep: 0, taper: 0.5, tc: 0.12, at: { x: 1.0, y: 0, z: 1.4 },
-      dihedral: 3 * D, incidence: 2 * D, twist: 2 * D, clMax: 1.34, cd0: 0.008, e: 0.8, strips: 4,
-      ctrl: { tau: 0.5, max: 20 * D, from: 0.75 }, flapSpan: 0.75,
+      kind: 'wing', S: 202, b: 26, sweep: 33 * D, taper: 0.12, tc: 0.12, at: { x: 2.6, y: 0, z: 0.3 },
+      dihedral: 2 * D, incidence: 1.5 * D, twist: 4 * D, clMax: 1.35, cd0: 0.0075, e: 0.82, strips: 6, cm0: 0.005,
+      ctrl: { tau: 0.5, max: 30 * D, from: 0.4, pitch: 1 }, flapSpan: 1,
     },
-    {
-      kind: 'htail', S: 13, b: 7.6, sweep: 5 * D, taper: 0.6, tc: 0.1, at: { x: -9.0, y: 0, z: 5.0 },
-      dihedral: 0, incidence: -1 * D, twist: 0, clMax: 1.2, cd0: 0.008, e: 0.8, strips: 1,
-      ctrl: { tau: 0.5, max: 25 * D },
-    },
-    {
-      kind: 'fin', S: 11.5, b: 4.2, Aeff: 2.3, sweep: 25 * D, taper: 0.7, tc: 0.1, at: { x: -8.5, y: 0, z: 1.8 },
+    ...[1, -1].map((side): LiftSurface => ({
+      kind: 'fin', S: 3.8, b: 2.6, Aeff: 1.8, sweep: 35 * D, taper: 0.53, tc: 0.09, at: { x: -6.3, y: side * 13, z: 0.72 },
       dihedral: 0, incidence: 0, twist: 0, clMax: 1.1, cd0: 0.008, e: 0.8, strips: 1,
       ctrl: { tau: 0.5, max: 25 * D },
-    },
+    })),
   ],
-  // CD0 0.022 on 70 m^2 (1.54 m^2 in all): 0.56 wing, 0.10 tailplane, 0.09 fin, the rest hull, nacelles, gear pods.
-  fuselage: { cdA: 0.79, side: 75, plan: 60, cdc: 1.0, at: { x: -1, y: 0, z: 0 }, length: 20, munk: 38, mcrit: 0.72 },
+  // CD0 0.0092 on 202 m^2 (1.86 m^2 in all): 1.52 wing and centre body, 0.06 fins, the rest cruise-fan pods, canopy, louvre seams, gear doors.
+  fuselage: { cdA: 0.28, side: 40, plan: 8, cdc: 1.0, at: { x: -1, y: 0, z: 0 }, length: 16, munk: 10, mcrit: 0.75 },
   flaps: {
-    deg: [0, 10, 25, 40],
-    shift: [0, 2.2 * D, 4.6 * D, 6.5 * D],
-    dClMax: [0, 0.33, 0.68, 1.05],
-    dCd0: [0, 0.004, 0.018, 0.045],
-    cm: [0, -0.03, -0.07, -0.1],
+    deg: [0, 10, 20, 30],
+    shift: [0, -0.5 * D, -1 * D, -1.5 * D],
+    dClMax: [0, 0.14, 0.27, 0.38],
+    dCd0: [0, 0.002, 0.006, 0.012],
+    cm: [0, -0.003, -0.006, -0.01],
   },
   limit: [3.8, -1.5],
   crushBar: 5,
   engine: {
     heat: 100e6, pr: 8, T4: 1600, etaC: 0.85, etaT: 0.9, fanEff: 0.85, area: 4 * Math.PI * 1.4 * 1.4,
-    tip: 260, tipMach: 0.9, capK: 0.25, fade: [0.85, 1.0], tiltMax: 95 * D, tiltRate: 8 * D, pivot: { x: 0, y: 0, z: 0.4 }, maxAirT: 500,
+    tip: 260, tipMach: 0.9, capK: 0.25, fade: [0.85, 1.0], tiltMax: 95 * D, tiltRate: 8 * D, pivot: { x: 0, y: 0, z: 0.3 }, maxAirT: 500,
   },
   puff: 0.6,
   ctrlRate: 40 * D,
@@ -322,7 +333,7 @@ export function stripsOf(cls: WingClass): Strip[] {
         const sx = s.at.x - dist * Math.tan(s.sweep);
         const px = sx;
         let py = 0, pz = s.at.z, ny = 0, nz = 1;
-        if (s.kind === 'fin') { pz = s.at.z + dist; ny = 1; nz = 0; }
+        if (s.kind === 'fin') { py = s.at.y; pz = s.at.z + dist; ny = 1; nz = 0; }
         else {
           py = side * dist * Math.cos(s.dihedral);
           pz = s.at.z + dist * Math.sin(s.dihedral);
@@ -437,10 +448,14 @@ export function wingAero(cls: WingClass, inp: AeroIn, out: AeroOut = newAeroOut(
     if (Vp2 < 1e-12) continue;
     const Vp = Math.sqrt(Vp2);
     let shift = st.inc;
-    let clMax = s.clMax, cd0 = s.cd0, cm = 0;
+    let clMax = s.clMax, cd0 = s.cd0, cm = s.cm0 ?? 0;
     if (st.kind === 'wing') {
-      if (st.flap) { shift += fShift; clMax += fCl; cd0 += fCd; cm = fCm; }
-      if (st.ctl && s.ctrl) shift += st.ctl * s.ctrl.tau * s.ctrl.max * inp.ail;
+      if (st.flap) { shift += fShift; clMax += fCl; cd0 += fCd; cm += fCm; }
+      if (st.ctl && s.ctrl) {
+        // Ailerons (+ on the left for a right roll); elevons add the elevator (stick back: trailing edges up, less lift out there, behind her: nose up).
+        const d = st.ctl * inp.ail - (s.ctrl.pitch ?? 0) * inp.elev;
+        shift += s.ctrl.tau * s.ctrl.max * Math.max(-1, Math.min(1, d));
+      }
     } else if (st.kind === 'htail') {
       shift -= eps;
       if (s.ctrl) shift -= s.ctrl.tau * s.ctrl.max * inp.elev; // stick back: trailing edge up, the tail pushes down

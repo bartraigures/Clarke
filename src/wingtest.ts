@@ -1,7 +1,8 @@
 // A winged test craft for the console (docs/wings.md W0-W2), before the gig
-// is a class (W4): `space.wings`. Drop a gig-shaped craft into the air of a
-// world at a height and speed, trimmed, and watch her fly (a grey
-// placeholder model: fuselage, wing, T-tail and four nacelles that tilt).
+// is a class (W4): `space.wings`. Drop a gig into the air of a world at a
+// height and speed, trimmed, and watch her fly (the flying-wing model of
+// render/ships/gig.ts: elevons, rudders, cruise-fan pods, louvres, lift-fan
+// rotors and gear driven from her controls).
 // Not saved. Flown by sim/wingflight.ts on the warp-invariant grid; the
 // game's warp is capped by her (x100 free, x10,000 in cruise).
 import * as THREE from 'three/webgpu';
@@ -10,6 +11,7 @@ import type { Body, System } from './sim/system';
 import { airOf } from './sim/aero';
 import { inertialToFixed, latLon, type Ground } from './sim/surface';
 import { GIG, wingEnvelope, type Envelope } from './sim/wing';
+import { buildGig, elevonAngles, poseGig } from './render/ships/gig';
 import './sim/airbreather';
 import {
   advanceWing, dropWing, handsOn, wingCtx, wingPlace, wingReadout, wingWarpRate,
@@ -29,45 +31,20 @@ export interface WingTestDeps {
   attach: (name: string, object: THREE.Object3D, pos: Vec3) => { focus: () => void; remove: () => void };
 }
 
-/** The grey placeholder: body axes x forward, y left, z up, origin at the centre of mass. */
-function placeholder(): { root: THREE.Group; nacelles: THREE.Object3D[] } {
-  const root = new THREE.Group();
-  root.name = 'wingtest';
-  const mat = new THREE.MeshStandardMaterial({ color: 0x9a9da2, roughness: 0.6, metalness: 0.2 });
-  const box = (sx: number, sy: number, sz: number, x: number, y: number, z: number) => {
-    const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat);
-    m.position.set(x, y, z);
-    root.add(m);
-    return m;
-  };
-  box(19, 3.0, 3.2, -0.5, 0, 0); // fuselage
-  box(3.6, 3.0, 2.4, 9.5, 0, -0.2).scale.set(1, 0.8, 0.8); // nose
-  box(2.7, 26, 0.35, 1.0, 0, 1.75); // wing
-  box(1.9, 7.6, 0.25, -9.0, 0, 5.0); // tailplane (T-tail)
-  box(2.7, 0.3, 4.2, -8.8, 0, 3.0); // fin
-  const nacelles: THREE.Object3D[] = [];
-  for (const y of [-8, -4, 4, 8]) {
-    const pivot = new THREE.Group();
-    pivot.position.set(1.0, y, 1.75);
-    const duct = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.4, 2.2, 20, 1, true), mat);
-    duct.rotation.z = -Math.PI / 2; // its axis along x (the thrust's axis at tilt 0)
-    (duct.material as THREE.Material).side = THREE.DoubleSide;
-    pivot.add(duct);
-    root.add(pivot);
-    nacelles.push(pivot);
-  }
-  for (const y of [-2.5, 2.5]) box(1.2, 0.8, 1.6, 2, y, -2.2); // gear pods
-  return { root, nacelles };
-}
-
 interface Flown {
   c: WingCraft;
   ctx: WingCtx;
   body: Body;
   pos: Vec3;
   view: { focus: () => void; remove: () => void };
-  model: ReturnType<typeof placeholder>;
+  model: THREE.Group;
+  /** Shown state: gear 0 up .. 1 down, fan rotor angle; wall-clock seconds of the last frame. */
+  gear: number;
+  spin: number;
+  wall: number;
 }
+
+const D2 = (x: number) => x * x * (3 - 2 * x);
 
 export function createWingTest(d: WingTestDeps) {
   let flown: Flown | null = null;
@@ -89,8 +66,19 @@ export function createWingTest(d: WingTestDeps) {
     const p = wingPlace(f.c, t);
     f.pos.x = f.body.pos.x + p.x; f.pos.y = f.body.pos.y + p.y; f.pos.z = f.body.pos.z + p.z;
     const q = f.c.q;
-    f.model.root.quaternion.set(q[0], q[1], q[2], q[3]);
-    for (const n of f.model.nacelles) n.rotation.y = -f.c.ctl.tilt; // up: about -y turns x towards z
+    f.model.quaternion.set(q[0], q[1], q[2], q[3]);
+    // Her moving parts, from her control positions (the same mix the sim flies).
+    const now = performance.now() / 1000, dt = f.wall ? Math.min(0.1, Math.max(0, now - f.wall)) : 0;
+    f.wall = now;
+    const ctl = f.c.ctl;
+    f.spin = (f.spin + dt * (3 + 45 * ctl.throttle)) % (Math.PI * 2000);
+    const low = f.c.hover !== null || ctl.tilt > 45 * D || wingReadout(f.ctx, f.c).clear < 150;
+    f.gear = Math.max(0, Math.min(1, f.gear + (low ? 1 : -1) * 0.25 * dt));
+    const [elevL, elevR] = elevonAngles(ctl.elev, ctl.ail);
+    const rudMax = GIG.surfaces.find((s) => s.kind === 'fin')?.ctrl?.max ?? 0;
+    poseGig(f.model, {
+      elevL, elevR, rudder: ctl.rud * rudMax, tilt: ctl.tilt, louvre: D2(Math.max(0, Math.min(1, (ctl.tilt - 10 * D) / (35 * D)))), gear: f.gear, spin: f.spin,
+    });
   }
 
   /** The game's warp cap while she flies (Infinity: none). */
@@ -152,10 +140,11 @@ export function createWingTest(d: WingTestDeps) {
       }
       const ctx = wingCtx(b, air, t, groundOf(b));
       const c = dropWing(ctx, t, { lat: lat ?? 0, lon: lon ?? 0, h: km * 1e3, V: ms, heading: (opts.heading ?? 90) * D, hold: opts.hold ?? ms > 0, flap: opts.flap });
-      const model = placeholder();
+      const model = buildGig();
       const pos = vec3();
-      const view = d.attach('Test gig', model.root, pos);
-      flown = { c, ctx, body: b, pos, view, model };
+      const view = d.attach('Test gig', model, pos);
+      const low = ms === 0 || wingReadout(ctx, c).clear < 150;
+      flown = { c, ctx, body: b, pos, view, model, gear: low ? 1 : 0, spin: 0, wall: 0 };
       tick();
       view.focus();
       const env = wingEnvelope(b.def, GIG);

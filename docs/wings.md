@@ -8,7 +8,7 @@ Figures marked *(game)* come from a throwaway script on the game's own air table
 
 **What the player will be able to do**
 
-- Buy or hire a **gig** at a base or float on a world with air. It is a small winged craft with four tilting ducted fans, 26 m span, 26 t, 2 crew plus 6 passengers or 5 t of cargo.
+- Buy or hire a **gig** at a base or float on a world with air. It is a small tailless flying wing (since 2026-12-13: see "The gig as a flying wing" below) with four buried lift fans and two tilting cruise fans, 26 m span, 26 t, 2 crew plus 6 passengers or 5 t of cargo.
 - Fly her **by hand** with stick-style pitch, roll and yaw, throttle, flaps, trim and gear, using the keyboard or a touch stick on the iPhone. She has an airspeed, angle-of-attack, vertical-speed and attitude HUD, and a chase camera.
 - **Take off and land** on a strip at a base (rolling), or **vertically** anywhere, including the decks of floating stations. Fans tilt up for hover and forward for flight.
 - **Autopilot**: hold altitude, heading and speed; fly to a base or float; approach and land on a strip or vertically. Cruise under time warp.
@@ -18,14 +18,14 @@ Figures marked *(game)* come from a throwaway script on the game's own air table
 
 | World | Verdict *(game)* |
 |---|---|
-| **Titan** | Easiest place in the system: flaps stall 9 m/s at the ground, hover T/W 19 |
-| **Earth** | Good: stall 51 m/s, hover T/W 1.5 at sea level, cruise 8 km at M 0.75 |
-| **Venus 50-55 km** | Good: stall 52 m/s, hover T/W 1.33 at the float's decks |
-| **Generated thick-air worlds** | 98% flyable (stall under 90 m/s); 63% allow hover |
+| **Titan** | Easiest place in the system: slats stall 7.4 m/s at the ground, hover T/W 19 |
+| **Earth** | Good: stall 41 m/s, hover T/W 1.5 at sea level, cruise 8 km at M 0.75 |
+| **Venus 50-55 km** | Good: stall 43 m/s, hover T/W 1.33 at the float's decks |
+| **Generated thick-air worlds** | 100% flyable (stall under 90 m/s); 86% allow hover (my sample of 200) |
 | **Uranus, Neptune 3-5 bar** | Flyable, hover T/W 1.4-1.9 (later, with giant floats) |
 | **Saturn** | Wing-borne only at 5 bar; no hover (T/W 0.99) |
-| **Mars, Pluto, Triton** | No: Mars flaps stall is 278 m/s (Mach 1.2) |
-| **Jupiter** | No: 2.3 g at the clouds; stall 212 m/s at 1 bar |
+| **Mars, Pluto, Triton** | No: Mars slats stall is 227 m/s (Mach 1.0) |
+| **Jupiter** | No: stall 173 m/s at 1 bar, 99 m/s at her 5 bar rating (2.3 g at the clouds) |
 
 **The gig is world-bound** in the first build: she never reaches orbit. On Titan a later "orbit pod" (stage W7) makes her a true single-stage spaceplane, needing about 2.2 km/s. Earth and Venus orbit would need a Lighter-sized hydrogen load, so no.
 
@@ -35,6 +35,17 @@ Figures marked *(game)* come from a throwaway script on the game's own air table
 - **W1** `sim/wingflight.ts`: 13-state RK4 with Euler's equations and per-class inertia (scaled with mass), fixed 1/32 s steps on the grid. Holds (height, speed, heading) fly her free (attitude by dynamic inversion of the surfaces' moments) until settled, then as a trimmed point mass on grid steps up to 2 s. `advanceWing` takes whole steps only, so any frame length gives exactly the same state (tested: 0 m apart at 1/60 s and 1.7 s frames). Warp caps x100 free, x10,000 cruise (`wingWarpRate`). Turn co-ordination on by default for hand flying.
 - **W2** `sim/airbreather.ts`: Brayton cycle from the gas (ram included), momentum-theory fans, tip-speed cap, Mach fade 0.85-1.0, caloric burned (2.5e15 J/kg). Tilting nacelles at 8 deg/s; puffers past 30 deg tilt. Hover reuses `surface.ts guideHoverTo` with the fans' axis as the "nose" (`thrustAttitude`).
 - Console hooks `space.wings` (`src/wingtest.ts`, grey placeholder, not saved): `envelope(body)`, `levels(body)`, `drop(body, km, ms, {heading, hold, lat, lon, flap})`, `state()`, `hold({km, ms, heading})`, `hands({elev, ail, rud, throttle, tilt, flap})`, `kick(degS, axis)`, `hover(east, north, up)`, `coord(on)`, `remove()`, `craft()`.
+
+### The gig as a flying wing (2026-12-13)
+
+Owner: "The flier looks crappy. Render one with openai that looks good then work off that. Smooth curved lines of a flying wing". Three renders (`art/concepts/gig-hero.png` over Titan, `gig-hover.png` on her fans over a pad, `gig-sheet.png` top, side and front views) came out as one consistent design; **the design sheet is the one followed** (with the hero render for the look): a blended wing with a bulbous centre body and a wrap-round cockpit band at the nose, about 40 deg of leading-edge sweep outboard, a near-straight trailing edge with elevons, canted tip fins, four louvred lift fans buried in the inner wing, two cruise fans in pods on the aft body, white paint with grey composite on the spine, leading edges and elevons. The renders' registration letters were left off (no big numerals or lettering).
+
+- **Model** `render/ships/gig.ts` (`buildGig`, `poseGig`, `elevonAngles`): the skin is one smooth height field over the planform (`leX`, `teX`: a cubic blend from the nose into straight outer edges; NACA four-digit sections 19% thick at the centre for the cabin, 12.5% at the body join, 9% at the tip; 2 deg dihedral). Lift-fan holes with duct walls, rims, louvres (instanced, open with the pods' tilt) and rotors (instanced, spin with throttle); elevons and rudders on their hinge lines; cruise pods tilt about their pivot; tricycle gear folds into the body (doors and bays shown with it down); cockpit glazing, seams (ramp, hatch, panels), stencils (NO STEP, LIFT FAN - KEEP CLEAR, CREW ACCESS, CARGO RAMP, TOW, FAN INTAKE - KEEP CLEAR), nav lights, strobes, beacons, eight bleed-air puffer ports (`markNozzle`). About 62,000 triangles, 42 draw calls. Headless test and previews: `render/ships/gig.test.ts` (`SHIP_PREVIEW=<folder>` writes PNGs).
+- **Flight data** `sim/wing.ts GIG`: no tail. The planform (202 m² with the centre body; the old straight wing was 70 m²) flies as its equivalent trapezoid: span 26 m, taper 0.12, 33 deg quarter-chord sweep, 4 deg washout, a slightly reflexed section (Cm0 +0.005), 2 deg dihedral, section CLmax 1.35. Elevons over the outer 60% of the span take both pitch and roll (`ctrl.pitch`; the sum is held within the stops), 30 deg each way. Two tip fins (3.8 m² each, 6.3 m behind the centre of mass) with rudders; their strips stand at the tips (`at.y`). The flap notches are **leading-edge slats** (a tailless wing cannot trim flaps' nose-down moment). Static margin 5.6% of the 9.5 m mean chord; elevons -0.14 (a little trailing edge down) in cruise at Earth 3 km, 150 m/s. Inertia 3.8e5 / 4.4e5 / 8.0e5 kg m². Engine figures unchanged (the same 24.6 m² of fan disc: four 2.5 m lift fans and two 1.7 m cruise fans in the model).
+- **What moved**: trimmed CLmax 1.04 clean, 1.20 with slats (was 1.50 / 2.29: elevon trim costs lift), but the wing loading is a third of before, so stall speeds fell (Earth 44.5 / 41 m/s, was 63 / 51). Best L/D 15.1 (was 16.6-17). Earth flyable to 12.9 km (was about 10). Top speeds within a few % (power-limited).
+- **Stall**: full back stick alone only mushes her (the elevons, trailing edges up, keep the outer wing flying; the centre third stalls and the nose drops): benign, as tailless wings with washout are. With full rudder as well a wing drops (39 deg of bank); centred controls recover in about 3 s for 135 m. The test now asks for back stick with rudder.
+- Dutch roll still damped (last 5 s within 19% of the peak; the fins are close to the centre of mass, so less margin than the T-tail had).
+- Not modelled: the fins' 12 deg cant (flown upright), spanwise flow on the swept wing (no sweep dihedral effect), the separate lift fans and cruise fans (one thrust axis at the pivot, as before: the model's lift fans sit about 1 m behind the centre of mass, the cruise pods 8.5 m; in the game's model the fans would be throttled differentially).
 
 **Measured against the plan** (tests `wing.test.ts`, `wingflight.test.ts`): stall clean/flaps and best-L/D speeds within 2% of 3.3 on every world listed; hover T/W 1.50, 0.85, 1.33, 18.7, 3.2, 1.64, 0.99 as 3.3; shaft efficiency Earth 35.7%, Venus 27.4%, Titan 39.2%, Uranus 40.9%; holds 10 min on Earth, Titan and Venus within 0.01 m; full back stick stalls her, a wing drops into a spin, centred controls at idle recover in about 10 s for 820 m; hover 60 m across on Earth and Titan ends within 0.3 m. Cost about 13 µs a free step on desktop (plan guessed 2-3): x100 is about 0.7 ms a frame.
 
@@ -213,15 +224,17 @@ What the gig does there:
 
 | World, height | Stall clean / flaps m/s | Best L/D speed | Hover T/W | Top speed |
 |---|---|---|---|---|
-| Earth 0 km | 63 / 51 | 90 (M 0.26) | 1.50 | 291 (M 0.86) |
-| Earth 8 km | 96 / 78 | 138 (M 0.45) | 0.85 | 282 (M 0.92) |
-| Venus 54 km | 65 / 52 | 93 (M 0.34) | 1.33 | 240 (M 0.88) |
-| Titan 0 km | 11 / 9 | 16 (M 0.08) | 18.7 | 171 (M 0.86) |
-| Titan 40 km | 30 / 24 | 43 (M 0.25) | 3.2 | 170 (M 0.98) |
-| Mars 0 km | 344 / 278 | — | 0.04 | none |
-| Uranus 3 bar | 70 / 56 | 100 (M 0.14) | 1.64 | 369 (M 0.53) |
-| Saturn 5 bar | 89 / 72 | 128 (M 0.11) | 0.99 | 423 (M 0.37) |
-| Jupiter 1 bar | 263 / 212 | 377 | 0.11 | — |
+| Earth 0 km | 44.5 / 41 | 86 (M 0.25) | 1.50 | 281 (M 0.82) |
+| Earth 8 km | 68 / 63 | 132 (M 0.43) | 0.85 | 271 (M 0.88) |
+| Venus 54 km | 46 / 43 | 89 (M 0.33) | 1.33 | 238 (M 0.87) |
+| Titan 0 km | 8 / 7.4 | 15.5 (M 0.08) | 18.7 | 170 (M 0.86) |
+| Titan 40 km | 21 / 19.6 | 41 (M 0.24) | 3.2 | 160 (M 0.92) |
+| Mars 0 km | 244 / 227 | — | 0.04 | none |
+| Uranus 3 bar | 49 / 46 | 96 (M 0.14) | 1.64 | 340 (M 0.49) |
+| Saturn 5 bar | 63 / 59 | 123 (M 0.11) | 0.99 | 392 (M 0.34) |
+| Jupiter 1 bar | 186 / 173 | 361 | 0.11 | — |
+
+(2026-12-13: the flying-wing gig, game figures; "flaps" are leading-edge slats. The plan's straight-wing figures were 63 / 51, 96 / 78, 65 / 52, 11 / 9, 30 / 24, 344 / 278, 70 / 56, 89 / 72, 263 / 212 m/s. The ground rolls below are the plan's and will come out shorter with the lower stall speeds.)
 
 Top speed is set by drag rise, not power. Power needed at the best L/D speed is 0.03 MW (Titan) to 2.1 MW (Earth 8 km), a small part of what the fans can take.
 
@@ -343,19 +356,19 @@ The same keys as hand flying everywhere else, with winged meanings where the old
 
 | | |
 |---|---|
-| Size | 21 m long, 26 m span, 6.5 m tall (gear down) |
-| Wing | 70 m², aspect ratio 9.7, high straight wing, 3° dihedral, slotted flaps |
-| Tail | T-tail: tailplane 13 m² at 10 m, fin 11.5 m² at 9.5 m |
+| Size | 16 m long (centre body; 16.3 m with the pods), 26 m span, 5.9 m tall over the fins (gear down) |
+| Wing | (2026-12-13) blended flying wing, 202 m² with the centre body, aspect ratio 3.3, 40° leading-edge sweep outboard, 4° washout, 2° dihedral, elevons, leading-edge slats (was: 70 m², aspect ratio 9.7, high straight wing, slotted flaps) |
+| Tail | none: two canted tip fins with rudders, 3.8 m² each, 6.3 m behind the centre of mass (was: T-tail) |
 | Mass | 20 t dry: structure 8.5, wing and tail 4, four fan units with exchangers 4, core and shielding 1.5, gear 1, cabin and systems 1 |
 | Load | 6 t: crew 2, up to 6 passengers, or 5 t of cargo; 26 t gross. Vertical take-off needs hover T/W 1.3 (the Lighter's lift-off rule): 26 t from a Venus deck, 30 t at Earth sea level. Rolling from a strip: 32 t |
-| Engines | four 2.8 m tilting ducted fans, 100 MW caloric heat; bleed-air puffers for hover |
-| Inertia | Ixx 3.2e5, Iyy 3.9e5, Izz 7.3e5 kg·m² at 26 t |
+| Engines | four 2.5 m lift fans under louvres in the inner wing and two 1.7 m cruise fans in tilting pods (the same 24.6 m² of disc), 100 MW caloric heat; bleed-air puffers for hover |
+| Inertia | Ixx 3.8e5, Iyy 4.4e5, Izz 8.0e5 kg·m² at 26 t |
 | Structure | +3.8 / −1.5 Earth g limit |
 | Air rating | thick (no shield; subsonic) |
 | Price | 60,000 cr; hire 200 cr a day (pinnace 45,000, Lighter 120,000) |
 | Sold at | yards of bases and floats on worlds where `wingEnvelope` says she flies: Holdfast Landing, Marline Hard, Foreshore Staithe, Leeway Float, and generated bases with yards |
 
-- **Look**: white thermal paint and bare aluminium, a deep fuselage with a rear ramp, a high straight wing with four ducted fans in tilting nacelles at mid-span, T-tail, tricycle gear with big low-pressure tyres, functional markings only.
+- **Look** (2026-12-13, `art/concepts/gig-sheet.png`): a blended flying wing, white thermal paint with bare grey composite on the walkway spine, leading edges and elevons, a wrap-round cockpit band at the nose, a belly cargo ramp, louvred lift fans in the inner wing, two cruise-fan pods on the aft body, canted tip fins, tricycle gear, functional markings only. (Was: a straight-wing, T-tail design.)
 - **Streamlined**: she flies in air, so shape follows physics.
 
 **How she ferries.** She stays on her world.

@@ -43,14 +43,16 @@ describe('wings W0: coefficients', () => {
     expect(s.CD).toBeCloseTo(1.2 + 0.008, 6); // broadside: the flat plate
   });
 
-  it('the gig: trimmed CLmax 1.5 clean and 2.3 with full flaps, best L/D 16.6 (docs/wings.md 2.1), a 10% static margin', () => {
+  it('the gig (a flying wing): trimmed CLmax 1.04 clean and 1.2 with full slats, best L/D 15.1 (docs/wings.md 2.1), a 4-7% static margin, elevons near neutral in cruise', () => {
     const clean = polarOf(GIG, 0, 0.2), flaps = polarOf(GIG, fullFlap(GIG), 0.2);
     console.log(`gig: CLmax clean ${clean.clMax.toFixed(3)} (alpha ${(clean.alphaMax * 57.3).toFixed(1)} deg), flaps ${flaps.clMax.toFixed(3)}; L/D max ${polarOf(GIG, 0, 0.3).ldMax.toFixed(2)} at CL ${polarOf(GIG, 0, 0.3).clBest.toFixed(3)}`);
-    expect(clean.clMax).toBeGreaterThan(1.47);
-    expect(clean.clMax).toBeLessThan(1.53);
-    expect(flaps.clMax).toBeGreaterThan(2.25);
-    expect(flaps.clMax).toBeLessThan(2.35);
-    expect(Math.abs(polarOf(GIG, 0, 0.3).ldMax / 16.6 - 1)).toBeLessThan(0.03);
+    expect(clean.clMax).toBeGreaterThan(1.0);
+    expect(clean.clMax).toBeLessThan(1.08);
+    expect(flaps.clMax).toBeGreaterThan(1.15);
+    expect(flaps.clMax).toBeLessThan(1.25);
+    expect(Math.abs(polarOf(GIG, 0, 0.3).ldMax / 15.1 - 1)).toBeLessThan(0.03);
+    // A tailless wing: no tail surfaces at all.
+    expect(GIG.surfaces.some((s) => s.kind === 'htail')).toBe(false);
     // Static margin: -dCm/dCL at a trimmed cruise (Earth 3 km, 150 m/s).
     const rho = 0.909, a = 328, V = 150, W = GIG.mass * 9.79;
     const t = trimFor(GIG, rho, a, V, W, 0);
@@ -59,23 +61,24 @@ describe('wings W0: coefficients', () => {
     const hi = liftDragAt(GIG, rho, a, V, t.alpha + 0.01, t.elev, 0), lo = liftDragAt(GIG, rho, a, V, t.alpha - 0.01, t.elev, 0);
     const sm = ((hi.My - lo.My) / (q * GIG.sref * GIG.cref)) / ((hi.L - lo.L) / (q * GIG.sref));
     console.log(`static margin ${(sm * 100).toFixed(1)}% of the mean chord; trim alpha ${(t.alpha * 57.3).toFixed(2)} deg, elevator ${t.elev.toFixed(3)}`);
-    expect(sm).toBeGreaterThan(0.07);
-    expect(sm).toBeLessThan(0.13);
+    expect(sm).toBeGreaterThan(0.04);
+    expect(sm).toBeLessThan(0.07);
+    expect(Math.abs(t.elev)).toBeLessThan(0.3);
   });
 });
 
 describe('wings W0: stall and best-glide speeds per world (docs/wings.md 3.3)', () => {
   // [world, km or null, bar, stall clean, stall flaps, best L/D speed]
   const cases: [string, number | null, number | undefined, number, number, number | null][] = [
-    ['earth', 0, undefined, 63, 51, 90],
-    ['earth', 8, undefined, 96, 78, 138],
-    ['venus', 54, undefined, 65, 52, 93],
-    ['titan', 0, undefined, 11, 9, 16],
-    ['titan', 40, undefined, 30, 24, 43],
-    ['mars', 0, undefined, 344, 278, null],
-    ['uranus', null, 3, 70, 56, 100],
-    ['saturn', null, 5, 89, 72, 128],
-    ['jupiter', null, 1, 263, 212, 377],
+    ['earth', 0, undefined, 44.5, 41.4, 86],
+    ['earth', 8, undefined, 68, 63, 132],
+    ['venus', 54, undefined, 46, 43, 89],
+    ['titan', 0, undefined, 8, 7.4, 15.5],
+    ['titan', 40, undefined, 21, 19.6, 41],
+    ['mars', 0, undefined, 244, 227, null],
+    ['uranus', null, 3, 49, 46, 96],
+    ['saturn', null, 5, 63, 59, 123],
+    ['jupiter', null, 1, 186, 173, 361],
   ];
   for (const [id, km, bar, sc, sf, ld] of cases) {
     it(`${id} ${km !== null ? `${km} km` : `${bar} bar`}: stall ${sc} / ${sf} m/s${ld ? `, best L/D ${ld}` : ''} (within 4%)`, () => {
@@ -99,17 +102,17 @@ describe('wings W0: the envelope of any world', () => {
       expect(e.flyable, id).toBe(false);
       expect(e.refusal, id).toMatch(/\d/);
     }
-    expect(wingEnvelope(def('mars')).refusal).toMatch(/air too thin, stall 2[67]\d m\/s \(Mach 1\.[12]\)/);
+    expect(wingEnvelope(def('mars')).refusal).toMatch(/air too thin, stall 2[23]\d m\/s \(Mach 1\.0\)/);
     expect(wingEnvelope(def('moon')).flyable).toBe(false);
     // Venus: flyable only well up (the ground is too hot and crushing): from her 5 bar rating, about 37 km, up.
     const v = wingEnvelope(def('venus'));
     expect(v.band![0]).toBeGreaterThan(30e3);
     expect(v.levels.find((l) => l.h === v.band![0])!.p).toBeLessThanOrEqual(5e5 * (1 + 1e-9));
-    // Earth: from the ground up to about 10 km (flaps stall 90 m/s).
+    // Earth: from the ground up to about 13 km (slats stall 90 m/s).
     const e = wingEnvelope(def('earth'));
     expect(e.band![0]).toBe(0);
-    expect(e.band![1]).toBeGreaterThan(9e3);
-    expect(e.band![1]).toBeLessThan(12e3);
+    expect(e.band![1]).toBeGreaterThan(11e3);
+    expect(e.band![1]).toBeLessThan(15e3);
     for (const id of ['earth', 'venus', 'titan', 'saturn', 'uranus', 'mars', 'jupiter']) {
       const w = wingEnvelope(def(id));
       console.log(`${id}: ${w.flyable ? `flyable ${(w.band![0] / 1e3).toFixed(1)}-${(w.band![1] / 1e3).toFixed(1)} km` : w.refusal}; ref ${(w.ref!.h / 1e3).toFixed(1)} km ${(w.ref!.p / 1e5).toFixed(2)} bar, hover T/W ${w.hoverTW.toFixed(2)}, ceiling ${(w.ceiling / 1e3).toFixed(1)} km`);

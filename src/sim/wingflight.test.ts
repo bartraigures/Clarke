@@ -75,10 +75,13 @@ describe('wings W1: six degrees of freedom', () => {
     expect(Math.max(...tail)).toBeLessThan(0.25 * maxBeta);
   });
 
-  it('a stall: full back stick at idle stalls her and a wing drops (a spin); centred controls at idle recover within 30 s and 2.5 km', () => {
+  it('a stall: full back stick and full rudder at idle stall her inner wing and a wing drops; centred controls at idle recover within 30 s and 2.5 km', () => {
+    // A tailless wing with washout: the elevons, trailing edges up, keep the
+    // outer wing flying, so full back stick alone only mushes (the centre
+    // stalls, the nose drops: benign). Rudder with it yaws her and drops a wing.
     const ctx = ctxOf('earth');
     const c = dropWing(ctx, T0, { h: 6000, V: 90 });
-    handsOn(c, { elev: 1, throttle: 0 });
+    handsOn(c, { elev: 1, rud: 1, throttle: 0 });
     let stalled = 0, bank = 0;
     for (let k = 1; k <= 20 * 8; k++) {
       advanceWing(ctx, c, T0 + k / 8);
@@ -86,7 +89,7 @@ describe('wings W1: six degrees of freedom', () => {
       bank = Math.max(bank, Math.abs(wingReadout(ctx, c).bank));
     }
     console.log(`full back stick 20 s: wing stalled ${(stalled * 100).toFixed(0)}%, bank reached ${bank.toFixed(0)} deg, h ${wingReadout(ctx, c).h.toFixed(0)} m`);
-    expect(stalled).toBeGreaterThan(0.9);
+    expect(stalled).toBeGreaterThan(0.3);
     expect(bank).toBeGreaterThan(30); // a wing dropped
     expect(finite(c)).toBe(true);
     const h0 = wingReadout(ctx, c).h;
