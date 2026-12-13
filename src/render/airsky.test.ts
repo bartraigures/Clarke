@@ -9,7 +9,7 @@ import { buildStarSystem, estimateStar } from '../sim/starsystem';
 import type { Catalogue } from '../sim/stars';
 import { airSeverity, landability, seaAt, seaColour, worldOf } from '../sim/worldground';
 import { airOf } from '../sim/aero';
-import { LUT_H, LUT_W, VEIL_N, cloudSky, fillSkyLut, fillVeil, lutRow, skyOf, skyRadiance, skyTransmission, starTint, veilMu, type SkyGas } from './airsky';
+import { LUT_H, LUT_W, VEIL_N, cloudSky, fillSkyLut, fillVeil, lutRow, skyOf, skyRadiance, skyTransmission, starTint, thickAirFactor, veilMu, type SkyGas } from './airsky';
 import { hazeFigures } from './groundcover';
 import { horizonMu } from '../sim/clouds';
 import { GROUND_FLOOR, groundStyle, liftGround } from './grounddetail';
@@ -289,5 +289,34 @@ describe('under and in a cloud deck', () => {
         expect(Math.abs(lum([t[k], t[k + 1], t[k + 2]]) - lum(want))).toBeLessThan(1e-4 + 1e-3 * lum(want));
       }
     }
+  });
+});
+
+describe('thick clear air (Titan): the sky light is what the haze lets down, the ground crisp nearby', () => {
+  it('the sky lights the ground with a fraction of the sunlight, orange; 300 m of air nearly clear, 5 km a veil the ground still shows through', () => {
+    const d = sol('titan'), s = skyOf(d)!, R = d.radius;
+    const z = skyRadiance(s, R, 0, 1, 0.9, 0.9);
+    // Under 4-6 optical depths of haze and gas: the sky light on the ground (pi times the zenith) well under the
+    // sunlight (it was about twice it, a white-out), red over green over blue.
+    expect(Math.PI * z[0]).toBeLessThan(1.2);
+    expect(Math.PI * z[1]).toBeLessThan(0.3);
+    expect(z[0]).toBeGreaterThan(z[1]);
+    expect(z[1]).toBeGreaterThan(z[2]);
+    for (const [h, dist, minT] of [[120, 300, 0.95], [5000, 5000, 0.45]] as const) {
+      const f = hazeFigures(d, h, 0.9, 1)!;
+      const T = Math.exp(-f.beta[1] * dist);
+      expect(T, `T at ${dist} m`).toBeGreaterThan(minT);
+      // The light the air adds over that path against the light from ground of albedo 0.15 lit by the sky and the sun.
+      const ground = (0.15 * (Math.PI * z[1] + 0.9 * skyTransmission(s, R, 0, 0.9)[1])) / Math.PI;
+      const add = f.toSun[1] * (1 - T);
+      // Nearby the veil is a faint tint; 5 km off the ground still shows through it (a quarter or more of what is seen).
+      const share = (ground * T) / (ground * T + add);
+      expect(share, `ground's share of the light at ${dist} m`).toBeGreaterThan(dist < 1000 ? 0.85 : 0.25);
+    }
+  });
+
+  it('thin air (Earth) is left as it was', () => {
+    const d = sol('earth'), s = skyOf(d)!;
+    for (let c = 0; c < 3; c++) expect(thickAirFactor(s, c, 0, 0.9)).toBeGreaterThan(0.97);
   });
 });
