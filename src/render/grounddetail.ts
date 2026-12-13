@@ -86,7 +86,7 @@ import {
 } from 'three/tsl';
 import type { BodyDef } from '../sim/sol';
 import { rangeBearing } from '../sim/surface';
-import { airClassOf, worldOf, type Material } from '../sim/worldground';
+import { airClassOf, craterSurvival, worldOf, type Material } from '../sim/worldground';
 import { SHORE_W, normalReflectance, type Liquid } from '../sim/liquid';
 import { rng } from '../sim/paintcore';
 import { groundCover, snowLine, type GroundCover } from '../sim/groundcover';
@@ -197,6 +197,11 @@ export interface DetailFields {
   size: number;
   /** tex0, tex1, tex2: RGBA, size x size, row 0 at v = 0 (north increasing with the row). */
   tex: [Float32Array, Float32Array, Float32Array];
+  /**
+   * The albedo variation without the fresh craters' bright halos (zero mean, unit spread, size x size), for ground
+   * where craters do not last (premix `craters` under 1). Absent: the halos stay whatever `craters` says.
+   */
+  albPlain?: Float32Array;
 }
 
 /** Periodic value noise: lattice of `P` cells over [0, P), quintic, about -1..1. */
@@ -272,7 +277,7 @@ export function* detailFieldsJob(size = DETAIL_SIZE, seed = 0x5eed1): Generator<
     return true;
   };
   const crater = new Float32Array(n), craterAlb = new Float32Array(n), pebble = new Float32Array(n), ripple = new Float32Array(n);
-  const crack = new Float32Array(n), rope = new Float32Array(n), alb = new Float32Array(n);
+  const crack = new Float32Array(n), rope = new Float32Array(n), alb = new Float32Array(n), albPlain = new Float32Array(n);
   const r = rng(seed);
   const wrap = (v: number) => ((v % S) + S) % S;
 
@@ -339,7 +344,8 @@ export function* detailFieldsJob(size = DETAIL_SIZE, seed = 0x5eed1): Generator<
       const [l1, l2] = vorL(x + 0.5, y + 0.5);
       const dd = l1 + 6 * sc * warp2(u, v);
       rope[k] = 0.7 * sc * Math.sin((2 * Math.PI * dd) / (7 * sc)) * (0.6 + 0.4 * ropeMod(u, v)) - 1.0 * sc * Math.exp(-(((l2 - l1) / (1.5 * sc)) ** 2));
-      alb[k] = 0.6 * albLo(u, v) + 0.25 * albHi(u, v) + 0.12 * (speck() * 2 - 1) + 0.9 * craterAlb[k];
+      albPlain[k] = 0.6 * albLo(u, v) + 0.25 * albHi(u, v) + 0.12 * (speck() * 2 - 1);
+      alb[k] = albPlain[k] + 0.9 * craterAlb[k];
     }
     if (due()) yield;
   }
@@ -350,6 +356,13 @@ export function* detailFieldsJob(size = DETAIL_SIZE, seed = 0x5eed1): Generator<
   for (let k = 0; k < n; k++) m2 += (alb[k] - m) ** 2;
   const sd = Math.sqrt(m2 / n) || 1;
   for (let k = 0; k < n; k++) alb[k] = (alb[k] - m) / sd;
+  // The same without the halos.
+  let pm = 0, pm2 = 0;
+  for (let k = 0; k < n; k++) pm += albPlain[k];
+  pm /= n;
+  for (let k = 0; k < n; k++) pm2 += (albPlain[k] - pm) ** 2;
+  const psd = Math.sqrt(pm2 / n) || 1;
+  for (let k = 0; k < n; k++) albPlain[k] = (albPlain[k] - pm) / psd;
   // Slopes by central differences (wrapping), packed.
   const tex: [Float32Array, Float32Array, Float32Array] = [new Float32Array(n * 4), new Float32Array(n * 4), new Float32Array(n * 4)];
   const slope = (f: Float32Array, x: number, y: number): [number, number] => [
@@ -381,7 +394,7 @@ export function* detailFieldsJob(size = DETAIL_SIZE, seed = 0x5eed1): Generator<
     }
     if (due()) yield;
   }
-  return { size: S, tex };
+  return { size: S, tex, albPlain };
 }
 const fract01 = (x: number) => x - Math.floor(x);
 
@@ -409,15 +422,20 @@ export function mipChain(data: Float32Array, size: number): { data: Float32Array
  * albedo variation (times the family's contrast), crater height (tile units,
  * times its crater weight, for the shadows).
  */
-export function premix(fields: DetailFields, fam: GroundFamily): Float32Array {
+export function premix(fields: DetailFields, fam: GroundFamily, craters = 1): Float32Array {
   const [w0, w1] = GROUND_FAMILIES[fam];
   const [t0, t1, t2] = fields.tex, n = fields.size * fields.size, out = new Float32Array(n * 4);
+  // How much of the crater field lasts (GroundStyle.craters, from the world's air and liquid: sim/worldground.ts
+  // craterSurvival): its bowls, rims and shadow heights scaled by it, the fresh craters' bright halos (which weather
+  // first) by its square. At 1 exactly as before (the airless worlds).
+  const c = Math.max(0, Math.min(1, craters)), wc = w0[0] * c;
+  const plain = c < 1 ? fields.albPlain : undefined, halo = c * c;
   for (let k = 0; k < n; k++) {
     const o = 4 * k;
-    out[o] = t0[o] * w0[0] + t0[o + 2] * w0[1] + t1[o] * w0[2] + t1[o + 2] * w0[3] + t2[o] * w1[0];
-    out[o + 1] = t0[o + 1] * w0[0] + t0[o + 3] * w0[1] + t1[o + 1] * w0[2] + t1[o + 3] * w0[3] + t2[o + 1] * w1[0];
-    out[o + 2] = t2[o + 2] * w1[1];
-    out[o + 3] = t2[o + 3] * w0[0];
+    out[o] = t0[o] * wc + t0[o + 2] * w0[1] + t1[o] * w0[2] + t1[o + 2] * w0[3] + t2[o] * w1[0];
+    out[o + 1] = t0[o + 1] * wc + t0[o + 3] * w0[1] + t1[o + 1] * w0[2] + t1[o + 3] * w0[3] + t2[o + 1] * w1[0];
+    out[o + 2] = (plain ? plain[k] + (t2[o + 2] - plain[k]) * halo : t2[o + 2]) * w1[1];
+    out[o + 3] = t2[o + 3] * wc;
   }
   return out;
 }
@@ -581,12 +599,14 @@ export interface GroundStyle {
   liquid?: Liquid | null;
   /** Drawn hazed without a cover: under a thin air whose haze shows over the close-up ground (render/groundcover.ts hazedGround). */
   haze?: boolean;
+  /** How much of the small-crater field lasts, 0..1 (sim/worldground.ts craterSurvival): 1 airless, ~0.5 Mars, 0 Earth, Titan, Venus. */
+  craters?: number;
 }
 
 export function groundStyle(def: BodyDef): GroundStyle {
   const st = familiesOf(def);
   const cover = groundCover(def);
-  return { ...st, cover, radius: def.radius, liquid: worldOf(def)?.liquid ?? null, haze: !cover && hazedGround(def) };
+  return { ...st, cover, radius: def.radius, liquid: worldOf(def)?.liquid ?? null, haze: !cover && hazedGround(def), craters: craterSurvival(def) };
 }
 
 function familiesOf(def: BodyDef): GroundStyle {
@@ -1135,12 +1155,12 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
   };
   let quality: DetailQuality = initial, wanted = true, ready = false, makingMs = 0;
   let want: GroundStyle | null = null, made = '', mixJob: Generator<void, void, void> | null = null, mixKey = '';
-  const styleKey = (st: GroundStyle) => `${st.primary}|${st.secondaryMaterial ? st.secondary : 'rock'}`;
+  const styleKey = (st: GroundStyle) => `${st.primary}|${st.secondaryMaterial ? st.secondary : 'rock'}|${st.craters ?? 1}`;
   function* remix(fields: DetailFields, st: GroundStyle): Generator<void, void, void> {
     const second: GroundFamily = st.secondaryMaterial ? st.secondary : 'rock';
     const out: { data: Uint16Array }[][] = [];
     for (const fam of [st.primary, second]) {
-      const f = premix(fields, fam);
+      const f = premix(fields, fam, st.craters ?? 1);
       yield;
       out.push(yield* halfMips(f, fields.size));
     }

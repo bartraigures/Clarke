@@ -48,7 +48,7 @@ import { BASE_KEEPOUT } from './baseworks';
 import { SOL_SURFACE, cellEdge, clamp01, craterScales, fbm, hash4, makeNoise, quantile, remix, ridged, rng, seedOf, smooth, surfaceTypeFor, type Noise, type SurfaceType } from './paintcore';
 import type { StationSite } from './trade';
 import { LIQUIDS, SHORE_W, liquidFor, unitAt, type Liquid, type UnitMap, type UnitSample } from './liquid';
-import { isBottomless } from './aero';
+import { airOf, isBottomless, pressure } from './aero';
 import { oceanOf, wellRefusal, wellSpot } from './ocean'; // (ocean.ts imports this file too: used only inside functions)
 import { WELL_HEAD_BIAS } from './well'; // (aero.ts imports this file too: used only inside functions)
 
@@ -339,7 +339,7 @@ function makeWorld(def: BodyDef): World | null {
   const isPhoto = !painted;
   const hm = HEIGHT_MAPS.get(def.id);
   if (hm) return heightMapWorld(def, hm, type, seed, R, g, temp, H, UNIT_MAPS.get(def.id));
-  const ev = evaluator(type, seed, temp, PAINT_WIDTH, R, g, H, isPhoto);
+  const ev = evaluator(type, seed, temp, PAINT_WIDTH, R, g, H, isPhoto, craterSurvival(def));
   const acc: Acc = { paint: 0, m: 0, floor: 0, floorR: 0, rim: 0 };
   const at = (x: number, y: number, z: number, fine: boolean, info?: PointInfo) => {
     acc.rim = 0;
@@ -467,9 +467,8 @@ function heightMapWorld(def: BodyDef, map: HeightMap, type: GroundType, seed: nu
   const smoothR = heightMapSmooth(map);
   // Small craters, the largest 400 m in radius (about a pixel of the 16k photo, so none contradicts it), and
   // roughness from the map's own sample spacing (3.8 km on the Moon) down to the lattice. Under a thick air
-  // (Titan) small craters are few: the air stops the small impactors and wind and rain wear the rest away.
-  const thick = airClassOf(def) === 'thick';
-  const fine = fineDetail(seed, R, g, H, type, (0.3 * R) / 400, thick ? 0.05 : 0.6, 0.8, true, map.width / TAU);
+  // (Titan) small craters are few: the air stops the small impactors and wind and rain wear the rest away (craterSurvival).
+  const fine = fineDetail(seed, R, g, H, type, (0.3 * R) / 400, 0.6 * craterSurvival(def), 0.8, true, map.width / TAU);
   // Seas and lakes from the unit map (sim/liquid.ts), of the liquid the world's temperature allows.
   const liquidKind = units ? liquidFor(temp) : null;
   const liquid = liquidKind ? LIQUIDS[liquidKind] : undefined;
@@ -559,7 +558,7 @@ const craterDt = (g: number, type: GroundType) => Math.min(60e3, Math.max(3e3, 1
  * (every random draw, in order) and its relief sum, and beside it the
  * physical metres.
  */
-function evaluator(type: GroundType, seed: number, T: number, width: number, R: number, g: number, H: number, photo: boolean): Evaluator {
+function evaluator(type: GroundType, seed: number, T: number, width: number, R: number, g: number, H: number, photo: boolean, survive = 1): Evaluator {
   const r = rng(seed);
   const P: CraterPhys = { R, Dt: craterDt(g, type), cap: 0.45 * H };
   // Broad swells and plains: the budget, but no more than the Moon's share of
@@ -575,7 +574,7 @@ function evaluator(type: GroundType, seed: number, T: number, width: number, R: 
     // No relief on the globe; small craters and roughness only, below a texel of the photo.
     const startScale = (0.3 * PHOTO_WIDTH) / TAU;
     const craterD = type === 'airless' ? 0.6 : type === 'ice' ? 0.3 : type === 'desert' ? 0.35 : 0;
-    const fine = fineDetail(seed, R, g, H, type, startScale, craterD, type === 'ice' ? 0.6 : 0.8, true);
+    const fine = fineDetail(seed, R, g, H, type, startScale, craterD * survive, type === 'ice' ? 0.6 : 0.8, true);
     const material: Material = type === 'ice' ? 'ice' : type === 'generic' ? 'rock' : 'regolith';
     // Worlds with water and air (temperate, ocean): soil, and snow where the latitude makes it cold, as the painted ones.
     const wet = type === 'temperate' || type === 'ocean';
@@ -598,7 +597,7 @@ function evaluator(type: GroundType, seed: number, T: number, width: number, R: 
     const density = 0.35 + 0.65 * r();
     const scales = craterScales(width, density);
     r(); // rays
-    const fine = fineDetail(seed, R, g, H, type, 34 * 2.4, 0.7 * density, 1, false);
+    const fine = fineDetail(seed, R, g, H, type, 34 * 2.4, 0.7 * density * survive, 1, false);
     return (x, y, z, f, acc, info) => {
       acc.paint = 0; acc.m = 0; acc.floorR = 0;
       const mf = mariaField(x, y, z);
@@ -640,7 +639,7 @@ function evaluator(type: GroundType, seed: number, T: number, width: number, R: 
     const cdens = 0.15 + 0.35 * r();
     const scales = craterScales(width, cdens).slice(1);
     const capS = Math.sin((Math.min(90, cap) * Math.PI) / 180);
-    const fine = fineDetail(seed, R, g, H, type, 34 * 2.4, 0.7 * cdens, 0.8, false);
+    const fine = fineDetail(seed, R, g, H, type, 34 * 2.4, 0.7 * cdens * survive, 0.8, false);
     return (x, y, z, f, acc, info) => {
       acc.paint = 0; acc.m = 0; acc.floorR = 0;
       for (let k = 0; k < scales.length; k++) craters(x, y, z, scales[k][0], scales[k][1], seed + k * 131, P, acc, true);
@@ -701,7 +700,7 @@ function evaluator(type: GroundType, seed: number, T: number, width: number, R: 
     }
     const cdens = cracked ? 0.1 * r() : 0.15 + 0.4 * r();
     const scales = craterScales(width, cdens);
-    const fine = fineDetail(seed, R, g, H, type, 34 * 2.4, 0.7 * cdens, 0.6, false);
+    const fine = fineDetail(seed, R, g, H, type, 34 * 2.4, 0.7 * cdens * survive, 0.6, false);
     return (x, y, z, f, acc, info) => {
       acc.paint = 0; acc.m = 0; acc.floorR = 0;
       for (let k = 0; k < scales.length; k++) craters(x, y, z, scales[k][0], scales[k][1], seed + k * 71, P, acc, true);
@@ -1122,6 +1121,34 @@ export interface Landability {
 /** Lumpy small bodies (render/rocks.ts isRock): out of scope here. */
 const ROCK_IDS = new Set(['phobos', 'deimos', 'amalthea', 'hyperion', 'proteus', 'eros', 'ida', 'gaspra', 'bennu', 'apophis', 'psyche', 'vesta', 'pallas', 'juno']);
 export const isLumpy = (def: BodyDef) => ROCK_IDS.has(def.id) || def.kind === 'asteroid' || def.kind === 'comet' || (def.kind === 'moon' && def.radius < 220e3);
+
+/** The e-folding surface pressure of the small-crater field (craterSurvival), Pa. */
+export const CRATER_AIR_PA = 1000;
+/** The share of the small-crater field left on ground with running water and weather (a sea world's, under its air). */
+export const CRATER_WET = 0.3;
+
+/**
+ * How much of a world's small-crater field (the ones below a pixel of its
+ * map: tens of m to a few hundred) lasts, 0..1, from its data alone: 1 on
+ * airless ground; under an air, exp(-p0 / CRATER_AIR_PA) for its surface
+ * pressure p0 (the air burns up or slows the small impactors, and wind
+ * fills and planes what does land: Mars, 600 Pa, keeps about half, softened;
+ * Earth, Titan and Venus none); times CRATER_WET on a world with seas and
+ * weather (temperate and ocean types). A rough rule of thumb (CHECK against
+ * crater counts: Mars's small craters are real but shallow and dust-filled;
+ * Earth has a few hundred metre-scale craters in all, Titan almost none).
+ * Used for the fine craters in the ground (worldground.ts fineDetail) and
+ * the close detail's crater layer and bright halos (render/grounddetail.ts).
+ */
+export function craterSurvival(def: BodyDef): number {
+  const air = airOf(def);
+  if (!air || air.bottomless) return 1;
+  const p0 = pressure(air, 0);
+  let s = Math.exp(-Math.max(0, p0) / CRATER_AIR_PA);
+  const type = paintedTypeOf(def)?.type ?? SOL_PHOTO[def.id]?.type ?? null;
+  if (type === 'temperate' || type === 'ocean') s *= CRATER_WET;
+  return s < 1e-4 ? 0 : s;
+}
 
 /**
  * Which kind of air a solid body has: Sol's from what is known (SOL_AIR,

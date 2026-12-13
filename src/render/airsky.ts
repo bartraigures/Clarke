@@ -518,11 +518,16 @@ export const lutRow = (mu: number): number => { const a = Math.asin(Math.max(-1,
 export function fillSkyLut(s: SkyGas, R: number, h: number, muSun: number, out: Float32Array, rows0 = 0, rows1 = LUT_H): void {
   const sinS = Math.sqrt(Math.max(0, 1 - muSun * muSun));
   const cloud = s.clouds.length ? cloudSky(s, R, h, muSun) : undefined;
+  // Clear air over ground: the rows under the horizon's dip take the dip's own light (the ground is drawn over them).
+  // Darkened there, the table's rows (0.8 deg apart at a 3 km dip) blended the dark up over the ground's edge: a
+  // dark hard line along the horizon (seen from the gig, 2026-12-13). Decks and giants' floors keep their own rows.
+  const clamp = s.floor === 0 && !s.clouds.length, muDip = horizonMu(R, h) + 1e-5;
   for (let j = rows0; j < rows1; j++) {
-    const mu = Math.max(-0.999, Math.min(1, lutMu(j / (LUT_H - 1))));
+    const mu0 = Math.max(-0.999, Math.min(1, lutMu(j / (LUT_H - 1))));
+    const mu = clamp ? Math.max(mu0, muDip) : mu0;
     const sinV = Math.sqrt(Math.max(0, 1 - mu * mu));
     const ht = (R + h) * sinV - R;
-    const below = mu >= 0 ? 1 : Math.max(0.05, Math.min(1, ht / 500 + 1));
+    const below = mu >= 0 || clamp ? 1 : Math.max(0.05, Math.min(1, ht / 500 + 1));
     for (let i = 0; i < LUT_W; i++) {
       const phi = (i / (LUT_W - 1)) * Math.PI;
       const c = mu * muSun + sinV * sinS * Math.cos(phi);
