@@ -205,6 +205,17 @@ Then come <b>Your ships</b> (&#9670;), the visiting objects if any, and the star
     Beside the height, <b>lowest</b> shows the lowest safe orbit there (above the highest peaks, or above the air with a margin) and sets it with one tap.
     The autopilot never goes lower: a height typed below it is raised to it, and the panel says so. Parking a big ship that low saves her landers
     propellant going down and back up; the panel says roughly how much.</li>
+  <li><b>Pass over</b> (at a planet or moon): choose one of its bases, or <b>a point</b> by latitude and longitude, and the autopilot lines the orbit up
+    so its ground track passes over it. Once at the height asked for, it turns the orbit's plane with one burn where the old and new planes cross,
+    timed so the turning world carries the place under her; no extra phasing burn is needed. <b>nearest</b> keeps the inclination as close to hers
+    as the place's latitude allows; <b>polar</b> goes over the poles. The line under the row gives the &Delta;v and when she will first pass over it
+    (and, for a big turn, what a dog-leg through a high orbit would cost instead; the autopilot does not fly that). It weighs waiting against &Delta;v
+    (about 1 m/s an hour), so on a slowly turning world it may wait days for the place to come round rather than burn hard.
+    Works when going there, or when already in orbit (choose the same world again). Afterwards the status line keeps saying
+    <em>Passes over &hellip; in &hellip; (cross-track &hellip; km)</em>.
+    Tick <b>time it for a landing</b> to line up for a lander's descent rather than the overflight itself (the descent starts braking short of the place):
+    it is timed for the Lighter or pinnace on her cradle, or for the ship herself. Line up a Barque, launch the lander, and the lander keeps the orbit:
+    her landing autopilot then waits for the lined-up pass and needs no plane change of its own.</li>
   <li><b>At a station:</b> <b>Dock, from</b> a distance (arrive that far off, then dock automatically), <b>Hold at</b> (sit beside it, sharing its orbit),
     or <b>Circle at</b> (loop round it once per orbit).</li>
   <li><b>At a surface base:</b> the autopilot flies to a 50 km orbit over the equator (higher over tall mountains), then lands on a free pad.</li>
