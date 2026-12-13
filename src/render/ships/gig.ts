@@ -139,6 +139,9 @@ interface Kit {
   strobe: THREE.Material;
   amber: THREE.Material;
   decal: THREE.Material;
+  /** Plain lit metals for the instanced and spinning parts (they carry no detail uvs: a detail map would sample one seam texel and go black). */
+  fan: THREE.Material;
+  slat: THREE.Material;
 }
 let kit: Kit | null = null;
 function materials(): Kit {
@@ -156,7 +159,14 @@ function materials(): Kit {
     strobe: glow(0xffffff, 'gig-strobe'),
     amber: glow(0xffb347, 'gig-beacon'),
     decal: decalMaterial(),
+    fan: plain('gig-fan', 0xb4b7bb, 0.4, 0.75),
+    slat: plain('gig-louvre', 0xd4d4d0, 0.5, 0.15),
   });
+}
+function plain(name: string, color: number, roughness: number, metalness: number): THREE.Material {
+  const m = new THREE.MeshStandardMaterial({ color, roughness, metalness });
+  m.name = name;
+  return m;
 }
 
 // Stencils: dark grey on white, in one small atlas (as the lighter's).
@@ -443,7 +453,7 @@ function makeGig(): THREE.Group {
       const [x0, y0] = ring(FAN_R, a0), [x1, y1] = ring(FAN_R, a1);
       const wall = [V(x0, y0, skinZ(x0, y0, true)), V(x1, y1, skinZ(x1, y1, true)), V(x1, y1, skinZ(x1, y1, false)), V(x0, y0, skinZ(x0, y0, false))];
       const n0 = V(-Math.cos(a0), -Math.sin(a0), 0), n1 = V(-Math.cos(a1), -Math.sin(a1), 0);
-      soup.quad(k.dark, wall, [n0, n1, n1, n0]);
+      soup.quad(k.grey, wall, [n0, n1, n1, n0]);
       // Rims: a flat ring on each face, a few mm proud.
       for (const upper of [true, false]) {
         const r0 = upper ? FAN_R - 0.05 : FAN_R + 0.01, r1 = HOLE_R + 0.24, lift = upper ? 0.018 : -0.018;
@@ -460,7 +470,7 @@ function makeGig(): THREE.Group {
       const a = (i * Math.PI) / 2 + Math.PI / 4;
       body.add(rodMesh(k.dark, V(fx, fy, zm - 0.12), V(fx + FAN_R * Math.cos(a), fy + FAN_R * Math.sin(a), zm - 0.12), 0.035, 6));
     }
-    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.26, 20).rotateX(Math.PI / 2), k.dark);
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.26, 20).rotateX(Math.PI / 2), k.grey);
     hub.position.set(fx, fy, zm - 0.12);
     body.add(hub);
   }
@@ -590,7 +600,7 @@ function makeGig(): THREE.Group {
     lip.scale.set(1, 1.006, 1.006);
     pod.add(lip);
     pod.add(new THREE.Mesh(revolve([[-POD.aft - 0.002, 0.69], [-POD.aft - 0.002, 0.81], [-POD.aft + 0.12, 0.83]], 40), k.dark));
-    const face = new THREE.Mesh(new THREE.CircleGeometry(POD.fan + 0.01, 32).rotateY(Math.PI / 2), k.dark);
+    const face = new THREE.Mesh(new THREE.CircleGeometry(POD.fan + 0.01, 32).rotateY(Math.PI / 2), k.comp);
     face.position.x = 1.8;
     pod.add(face);
     const back = new THREE.Mesh(new THREE.CircleGeometry(0.72, 32).rotateY(-Math.PI / 2), k.dark);
@@ -609,7 +619,7 @@ function makeGig(): THREE.Group {
     pod.add(rodMesh(k.grey, V(0, -0.2, -POD.r + 0.05), V(0, 0.2, -POD.r + 0.05), 0.12, 10));
     bake(pod, 1, []);
     // Its rotor (spins): blades round a hub.
-    const rotor = new THREE.Mesh(rotorGeometry(POD.fan - 0.02, 0.31, 16), k.grey);
+    const rotor = new THREE.Mesh(rotorGeometry(POD.fan - 0.02, 0.31, 16), k.fan);
     rotor.name = 'pod-rotor';
     rotor.rotation.y = Math.PI / 2; // the rotor's axis (Z) along the pod's X
     rotor.position.x = 2.1;
@@ -621,7 +631,7 @@ function makeGig(): THREE.Group {
 
   // ---- lift fan rotors and louvres (instanced: one call each)
   {
-    const rotors = new THREE.InstancedMesh(rotorGeometry(FAN_R - 0.02, 0.3, 18), k.grey, LIFT_FANS.length);
+    const rotors = new THREE.InstancedMesh(rotorGeometry(FAN_R - 0.02, 0.3, 18), k.fan, LIFT_FANS.length);
     rotors.name = 'rotors';
     rotors.frustumCulled = false;
     rotors.userData.at = LIFT_FANS.map(([fx, fy]) => [fx, fy, (skinZ(fx, fy, true) + skinZ(fx, fy, false)) / 2 + 0.05]);
@@ -635,7 +645,7 @@ function makeGig(): THREE.Group {
           // Each slat inside the duct wall (its corners too), a little under the skin.
           const len = 2 * Math.sqrt(Math.max(0.01, (FAN_R - 0.02) ** 2 - (Math.abs(dx) + w * 0.35) ** 2));
           const x = fx + dx;
-          const zz = skinZ(x, fy, upper) + (upper ? -0.05 : 0.05);
+          const zz = skinZ(x, fy, upper) + (upper ? -0.025 : 0.025);
           // Shut, each lies along the skin's chordwise slope there (turned about Y: positive tips its front edge down).
           const slope = -Math.atan2(skinZ(x + 0.05, fy, upper) - skinZ(x - 0.05, fy, upper), 0.1);
           // ...and is rolled to its spanwise slope (the skin thins and rises outboard).
@@ -644,7 +654,7 @@ function makeGig(): THREE.Group {
         }
       }
     }
-    const louvres = new THREE.InstancedMesh(chamferBox(1, 1, 0.035, 0.012), k.comp, slats.length);
+    const louvres = new THREE.InstancedMesh(chamferBox(1, 1, 0.035, 0.012), k.slat, slats.length);
     louvres.name = 'louvres';
     louvres.frustumCulled = false;
     louvres.userData.slats = slats;
