@@ -21,7 +21,9 @@ import { modelNozzles } from './render/ships/nozzles';
 import { radiatorHeat } from './render/hullkit';
 import { createFx } from './render/fx';
 import { LIGHT_UNIT, SKY_GAIN, THICK_AIR, clearDownFlux, createAirSky, limbOf, setThickAir, skyLightOnGround, skyOf, skyTransmission } from './render/airsky';
-import { globeHaze, hazeFigures, seaSkyNode, setHaze } from './render/groundcover';
+import { globeHaze, hazedGround, hazeFigures, seaSkyNode, setHaze } from './render/groundcover';
+import { LAMBERT, PHOTOMETRY, bondAlbedo, planetshine } from './render/lightmath';
+import { REGOLITH, photometryUniforms, regolithLighting } from './render/regolith';
 import { TONE, globeTone, tonedColour, type GlobeTone } from './render/groundtone';
 import { groundCover } from './sim/groundcover';
 import { materialColor, materialOpacity, materialReference, normalWorld, texture, uniform, vec4 } from 'three/tsl';
@@ -121,7 +123,7 @@ import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type T
 import { releaseGeometryAfterUpload, releaseTextureAfterUpload, released } from './render/release';
 import { MemBudget, budgetBytes, geometryBytes, memOverride, objectBytes, pixelsSoon, poolCaps, sphereBytes, textureBytes, type PoolCaps } from './render/membudget';
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
-import { DETAIL_ALBEDO, DETAIL_PERIOD, GROUND_FLOOR, RIM, detailAnchor, groundMaterial, groundStyle } from './render/grounddetail';
+import { BOUNCE, DETAIL_ALBEDO, DETAIL_PERIOD, GROUND_FLOOR, RIM, detailAnchor, groundMaterial, groundStyle } from './render/grounddetail';
 import { FrameGovernor, LAYER_NAMES, TIERS, benchRows, benchStat, defaultTier, type BenchSample, type SurfaceLayer, type SurfaceTier } from './render/surfacebudget';
 import { ShipShadows, airFill, shadowSwitch, sunAngle, type ShadowInput } from './render/shadows';
 import { TerrainShadows, type TerrainInput } from './render/terrainshadow';
@@ -334,7 +336,47 @@ function veilSky(cx: number, cy: number, cz: number, airBody: Body | null, starK
 const sunLight = new THREE.PointLight(0xffffff, 3.2, 0, 0); // decay 0: constant with distance
 /** The sunlight before the air: sunLight.intensity is this times sunVeil (airSky.sunVeil: cloud toward the sun, the ground at night). */
 let sunRaw = 3.2, sunVeil = 1;
-scene.add(sunLight, new THREE.AmbientLight(0xffffff, 0.02));
+/** A little light everywhere (so a hull on the night side still reads); scaled back by the night's exposure (render/fx.ts nightExtra). */
+const AMBIENT = 0.02;
+const ambientLight = new THREE.AmbientLight(0xffffff, AMBIENT);
+scene.add(sunLight, ambientLight);
+/**
+ * Planetshine (render/lightmath.ts): the light of the brightest world nearby (Earthshine on the Moon), as one
+ * directional light from it, always in the scene (0 when there is none, so no shader changes as it comes and goes).
+ */
+const planetLight = new THREE.DirectionalLight(0xffffff, 0);
+scene.add(planetLight);
+/** Its share of the sunlight at the eye, this frame (for the night's exposure). */
+let planetShare = 0;
+/**
+ * Each frame: planetshine at the eye (render/lightmath.ts) from the brightest of the worlds near the ship's: the one
+ * her world goes round, and those that go round it. Hidden behind her world's limb as it sets. Its colour the world's.
+ */
+const psColour = new THREE.Color();
+function updatePlanetshine(cx: number, cy: number, cz: number): void {
+  planetShare = 0;
+  planetLight.intensity = 0;
+  if (cross.ship || !layerOn.planetshine) return;
+  const home = ship.parent, root = here().root;
+  const cands: Body[] = [];
+  if (home.parent && home.parent !== root && home.parent.def.kind !== 'star') cands.push(home.parent);
+  for (const c of home.children) if ((c.def.kind === 'moon' || c.def.kind === 'planet') && c.def.radius > 1e5) cands.push(c);
+  if (home.def.kind === 'star') return;
+  const eye = { x: cx, y: cy, z: cz };
+  let best: { share: number; dir: { x: number; y: number; z: number }; b: Body } | null = null;
+  for (const b of cands) {
+    const r = planetshine(eye, root.pos, { pos: b.pos, radius: b.def.radius, albedo: bondAlbedo(b.def) }, { pos: home.pos, radius: home.def.radius });
+    if (r.share > (best?.share ?? 0)) best = { ...r, b };
+  }
+  if (!best) return;
+  planetShare = best.share;
+  planetLight.intensity = sunRaw * best.share;
+  planetLight.position.set(best.dir.x * 1e3, best.dir.y * 1e3, best.dir.z * 1e3);
+  psColour.set(best.b.def.color);
+  const mx = Math.max(psColour.r, psColour.g, psColour.b, 1e-6);
+  planetLight.color.setRGB(psColour.r / mx, psColour.g / mx, psColour.b / mx);
+}
+
 /** The sky's light on everything under it (airSky.skylight: its colour and strength from the same scattering), 0 outside an air. */
 const skyLight = new THREE.AmbientLight(0xffffff, 0);
 scene.add(skyLight);
@@ -636,6 +678,14 @@ function loadFull(k: Skin, files: string[], bytes: number) {
  * patch's ground is (render/groundtone.ts: the broad patchy variation, and the lift under a thick air), then hazed
  * under a thick air (render/groundcover.ts globeHaze). Remade whenever a part changes.
  */
+/** How a world's ground reflects (render/lightmath.ts PHOTOMETRY by its ground family; Lambert under a ground cover). */
+function photometryOf(def: BodyDef) {
+  return groundCover(def) ? LAMBERT : PHOTOMETRY[groundStyle(def).primary] ?? LAMBERT;
+}
+/** A landable globe reflects as its close-up patch does (render/regolith.ts), so the two agree at the patch's rim. */
+function globePhotometry(m: THREE.MeshStandardMaterial, def: BodyDef): void {
+  if (!groundCover(def)) regolithLighting(m, photometryUniforms(photometryOf(def)));
+}
 function composeGlobe(m: THREE.MeshStandardMaterial): void {
   const base = (m.userData.baseColour ?? vec4(materialColor.rgb, 1)) as THREE.Node<'vec4'>;
   const tone = m.userData.tone as GlobeTone | undefined;
@@ -1295,14 +1345,16 @@ function makeView(target: Target): View {
         reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m, sphere) });
         // The globe's tone as the patch's (render/groundtone.ts); under a thick air the same haze as the patch (render/groundcover.ts; none from outside the air).
         m.userData.tone = globeTone(def.radius, groundCover(def) ? GROUND_FLOOR : 0);
-        m.userData.hazed = !!groundCover(def);
+        m.userData.hazed = hazedGround(def);
+        globePhotometry(m, def);
         composeGlobe(m);
       } else if (landingRule(def).ground && usesHeightMap(def)) {
         // A height-map body (the Moon, Mars): its relief is loadTerrain's; the close-up patch is drawn in a hole in it as on the generated worlds.
         const m = material as THREE.MeshStandardMaterial;
         reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m, sphere), fixed: true });
         m.userData.tone = globeTone(def.radius, groundCover(def) ? GROUND_FLOOR : 0);
-        m.userData.hazed = !!groundCover(def);
+        m.userData.hazed = hazedGround(def);
+        globePhotometry(m, def);
         composeGlobe(m);
       }
     }
@@ -3440,7 +3492,8 @@ function placePatch(cx: number, cy: number, cz: number): void {
   patchMat.patch({ r0: p.r0, maskRadius: p.maskRadius, R: b.def.radius, detailAxes: p.detailAxes, lat: p.lat, lon: p.lon });
   terrainShadows.fadeOut(groundLook.shadowFade ? RIM[0] * p.maskRadius : Infinity, groundLook.shadowFade ? RIM[1] * p.maskRadius : Infinity);
   rockLayer.setMap(k.material.map, k.material.color);
-  rockLayer.cover(!!groundCover(b.def), rockOf(b.def));
+  rockLayer.cover(!!groundCover(b.def), rockOf(b.def), !groundCover(b.def) && hazedGround(b.def));
+  rockLayer.photometry.set(photometryOf(b.def));
   scrubLayer.setMap(k.material.map, k.material.color);
   // The sun in the patch's axes.
   const sun = here().root.pos;
@@ -3450,11 +3503,15 @@ function placePatch(cx: number, cy: number, cz: number): void {
   const sunLocal: [number, number, number] = [sx * fr.east.x + sy * fr.east.y + sz * fr.east.z, sx * fr.north.x + sy * fr.north.y + sz * fr.north.z, sx * fr.up.x + sy * fr.up.y + sz * fr.up.z];
   patchMat.sun(sunLocal[0], sunLocal[1], sunLocal[2], sunLight.intensity / Math.PI);
   rockLayer.sun = sunLocal;
+  rockLayer.light((sunLight.intensity / Math.PI) * sunLocal[2], tPatchUp.set(0, 0, 1).applyQuaternion(p.mesh.quaternion));
+  patchSunZ = sunLocal[2];
   // The hole: the circle where the patch has eased into the globe's own surface (the patch draws only inside it).
   if (p.mesh.visible) k.mask.show(p.lat, p.lon, p.maskRadius / b.def.radius);
   else k.mask.hide();
 }
-const qInv = new THREE.Quaternion(), eyeLocal = new THREE.Vector3();
+const qInv = new THREE.Quaternion(), eyeLocal = new THREE.Vector3(), tPatchUp = new THREE.Vector3();
+/** The sun's height over the patch's level (sine of its elevation at the patch's centre), this frame: night under 0. */
+let patchSunZ = 1;
 /** Each frame, once the patch is placed for the main camera: the rocks near the eye. */
 function updateRocks(): void {
   const p = closeUp.patch, b = closeUp.body;
@@ -4453,6 +4510,10 @@ function setLayer(name: SurfaceLayer, on: boolean): void {
     case 'macro': TONE.gain.value = on ? 1 : 0; break;
     case 'bloom': fx.settings.bloom = on; break;
     case 'haze': break; // read where the haze is set each frame
+    case 'surge': REGOLITH.on.value = on ? 1 : 0; break;
+    case 'bounce': BOUNCE.on.value = on ? 1 : 0; RockLayer.bounceOn.value = on ? 1 : 0; break;
+    case 'planetshine': break; // read each frame
+    case 'meter': fx.settings.meter = on; break;
   }
 }
 
@@ -8381,7 +8442,7 @@ renderer.setAnimationLoop(() => {
     sunLight.color.setRGB(airSky.sunTint[0], airSky.sunTint[1], airSky.sunTint[2], THREE.LinearSRGBColorSpace); // reddened by the air it crosses
     // The air's haze on the ground under a thick air (render/groundcover.ts): from the sky's own figures.
     const a = airSky.last;
-    setHaze(layerOn.haze && airBody && a.drawn && groundCover(airBody.def) ? hazeFigures(airBody.def, a.heightKm * 1e3, a.muSun, a.gain, starK) : null, sunLight.position);
+    setHaze(layerOn.haze && airBody && a.drawn && hazedGround(airBody.def) ? hazeFigures(airBody.def, a.heightKm * 1e3, a.muSun, a.gain, starK) : null, sunLight.position);
     veilSky(cx, cy, cz, cross.ship ? null : airBody, starK);
   }
   {
@@ -8389,6 +8450,7 @@ renderer.setAnimationLoop(() => {
     skyLight.intensity = m > 0 ? sunRaw * m : 0;
     if (m > 0) skyLight.color.setRGB(r / m, g / m, bl / m, THREE.LinearSRGBColorSpace);
   }
+  updatePlanetshine(cx, cy, cz);
   trafficView.update(state.t, { x: cx, y: cy, z: cz }, f.pos, state.dist, inSol() && !starMap.open, camera); // other ships: glints, and who is labelled
   drawCombat({ x: cx, y: cy, z: cz }); // beams, tracers, drones, strikes (render/combat.ts)
   // Inside Rama the Sun is behind 100 m of hull: no globe or glare showing through it.
@@ -8463,7 +8525,12 @@ renderer.setAnimationLoop(() => {
     starMap.render(dt);
   } else {
     starUi.update();
-    fx.update(dt, (sunRaw / 3.2) * airSky.light); // exposure, glows, glare (in or under a cloud deck: the light it lets through)
+    // Exposure (by day metered from the screen near the ground; by night on airless ground opened for planetshine), glows, glare (in or under a cloud deck: the light it lets through).
+    const onGround = !!closeUp.patch?.mesh.visible;
+    fx.update(dt, (sunRaw / 3.2) * airSky.light, { surface: onGround, night: onGround && patchSunZ < -0.01 && !airSky.last.drawn, planetshine: planetShare });
+    // What the night's opening would blow out: the ambient, the stars.
+    ambientLight.intensity = AMBIENT / fx.nightExtra;
+    (sky.mesh.material as THREE.Material).opacity /= fx.nightExtra;
     updateShadows(); // the ship's shadow map, while she is low over drawn ground (render/shadows.ts)
     fx.render(); // render/fx.ts: through the HDR pipeline, or plain renderer.render if that is off or failed
     shadows.renderDebug(renderer);

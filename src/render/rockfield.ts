@@ -1,8 +1,17 @@
 // Rocks and boulders drawn on the terrain patch (sim/rockfield.ts says where
 // they lie; this draws them). ROCK_SHAPES seeded shapes at three levels of
-// detail, one InstancedMesh each (18 draws, and one for their soft contact shadows), tinted by the globe's own map at
+// detail, all in one float texture (the shape atlas: a row a shape and level,
+// a texel a vertex); one InstancedMesh a level of detail (3 draws, and one for
+// their soft contact shadows), each instance picking its row in the vertex
+// shader (withRockShapes: the row rides in the instance matrix's unused fourth
+// row, so the casters' shadow map, which copies the matrices, draws the same
+// shapes). Tinted by the globe's own map at
 // each rock's place (so they are the ground's colour, a little darker or
-// lighter rock by rock), seated on the DRAWN ground (the patch's own
+// lighter rock by rock), toned by the same broad patchy tone as the ground
+// round them (render/groundtone.ts macroAt, worked out once a rock), hazed
+// where the ground is (render/groundcover.ts hazedGround), lit as regolith
+// (render/regolith.ts, the body's figures) with the light bounced onto
+// their flanks from the sunlit ground; seated on the DRAWN ground (the patch's own
 // triangles, PatchShape.radiusAt), tilted half-way to its slope and sunk a
 // quarter to two fifths of their height.
 //
@@ -14,9 +23,15 @@
 // instance lists are rebuilt only when the eye has moved 8 m, the patch has
 // changed or new rocks have come in.
 import * as THREE from 'three/webgpu';
-import { attribute, dot, float, fract, length, max, mix, positionWorld, smoothstep, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
+import {
+  attribute, dot, float, fract, int, ivec2, length, max, mix, normalWorld, positionLocal, positionWorld, referenceAttribute, saturate, smoothstep, texture, textureLoad, uniform,
+  uv, varyingProperty, vec2, vec3, vec4, vertexIndex,
+} from 'three/tsl';
 import { blankMap } from './grounddetail';
 import { hazeNodes } from './groundcover';
+import { macroAt, toneColour } from './groundtone';
+import { BOUNCE_VIEW, LAMBERT } from './lightmath';
+import { photometryUniforms, regolithLighting } from './regolith';
 import type { RockType } from '../sim/mining';
 import { rockField, rockReach, ROCK_CLASSES, ROCK_MIN, ROCK_SHAPES, type Rock, type RockField } from '../sim/rockfield';
 import type { BodyDef } from '../sim/sol';
@@ -24,8 +39,7 @@ import type { SurfaceSite } from '../sim/surface';
 import type { PatchShape } from '../sim/worldground';
 import { rng } from '../sim/paintcore';
 
-/** Instances each mesh can hold. */
-/** Levels of detail: icosphere subdivision, most instances a mesh holds. Beyond NEAR_LOD the middle one, beyond 3 x NEAR_LOD the coarsest. */
+/** Levels of detail: icosphere subdivision, most instances of one shape (a level's mesh holds ROCK_SHAPES times that). Beyond NEAR_LOD the middle one, beyond 3 x NEAR_LOD the coarsest. */
 export const LODS = [{ detail: 2, max: 2048, name: 'near' }, { detail: 1, max: 4096, name: 'mid' }, { detail: 0, max: 8192, name: 'far' }] as const;
 /** Beyond this distance (m, scaled by the rock's size) the coarse shape is used. */
 export const NEAR_LOD = (size: number) => 30 + 25 * size;
@@ -85,6 +99,59 @@ export function rockGeometry(shape: number, detail: number): THREE.BufferGeometr
   return geo;
 }
 
+/**
+ * The shape atlas: every shape at every level of detail, a row each (row =
+ * shape + ROCK_SHAPES x level), a texel a vertex (x, y, z, and the darkening
+ * of its underside and hollows), RGBA float, read texel by texel. Made once.
+ */
+let atlas: { texture: THREE.DataTexture; vertices: number[]; shape0: Float32Array[] } | null = null;
+export function rockAtlas(): NonNullable<typeof atlas> {
+  if (atlas) return atlas;
+  const geos = LODS.map((l) => Array.from({ length: ROCK_SHAPES }, (_, s) => rockGeometry(s, l.detail)));
+  const vertices = geos.map((g) => g[0].getAttribute('position').count);
+  const W = Math.max(...vertices), H = LODS.length * ROCK_SHAPES;
+  const data = new Float32Array(W * H * 4);
+  geos.forEach((row, lod) => row.forEach((g, s) => {
+    const p = g.getAttribute('position'), c = g.getAttribute('color');
+    const o = (lod * ROCK_SHAPES + s) * W * 4;
+    for (let k = 0; k < p.count; k++) data.set([p.getX(k), p.getY(k), p.getZ(k), c.getX(k)], o + 4 * k);
+  }));
+  const texture = new THREE.DataTexture(data, W, H, THREE.RGBAFormat, THREE.FloatType);
+  texture.minFilter = texture.magFilter = THREE.NearestFilter;
+  texture.generateMipmaps = false;
+  texture.needsUpdate = true;
+  const shape0 = geos.map((g) => new Float32Array(g[0].getAttribute('position').array as Float32Array));
+  geos.forEach((row) => row.forEach((g) => g.dispose()));
+  atlas = { texture, vertices, shape0 };
+  return atlas;
+}
+/** The atlas row an instance matrix carries (its element 3: the fourth row of its first column, which an affine matrix leaves 0 and three.js never reads for xyz). */
+export const ROW_ELEMENT = 3;
+/** The darkening of the vertex's underside and hollows, to the fragment. */
+const rockAO = varyingProperty('float', 'vRockAO');
+/**
+ * Draw an InstancedMesh's instances as atlas shapes: the material's vertex
+ * stage reads the instance's row from its matrix, its vertex from the atlas,
+ * and places it by the matrix (three.js's own instancing is replaced, not
+ * added to). Flat shaded (the shapes are faceted). Any node material: the
+ * rocks' own, and the casters' depth material (render/castershadows.ts).
+ */
+export function withRockShapes(m: THREE.Material): void {
+  const tex = rockAtlas().texture;
+  const mm = m as unknown as { setupPosition: () => unknown; flatShading: boolean; rockShapes?: string; needsUpdate: boolean };
+  mm.setupPosition = () => {
+    const M = referenceAttribute('instanceMatrix', 'mat4') as unknown as THREE.Node<'mat4'>;
+    const row = (M as unknown as { element: (i: number) => THREE.Node<'vec4'> }).element(0).w;
+    const v = textureLoad(tex, ivec2(int(vertexIndex), int(row.add(0.5))));
+    rockAO.assign(v.w);
+    positionLocal.assign(M.mul(vec4(v.xyz, 1)).xyz);
+    return positionLocal;
+  };
+  mm.flatShading = true;
+  mm.rockShapes = 'atlas';
+  mm.needsUpdate = true;
+}
+
 /** Where a rock sits, kept in body-fixed terms: its ground radius under its centre and its ground's slope (east, north rise per metre). */
 interface Seat {
   radius: number;
@@ -96,6 +163,8 @@ interface Seat {
   /** Its place in those axes, and its up (tilted half-way to the slope). */
   p?: [number, number, number];
   up?: [number, number, number];
+  /** The broad tone at its place (render/groundtone.ts macroAt). */
+  tone: number;
 }
 
 export interface RockLayerStats {
@@ -119,13 +188,26 @@ export interface RockLayerStats {
 /** The rocks on the ground near the eye. Add `group` to the terrain patch's mesh (it is placed in the patch's axes). */
 export class RockLayer {
   readonly group = new THREE.Group();
-  private readonly meshes: { mesh: THREE.InstancedMesh; info: THREE.InstancedBufferAttribute; n: number }[] = [];
+  /** One a level of detail (every shape in it). */
+  private readonly meshes: { mesh: THREE.InstancedMesh; info: THREE.InstancedBufferAttribute; n: number; max: number; vertices: number }[] = [];
   private readonly map: THREE.TextureNode;
   private readonly tint = uniform(new THREE.Color(0xffffff));
   private readonly blank: THREE.Texture;
   /** The rocks' own material, and (built on first use) the one for ground under a thick air (rock-coloured, hazed). */
   private readonly plainMaterial: THREE.Material;
   private coverMaterial: THREE.Material | null = null;
+  /** Hazed, under a thin air (render/groundcover.ts hazedGround). */
+  private hazeMaterial: THREE.Material | null = null;
+  private hazed = false;
+  /** How the rocks reflect (render/regolith.ts): the body's figures (set by main.ts). */
+  readonly photometry = photometryUniforms(LAMBERT);
+  /** The sunlight on level ground here (three.js intensity / pi times the sine of the sun's elevation), and the patch's up in world axes: the bounce on the rocks' flanks. */
+  private readonly sunFlat = uniform(0);
+  private readonly upWorld = uniform(new THREE.Vector3(0, 0, 1));
+  /** The bounce on (1) or off (0) (space.surface.layers({ bounce })). */
+  static readonly bounceOn = uniform(1);
+  /** The body's mean radius, m (the rocks' body-fixed points for the tone). */
+  private R = 1;
   private readonly rockTone = uniform(new THREE.Vector3(0.2, 0.19, 0.17));
   private covered = false;
   private field: RockField | null = null;
@@ -175,15 +257,30 @@ export class RockLayer {
   }
   readonly stats: RockLayerStats = { near: 0, far: 0, uploads: 0, rebuildsPerSecond: 0, uploadsPerSecond: 0, scanned: 0, cells: 0, pending: 0, rebuildMs: 0, worstMs: 0 };
 
+  /** A rock material: atlas shapes, regolith lighting, the colour given (before the darkening of hollows), the bounce. */
+  private rockMaterial(colour: THREE.Node<'vec3'>, haze: { T: THREE.Node<'vec3'>; add: THREE.Node<'vec3'> } | null): THREE.Material {
+    // Matte, as the ground (no specular glint).
+    const m = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0 });
+    withRockShapes(m);
+    regolithLighting(m, this.photometry);
+    const col = colour.mul(rockAO);
+    // Light from the sunlit ground round about onto the flanks and undersides: the ground's albedo (the map's own colour
+    // here) times the sunlight on level ground, over the share of the facet's view below its horizon.
+    const ground = dot(this.map.rgb.mul(this.tint), vec3(0.2126, 0.7152, 0.0722));
+    const below = saturate(float(1).sub(dot(normalWorld, this.upWorld)).mul(0.5));
+    const bounce = col.mul(ground.mul(BOUNCE_VIEW)).mul(below).mul(this.sunFlat).mul(RockLayer.bounceOn);
+    m.colorNode = vec4(haze ? col.mul(haze.T) : col, float(1));
+    m.emissiveNode = haze ? bounce.mul(haze.T).add(haze.add) : bounce;
+    return m;
+  }
+
   constructor() {
     this.blank = blankMap();
-    const info = attribute('rockInfo', 'vec3');
+    const info = attribute('rockInfo', 'vec4');
     this.map = texture(this.blank, vec2(fract(info.x), info.y));
-    // Matte, as the ground (no specular glint).
-    const material = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0, vertexColors: true });
-    // The ground's colour where the rock lies, a little brighter (fresh rock, less weathered than the regolith), by its own shade.
-    material.colorNode = vec4(this.map.rgb.mul(this.tint).mul(info.z).mul(1.1), float(1));
-    this.plainMaterial = material;
+    // The ground's colour where the rock lies, a little brighter (fresh rock, less weathered than the regolith), by its own
+    // shade, toned as the ground round it.
+    this.plainMaterial = this.rockMaterial(toneColour(this.map.rgb.mul(this.tint).mul(info.z).mul(1.1), info.w), null);
     // Soft contact shadows: a dark blur stretched away from the sun under each near rock, so it sits on the ground.
     const blobMat = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false });
     const r = length(uv().sub(0.5).mul(vec2(1, 1)));
@@ -197,20 +294,23 @@ export class RockLayer {
     this.blobs.renderOrder = 1;
     this.blobs.name = 'rock-shadows';
     this.group.add(this.blobs);
+    const A = rockAtlas();
     for (let lod = 0; lod < LODS.length; lod++) {
-      for (let s = 0; s < ROCK_SHAPES; s++) {
-        const geo = rockGeometry(s, LODS[lod].detail);
-        const max = LODS[lod].max;
-        const infoAttr = new THREE.InstancedBufferAttribute(new Float32Array(max * 3), 3).setUsage(THREE.DynamicDrawUsage);
-        geo.setAttribute('rockInfo', infoAttr);
-        const mesh = new THREE.InstancedMesh(geo, material, max);
-        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-        mesh.count = 0;
-        mesh.frustumCulled = false;
-        mesh.name = `rocks-${LODS[lod].name}-${s}`;
-        this.group.add(mesh);
-        this.meshes.push({ mesh, info: infoAttr, n: 0 });
-      }
+      // Its positions are shape 0's (the atlas gives each instance its own): its vertex count and bounds.
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(A.shape0[lod], 3));
+      geo.computeBoundingSphere();
+      const max = LODS[lod].max * ROCK_SHAPES;
+      const infoAttr = new THREE.InstancedBufferAttribute(new Float32Array(max * 4), 4).setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute('rockInfo', infoAttr);
+      const mesh = new THREE.InstancedMesh(geo, this.plainMaterial, max);
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      mesh.count = 0;
+      mesh.frustumCulled = false;
+      mesh.name = `rocks-${LODS[lod].name}`;
+      mesh.userData.rockShapes = true; // render/castershadows.ts: its stand-in draws the atlas shapes too
+      this.group.add(mesh);
+      this.meshes.push({ mesh, info: infoAttr, n: 0, max, vertices: A.vertices[lod] });
     }
     this.group.name = 'rocks';
   }
@@ -222,23 +322,31 @@ export class RockLayer {
    * hazed by the air (render/groundcover.ts). Elsewhere the material is the
    * plain one, unchanged.
    */
-  cover(on: boolean, rock: RockType | null = 'S'): void {
+  cover(on: boolean, rock: RockType | null = 'S', haze = false): void {
     const tone: Record<RockType, [number, number, number]> = { S: [0.21, 0.195, 0.175], C: [0.075, 0.072, 0.07], M: [0.26, 0.26, 0.27], V: [0.11, 0.105, 0.1], I: [0.55, 0.58, 0.62] };
     this.rockTone.value.set(...tone[rock ?? 'S']);
-    if (on === this.covered) return;
+    if (on === this.covered && haze === this.hazed) return;
     this.covered = on;
+    this.hazed = haze;
+    const info = attribute('rockInfo', 'vec4');
     if (on && !this.coverMaterial) {
-      const info = attribute('rockInfo', 'vec3');
-      const m = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0, vertexColors: true });
       const c = this.map.rgb.mul(this.tint);
       const hue = c.div(max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-3));
-      const { T, add } = hazeNodes();
-      m.colorNode = vec4(vec3(this.rockTone).mul(mix(vec3(1), hue, 0.25)).mul(info.z).mul(T), float(1));
-      m.emissiveNode = add;
-      this.coverMaterial = m;
+      this.coverMaterial = this.rockMaterial(toneColour(vec3(this.rockTone).mul(mix(vec3(1), hue, 0.25)).mul(info.z), info.w), hazeNodes());
     }
-    const mat = on ? this.coverMaterial! : this.plainMaterial;
+    if (!on && haze && !this.hazeMaterial) this.hazeMaterial = this.rockMaterial(toneColour(this.map.rgb.mul(this.tint).mul(info.z).mul(1.1), info.w), hazeNodes());
+    const mat = on ? this.coverMaterial! : haze ? this.hazeMaterial! : this.plainMaterial;
     for (const s of this.meshes) s.mesh.material = mat;
+  }
+
+  /**
+   * Each frame: the sunlight on level ground (three.js intensity / pi, times the
+   * sine of the sun's elevation; 0 below the horizon) and the patch's up in
+   * world axes, for the bounce on the rocks' flanks.
+   */
+  light(sunFlat: number, up: THREE.Vector3): void {
+    this.sunFlat.value = Math.max(0, sunFlat);
+    this.upWorld.value.copy(up);
   }
 
   /** Follow the globe's map and tint (as the patch does). */
@@ -275,6 +383,7 @@ export class RockLayer {
       this.clear();
       this.field = f;
     }
+    this.R = def.radius;
     if (this.shape !== shape) {
       // A new patch: the rocks are seated on it afresh as they are drawn (Seat.shape).
       this.shape = shape;
@@ -350,7 +459,10 @@ export class RockLayer {
     const d = Math.max(1, r.size / 2), m = d / shape.r0 * (180 / Math.PI);
     const cl = Math.max(1e-3, Math.cos((r.lat * Math.PI) / 180));
     const re = shape.radiusAt(r.lat, r.lon + m / cl), rn = shape.radiusAt(r.lat + m, r.lon);
-    s = { radius: rad, ge: Number.isFinite(re) ? (re - rad) / d : 0, gn: Number.isFinite(rn) ? (rn - rad) / d : 0, shape };
+    // The broad tone at its body-fixed point (the globe's sphere-local axes, as the ground's: groundtone.ts patchFrame), full detail.
+    const la = (r.lat * Math.PI) / 180, lo = (r.lon * Math.PI) / 180, R = this.R;
+    const tone = macroAt([R * Math.cos(la) * Math.cos(lo), R * Math.sin(la), -R * Math.cos(la) * Math.sin(lo)], 0);
+    s = { radius: rad, ge: Number.isFinite(re) ? (re - rad) / d : 0, gn: Number.isFinite(rn) ? (rn - rad) / d : 0, shape, tone };
     s.p = shape.local(r.lat, r.lon, rad);
     this.seats.set(r.id, s);
     s.mat = this.compose(s, r, 1);
@@ -394,27 +506,29 @@ export class RockLayer {
           const fade = Math.min(1, (L - dist) / (0.15 * L));
           if (fade < 0.15) continue;
           const lod = dist < NEAR_LOD(r.size) ? 0 : dist < 3 * NEAR_LOD(r.size) ? 1 : 2;
-          const slot = this.meshes[lod * ROCK_SHAPES + r.shape];
-          if (slot.n >= LODS[lod].max) continue;
-          (slot.mesh.instanceMatrix.array as Float32Array).set(fade === 1 ? s.mat! : this.compose(s, r, fade), 16 * slot.n);
+          const slot = this.meshes[lod];
+          if (slot.n >= slot.max) continue;
+          const arr = slot.mesh.instanceMatrix.array as Float32Array;
+          arr.set(fade === 1 ? s.mat! : this.compose(s, r, fade), 16 * slot.n);
+          arr[16 * slot.n + ROW_ELEMENT] = r.shape + ROCK_SHAPES * lod; // its row in the atlas
           if (dist < BLOB_RANGE(r.size) && this.nBlobs < SHADOW_MAX_N) this.blob(s, r, fade);
           const u = (r.lon + 180) / 360, v = (r.lat + 90) / 180;
-          slot.info.setXYZ(slot.n, u, v, r.shade);
+          slot.info.setXYZW(slot.n, u, v, r.shade, s.tone);
           slot.n++;
         }
       }
     }
     let near = 0, far = 0;
-    this.meshes.forEach((m, k) => {
+    this.meshes.forEach((m, lod) => {
       m.mesh.count = m.n;
       // Upload only what is drawn.
       m.mesh.instanceMatrix.clearUpdateRanges();
       m.mesh.instanceMatrix.addUpdateRange(0, 16 * m.n);
       m.mesh.instanceMatrix.needsUpdate = true;
       m.info.clearUpdateRanges();
-      m.info.addUpdateRange(0, 3 * m.n);
+      m.info.addUpdateRange(0, 4 * m.n);
       m.info.needsUpdate = true;
-      if (k < ROCK_SHAPES) near += m.n; else far += m.n;
+      if (lod === 0) near += m.n; else far += m.n;
     });
     this.stats.near = near;
     this.stats.far = far;
@@ -476,7 +590,7 @@ export class RockLayer {
   /** Triangles drawn now. */
   triangles(): number {
     let t = 0;
-    for (const m of this.meshes) t += m.mesh.count * (m.mesh.geometry.getAttribute('position').count / 3);
+    for (const m of this.meshes) t += m.mesh.count * (m.vertices / 3);
     return t;
   }
 }

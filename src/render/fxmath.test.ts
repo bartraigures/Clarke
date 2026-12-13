@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  adaptExposure, apparentSize, beaconFlash, exposureFor, floodIntensity, plumeShape, puffStep, spool, starLook,
+  METER, NIGHT, adaptExposure, apparentSize, beaconFlash, exposureFor, meteredExposure, nightGain, floodIntensity, plumeShape, puffStep, spool, starLook,
   PUFF_DECAY, type PuffState,
 } from './fxmath';
 
@@ -148,5 +148,39 @@ describe('beaconFlash', () => {
     let lit = 0;
     for (let t = 0; t < 16; t += 0.01) lit += beaconFlash(t) > 0.5 ? 1 : 0;
     expect(lit / 1600).toBeLessThan(0.25);
+  });
+});
+
+describe('metered exposure', () => {
+  it('bright ground no longer washes out; the prior stands with little lit on screen; clamped both ways', () => {
+    // Sunlit lunar ground at a 30 deg sun: about 0.17 x 1.6 / pi on screen at exposure 1: near the key, little change.
+    const moon = meteredExposure(1, Math.log(0.087), 0.5);
+    expect(moon).toBeGreaterThan(0.95);
+    expect(moon).toBeLessThan(1.1);
+    // Bright ice under a high sun: stopped down, to the clamp at most.
+    const ice = meteredExposure(1, Math.log(0.55), 0.6);
+    expect(ice).toBeLessThan(0.5 + 1e-9);
+    expect(ice).toBeGreaterThanOrEqual(METER.down - 1e-9);
+    // Space (black sky over most of the screen): the prior.
+    expect(meteredExposure(2, Math.log(0.6), 0.1)).toBe(2);
+    // Dark ground: lifted a little only.
+    expect(meteredExposure(1, Math.log(0.001), 0.9)).toBeCloseTo(METER.up, 9);
+    expect(meteredExposure(1, NaN, 0.9)).toBe(1);
+  });
+});
+
+describe('night gain (planetshine)', () => {
+  it('full Earthshine about 2,000; a starlit night nothing; never past the cap; smooth as the world sets', () => {
+    expect(nightGain(5e-5)).toBeCloseTo(NIGHT.key / 5e-5, 6);
+    expect(nightGain(0)).toBe(1);
+    expect(nightGain(5e-7)).toBe(1);
+    expect(nightGain(1e-5, 1000)).toBeLessThanOrEqual(1000);
+    let prev = 1;
+    for (let s = 1e-6; s <= 1e-5; s += 2e-7) {
+      const g = nightGain(s);
+      expect(g).toBeGreaterThanOrEqual(1);
+      expect(Math.abs(Math.log(g) - Math.log(prev))).toBeLessThan(0.6);
+      prev = g;
+    }
   });
 });

@@ -22,6 +22,7 @@
 // Off (low quality, far from ground, user switch): no pass, and receivers
 // draw without it. Units: metres.
 import * as THREE from 'three/webgpu';
+import { withRockShapes } from './rockfield';
 import { Fn, If, cameraViewMatrix, dot, float, floor, mix, normalView, normalize, positionView, positionWorld, select, texture, uniform, vec2, vec4 } from 'three/tsl';
 import type { V3 } from './shadows';
 
@@ -218,6 +219,18 @@ export class CasterShadows {
   }
 
 
+  private rockDepthMaterial: THREE.MeshBasicNodeMaterial | null = null;
+  /** The depth material for the rocks' stand-ins: the same depth, the atlas's shapes. */
+  private rockDepth(): THREE.MeshBasicNodeMaterial {
+    if (!this.rockDepthMaterial) {
+      const m = new THREE.MeshBasicNodeMaterial({ side: THREE.DoubleSide, fog: false });
+      m.outputNode = vec4(positionView.z.negate().add(1), float(0), float(0), float(1));
+      withRockShapes(m);
+      this.rockDepthMaterial = m;
+    }
+    return this.rockDepthMaterial;
+  }
+
   setQuality(q: CasterQuality): void {
     this.quality = q;
     this.drawn = null;
@@ -339,7 +352,8 @@ export class CasterShadows {
             this.scene.remove(ip);
             ip.dispose();
           }
-          ip = new THREE.InstancedMesh(geo, this.depthMaterial, Math.max(16, inst.instanceMatrix.count));
+          // The rocks' stand-ins draw their atlas shapes (the row rides in the matrices copied below: render/rockfield.ts).
+          ip = new THREE.InstancedMesh(geo, inst.userData.rockShapes ? this.rockDepth() : this.depthMaterial, Math.max(16, inst.instanceMatrix.count));
           ip.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
           ip.frustumCulled = false;
           ip.matrixAutoUpdate = false;

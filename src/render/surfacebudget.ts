@@ -52,19 +52,19 @@ export interface TierSpec {
 export const TIERS: Record<SurfaceTier, TierSpec> = {
   phone: {
     detail: 'phone', ship: 'low', terrain: 'low', casters: 'low', fps: 60, frameMs: 1000 / 60, scale: 0.75,
-    budget: { fetchesWorst: 6, fetchesTypical: 6, draws: 20, textureMB: 12 },
+    budget: { fetchesWorst: 6, fetchesTypical: 6, draws: 6, textureMB: 12 },
   },
   low: {
     detail: 'low', ship: 'low', terrain: 'low', casters: 'low', fps: 120, frameMs: 1000 / 120, scale: 1,
-    budget: { fetchesWorst: 4, fetchesTypical: 4, draws: 20, textureMB: 12 },
+    budget: { fetchesWorst: 4, fetchesTypical: 4, draws: 6, textureMB: 12 },
   },
   medium: {
     detail: 'medium', ship: 'medium', terrain: 'medium', casters: 'medium', fps: 120, frameMs: 1000 / 120, scale: 1,
-    budget: { fetchesWorst: 11, fetchesTypical: 8, draws: 20, textureMB: 45 },
+    budget: { fetchesWorst: 11, fetchesTypical: 8, draws: 6, textureMB: 45 },
   },
   high: {
     detail: 'high', ship: 'high', terrain: 'high', casters: 'high', fps: 90, frameMs: 1000 / 90, scale: 1,
-    budget: { fetchesWorst: 28, fetchesTypical: 20, draws: 20, textureMB: 75 },
+    budget: { fetchesWorst: 28, fetchesTypical: 20, draws: 6, textureMB: 75 },
   },
 };
 
@@ -85,6 +85,10 @@ export const SURFACE_LAYERS = {
   scrub: 'bushes (render/scrub.ts)',
   haze: "the air's haze on the ground (render/groundcover.ts)",
   macro: 'the broad patchy tone (render/groundtone.ts)',
+  surge: 'regolith lighting and the opposition surge (render/regolith.ts)',
+  bounce: 'light bounced from the sunlit ground round about (render/lightmath.ts)',
+  planetshine: 'light from the brightest nearby world (render/lightmath.ts)',
+  meter: 'exposure metered from the screen by day, opened for planetshine by night (render/fx.ts)',
   bloom: 'bloom (render/fx.ts)',
 } as const;
 export type SurfaceLayer = keyof typeof SURFACE_LAYERS;

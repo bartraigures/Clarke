@@ -9,7 +9,7 @@ import * as THREE from 'three/webgpu';
 import { SOL, type BodyDef } from '../sim/sol';
 import { coverColour, coverNoise, groundCover } from '../sim/groundcover';
 import { groundMaterial, groundStyle, liftGround, type DetailQuality } from './grounddetail';
-import { globeHaze, hazeFigures, pathDensity } from './groundcover';
+import { globeHaze, hazedGround, hazeFigures, pathDensity } from './groundcover';
 import { RockLayer } from './rockfield';
 import { ScrubLayer, bushesIn, SCRUB_CELL } from './scrub';
 
@@ -69,17 +69,25 @@ describe('airless ground: shaders unchanged', () => {
   const qs = ['off', 'phone', 'low', 'medium', 'high'] as const;
   for (const webgl of [false, true]) {
     const tag = webgl ? 'glsl' : 'wgsl';
-    it(`${tag}: the Moon, Mars and Ceres build the same shaders, with or without a covered world before`, () => {
+    it(`${tag}: the Moon and Ceres build the same shaders (Mars its hazed one), with or without a covered world before`, () => {
       const { patch } = setup(webgl);
       for (const q of qs) {
         const moon = patch(def('moon'), q);
         BEFORE[`${tag}-${q}`] = fingerprint(moon);
-        expect(patch(def('mars'), q), `${tag} mars ${q}`).toBe(moon);
+        // Since S1 (docs/surfacegfx.md) Mars's thin air hazes its ground (render/groundcover.ts hazedGround): its own shader.
+        const mars = patch(def('mars'), q);
+        expect(mars, `${tag} mars ${q}`).not.toBe(moon);
+        expect(mars).toMatch(/exp\s*\(/);
         expect(patch(def('ceres'), q), `${tag} ceres ${q}`).toBe(moon);
+        // Regolith's reflection (render/regolith.ts: the surge's tan(g / 2) as a square root) in every airless ground shader.
+        expect(moon).toMatch(/sqrt\s*\(/);
         // The same material object, after Earth's covered ground was drawn with it.
         expect(patch(def('moon'), q, def('earth')), `${tag} moon after earth ${q}`).toBe(moon);
-        // None of the cover's or the haze's work in it.
-        expect(moon).not.toMatch(/0\.2126.*0\.7152.*0\.0722[\s\S]*0\.2126.*0\.7152.*0\.0722[\s\S]*0\.2126/);
+        // None of the cover's or the haze's work in it (luminance sums: the tone's, the bounce's, the ice tint's at most; the cover adds several).
+        const lums = (x: string) => (x.match(/0\.2126/g) ?? []).length;
+        if (process.env.TRACE) console.log(tag, q, 'luminance sums: moon', lums(moon), 'earth', lums(patch(def('earth'), q)));
+        expect(lums(moon)).toBeLessThanOrEqual(3);
+        expect(lums(patch(def('earth'), q))).toBeGreaterThan(lums(moon) + 2);
       }
     });
   }
@@ -102,6 +110,14 @@ describe('airless ground: shaders unchanged', () => {
       const covered = build(rock);
       expect(covered).not.toBe(was);
       rocks.cover(false);
+      expect(build(rock)).toBe(was);
+      // Under a thin air (Mars): hazed, its own shader.
+      rocks.cover(false, 'S', true);
+      const hazed = build(rock);
+      expect(hazed).not.toBe(was);
+      expect(hazed).not.toBe(covered);
+      expect(hazed).toMatch(/exp\s*\(/);
+      rocks.cover(false, 'S', false);
       expect(build(rock)).toBe(was);
       expect(fingerprint(was)).toBe(ROCK_FINGERPRINTS[webgl ? 'glsl' : 'wgsl']);
     }
@@ -137,6 +153,12 @@ describe('covered ground: shaders build', () => {
 });
 
 describe('the haze', () => {
+  it('drawn on the ground under any air whose haze shows over the close-up ground: Mars too, from its air record; not on airless worlds', () => {
+    expect(hazedGround(def('mars'))).toBe(true);
+    expect(hazedGround(def('earth'))).toBe(true);
+    expect(hazedGround(def('titan'))).toBe(true);
+    for (const id of ['moon', 'ceres', 'mercury', 'callisto', 'europa']) expect(hazedGround(def(id)), id).toBe(false);
+  });
   it('Earth near the ground: tens of km of visibility, a bright horizon toward the sun; none on the Moon; handed over above 30 km', () => {
     const earth = def('earth');
     const f = hazeFigures(earth, 20, 0.5, 1.2)!;
@@ -183,20 +205,23 @@ describe('bushes', () => {
 
 // Remade 2026-12-13 on purpose: the broad tone, the rim's hand-over to the globe and the detail's albedo gain
 // (render/groundtone.ts, grounddetail.ts RIM, DETAIL_ALBEDO) are in every ground shader.
+// Remade again 2026-12-13 on purpose (docs/surfacegfx.md S1): regolith's reflection and opposition surge in place of the
+// physical model's direct light (render/regolith.ts), the bounce fill from the local albedo (grounddetail.ts BOUNCE);
+// 'phone' added in S0.
 const AIRLESS_FINGERPRINTS: Record<string, string> = {
-  'glsl-high': '2a94b36661841866:55462',
-  'glsl-low': '9138ebbaf935127a:29364',
-  'glsl-medium': '2c65936dbc415c0b:43028',
-  'glsl-off': '58259e1b5bdf86f9:20837',
-  // Added 2026-12-13 (docs/surfacegfx.md S0): the phones' tier, low plus 2-tap shadows in the 32 m layer.
-  'glsl-phone': '07fc96cc3385f8d4:31254',
-  'wgsl-high': 'c328d20b88cb2285:50042',
-  'wgsl-low': 'b508943b3d1fbdd5:30686',
-  'wgsl-medium': '42ada529f6a49fd7:42691',
-  'wgsl-off': 'dfdb3d08e8e3eca4:22660',
-  'wgsl-phone': 'e2d660728a1fa152:32084',
+  'glsl-high': 'e5c0ee6c120e1dea:54627',
+  'glsl-low': '2dab6ace3903c1a2:28546',
+  'glsl-medium': '9f978c187c98a5b0:42210',
+  'glsl-off': '3c7f6daed17c239a:19874',
+  'glsl-phone': '8c184be259a741d6:30436',
+  'wgsl-high': '089a87dd942c31f3:49223',
+  'wgsl-low': 'a208e8b5ef1c6d87:29888',
+  'wgsl-medium': 'b599f8bfa1d45dad:41889',
+  'wgsl-off': 'bab399a68b7a0cb0:21701',
+  'wgsl-phone': '3a1bbebd432988f7:31286',
 };
-const ROCK_FINGERPRINTS: Record<string, string> = { wgsl: '82c0cb5797cb95bd:13953', glsl: '2a067379b93d899f:12623' };
+// Remade 2026-12-13 on purpose (S1): shapes from the atlas in the vertex stage, tone, regolith lighting, bounce.
+const ROCK_FINGERPRINTS: Record<string, string> = { wgsl: '015b6013ef75ce59:12711', glsl: '14f4641b4c0dedbd:12278' };
 
 describe('bush layer cost', () => {
   it('rebuilds its lists in well under a millisecond as the eye moves (flat test ground at Holdfast Landing)', () => {

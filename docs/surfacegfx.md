@@ -4,7 +4,7 @@ Owner, 2026-12-13: "I want a plan for some procedural generation of much, much b
 artifacts to show in the view when we are on the surface. But not so much it will slow everything
 down. You need to be clever about it."
 
-Stage S0 is built (2026-12-13); see section 14. The rest is still a plan.
+Stages S0 and S1 are built (2026-12-13); see section 14. The rest is still a plan.
 
 ## Summary
 
@@ -527,7 +527,9 @@ metered exposure; planetshine and bounce fill; rock draws 18 → 3.
   exact files: agents fetch nothing.
 - Q5: yes. Pebbles, clutter and debris are visual only; berms become solid.
 - Q4: yes. Traces last for ever on airless worlds, fade by the world's weather elsewhere.
-- Not yet answered: Q6 (workers), Q8 (opposition surge on the globes too).
+- Not yet answered: Q6 (workers), Q8 (opposition surge on the globes too). S1 put the regolith model on the landable
+  airless and thin-air globes as well (as recommended), because a Lambert globe beyond a regolith patch shows a
+  brightness step at the patch's rim; `space.surface.layers({ surge: false })` puts Lambert back everywhere to compare.
 
 
 - **Q1. Desktop default tier.**
@@ -648,3 +650,74 @@ for touchdown):
 | 1.7 m | 40° | | | | | | | | | |
 | 30 m | 40° | | | | | | | | | |
 | 300 m | 40° | | | | | | | | | |
+
+### S1 Light and tone (2026-12-13)
+
+- **Regolith reflection** (`render/lightmath.ts` arithmetic, tested; `render/regolith.ts` in the shaders): a lighting
+  model replacing three's direct diffuse term by Lambert times
+  `[(1 - w) + w min(2.5, c / (mu0 + mu))] (1 + B0 / (1 + tan(g/2) / h)) / K`: a Lommel-Seeliger share and the opposition
+  surge, figures by ground family (`PHOTOMETRY`: regolith w 0.7, B0 1.0, h 0.06; ice 0.3/0.5/0.1; dust 0.6/0.6/0.08; soil
+  0.2/0.2/0.2 ...), c and K normalised so the share and the whole factor each average 1 over every view of level ground
+  at a 19° sun. Indirect light untouched; no specular. On: the patch (every world without a ground cover), the rocks,
+  and the globes of the same worlds (so the rim agrees). Covered (thick-air) ground keeps the plain model (its seas need
+  the specular). Relative to Lambert, averaged over views: about x1.3 at a 4° sun, x0.7 at 70° (the Lommel-Seeliger
+  share); the metered exposure takes up the rest. Layer `surge`.
+- **Rocks: 18 draws became 3** (one InstancedMesh a level of detail, plus the contact shadows). Every shape at every
+  level lives in one RGBA32F atlas (960 x 18 texels, 276 kB): row = shape + 6 x level, a texel a vertex (xyz + hollow
+  darkening). The row rides in each instance matrix's unused element 3 (fourth row of the first column); the material's
+  vertex stage (`withRockShapes`) reads it, fetches the vertex and places it by the matrix (three's own instancing
+  replaced). Flat shaded. The casters' map copies the matrices, so its stand-ins draw the same shapes
+  (`castershadows.ts rockDepth`). Checked headless: WGSL `textureLoad` and GLSL `texelFetch` from `vertex_index` /
+  `gl_VertexID`.
+- **Rocks toned and hazed like the ground**: each rock's broad tone (`groundtone.ts macroAt` at its body-fixed point,
+  once a rock) rides in `rockInfo.w` and goes through `toneColour`, exactly as the ground under it; hazed wherever the
+  ground is (`hazeNodes`); light bounced onto their flanks and undersides from the sunlit ground (map albedo x
+  `BOUNCE_VIEW` x the share of the facet's view below its horizon x the sunlight on level ground).
+- **Thin-air haze** (`groundcover.ts hazedGround`): any world whose air's haze (Rayleigh plus aerosol at the ground,
+  from its air record via `skyOf`) takes out over 2% of the light over 18 km is drawn hazed, cover or not: patch (own
+  material `+haze`), rocks (own material), globe (`globeHaze`). Mars yes (its dust: visibility about 85 km); Moon,
+  Ceres, Mercury, Callisto, Europa no (shaders untouched by it). Layer `haze`.
+- **Ground bounce**: the patch's fill on shaded detail is the local albedo x 0.85 (clamped 0.03-0.5) instead of the
+  constant 0.15 (`grounddetail.ts BOUNCE`, `lightmath.ts bounceFill`). Layer `bounce` (patch and rocks).
+- **Planetshine** (`main.ts updatePlanetshine`): one DirectionalLight always in the scene (intensity 0 when unused),
+  from the brightest of the ship's world's parent and its moons: E = E_sun (2A/3) Phi(alpha) (R/d)^2, A from type and
+  air (`bondAlbedo`: Moon 0.12, Earth 0.3, Venus 0.75, icy airless 0.55, giants 0.34), hidden as it sets behind her
+  world's limb, coloured by the world's colour. Full Earth on the Moon: about 5e-5 of the sunlight (the plan's
+  0.1-0.2 lux was low by about 50). Layer `planetshine`.
+- **Exposure** (`fx.ts`, `fxmath.ts meteredExposure`, `nightGain`): near the ground by day the HDR scene is reduced to
+  64 x 36 (4 x 4 taps a texel: mean log luminance of lit pixels, lit count) every 8 frames and read back
+  asynchronously; the light-level prior is corrected toward a key of 0.09 by (key / shown)^0.6, clamped 0.5-1.2, only
+  with a quarter or more of the screen lit (black sky and space do not count). By night on airless ground (sun under
+  the patch's horizon, no air drawn) the exposure opens for planetshine: 0.1 / share, at most `space.fx.nightCap`
+  (3,000); under full Earthshine about 2,000; with no world in the sky nothing. The ambient light (0.02), the stars and
+  the bloom are scaled back by that opening, so only the planetshine-lit ground shows. `space.fx.metered` shows the
+  reading. Layer `meter` (or `space.fx.meter = false`).
+- **Fingerprints changed on purpose**: every airless ground shader (regolith model, bounce) and the rocks' (atlas,
+  tone, regolith, bounce). Mars now builds its own hazed shader (the test says so).
+- **Budgets**: draws per tier lowered from 20 to 6 (patch 1, rocks 3, contact shadows 1).
+
+**Browser checks for S1** (compare each with the layer off: `space.surface.layers({ surge: false })` etc.; GPU and fps
+from `space.fx.timings`; `space.surface.bench()` as in S0, its rows now include `surge`, `bounce`, `planetshine`,
+`meter`):
+1. Rocks still drawn, shapes varied, nothing at the origin or stretched: Moon, Midbay Hard, `space.surface.eye(1.7, 0,
+   -20)` at a 30° sun (`space.surface.daylight(30)`); `space.surface.ground().rocks` shows `drawCalls` up to 3 (was up
+   to 18). Their shadows in the casters' map the same shapes (`space.shadows.casters()` at a 4° sun). If rocks vanish or
+   sit at the patch centre, the instance-matrix row read has failed: say so and set `space.surface.layers({ rocks:
+   false })`.
+2. Surge: same place, turn the camera to look straight down-sun (away from the sun): a bright halo round the eye's own
+   antisolar point, about 10-20° wide; with `surge: false` it goes. The ground averaged over the view about as bright
+   as before (the meter brings it there).
+3. Wash-out: Moon at a 40° sun, `space.surface.eye(300, 0, -1500)`: ground not blown out; `space.fx.metered` shows
+   `lit` about 0.5+ and the exposure under 1. Compare `meter: false`.
+4. Earthshine: Moon, a landing site on the near side at night (e.g. Midbay Hard, `space.surface.daylight(-5, false)`
+   for just after sunset): the ground a faint grey lit from Earth's direction; `space.fx.metered.nightExtra` about
+   1,000-3,000. Earth's disc will be blown out white (as in real Earthshine photographs); if that or the bloom looks
+   bad, lower `space.fx.nightCap` (e.g. 300). With `planetshine: false` the ground black and the stars as usual.
+5. Mars, Fairlead Strand, `space.surface.eye(30, 0, -100)`: the far ground salmon-hazed (was crisp); the rocks the
+   ground's colour family; `haze: false` to compare.
+6. Rocks toned: Moon from `eye(30, 0, -100)`: rocks on a darker patch of ground darker, on a bright one brighter (with
+   `macro: false` both flat).
+7. The full Moon seen from Earth orbit (`space.surface.toOrbit('earth', 400)`, look at the Moon near full): flatter,
+   limb nearly as bright as the centre, brighter near full phase (Q8). `surge: false` to compare.
+8. fps: medium at least S0's baseline near the ground (the draws saved should give back some CPU submit time; the
+   meter costs about 0.05 ms).

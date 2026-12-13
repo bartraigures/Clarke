@@ -9,11 +9,11 @@
 // with post-processing off; `space.fx.reset()` puts everything back.
 import * as THREE from 'three/webgpu';
 import {
-  abs, cameraPosition, dot, exp, float, length, max, normalize, normalWorld, pass, positionGeometry, positionWorld, pow,
-  smoothstep, uniform, uv, vec3, vec4,
+  abs, cameraPosition, dot, exp, float, length, log, max, normalize, normalWorld, pass, positionGeometry, positionWorld, pow, select,
+  smoothstep, texture, uniform, uv, vec2, vec3, vec4,
 } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
-import { adaptExposure, apparentSize, beaconFlash, exposureFor, floodIntensity, spool } from './fxmath';
+import { NIGHT, adaptExposure, apparentSize, beaconFlash, exposureFor, floodIntensity, meteredExposure, nightGain, spool } from './fxmath';
 import { colourUniform, exhausts, plumeFx } from './plume';
 import { reentryFx } from './reentry';
 
@@ -49,6 +49,22 @@ export interface FxSettings {
   atmospheres: boolean;
   /** Re-entry heating: hot skin, shock layer, wake (render/reentry.ts). */
   reentry: boolean;
+  /**
+   * Near the ground: the exposure metered from the screen by day (fxmath.ts meteredExposure), and opened up for
+   * planetshine by night on airless ground, up to nightCap times (fxmath.ts nightGain).
+   */
+  meter: boolean;
+  nightCap: number;
+}
+
+/** What the frame's exposure may know of where the eye is (main.ts). */
+export interface ExposureContext {
+  /** The close-up ground is drawn (metering applies only there). */
+  surface: boolean;
+  /** Night on airless ground: the sun under the eye's horizon, no air drawn. */
+  night: boolean;
+  /** Planetshine's share of the sunlight here (render/lightmath.ts). */
+  planetshine: number;
 }
 
 const DEFAULTS: FxSettings = {
@@ -70,6 +86,8 @@ const DEFAULTS: FxSettings = {
   floodLux: 2.5,
   atmospheres: true,
   reentry: true,
+  meter: true,
+  nightCap: NIGHT.cap,
 };
 
 const TONE = { aces: THREE.ACESFilmicToneMapping, agx: THREE.AgXToneMapping, neutral: THREE.NeutralToneMapping } as const;
@@ -121,6 +139,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
       const scenePass = pass(scene, camera);
       sceneColour = scenePass.getTextureNode('output');
       bloomNode = bloom(sceneColour, bStrength, bRadius, bThreshold);
+      meterTex.value = scenePass.getTexture('output');
       bloomNode.smoothWidth.value = 0.8;
       pipeline = new THREE.RenderPipeline(renderer);
       bloomOn = null;
@@ -143,6 +162,62 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
   let exposure = settings.exposure;
   /** How much the exposure is opened up beyond the sunlit setting (1 in sunlight). */
   let gain = 1;
+  /** The night's opening beyond the prior (1 by day): stars, the ambient and the bloom are scaled back by it (main.ts). */
+  let nightExtra = 1;
+
+  // ---------- the meter ----------
+  // A 1/16-size reduction of the HDR scene (before exposure): each texel the mean log luminance of the lit pixels
+  // among a 4 x 4 grid of taps over its part of the screen, and how many were lit; read back every METER_EVERY frames
+  // (a few kB, asynchronously) and averaged on the CPU.
+  const METER_W = 64, METER_H = 36, METER_TAPS = 4, METER_EVERY = 8, LIT_MIN = 1e-7;
+  const meterTarget = new THREE.RenderTarget(METER_W, METER_H, { type: THREE.FloatType, depthBuffer: false, generateMipmaps: false });
+  const meterTex = texture(new THREE.Texture());
+  const meterMat = new THREE.MeshBasicNodeMaterial({ fog: false, depthTest: false, depthWrite: false });
+  {
+    let sum = float(0) as unknown as THREE.Node<'float'>, n = float(0) as unknown as THREE.Node<'float'>;
+    for (let i = 0; i < METER_TAPS; i++) {
+      for (let j = 0; j < METER_TAPS; j++) {
+        const off = vec2(((i + 0.5) / METER_TAPS - 0.5) / METER_W, ((j + 0.5) / METER_TAPS - 0.5) / METER_H);
+        const L = dot(meterTex.sample(uv().add(off)).rgb, vec3(0.2126, 0.7152, 0.0722));
+        const lit = select(L.greaterThan(LIT_MIN), float(1), float(0));
+        sum = sum.add(log(max(L, LIT_MIN)).mul(lit)) as unknown as THREE.Node<'float'>;
+        n = n.add(lit) as unknown as THREE.Node<'float'>;
+      }
+    }
+    meterMat.colorNode = vec4(sum, n, 0, 1);
+  }
+  const meterQuad = new THREE.QuadMesh(meterMat);
+  let meterFrames = 0, meterPending = false;
+  /** The latest reading: mean log luminance of the lit pixels, their share of the screen; null for none yet. */
+  const meterReading = { meanLog: NaN, lit: 0, at: -Infinity };
+  function meterRead() {
+    if (++meterFrames < METER_EVERY || meterPending || !meterTex.value || !(meterTex.value as THREE.Texture).isRenderTargetTexture) return;
+    meterFrames = 0;
+    try {
+      const prev = renderer.getRenderTarget();
+      renderer.setRenderTarget(meterTarget);
+      meterQuad.render(renderer);
+      renderer.setRenderTarget(prev);
+    } catch (e) {
+      console.warn('fx: the exposure meter failed; metering off (space.fx.meter).', e);
+      settings.meter = false;
+      return;
+    }
+    meterPending = true;
+    (renderer.readRenderTargetPixelsAsync(meterTarget, 0, 0, METER_W, METER_H) as Promise<ArrayLike<number>>).then((px) => {
+      meterPending = false;
+      let sum = 0, n = 0;
+      for (let k = 0; k < METER_W * METER_H; k++) {
+        sum += px[4 * k];
+        n += px[4 * k + 1];
+      }
+      meterReading.meanLog = n > 0 ? sum / n : NaN;
+      meterReading.lit = n / (METER_W * METER_H * METER_TAPS * METER_TAPS);
+      meterReading.at = clock;
+    }, () => {
+      meterPending = false;
+    });
+  }
 
   // ---------- timings ----------
   /**
@@ -360,16 +435,27 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
   let clock = 0;
 
   /** Once a frame, before render(): adapt exposure, size the glows, blink the beacons. light: sunlight here, 1 = full. */
-  function update(dt: number, light: number) {
+  let ctxNow: ExposureContext = { surface: false, night: false, planetshine: 0 };
+  function update(dt: number, light: number, ctx: ExposureContext = { surface: false, night: false, planetshine: 0 }) {
     clock += dt;
+    ctxNow = ctx;
     timings.frameMs += (dt * 1000 - timings.frameMs) * 0.05;
     timings.fps = timings.frameMs > 0 ? 1000 / timings.frameMs : 0;
-    const want = settings.autoExposure ? exposureFor(light, settings.exposure, settings.maxGain) : settings.exposure;
+    const prior = settings.autoExposure ? exposureFor(light, settings.exposure, settings.maxGain) : settings.exposure;
+    let want = prior, extra = 1;
+    if (settings.autoExposure && settings.meter && ctx.surface) {
+      // By night the planetshine's opening; by day the screen's reading (if fresh).
+      if (ctx.night) extra = nightGain(ctx.planetshine, settings.nightCap);
+      else if (clock - meterReading.at < 1) want = meteredExposure(prior, meterReading.meanLog, meterReading.lit);
+    }
+    want *= extra;
     exposure = adaptExposure(exposure, want, dt);
     gain = exposure / settings.exposure;
+    // How far past the prior the exposure stands now (follows the adaptation): what the stars and the bloom are scaled back by.
+    nightExtra = Math.max(1, exposure / Math.max(1e-9, prior));
     renderer.toneMappingExposure = exposure;
     renderer.toneMapping = TONE[settings.toneMapping] ?? THREE.ACESFilmicToneMapping;
-    bStrength.value = settings.bloomStrength;
+    bStrength.value = settings.bloomStrength / Math.pow(nightExtra, 0.75);
     bRadius.value = settings.bloomRadius;
     bThreshold.value = settings.bloomThreshold;
     applySunBoost();
@@ -432,6 +518,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
       try {
         pipeline.render();
         timings.mode = 'post';
+        if (settings.meter && settings.autoExposure && ctxNow.surface && !ctxNow.night) meterRead();
       } catch (e) {
         fail('rendering', e);
         renderer.render(scene, camera);
@@ -461,6 +548,10 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     timings,
     get exposure() {
       return exposure;
+    },
+    /** The meter's last reading (mean log luminance of the lit pixels, their share of the screen) and the night's opening. */
+    get metered() {
+      return { ...meterReading, nightExtra };
     },
     get failed() {
       return failed;
@@ -502,7 +593,12 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     });
   }
 
-  return { settings, timings, update, render, plain, addGlow, markBeacon, dressStar, dressAtmosphere, addBeam, floods, sunVeil, debug, get gain() { return gain; } };
+  return {
+    settings, timings, update, render, plain, addGlow, markBeacon, dressStar, dressAtmosphere, addBeam, floods, sunVeil, debug,
+    get gain() { return gain; },
+    /** The exposure's opening past the light-level prior (night on the ground; 1 otherwise). */
+    get nightExtra() { return nightExtra; },
+  };
 }
 
 export type Fx = ReturnType<typeof createFx>;

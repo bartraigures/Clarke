@@ -90,7 +90,9 @@ import { airClassOf, worldOf, type Material } from '../sim/worldground';
 import { SHORE_W, normalReflectance, type Liquid } from '../sim/liquid';
 import { rng } from '../sim/paintcore';
 import { groundCover, snowLine, type GroundCover } from '../sim/groundcover';
-import { coverColourNode, coverUniforms, hazeNodes, seaSkyNode } from './groundcover';
+import { coverColourNode, coverUniforms, hazedGround, hazeNodes, seaSkyNode } from './groundcover';
+import { BOUNCE_MAX, BOUNCE_MIN, BOUNCE_VIEW, LAMBERT, PHOTOMETRY } from './lightmath';
+import { photometryUniforms, regolithLighting } from './regolith';
 import { LIFT_LEVEL, TONE, liftNode, macroNode, patchFrame, toneColour } from './groundtone';
 import type { TiledMap } from './planettiles';
 
@@ -119,8 +121,14 @@ export const DETAIL_LAYERS = [
 export const SLOPE_SOFT = 0.25;
 /** Darkest a cast shadow makes the ground (share taken off the direct light). */
 export const SHADOW_MAX = 0.4;
-/** Light scattered back from the sunlit ground round about, as a share of the flat ground's own light: fills what the detail darkens. */
+/**
+ * Light scattered back from the sunlit ground round about, as a share of the flat ground's own light: fills what the
+ * detail darkens. The constant of cpuDetail (and of the shader with the bounce switched off); the shader's own is the
+ * local albedo times lightmath.ts BOUNCE_VIEW (bounceFill), so bright ground fills more than dark.
+ */
 export const FILL = 0.15;
+/** The physical bounce (1) or the constant FILL (0) (space.surface.layers({ bounce })). */
+export const BOUNCE = { on: uniform(1) };
 /** Shadows are marched only while the sun is lower than this (tangent of its elevation; 35 deg): higher, the bowls are lit. */
 export const SHADOW_TAN = Math.tan((35 * Math.PI) / 180);
 
@@ -571,11 +579,14 @@ export interface GroundStyle {
    * does not stand open without one.
    */
   liquid?: Liquid | null;
+  /** Drawn hazed without a cover: under a thin air whose haze shows over the close-up ground (render/groundcover.ts hazedGround). */
+  haze?: boolean;
 }
 
 export function groundStyle(def: BodyDef): GroundStyle {
   const st = familiesOf(def);
-  return { ...st, cover: groundCover(def), radius: def.radius, liquid: worldOf(def)?.liquid ?? null };
+  const cover = groundCover(def);
+  return { ...st, cover, radius: def.radius, liquid: worldOf(def)?.liquid ?? null, haze: !cover && hazedGround(def) };
 }
 
 function familiesOf(def: BodyDef): GroundStyle {
@@ -906,10 +917,14 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
   let nextTileId = 1;
   // Open liquid (GroundStyle.liquid): its colour and roughness.
   const seaCol = uniform(new THREE.Vector3(0, 0, 0)), seaRough = uniform(0.1), seaF0 = uniform(0.02);
-  let cover: GroundCover | null = null, coverR = 1, coverSnow = false;
+  let cover: GroundCover | null = null, coverR = 1, coverSnow = false, hazed = false;
+  // How the ground reflects (render/regolith.ts): its first family's figures; under a cover the plain model.
+  const photo = photometryUniforms(LAMBERT);
 
-  const build = (q: DetailQuality | 'off', covered = false): THREE.MeshStandardMaterial => {
+  const build = (q: DetailQuality | 'off', covered = false, thinHaze = false): THREE.MeshStandardMaterial => {
     const material = new THREE.MeshPhysicalMaterial({ roughness: 1, metalness: 0, specularIntensity: 0 });
+    // Regolith's reflection, opposition surge and all, on every ground but a covered one (whose glossy seas need the plain model).
+    if (!covered) regolithLighting(material, photo);
     const gnd = attribute('ground', 'vec4');
     // A finely drawn site's ground (w 2) and its boot prints (w 3..4): see printPixels.
     const isSite = gnd.w.greaterThan(1.5), isPrint = gnd.w.greaterThan(2.5);
@@ -944,7 +959,7 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       ground = mix(coverColourNode(coverU.u, lifted, blurred, uv(), dxyC, fpC, gnd.y, alt, gnd.x, gnd.z, DETAIL_PERIOD), lifted, rimW);
     }
     // The air's haze over the ground (render/groundcover.ts): what reaches the eye of its light, and the air's own.
-    const haze = covered ? hazeNodes() : null;
+    const haze = covered || thinHaze ? hazeNodes() : null;
     // Open liquid, only under an air: near a shore the patch's ground w carries the distance to it (sim/liquid.ts SHORE_W,
     // interpolated smoothly over the triangles): 1 on the liquid, 0 on land, the shore blended over SEA_EDGE either side.
     // Dark, smooth and glossy: what it shows is the sky it mirrors (seaSkyNode, Fresnel) and the sun's glint.
@@ -1093,7 +1108,9 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     // The light the sunlit ground round about scatters back: fills what the detail darkens (never black), adds nothing to flat lit ground.
     const flatL = max(dot(nBase, sunDir), 0);
     const ratio = max(dot(nLocal, sunDir), 0).mul(float(1).sub(shadowed)).div(flatL.max(0.02));
-    material.emissiveNode = base.mul(albF).mul(sunLight).mul(flatL).mul(FILL).mul(saturate(float(1).sub(ratio))).mul(on);
+    // How much: the local albedo times the share of the view the ground round about fills (lightmath.ts bounceFill).
+    const bounce = mix(float(FILL), dot(base, vec3(0.2126, 0.7152, 0.0722)).mul(BOUNCE_VIEW).clamp(BOUNCE_MIN, BOUNCE_MAX), BOUNCE.on);
+    material.emissiveNode = base.mul(albF).mul(sunLight).mul(flatL).mul(bounce).mul(saturate(float(1).sub(ratio))).mul(on);
     if (haze) {
       const land = base.mul(albF).mul(blue).mul(float(1).sub(shadowed));
       const col = sea ? mix(land, seaCol, sea) : land;
@@ -1107,13 +1124,13 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
 
   const materials = new Map<string, THREE.MeshStandardMaterial>();
   const get = (q: DetailQuality | 'off') => {
-    let key = cover ? `${q}+cover` : q;
+    let key = cover ? `${q}+cover` : hazed ? `${q}+haze` : q;
     if (tiles) {
       if (!tileIds.has(tiles)) tileIds.set(tiles, nextTileId++);
       key += `+tiles${tileIds.get(tiles)}`;
     }
     let m = materials.get(key);
-    if (!m) materials.set(key, (m = build(q, !!cover)));
+    if (!m) materials.set(key, (m = build(q, !!cover, !cover && hazed)));
     return m;
   };
   let quality: DetailQuality = initial, wanted = true, ready = false, makingMs = 0;
@@ -1174,6 +1191,8 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       seaF0.value = lq ? normalReflectance(lq) : 0.02;
       // The cover is uniforms only (and which material: the covered one, built once).
       const c = st.cover ?? null;
+      hazed = !c && !!st.haze;
+      photo.set(c ? LAMBERT : PHOTOMETRY[st.primary] ?? LAMBERT);
       if (c !== cover) {
         cover = c;
         coverR = st.radius ?? 1;

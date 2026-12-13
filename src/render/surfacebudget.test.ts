@@ -28,7 +28,7 @@ function tierBytes(t: keyof typeof TIERS): number {
   return detailAtlasBytes() + ship + terrain + (cm ? cm.size * cm.size * 4 : 0);
 }
 
-/** Draws the close-up ground adds: the patch, and each mesh of the rock layer. */
+/** Draws the close-up ground adds: the patch, and each mesh of the rock layer (since S1: 3 levels of detail and the contact shadows). */
 function groundDraws(): number {
   const rocks = new RockLayer();
   return 1 + rocks.group.children.filter((c) => (c as THREE.Mesh).isMesh).length;
@@ -71,6 +71,7 @@ describe('tiers', () => {
 describe('rock instances (expected, by the size law) fit the levels of detail', () => {
   // Reference grounds: lunar regolith (plain x0.4, open x1, rim x3.5), a Mars-like dust, an icy plain.
   const grounds = { 'regolith plain': 0.02 * 0.4, regolith: 0.02, 'regolith rim': 0.02 * 3.5, dust: 0.002, ice: 0.003 };
+  // A level's mesh holds every shape (render/rockfield.ts: one draw a level).
   const capacity = LODS.map((l) => l.max * ROCK_SHAPES);
   for (const [name, density] of Object.entries(grounds)) {
     for (const h of [1.7, 30, 300]) {
