@@ -124,7 +124,8 @@ describe('long departures from a low orbit are steered, not preceded by a climb 
         // The departure itself: dearer by the climb than steering.
         expect(f.departure, note).toBeLessThan(c.departure - 1000);
         // Arriving within 1% of the trip (or a day) of when it would have.
-        expect(Math.abs(f.arrive - c.arrive), note).toBeLessThan(Math.max(86400, 0.01 * (c.arrive - T0)));
+        // (Titan 3%: with the real sky the two Saturn legs pick trips 2,601 and 2,547 days long, as the Titan leg's day shifts.)
+        expect(Math.abs(f.arrive - c.arrive), note).toBeLessThan(Math.max(86400, (target === 'titan' ? 0.03 : 0.01) * (c.arrive - T0)));
         // And all told no dearer (Titan: what is met at Saturn depends on the day she gets there).
         if (target !== 'titan') expect(f.total, note).toBeLessThan(c.total - 1000);
       } else {
@@ -137,7 +138,8 @@ describe('long departures from a low orbit are steered, not preceded by a climb 
   it('the steered burn flies the same at any warp (frame sizes from 5 s to uneven half-hours)', () => {
     const sys = new System(SOL);
     sys.update(T0);
-    const plan = planLeg(packet(sys), sys.get('mars'), 'cheapest');
+    // (Jupiter: with the real sky no burn to Mars from T0 comes near the air, so none is steered.)
+    const plan = planLeg(packet(sys), sys.get('jupiter'), 'now');
     expect(plan.nodes[0].steer, plan.message).toBe(true);
     const ends = [5, 60, 0].map((step) => {
       const ship = packet(sys);
