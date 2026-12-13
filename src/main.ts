@@ -7709,6 +7709,12 @@ function bgoTick(): void {
     return bgoSay(`Holding station ${BOULDER_STANDOFF} m off ${b.def.name}`);
   }
   if (bgo.hops >= 6) return void (bgo.target = null, bgoSay(`Gave up on ${b.def.name}`));
+  // No thrust (drive wrecked, heat-held, or bad figures): a plan she cannot fly would only wait for ever ("burn starts in never").
+  if (!(ship.accelNow > 0)) {
+    const why = `Cannot hop to ${b.def.name}: her drive gives no thrust (accel ${ship.accelNow}, rated ${ship.accelRated}, drive ${ship.parts.drive}, heat limit ${ship.heatThrottle})`;
+    console.warn(why);
+    return void (say(why, 10000), (bgo.target = null), bgoSay(why));
+  }
   const hop = planHop(ship, b, behind, ship.t, Math.max(10, 0.5 * ship.dvLeft));
   if (!hop.ok) return void (say(hop.reason, 8000), (bgo.target = null), bgoSay(hop.reason));
   ship.nodes = hop.nodes;
