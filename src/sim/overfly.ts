@@ -44,9 +44,22 @@ export interface OverflySite {
 
 /** 'match': the inclination nearest the orbit's own that reaches the site's latitude. 'polar': 90 deg. */
 export type OverflyIncl = 'match' | 'polar';
+/**
+ * Which pass: 'cheapest' (delta-v plus 1 m/s an hour of waiting, over the
+ * whole look-ahead), 'soonest' (the least delta-v among the passes in the
+ * first SOONEST window), or 'auto' (the cheapest if its pass comes within a
+ * day, else the soonest, with the cheapest offered as the alternative).
+ */
+export type OverflyPick = 'auto' | 'cheapest' | 'soonest';
+/** 'auto' takes the cheapest pass only when it comes within this, s. */
+export const AUTO_WAIT = 86400;
+/** The 'soonest' window: one turn of the body plus two orbits, but no more than a day (and never under two orbits), s. */
+export const soonestWindow = (turn: number, P: number) => Math.max(2 * P, Math.min(turn + 2 * P, 86400));
 
 export interface OverflyOptions {
   incl?: OverflyIncl;
+  /** Which pass (default 'auto'). */
+  pick?: OverflyPick;
   /** What an hour of waiting for the pass is worth against delta-v, m/s per hour (default 1, as the autopilot's legs). */
   timeCost?: number;
   /** Earliest burn, s after t (default 600: time to turn). */
@@ -82,6 +95,10 @@ export interface OverflyPlan {
   turn: number;
   /** The same plane change by a dog-leg through a high orbit, when that is cheaper: delta-v (m/s), apoapsis height (m), and the time it adds (s). */
   highOrbit?: { dv: number; apoapsis: number; time: number };
+  /** Which rule chose it ('cheapest' or 'soonest'). */
+  picked: 'cheapest' | 'soonest';
+  /** The other rule's pass, when it differs: its delta-v (m/s) and pass time (s). */
+  alt?: { pick: 'cheapest' | 'soonest'; dv: number; tPass: number };
 }
 
 /** The site's direction from the body's centre at time t, system axes. */
@@ -175,7 +192,7 @@ export function highOrbitTurn(mu: number, r0: number, rMax: number, turn: number
  * a round one at the height asked for).
  */
 export function planOverfly(body: Body, el: Elements, t: number, site: OverflySite, opts: OverflyOptions = {}): OverflyPlan {
-  const no = (reason: string): OverflyPlan => ({ ok: false, reason, node: null, dv: 0, tBurn: NaN, tPass: NaN, incl: 0, turn: 0 });
+  const no = (reason: string): OverflyPlan => ({ ok: false, reason, node: null, dv: 0, tBurn: NaN, tPass: NaN, incl: 0, turn: 0, picked: 'cheapest' });
   const mu = body.def.mu;
   if (!(el.e < 1)) return no('Not in orbit');
   const P = period(el.a, mu);
@@ -204,7 +221,7 @@ export function planOverfly(body: Body, el: Elements, t: number, site: OverflySi
     return { h2, turn, g: Math.atan2(dot(cross(w, s), h2), dot(w, s)) };
   };
   type Cand = { T: number; h2: Vec3; turn: number; cost: number; dv: number; tn: number; node: ManeuverNode | null };
-  let best: Cand | null = null;
+  const cands: Cand[] = [];
   const tEnd = t + horizon;
   for (const branch of [1, -1] as const) {
     let Ta = t + lead, ga = solve(Ta, branch).g;
@@ -220,7 +237,7 @@ export function planOverfly(body: Body, el: Elements, t: number, site: OverflySi
         const T = (a + b) / 2;
         const c = solve(T, branch);
         const wait = ((T - t) / 3600) * timeCost;
-        if (!best || wait < best.cost) {
+        {
           // Price it: the burn at the next node, which must come (with the burn's length) before the pass.
           let dv = 0, tn = NaN, node: ManeuverNode | null = null;
           if (c.turn > 1e-7) {
@@ -236,14 +253,22 @@ export function planOverfly(body: Body, el: Elements, t: number, site: OverflySi
           }
           const burnEnd = node ? tn + (opts.accel ? 0.5 * dv / opts.accel : 0) + 60 : t;
           const cost = dv + wait;
-          if (burnEnd < T && (!best || cost < best.cost)) best = { T, h2: c.h2, turn: c.turn, cost, dv, tn, node };
+          if (burnEnd < T) cands.push({ T, h2: c.h2, turn: c.turn, cost, dv, tn, node });
         }
       }
       Ta = Tb; ga = gb;
     }
   }
-  if (!best) return no(`No pass over ${site.name} could be found in the next ${(horizon / 3600).toFixed(0)} h`);
-  const plan: OverflyPlan = { ok: true, node: best.node, dv: best.dv, tBurn: best.node ? best.tn : NaN, tPass: best.T, incl: i / D, turn: best.turn / D };
+  if (!cands.length) return no(`No pass over ${site.name} could be found in the next ${(horizon / 3600).toFixed(0)} h`);
+  const min = (l: Cand[], f: (c: Cand) => number) => l.reduce<Cand | null>((a, c) => (!a || f(c) < f(a) ? c : a), null);
+  const cheapest = min(cands, (c) => c.cost)!;
+  const W = soonestWindow(Trot, P);
+  const soonest = min(cands.filter((c) => c.T - t <= W), (c) => c.dv) ?? min(cands, (c) => c.T)!;
+  const how = opts.pick ?? 'auto';
+  const pickCheap = how === 'cheapest' || (how === 'auto' && cheapest.T - t <= AUTO_WAIT);
+  const best = pickCheap ? cheapest : soonest, other = pickCheap ? soonest : cheapest;
+  const plan: OverflyPlan = { ok: true, node: best.node, dv: best.dv, tBurn: best.node ? best.tn : NaN, tPass: best.T, incl: i / D, turn: best.turn / D, picked: pickCheap ? 'cheapest' : 'soonest' };
+  if (other !== best) plan.alt = { pick: pickCheap ? 'soonest' : 'cheapest', dv: other.dv, tPass: other.T };
   const ra = apoapsis(el), rp = periapsis(el);
   if (best.node && ra - rp < 0.02 * ra && body.soi > 0) {
     const hi = highOrbitTurn(mu, el.a, 0.5 * body.soi, best.turn);

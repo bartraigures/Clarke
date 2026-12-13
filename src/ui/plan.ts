@@ -62,7 +62,7 @@ export interface ArrivalChoice {
    * this point (src/sim/overfly.ts), degrees. `incl` 'polar' asks for a polar
    * orbit; `landing` times it for a lander's descent (src/main.ts works out whose).
    */
-  overfly?: { name: string; lat: number; lon: number; incl: 'match' | 'polar'; landing: boolean; site?: string; aimEarly?: (ship: Ship) => number };
+  overfly?: { name: string; lat: number; lon: number; incl: 'match' | 'polar'; pick?: 'auto' | 'cheapest' | 'soonest'; landing: boolean; site?: string; aimEarly?: (ship: Ship) => number };
 }
 
 /** One entry of the "Go to" menu. `label` is its full name; in the menu it shows as `text` under the heading `group`. */
@@ -208,6 +208,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     <div class="row" data-for="overfly"><label>Pass over</label>
       <select id="plan-over" title="Line the orbit up so its ground track passes over this place: a plane change at a node, timed so the turning world brings it under her. Line up a big ship before releasing a lander, so the lander spends nothing turning its own orbit"><option value="">anywhere</option></select>
       <select id="plan-overincl" title="Nearest: the inclination nearest her own that reaches the place's latitude. Polar: over the poles (passes over everything in time, at a higher price)"><option value="match">nearest</option><option value="polar">polar</option></select>
+      <select id="plan-overpick" title="Which pass. Best: the cheapest (Δv, plus about 1 m/s for each hour of waiting) if it comes within a day, else the soonest. Cheapest: wait as long as it pays. Soonest: the least Δv among the passes in the next turn of the world plus two orbits (a day at most)"><option value="auto">best</option><option value="cheapest">cheapest</option><option value="soonest">soonest</option></select>
     </div>
     <div class="row" data-for="overpt"><label>Point</label>
       <input id="plan-overlat" type="number" min="-90" max="90" step="0.1" value="0" title="Latitude, degrees north (negative: south)"> °N
@@ -337,6 +338,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
   const holdSel = el.querySelector<HTMLSelectElement>('#plan-hold')!;
   const overSel = el.querySelector<HTMLSelectElement>('#plan-over')!;
   const overIncl = el.querySelector<HTMLSelectElement>('#plan-overincl')!;
+  const overPick = el.querySelector<HTMLSelectElement>('#plan-overpick')!;
   const overLat = el.querySelector<HTMLInputElement>('#plan-overlat')!;
   const overLon = el.querySelector<HTMLInputElement>('#plan-overlon')!;
   const overLand = el.querySelector<HTMLInputElement>('#plan-overland')!;
@@ -347,12 +349,13 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     const v = overSel.value;
     if (!v) return undefined;
     const incl = overIncl.value === 'polar' ? 'polar' : 'match';
+    const pick = overPick.value === 'cheapest' || overPick.value === 'soonest' ? overPick.value : 'auto';
     if (v === 'here') {
       const lat = Math.max(-90, Math.min(90, Number(overLat.value) || 0)), lon = Number(overLon.value) || 0;
-      return { name: `${lat.toFixed(1)}°${lat >= 0 ? 'N' : 'S'} ${lon.toFixed(1)}°E`, lat, lon, incl, landing: overLand.checked };
+      return { name: `${lat.toFixed(1)}°${lat >= 0 ? 'N' : 'S'} ${lon.toFixed(1)}°E`, lat, lon, incl, pick, landing: overLand.checked };
     }
     const st = overSites.find((x) => x.id === v);
-    return st ? { name: st.name, lat: st.lat, lon: st.lon, incl, landing: overLand.checked, site: st.id } : undefined;
+    return st ? { name: st.name, lat: st.lat, lon: st.lon, incl, pick, landing: overLand.checked, site: st.id } : undefined;
   };
   let overNoteAt = 0;
   /** The line under the pass-over row: what it would take from here. */
@@ -379,7 +382,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     show('overland', on && !!overSel.value);
     syncOverNote(true);
   };
-  for (const x of [overSel, overIncl, overLand]) x.addEventListener('change', () => syncOver(false));
+  for (const x of [overSel, overIncl, overPick, overLand]) x.addEventListener('change', () => syncOver(false));
   for (const x of [overLat, overLon]) x.addEventListener('input', () => syncOverNote(true));
   const show = (name: string, on: boolean) =>
     (el.querySelector<HTMLElement>(`[data-for="${name}"]`)!.style.display = on ? '' : 'none');

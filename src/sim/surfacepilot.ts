@@ -292,6 +292,8 @@ const MAX_TURN = 0.05;
 const EQUATORIAL = 0.2 * Math.PI / 180;
 /** A site off the equator: the ground track may pass this far from it at the braking start, m (the braking takes out the rest). */
 export const TRACK_MISS = 2000;
+/** Not lined up by the autopilot (SurfacePilot.lineUp): a later orbit over the site is waited for only within this many orbits or this long, s, whichever is longer. */
+export const LATER_PASS_WAIT = { orbits: 2, time: 3 * 3600 };
 /** The largest plane change the autopilot will plan to bring a ground track over a point (not a base: any for those), rad. */
 const MAX_PLANE_CHANGE = 10 * Math.PI / 180;
 /**
@@ -441,6 +443,13 @@ export class SurfacePilot {
   private holdUntil = -Infinity;
   /** A hold has been used: on to the ordinary plane change if the pass did not line up after all. */
   private held = false;
+  /**
+   * The orbit was lined up over the site (the autopilot's Pass over,
+   * sim/overfly.ts): the pass it was lined up for is waited for, however far
+   * off (laterPass). Otherwise a later orbit is waited for only within
+   * LATER_PASS_WAIT.
+   */
+  private lineUp = false;
   /** On a small rock (landings.ts anchorsHold): the hover guidance's plan (rockpilot.ts) instead of a descent orbit. */
   private hover: HoverPlan | null = null;
   /** A hover path (Aim.side: in under a floating station's deck, or out from it). */
@@ -523,7 +532,7 @@ export class SurfacePilot {
    * Take the ship down to a target. Throws an Error with a message for the
    * pilot if it cannot be done from where she is.
    */
-  static land(ship: Ship, body: Body, target: SurfaceTarget): SurfacePilot {
+  static land(ship: Ship, body: Body, target: SurfaceTarget, lineUp = false): SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
     if (ship.parent !== baseOf(body)) throw new Error(`Not near ${body.def.name}`);
     if (ship.landed) throw new Error('Already down: lift off first');
@@ -537,7 +546,7 @@ export class SurfacePilot {
     const ground = ship.groundOf(body);
     if (!ground) throw new Error(`No ground model for ${body.def.name}`);
     const { aim, name } = resolveTarget(target, body, ship);
-    if (fliesEntry(body, ship)) return SurfacePilot.landThroughAir(ship, body, target, aim, name);
+    if (fliesEntry(body, ship)) return SurfacePilot.landThroughAir(ship, body, target, aim, name, lineUp);
     // Tranquility Base is protected: no autopilot landing within 2 km of it (by hand she may: sim/apollo11.ts).
     const keepOut = heritageRefusal(body.def.id, aim.lat, aim.lon);
     if (keepOut) throw new Error(keepOut);
@@ -586,6 +595,7 @@ export class SurfacePilot {
       const probe = new SurfacePilot(ship, body, 'land', target, 'deorbit');
       probe.aim = aim;
       probe.name = name;
+      probe.lineUp = lineUp;
       probe.makeDescent(null);
       const off = probe.offTrack(ship.t, ship.r, ship.v);
       const tilted = Math.acos(Math.min(1, Math.abs(dot(n, z)))) > EQUATORIAL;
@@ -600,6 +610,7 @@ export class SurfacePilot {
     p.aim = aim;
     p.name = name;
     p.holdUntil = hold ?? -Infinity;
+    p.lineUp = lineUp;
     p.makeDescent(null);
     p.begin();
     return p;
@@ -611,7 +622,7 @@ export class SurfacePilot {
    * descent; or, already low and slow, the airbrake and terminal descent
    * from where she is.
    */
-  private static landThroughAir(ship: Ship, body: Body, target: SurfaceTarget, aim: Aim, name: string): SurfacePilot {
+  private static landThroughAir(ship: Ship, body: Body, target: SurfaceTarget, aim: Aim, name: string, lineUp = false): SurfacePilot {
     const mu = body.def.mu, R = body.def.radius, terrain = terrainOf(body);
     const read = surfaceReadout(body, ship.t, ship.r, ship.v, ship.q, ship.groundOf(body)!, { accel: ship.accel });
     const alpha = trimAlpha(0.3);
@@ -648,6 +659,7 @@ export class SurfacePilot {
         const off = p.offTrack(ship.t, ship.r, ship.v);
         if (off.miss > TRACK_MISS) {
           // Lined up for a later orbit (sim/overfly.ts)? Wait for it; else a plane change.
+          p.lineUp = lineUp;
           const hold = p.laterPass(ship.t, ship.r, ship.v, off.angle, 16);
           if (hold !== null) { p.phase = 'align'; p.holdUntil = hold; }
           else if (equatorial || off.angle <= MAX_PLANE_CHANGE || target.kind === 'pad') p.phase = 'align';
@@ -944,18 +956,19 @@ export class SurfacePilot {
   }
 
   /**
-   * A later orbit (within `orbits` of them and 30 days) on which, with no
-   * burn, the ground track passes over the aim at the braking start, when it
-   * is worth the wait (an hour against 1 m/s of the plane change of `angle`
-   * rad it saves): the time to start on the descent for it (deorbit timing
+   * A later orbit on which, with no burn, the ground track passes over the
+   * aim at the braking start: lined up (lineUp), within `orbits` and 30 days;
+   * otherwise within LATER_PASS_WAIT and only while worth the wait (an hour
+   * against 1 m/s of the plane change of `angle` rad it saves): the time to start on the descent for it (deorbit timing
    * from then picks that orbit's chance). Null if none.
    */
   laterPass(t: number, r: Vec3, v: Vec3, angle: number, orbits = 400): number | null {
     const mu = this.body.def.mu, el = elementsFromState(r, v, mu, t);
     if (!(el.e < 1)) return null;
     const P = period(el.a, mu), saves = 2 * len(v) * Math.sin(angle / 2);
+    const most = this.lineUp ? 30 * 86400 : Math.max(LATER_PASS_WAIT.orbits * P, LATER_PASS_WAIT.time);
     const rk = vec3(), vk = vec3();
-    for (let k = 1; k <= orbits && k * P <= 30 * 86400 && (k * P) / 3600 < saves; k++) {
+    for (let k = 1; k <= orbits && k * P <= most && (this.lineUp || (k * P) / 3600 < saves); k++) {
       stateAt(el, mu, t + k * P, rk, vk);
       if (this.offTrack(t + k * P, rk, vk).miss <= TRACK_MISS) return t + k * P;
     }

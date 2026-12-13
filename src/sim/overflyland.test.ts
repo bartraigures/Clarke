@@ -5,10 +5,10 @@ import { elementsFromState, vec3 } from './kepler';
 import { Ship } from './ship';
 import { SOL } from './sol';
 import { System } from './system';
-import { SurfacePilot, choosePad, parkedAt } from './surfacepilot';
+import { LATER_PASS_WAIT, SurfacePilot, choosePad, parkedAt } from './surfacepilot';
 import { descentFor, generatedGround, registerSites, sitesOn } from './landings';
 import { systemSites } from './worldground';
-import { nextPass } from './overfly';
+import { AUTO_WAIT, nextPass, planOverfly } from './overfly';
 import type { Ground } from './surface';
 import { flyAuto, shipAround } from './testorbits';
 
@@ -39,9 +39,9 @@ describe('overfly, then land', () => {
       s.obstacle = parkedAt;
       return s;
     };
-    const land = (s: Ship) => {
+    const land = (s: Ship, lineUp = false) => {
       const pad = choosePad(site, s, body)!;
-      const p = SurfacePilot.land(s, body, { kind: 'pad', site: site.id, pad: pad.id });
+      const p = SurfacePilot.land(s, body, { kind: 'pad', site: site.id, pad: pad.id }, lineUp);
       const d = fly(p, 8 * 86400, ground);
       return { ...d, kind: s.touchdown?.kind, failed: p.failed };
     };
@@ -52,7 +52,7 @@ describe('overfly, then land', () => {
     const b = make();
     const target = { kind: 'pad' as const, site: site.id, pad: choosePad(site, b, body)!.id };
     const r = flyAuto(b, body, { altitude: opt.orbit, overfly: { name: site.name, lat: site.lat, lon: site.lon, aimEarly: (s) => SurfacePilot.landingLead(s, body, target) } });
-    const db = land(b);
+    const db = land(b, true);
     console.log('Callisto landing:', JSON.stringify({
       unaligned: { dv: da.dv.toFixed(0), hours: (da.time / 3600).toFixed(2), kind: da.kind, phases: da.phases.join(',') },
       lineUp: { dv: r.dv.toFixed(0), log: r.log },
@@ -64,6 +64,49 @@ describe('overfly, then land', () => {
     // The lander's own descent from the lined-up orbit: far less than from the unaligned one (a 20 deg turn, about 0.6 km/s).
     expect(db.dv).toBeLessThan(da.dv - 400);
   }, 300000);
+
+  it('Callisto from a 20 deg orbit: the cheapest pass is days off, so the default is the soonest, the cheapest offered', () => {
+    const sys = new System(SOL);
+    const t = 4.0e8;
+    sys.update(t);
+    registerSites(systemSites({ defs: SOL }));
+    const body = sys.get('callisto');
+    const site = sitesOn('callisto')[0];
+    const s = shipAround(body, 100e3, 20, 130, 0, t);
+    const o = { name: site.name, lat: site.lat, lon: site.lon };
+    const cheap = planOverfly(body, s.el, t, o, { pick: 'cheapest' });
+    const soon = planOverfly(body, s.el, t, o, { pick: 'soonest' });
+    const auto = planOverfly(body, s.el, t, o);
+    console.log('Callisto picks:', JSON.stringify({ cheapest: [cheap.dv.toFixed(0), ((cheap.tPass - t) / 3600).toFixed(1)], soonest: [soon.dv.toFixed(0), ((soon.tPass - t) / 3600).toFixed(1)] }));
+    expect(cheap.tPass - t).toBeGreaterThan(AUTO_WAIT);
+    expect(soon.tPass - t).toBeLessThanOrEqual(86400);
+    expect(auto.picked).toBe('soonest');
+    expect(auto.tPass).toBe(soon.tPass);
+    expect(auto.alt?.pick).toBe('cheapest');
+    expect(auto.alt!.dv).toBeCloseTo(cheap.dv, 6);
+  });
+
+  it('an ordinary landing (not lined up) waits no more than LATER_PASS_WAIT for a later orbit', () => {
+    const sys = new System(SOL);
+    const t = 4.0e8;
+    sys.update(t);
+    registerSites(systemSites({ defs: SOL }));
+    const body = sys.get('callisto');
+    const site = sitesOn('callisto')[0];
+    const ground = generatedGround(body.def)!;
+    const opt = descentFor(body, site.groundRadius, 9.81);
+    const s = shipAround(body, opt.orbit, 20, 130, 0, t);
+    s.groundOf = (b) => (b === body ? ground : null);
+    s.obstacle = parkedAt;
+    // Lined up with the cheapest pass, days off.
+    const target = { kind: 'pad' as const, site: site.id, pad: choosePad(site, s, body)!.id };
+    const r = flyAuto(s, body, { altitude: opt.orbit, overfly: { name: site.name, lat: site.lat, lon: site.lon, pick: 'cheapest', aimEarly: (x) => SurfacePilot.landingLead(x, body, target) } });
+    expect(r.status, r.log).toBe('arrived');
+    const free = SurfacePilot.land(s, body, target) as unknown as { holdUntil: number };
+    expect(free.holdUntil).toBe(-Infinity); // turns the plane instead of waiting days
+    const lined = SurfacePilot.land(s, body, target, true) as unknown as { holdUntil: number };
+    expect(lined.holdUntil - s.t).toBeGreaterThan(Math.max(LATER_PASS_WAIT.time, 2 * 9000));
+  }, 120000);
 
   it('arriving at Mars on a passing path: captured, at the height asked, then lined up over a point at 30 N', () => {
     const sys = new System(SOL);

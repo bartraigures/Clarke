@@ -25,7 +25,7 @@ import {
 import { isUnbound, isVisitor, VISITOR_STANDOFF } from './rama';
 import type { Body } from './system';
 import type { BodyDef } from './sol';
-import { nextPass, passesOver, planOverfly, siteDir, type OverflyIncl, type OverflySite } from './overfly';
+import { nextPass, passesOver, planOverfly, siteDir, type OverflyIncl, type OverflyPick, type OverflySite } from './overfly';
 
 /**
  * fast: burn continuously, flip half way, brake into orbit (days, heavy on propellant).
@@ -113,6 +113,8 @@ export interface Arrival {
    */
   overfly?: OverflySite & {
     incl?: OverflyIncl;
+    /** Which pass (overfly.ts OverflyPick; default 'auto'). */
+    pick?: OverflyPick;
     /** Line up for a lander's descent, not the overflight (OverflyOptions.aimEarly), s; asked of her as she is when the leg is planned. */
     aimEarly?: (ship: Ship) => number;
   };
@@ -972,7 +974,7 @@ function planOverflyLeg(ship: Ship, o: NonNullable<Arrival['overfly']>): LegPlan
   const P = ship.parent, el = ship.el;
   let early = 0;
   try { early = o.aimEarly?.(ship) ?? 0; } catch { early = 0; }
-  const opts = { incl: o.incl, timeCost, lead: LEAD, accel: ship.accel, aimEarly: early };
+  const opts = { incl: o.incl, pick: o.pick, timeCost, lead: LEAD, accel: ship.accel, aimEarly: early };
   const plan = planOverfly(P, el, ship.t, o, opts);
   if (!plan.ok) return failed(plan.reason!);
   const when = (t: number) => fmtT(Math.max(0, t - ship.t));
@@ -991,9 +993,10 @@ function planOverflyLeg(ship: Ship, o: NonNullable<Arrival['overfly']>): LegPlan
     return { status: 'arrived', message: `In orbit around ${P.def.name}: ${line}`, nodes: [] };
   }
   if (plan.dv > ship.dvLeft) return failed(`Lining up over ${o.name} needs ${fmtV(plan.dv)}; the tanks hold ${fmtV(ship.dvLeft)}`);
+  const alt = plan.alt ? `. The ${plan.alt.pick} pass instead: ${dvText(plan.alt.dv)}, over it in ${when(plan.alt.tPass)}` : '';
   const hi = plan.highOrbit ? `. Through a high orbit (${Math.round((plan.highOrbit.apoapsis - P.def.radius) / 1e3).toLocaleString('en')} km, ${fmtT(plan.highOrbit.time)} more) it would cost ${fmtV(plan.highOrbit.dv)}: not flown` : '';
   return planned(
-    `Lining up over ${o.name}: plane change of ${plan.turn < 0.1 ? plan.turn.toFixed(3) : plan.turn.toFixed(1)}° to ${plan.incl.toFixed(1)}° inclination, burn in ${when(plan.tBurn)}, ${dvText(plan.dv)}; passes over it in ${when(plan.tPass)}${early !== 0 ? ' (timed for a landing)' : ''}${hi}`,
+    `Lining up over ${o.name}: plane change of ${plan.turn < 0.1 ? plan.turn.toFixed(3) : plan.turn.toFixed(1)}° to ${plan.incl.toFixed(1)}° inclination, burn in ${when(plan.tBurn)}, ${dvText(plan.dv)}; passes over it in ${when(plan.tPass)}${early !== 0 ? ' (timed for a landing)' : ''}${alt}${hi}`,
     [plan.node!],
   );
 }
