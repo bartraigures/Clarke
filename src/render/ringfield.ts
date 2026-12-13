@@ -7,8 +7,9 @@
 // pops and nothing is counted twice.
 //
 //   Meshes:  pieces of 32 cm and up within kMesh x s (by quality; at most
-//            ~10,000 at medium), as rounded snowball aggregates of ice in 6
-//            shapes x 3 levels of detail (18 draw calls). The
+//            ~10,000 at medium), as clumped aggregates of icy regolith in 6
+//            shapes x 5 levels of detail (up to 30 draw calls), with frost,
+//            grain, glints and a tholin-stained dust in the shader. The
 //            CPU lists them (cells cached; rebuilt when the field has moved a
 //            few metres); the GPU moves them along their orbits.
 //   Sprites: every piece of 1 cm and up within kRes x s, made on the GPU from
@@ -48,9 +49,9 @@ import { parsePieceKey } from '../sim/ringpieces';
 type N = any;
 // The node graph is built loosely typed: TSL's types cannot follow the integer and bit operations here.
 const {
-  Break, Fn, If, Loop, abs, attribute, clamp, cos, dot, exp, float, floor, int, ivec2, instanceIndex, length, log, max, min, mix, normalWorld,
-  normalize, positionLocal, positionWorld, pow, select, sin, smoothstep, sqrt, step, textureLoad, uint, uniformArray,
-  varyingProperty, vec3, vec4,
+  Break, Fn, If, Loop, abs, atan, attribute, clamp, cos, cross, dFdx, dFdy, dot, exp, float, floor, fract, fwidth, int, ivec2, instanceIndex,
+  length, log, max, min, mix, mx_noise_float, normalWorld, normalize, positionLocal, positionWorld, pow, select, sign, sin, smoothstep, sqrt, step,
+  textureLoad, uint, uniformArray, varyingProperty, vec2, vec3, vec4,
 } = TSL as any;
 const uniform = TSL.uniform;
 
@@ -67,10 +68,19 @@ export const NEAR_HEIGHT = 25e3, HAZE_FULL = 6e3;
 const PLANET_ALBEDO: Record<string, number> = { saturn: 0.47 };
 
 /** Mesh levels of detail: icosphere subdivision, instances each of the 6 shapes holds, out to this many radii. */
-const LODS = [{ detail: 3, max: 512, upTo: 30 }, { detail: 2, max: 2048, upTo: 90 }, { detail: 1, max: 8192, upTo: Infinity }] as const;
+const LODS = [
+  { detail: 5, max: 32, upTo: 5 }, { detail: 4, max: 256, upTo: 12 }, { detail: 3, max: 512, upTo: 30 }, { detail: 2, max: 2048, upTo: 90 },
+  { detail: 1, max: 8192, upTo: Infinity },
+] as const;
 const SHAPES = 6;
 /** Most time a frame may spend listing meshes, ms (a fresh field takes a few frames; then a list is a few ms, when the field has moved). */
 const REBUILD_BUDGET = 5;
+/** The haze's speckle repeats every this many metres (2^14 of its finest cells, 1 cm, times 25: every cell size divides it). */
+const SPECKLE_PERIOD = 4096, SPECKLE_CELL = 0.01;
+/** The speckle's depth: the haze's light varies by up to about this share either way (its noise has a spread of a quarter of that). */
+const SPECKLE_AMP = 0.6;
+/** A sprite's lump has this mean radius in its triangle's inscribed circle (its lobes reach to 0.98: inside it). */
+const SPRITE_LUMP = 0.88;
 /** Gone pieces (taken or knocked out) the sprites can leave out at once: the nearest to the eye. */
 const GONE_MAX = 16;
 /** Meshes aimed at, by quality (the reach shrinks in a dense ring to keep near this). */
@@ -85,33 +95,61 @@ export function discFade(id: string): N {
 }
 
 /**
- * A lump of ring ice: a rounded snowball aggregate (a few broad, soft lobes
- * merged into one body and a gentle swell of smaller ones; no sharp knobs or
- * pits), smooth-shaded and indexed, in the unit sphere's size (mean radius 1).
- * A vertex colour only slightly darkens the creases between lobes.
+ * A lump of ring ice: an aggregate (Cuzzi et al.'s "dynamic ephemeral
+ * bodies": ring particles are loose clumps of icy regolith that stick
+ * together and come apart). Three to five rounded sub-lumps welded by a soft
+ * union (so the seams are gentle creases, not sharp pits), a crust of small
+ * clods over it, and a slight squash; no craters (nothing out there is old
+ * or hard enough to keep one). Smooth-shaded and indexed, mean radius 1. The
+ * fine frost and grain are drawn in the shader. A vertex colour darkens the
+ * creases a little (less light gets into them).
  */
 export function iceGeometry(shape: number, detail: number): THREE.BufferGeometry {
   const r = rng(0x1ce + 131 * shape);
-  const lump = (n: number, k0: number, k1: number, p0: number, p1: number) => Array.from({ length: n }, () => {
+  const dir = () => {
     const z = 2 * r() - 1, a = 2 * Math.PI * r(), q = Math.sqrt(1 - z * z);
-    return { d: [q * Math.cos(a), q * Math.sin(a), z], k: k0 + (k1 - k0) * r(), pw: p0 + (p1 - p0) * r() };
+    return [q * Math.cos(a), q * Math.sin(a), z];
+  };
+  // Sub-lumps: a core and smaller clumps stuck round it (each reaching back over the centre, so every ray from it
+  // leaves each lump once).
+  const nSub = 4 + (shape % 4);
+  const subs = Array.from({ length: nSub }, (_, j) => {
+    const d = dir(), core = j === 0;
+    const rad = core ? 0.62 + 0.1 * r() : 0.3 + 0.25 * r();
+    const off = core ? 0.08 + 0.08 * r() : rad * (0.75 + 0.4 * r()) + 0.05;
+    return { c: d.map((x) => x * off), r: rad };
   });
-  const lumps = [...lump(4, 0.1, 0.24, 1.5, 4), ...lump(7, 0.025, 0.05, 5, 9)];
-  const stretch = [1 + 0.25 * r(), 0.9 + 0.15 * r(), 0.8 + 0.15 * r()];
+  const clods = Array.from({ length: 26 }, () => ({ d: dir(), k: 0.03 + 0.05 * r(), pw: 18 + 40 * r() }));
+  const stretch = [1 + 0.15 * r(), 0.92 + 0.1 * r(), 0.84 + 0.1 * r()];
+  const SOFT = 16; // the union's softness (1 / crease width, in radii)
   const src = new THREE.IcosahedronGeometry(1, detail);
   const p = src.getAttribute('position');
   // Weld the corners (the icosahedron comes unindexed) so the shape shades smoothly.
-  const index: number[] = [], pos: number[] = [], seen = new Map<string, number>();
+  const index: number[] = [], pos: number[] = [], crease: number[] = [], seen = new Map<number, number>();
+  const q5 = (x: number) => Math.round(x * 1e5) + 100001; // (0 to 200002: three of them fit a double exactly)
   for (let k = 0; k < p.count; k++) {
-    const key = `${p.getX(k).toFixed(5)},${p.getY(k).toFixed(5)},${p.getZ(k).toFixed(5)}`;
+    const key = (q5(p.getX(k)) * 200003 + q5(p.getY(k))) * 200003 + q5(p.getZ(k));
     let j = seen.get(key);
     if (j === undefined) {
       j = pos.length / 3;
       seen.set(key, j);
       const v = new THREE.Vector3(p.getX(k), p.getY(k), p.getZ(k)).normalize();
-      let rad = 0.8;
-      for (const l of lumps) rad += l.k * Math.pow(Math.max(0, v.x * l.d[0] + v.y * l.d[1] + v.z * l.d[2]), l.pw);
+      // Where the ray from the centre leaves each sub-lump; the soft union of those (a log-sum-exp).
+      let sum = 0, top = 0, second = 0;
+      for (const L of subs) {
+        const b = L.c[0] * v.x + L.c[1] * v.y + L.c[2] * v.z, c = L.c[0] ** 2 + L.c[1] ** 2 + L.c[2] ** 2 - L.r * L.r;
+        const q = b * b - c;
+        if (!(q > 0)) continue; // (a clump this ray misses)
+        const t = b + Math.sqrt(q);
+        if (!(t > 0)) continue;
+        sum += Math.exp(SOFT * t);
+        if (t > top) { second = top; top = t; } else if (t > second) second = t;
+      }
+      let rad = Math.log(sum) / SOFT;
+      for (const l of clods) rad += l.k * Math.pow(Math.max(0, v.x * l.d[0] + v.y * l.d[1] + v.z * l.d[2]), l.pw);
       pos.push(v.x * rad * stretch[0], v.y * rad * stretch[1], v.z * rad * stretch[2]);
+      // In a seam two lumps are about as far out: the closer, the deeper the crease.
+      crease.push(Math.exp(-((top - second) * SOFT) / 1.5));
     }
     index.push(j);
   }
@@ -129,7 +167,7 @@ export function iceGeometry(shape: number, detail: number): THREE.BufferGeometry
   for (let k = 0; k < P.count; k++) {
     const x = P.getX(k) / mean, y = P.getY(k) / mean, z = P.getZ(k) / mean;
     P.setXYZ(k, x, y, z);
-    const ao = Math.min(1, Math.max(0.84, 0.72 + 0.3 * Math.hypot(x, y, z)));
+    const ao = Math.min(1, Math.max(0.8, 0.8 + 0.25 * Math.hypot(x, y, z))) * (1 - 0.12 * crease[k]);
     col[3 * k] = col[3 * k + 1] = col[3 * k + 2] = ao;
   }
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
@@ -180,7 +218,7 @@ export interface RingNearStats {
   quality: RingQuality;
   kRes: number;
   kMesh: number;
-  /** Sprite instance slots (one draw call), meshes drawn (18 draw calls), pieces cached on the CPU. */
+  /** Sprite instance slots (one draw call), meshes drawn (up to 30 draw calls), pieces cached on the CPU. */
   spriteSlots: number;
   meshes: number;
   cachedCells: number;
@@ -216,7 +254,7 @@ export class RingNear {
     sun: uniform(new THREE.Vector3(1, 0, 0)), sunI: uniform(3.2), sunAng: uniform(0.0005), pe: uniform(new THREE.Vector3(1e8, 0, 0)),
     camR: uniform(new THREE.Vector3(1, 0, 0)), camU: uniform(new THREE.Vector3(0, 1, 0)), pix: uniform(1e-3),
     kRes: uniform(400), kMesh: uniform(K_MESH), shine: uniform(0), toPlanet: uniform(new THREE.Vector3(-1, 0, 0)), fillLit: uniform(0), fillUnlit: uniform(0),
-    sigEye: uniform(4), haze: uniform(0),
+    sigEye: uniform(4), haze: uniform(0), xAnch: uniform(0), yAnch: uniform(0),
   };
   private sprites: THREE.Mesh | null = null;
   private haze: THREE.Mesh | null = null;
@@ -369,8 +407,17 @@ export class RingNear {
     const wrap = clamp(mu0.add(0.2).div(1.2), 0, 1);
     const m0 = max(mu0, 0);
     const ls = min(m0.mul(2).div(m0.add(max(mu, 0.05))), 1.6);
-    const rim = pow(float(1).sub(clamp(mu, 0, 1)), 3).mul(max(cosPhase.negate(), 0)).mul(0.25);
+    const rim = pow(float(1).sub(clamp(mu, 0, 1)), 3).mul(max(cosPhase.negate(), 0)).mul(0.35);
     return wrap.mul(wrap).mul(0.55).add(ls.mul(0.45)).add(rim);
+  }
+
+  /**
+   * The ring's dust on the ice (tholins and silicates: what reddens the rings), as a colour multiplying the ice's:
+   * the region's tint against grey, deepened (a thin stain on bright ice shows its hue more than the mean does).
+   */
+  private static dirt(col: N, w: N): N {
+    const t = col.div(max(w, 1e-3));
+    return t.mul(t).mul(t).mul(0.82);
   }
 
   /** Gaussian layer density (per m) at height z. */
@@ -454,6 +501,7 @@ export class RingNear {
     const v3 = varyingProperty('vec3', 'vRingShineDir');
     const v4 = varyingProperty('vec3', 'vRingShineCol');
     const v5 = varyingProperty('vec3', 'vRingAdd'); // fill and fog in-scattering
+    const v6 = varyingProperty('float', 'vRingSeed'); // the piece's own shape
 
     const mat = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, fog: false });
     mat.positionNode = Fn(() => {
@@ -495,7 +543,7 @@ export class RingNear {
       // Most slots are empty (about 70% in the A ring, more elsewhere): those stop here, as a point off nowhere.
       const out = vec3(0).toVar();
       v0.assign(vec4(0));
-      v1.assign(vec3(0)); v2.assign(vec3(0)); v3.assign(vec3(0)); v4.assign(vec3(0)); v5.assign(vec3(0));
+      v1.assign(vec3(0)); v2.assign(vec3(0)); v3.assign(vec3(0)); v4.assign(vec3(0)); v5.assign(vec3(0)); v6.assign(float(0));
       If(exists, () => {
         const h1 = RingNear.pcg(h0), h2 = RingNear.pcg(h1), h3 = RingNear.pcg(h2), h4 = RingNear.pcg(h3), h5 = RingNear.pcg(h4), h6 = RingNear.pcg(h5), h7 = RingNear.pcg(h6);
         const sk = float(S0).mul(pow(float(2), float(k)));
@@ -534,17 +582,25 @@ export class RingNear {
         v3.assign(toCam(U.toPlanet));
         v4.assign(alb.mul(U.shine).mul(E));
         v5.assign(alb.mul(this.glow(pl.z, sz)).mul(E).mul(0.6).mul(fg.T).add(fg.S));
+        v6.assign(RingNear.unit(RingNear.pcg(h7.add(uint(17)))));
         const corner = attribute('position', 'vec3');
-        const off = U.camR.mul(corner.x).add(U.camU.mul(corner.y)).mul(rDraw).mul(step(1e-6, vis));
+        // (Grown so the lump, a mean SPRITE_LUMP across the triangle's inscribed circle, is s across: same cross-section.)
+        const off = U.camR.mul(corner.x).add(U.camU.mul(corner.y)).mul(rDraw.div(SPRITE_LUMP)).mul(step(1e-6, vis));
         out.assign(pl.rel.add(off));
       });
       return out;
     })();
     mat.colorNode = Fn(() => {
-      const q = v0.xy;
+      // A lump, not a disc: its outline swells and dips round the centre (three lobes' worth, each piece its own), and
+      // its face is clodded a little.
+      const q0 = v0.xy, sd = v6.mul(2 * Math.PI);
+      const th = atan(q0.y, q0.x.add(1e-7)); // (never atan(0, 0))
+      const lobes = sin(th.mul(2).add(sd.mul(3))).mul(0.5).add(sin(th.mul(3).add(sd.mul(7))).mul(0.3)).add(sin(th.mul(5).add(sd.mul(13))).mul(0.2));
+      const q = q0.div(lobes.mul(0.1).add(SPRITE_LUMP)).toVar();
       const r2 = dot(q, q);
-      const cov = float(1).sub(smoothstep(0.7, 1, r2));
-      const nrm = vec3(q.x, q.y, sqrt(max(float(1).sub(r2), 0)));
+      const cov = float(1).sub(smoothstep(0.72, 1, r2));
+      const clod = vec2(sin(q.x.mul(6.3).add(sd.mul(5))), sin(q.y.mul(5.7).add(sd.mul(11)))).mul(0.18);
+      const nrm = normalize(vec3(q.x.add(clod.x), q.y.add(clod.y), sqrt(max(float(1).sub(r2), 0))));
       // Frosty ice: the eye looks along +z in the sprite's frame; v1.z is the phase angle's cosine.
       const sunR = RingNear.frost(dot(nrm, v1), nrm.z, v1.z);
       const shineR = RingNear.frost(dot(nrm, v3), nrm.z, v3.z);
@@ -569,11 +625,15 @@ export class RingNear {
     const U = this.u, step_ = this.field.R.step;
     const o1 = attribute('ringO1', 'vec4'); // lane index in the table, u's whole blocks, u's rest, radius
     const o2 = attribute('ringO2', 'vec4'); // X, phi, Z, psi
-    const o3 = attribute('ringO3', 'vec4'); // shade, 0, 0, 0
+    const o3 = attribute('ringO3', 'vec4'); // shade, seed (0-1), 0, 0
     const vSun = varyingProperty('vec3', 'vIceSun');
     const vShine = varyingProperty('vec3', 'vIceShine');
-    const vAdd = varyingProperty('vec3', 'vIceAdd');
+    const vFill = varyingProperty('vec3', 'vIceFill');
+    const vFog = varyingProperty('vec3', 'vIceFog');
+    const vDirt = varyingProperty('vec3', 'vIceDirt');
     const vT = varyingProperty('float', 'vIceT');
+    const vS = varyingProperty('float', 'vIceS');
+    const vSeed = varyingProperty('float', 'vIceSeed');
     const mat = new THREE.MeshBasicNodeMaterial({ fog: false });
     mat.positionNode = Fn(() => {
       const idx = int(o1.x).toVar();
@@ -595,20 +655,55 @@ export class RingNear {
       const E = U.sunI.div(Math.PI);
       vSun.assign(alb.mul(this.selfShadow(pr.tau, pl.z, sz).mul(lit)).mul(E));
       vShine.assign(alb.mul(U.shine).mul(E));
-      vAdd.assign(alb.mul(this.glow(pl.z, sz)).mul(E).mul(0.6).mul(fg.T).add(fg.S));
+      vFill.assign(alb.mul(this.glow(pl.z, sz)).mul(E).mul(0.6).mul(fg.T));
+      vFog.assign(fg.S);
+      vDirt.assign(RingNear.dirt(pr.col, pr.w));
       vT.assign(fg.T);
+      vS.assign(s);
+      vSeed.assign(o3.y);
       return positionLocal.mul(vis).add(pl.rel);
     })();
     mat.colorNode = Fn(() => {
-      const nrm = normalize(normalWorld);
-      const view = normalize(positionWorld).negate(); // the eye is at the origin
+      const p = attribute('position', 'vec3').toVar(); // on the unit-sized lump, turning with it
+      const off = vec3(vSeed.mul(53.1), vSeed.mul(17.7), vSeed.mul(31.3)); // each piece its own frost
+      const n0 = normalize(normalWorld).toVar();
+      const view = normalize(positionWorld).negate().toVar(); // the eye is at the origin
+      const fw = max(length(fwidth(p)), 1e-6).toVar(); // a pixel, in radii
+      // Clods and frost: a height field over the lump (in radii), each octave faded out once a pixel spans it.
+      const q = p.add(off);
+      const n1 = mx_noise_float(q.mul(2.2)).toVar();
+      const n2 = mx_noise_float(q.mul(6.5)).mul(float(1).sub(smoothstep(0.08, 0.3, fw.mul(6.5)))).toVar();
+      const n3 = mx_noise_float(q.mul(19)).mul(float(1).sub(smoothstep(0.08, 0.3, fw.mul(19))));
+      const hgt = n2.mul(0.03).add(n3.mul(0.01)).toVar();
+      // ...bent into the normal by its slope across the pixel (Mikkelsen's surface gradient), in metres.
+      const H = hgt.mul(vS);
+      const dpx = dFdx(positionWorld), dpy = dFdy(positionWorld);
+      const r1 = cross(dpy, n0), r2 = cross(n0, dpx);
+      const det = dot(dpx, r1);
+      const grad = r1.mul(dFdx(H)).add(r2.mul(dFdy(H))).mul(sign(det));
+      const nrm = normalize(abs(det).mul(n0).sub(grad).add(n0.mul(1e-12))).toVar();
       const mu = dot(nrm, view);
-      const ao = attribute('color', 'vec3');
+      // The ice's own colour: clean frost a little brighter on the clods, the ring's dust (tholins, silicates) in the
+      // hollows and in patches; on the whole as bright as the ring's photometry says (sprites and haze the same).
+      const stain = smoothstep(0.05, 0.6, n1.mul(-1).sub(n2.mul(0.4))).mul(0.55);
+      const frosty = float(1).add(smoothstep(0, 0.06, hgt).mul(0.12)).sub(smoothstep(0, 0.05, hgt.negate()).mul(0.06));
+      const albMod = mix(vec3(1), vDirt, stain).mul(frosty).mul(1.03).toVar();
       const cp = dot(U.sun, view), cs = dot(U.toPlanet, view);
-      const c = vSun.mul(RingNear.frost(dot(nrm, U.sun), mu, cp)).add(vShine.mul(RingNear.frost(dot(nrm, U.toPlanet), mu, cs))).mul(vT).add(vAdd);
-      return vec4(c.mul(ao), 1);
+      const lit = vSun.mul(RingNear.frost(dot(nrm, U.sun), mu, cp)).add(vShine.mul(RingNear.frost(dot(nrm, U.toPlanet), mu, cs))).mul(vT);
+      // Glints: here and there an ice grain's facet throws the Sun straight at the eye (grains of about a 40th of the
+      // lump; only while a grain is bigger than a pixel, so they never fizz).
+      const G = 40;
+      const cell = floor(p.mul(G).add(off));
+      const hs = (k: N) => fract(sin(dot(cell, k)).mul(43758.5453));
+      const h1 = hs(vec3(127.1, 311.7, 74.7)), h2 = hs(vec3(269.5, 183.3, 246.1)), h3 = hs(vec3(113.5, 271.9, 124.6));
+      const facet = normalize(nrm.add(vec3(h2, h3, h1).sub(0.5).mul(0.7)));
+      const half = normalize(U.sun.add(view));
+      const glint = pow(max(dot(facet, half), 0), 400).mul(step(0.92, h1)).mul(step(0, dot(nrm, U.sun)))
+        .mul(float(1).sub(smoothstep(0.25, 0.6, fw.mul(G)))).mul(8);
+      const c = lit.mul(albMod).add(vFill.mul(albMod)).mul(attribute('color', 'vec3')).add(vSun.mul(glint).mul(vT)).add(vFog);
+      return vec4(c, 1);
     })();
-    // Two banks of the 18 meshes: one drawn while the other's lists are made, over as many frames as that takes.
+    // Two banks of the 30 meshes: one drawn while the other's lists are made, over as many frames as that takes.
     const geos = LODS.map((l) => Array.from({ length: SHAPES }, (_, sh) => iceGeometry(sh, l.detail)));
     for (let bank = 0; bank < 2; bank++) {
       const list: Bank = [];
@@ -696,6 +791,7 @@ export class RingNear {
           T.mulAssign(e);
           If(T.lessThan(0.003), () => { Break(); });
         });
+        acc.mulAssign(this.speckle(uz, ua, ub));
       });
       const alpha = float(1).sub(T).mul(U.haze);
       const rad = acc.mul(U.sunI.div(Math.PI)).mul(U.haze);
@@ -706,6 +802,53 @@ export class RingNear {
     mesh.frustumCulled = false;
     mesh.renderOrder = 2.1;
     return mesh;
+  }
+
+  /**
+   * The haze's grain. The haze stands for pieces too small to draw one by one, but those nearest the cut are still a
+   * few pixels across, and a pixel sees few of them: its brightness wanders from pixel to pixel (shot noise), dying
+   * away only where each pixel holds many. So the haze's light is speckled where the view ray meets a reference
+   * level of the layer (the mid-plane, or 2 sigma beyond it for rays that never reach it), in cells fixed to the ice,
+   * from the pixel's footprint there up to the size of the largest pieces the haze carries, at that distance.
+   * Returns the factor (mean 1) on the haze's light.
+   */
+  private speckle(uz: N, ua: N, ub: N): N {
+    const U = this.u, R = this.field.R, ze = U.zEye, sg = U.sigEye.mul(2);
+    const down = uz.lessThan(0);
+    const zRef = select(down, select(ze.greaterThan(0), float(0), sg.negate()), select(ze.lessThan(0), float(0), sg));
+    const ok = select(down, ze.greaterThan(sg.negate()), ze.lessThan(sg));
+    const uzs = select(abs(uz).lessThan(1e-6), float(1e-6), uz);
+    const t = max(zRef.sub(ze).div(uzs), 0).toVar();
+    const x = ua.mul(t), y = ub.mul(t);
+    // The size cut there (as unresolved()), within the local law's sizes.
+    const rr = sqrt(U.rEye.add(x).mul(U.rEye.add(x)).add(y.mul(y)));
+    const pr = this.profile(rr.sub(R.inner).div(R.step));
+    const lr = this.lawRow(pr.law);
+    const cut = clamp(t.div(U.kRes.mul(FADE_MID)), lr.y, lr.z);
+    const foot = t.mul(U.pix).div(sqrt(max(abs(uz), 0.02))).toVar();
+    // Three octaves of cells from about two pixels up (sizes 1 cm x 2^k, so all divide the period).
+    const k0 = clamp(floor(log(max(foot.mul(1.5).div(SPECKLE_CELL), 1)).div(Math.LN2)).add(1), 0, 12);
+    const X = x.add(U.xAnch), Y = y.add(U.yAnch);
+    let sum: N = float(0), wsum: N = float(0);
+    for (let o = 0; o < 3; o++) {
+      const c = pow(float(2), k0.add(o)).mul(SPECKLE_CELL);
+      const per = float(SPECKLE_PERIOD).div(c);
+      const P = vec2(X.div(c), Y.div(c));
+      const i = floor(P), f = P.sub(i);
+      const u = f.mul(f).mul(f.mul(-2).add(3));
+      const h = (dx: number, dy: number) => {
+        const ix = uint(i.x.add(dx).mod(per).add(per).mod(per)), iy = uint(i.y.add(dy).mod(per).add(per).mod(per));
+        return RingNear.unit(RingNear.pcg(RingNear.pcg(ix.add(uint(0x9e3779b9 * (o + 1) >>> 0))).bitXor(iy)));
+      };
+      const v = mix(mix(h(0, 0), h(1, 0), u.x), mix(h(0, 1), h(1, 1), u.x), u.y);
+      // Seen only while the cell is over a pixel or two across, and while pieces that size are left to the haze.
+      const w = smoothstep(1.5, 3, c.div(foot)).mul(float(1).sub(smoothstep(2, 4, c.div(cut))));
+      sum = sum.add(v.sub(0.5).mul(w));
+      wsum = wsum.add(w);
+    }
+    // Most where the pieces at the cut are few to a pixel; none past where the reference level is.
+    const amp = select(ok, float(SPECKLE_AMP), float(0)).mul(min(wsum, 1));
+    return float(1).add(sum.div(max(wsum, 1e-3)).mul(amp.mul(2)));
   }
 
   // ---------- per frame ----------
@@ -754,6 +897,12 @@ export class RingNear {
     const pz = eye.x * B.z.x + eye.y * B.z.y + eye.z * B.z.z;
     const rho = Math.hypot(px, py), lambda = Math.atan2(py, px);
     const R = this.field.R;
+    // A broken eye (NaN or infinite: a bad state) draws nothing rather than throwing every frame.
+    if (!Number.isFinite(rho) || !Number.isFinite(pz) || !Number.isFinite(lambda) || !Number.isFinite(t)) {
+      this.job = null;
+      this.hide();
+      return false;
+    }
     if (Math.abs(pz) > NEAR_HEIGHT || rho < R.inner - 50e3 || rho > R.outer + 50e3) {
       this.hide();
       return false;
@@ -790,6 +939,9 @@ export class RingNear {
     this.field.eyeLanes(t, lambda, L0, LANES, this.laneData, fillFrom, fillTo);
     this.laneTex.needsUpdate = true;
     U.sigEye.value = DISPERSION / Math.sqrt(this.field.mu / (rho * rho * rho));
+    // Where the eye is on the ring (out, along with the ice), modulo the speckle's period (haze: speckle).
+    U.xAnch.value = mod(rho, SPECKLE_PERIOD);
+    U.yAnch.value = mod(this.field.laneCoord(Le, lambda, t), SPECKLE_PERIOD);
     // Sun, planet, camera.
     const sp = this.sun.position, sd = sp.length() || 1;
     U.sun.value.copy(sp).divideScalar(sd);
@@ -875,6 +1027,7 @@ export class RingNear {
       if (!(moved > 6)) return;
       if (performance.now() - this.lastRebuild < 150 && this.built) return;
       this.startJob(t, lambda, rho, z);
+      if (!this.job) return;
     }
     this.work();
   }
@@ -895,6 +1048,7 @@ export class RingNear {
   }
 
   private startJob(t: number, lambda: number, rho: number, z: number): void {
+    if (![t, lambda, rho, z].every(Number.isFinite)) return; // (update refuses these; never list from a broken eye)
     if (this.cellCount > 400000) { this.cells.clear(); this.cellCount = 0; this.pieceCount = 0; }
     const F = this.field;
     // Mesh reach: K_MESH, less in a dense ring so the meshes stay within their buffers.
@@ -941,7 +1095,10 @@ export class RingNear {
             F.position(pc, t, p);
             const d = Math.hypot(p.x - e.x, p.y - e.y, p.z - e.z);
             if (d > kMesh * pc.s * 1.15 + 6) continue;
-            const lod = d < LODS[0].upTo * pc.s ? 0 : d < LODS[1].upTo * pc.s ? 1 : 2;
+            let lod = 0;
+            while (d >= LODS[lod].upTo * pc.s) lod++;
+            // A full level of detail hands its pieces on to the next (coarser, never missing).
+            while (lod < LODS.length - 1 && back[lod * SHAPES + pc.shape].n >= LODS[lod].max) lod++;
             const slot = back[lod * SHAPES + pc.shape];
             const c = slot.n;
             if (c >= LODS[lod].max) continue;
@@ -950,7 +1107,7 @@ export class RingNear {
             const hi = Math.floor(pc.u / BLOCK);
             slot.o1.setXYZW(c, L - L0, hi, pc.u - hi * BLOCK, pc.s);
             slot.o2.setXYZW(c, pc.X, pc.phi, pc.Z, pc.psi);
-            slot.o3.setXYZW(c, pc.shade, 0, 0, 0);
+            slot.o3.setXYZW(c, pc.shade, (pc.h[1] >>> 8) / 16777216, 0, 0);
             let m = (pc as RingPiece & { m?: Float32Array }).m;
             if (!m) {
               // Its turn and size, made once and kept with the cached piece.
@@ -996,6 +1153,10 @@ export class RingNear {
     if (!this.group.visible) return 0;
     return (this.sprites?.visible ? 1 : 0) + (this.haze?.visible ? 1 : 0) + this.banks[this.front].filter((m) => m.mesh.visible && m.mesh.count > 0).length;
   }
+}
+
+function mod(x: number, m: number): number {
+  return ((x % m) + m) % m;
 }
 
 function smooth(e0: number, e1: number, x: number): number {

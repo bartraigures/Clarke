@@ -561,6 +561,12 @@ export class SaveStore {
   /** Write a save. Returns an error message, or null. */
   write(slot: Slot, s: Snapshot): string | null {
     const text = encode(s);
+    // A state that would not load back (a NaN somewhere, written as null) never takes the place of a good save.
+    try {
+      decode(text);
+    } catch (e) {
+      return `the game's state does not check out (${(e as Error).message})`;
+    }
     try {
       this.kv.setItem(this.key(slot), text);
       return null;

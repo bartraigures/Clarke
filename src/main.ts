@@ -9454,6 +9454,13 @@ function ringLine(): string | null {
 }
 /** Debug (space.rings.enter): put her in Saturn's ring plane, matched to the local ring (plus relMs). */
 function toRing(km: number, heightM: number, relMs: number, where: 'day' | 'shadow' | number, upMs = 0): string {
+  // A test hook typed into the console: anything but plain numbers (and 'day' or 'shadow') is refused, never placed as NaN.
+  const bad = ([['km', km], ['heightM', heightM], ['relMs', relMs], ['upMs', upMs]] as [string, unknown][]).filter(([, x]) => typeof x !== 'number' || !Number.isFinite(x));
+  if (bad.length) return `Not moved: ${bad.map(([n, x]) => `${n} = ${JSON.stringify(x)}`).join(', ')} is not a number. Usage: space.rings.enter(km, heightM, relMs, where, upMs), where = 'day', 'shadow' or degrees round from the Sun`;
+  if (where !== 'day' && where !== 'shadow' && !(typeof where === 'number' && Number.isFinite(where))) {
+    return `Not moved: where = ${JSON.stringify(where)}; give 'day' (50° round from the Sun), 'shadow' (180°) or degrees round from the Sun. The ring is chosen by km (space.rings.places lists named places)`;
+  }
+  if (!(km > 0)) return `Not moved: km = ${km} must be above 0`;
   if (cross.ship) return 'In star flight';
   const sat = sys.get('saturn');
   if (here() !== sysOf(sat)) return 'Not in the Sun\'s system';
