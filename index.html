@@ -119,6 +119,9 @@
       }
       #map .mapbar button:hover, #mapbtn:hover { background: #1c3632; color: #fff; }
       #mapbtn { position: fixed; right: 14px; bottom: 8px; }
+      #npcgo { position: fixed; left: 50%; transform: translateX(-50%); bottom: 44px; display: none; font: inherit; color: #ffcf8a;
+        background: #12211f; border: 1px solid #d4902a; border-radius: 2px; padding: 4px 10px; cursor: pointer; }
+      #npcgo:hover { background: #1c3632; color: #fff; }
       body.mapopen #mapbtn { background: #7a3a12; border-color: #d4502a; color: #fff; }
       #plan {
         position: fixed; top: 12px; right: 14px; width: 384px; padding: 10px 12px;
@@ -296,6 +299,7 @@
     <div id="inset" style="display:none"></div>
     <div id="reticle" style="display:none"></div>
     <button id="mapbtn" title="Star map (m)">Star map</button>
+    <button id="npcgo" title="Fly to the ship the camera is on (the autopilot meets her: Contacts, 7, for more)"></button>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

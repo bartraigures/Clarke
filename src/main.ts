@@ -1474,7 +1474,20 @@ function focusNpc(s: NpcShip) {
   npcTarget.radius = Math.max(50, NPC_CLASSES[s.cls].length / 2);
   trafficView.position(s, state.t, npcTarget.pos);
   setFocus(npcTarget);
-  state.dist = 2e6;
+  // Near the camera already (at a port, its moorings or pads): close in on her; else from far enough to find her.
+  const near = Math.hypot(npcTarget.pos.x - camPos.x, npcTarget.pos.y - camPos.y, npcTarget.pos.z - camPos.z) < 300e3;
+  state.dist = near ? Math.max(200, 6 * npcTarget.radius) : 2e6;
+}
+/** While the camera is on another ship: a button to fly to her. */
+const npcGo = document.getElementById('npcgo') as HTMLButtonElement;
+npcGo.addEventListener('click', () => { if (npcFocus) say(flyToNpc(npcFocus.id), 7000); });
+let npcGoFor: NpcShip | null = null;
+function npcGoTick(): void {
+  const s = npcFocus && state.focus === npcTarget && inSol() ? npcFocus : null;
+  if (s === npcGoFor) return;
+  npcGoFor = s;
+  npcGo.style.display = s ? 'block' : 'none';
+  if (s) npcGo.textContent = `Go to ${npcLabel(s)}`;
 }
 function trafficTick() {
   if (npcFocus && (state.focus !== npcTarget || !inSol())) {
@@ -1486,6 +1499,7 @@ function trafficTick() {
   traffic.advance(state.t, traffic.lag(state.t) > 30 * 86400 ? 1.5 : 0.4);
   nearTick();
   if (npcFocus) trafficView.position(npcFocus, state.t, npcTarget.pos);
+  npcGoTick();
 }
 /** The near field: the player's whereabouts, and her port while docked or docking. */
 function nearTick() {
@@ -8013,7 +8027,7 @@ renderer.setAnimationLoop(() => {
   occluders.length = 0;
   for (const v of views) {
     const b = v.target.body;
-    if (!b || !v.object.visible || !(b.def.radius > 1000)) continue;
+    if (!b || !v.object.visible || !(b.def.radius > 1000) || b.def.kind === 'station') continue; // worlds only: a station is open structure
     const o = v.object.position;
     occluders.push({ x: o.x, y: o.y, z: o.z, r: b.def.radius });
   }

@@ -253,9 +253,20 @@ export function createTrafficView(h: TrafficViewHooks) {
         sp.visible = true;
       }
       const most = wide ? MAX_WIDE : MAX_LABELS;
+      // Ships the near field flies (at a port, its moorings, its pads, arriving and sailing): labelled where drawn, nearest first.
+      const flown = [...(h.near?.() ?? [])].map((n) => ({ n, d: Math.hypot(n.pos.x - cam.x, n.pos.y - cam.y, n.pos.z - cam.z) })).sort((a, b) => a.d - b.d);
+      const labelled = new Set<number>();
+      for (const { n } of flown) {
+        if (shown >= most) break;
+        const L = labels[shown++];
+        if (L.ship !== n.ship) { L.ship = n.ship; L.el.textContent = npcLabel(n.ship); }
+        L.x = n.pos.x - cam.x; L.y = n.pos.y - cam.y; L.z = n.pos.z - cam.z;
+        labelled.add(n.ship.idx);
+      }
       for (const n of near) {
         if (shown >= most) break;
         const s = traffic.ships[n.i];
+        if (labelled.has(s.idx)) continue;
         const ww = place(s, t, pos);
         if (ww.state !== 'under way') continue;
         const L = labels[shown++];
