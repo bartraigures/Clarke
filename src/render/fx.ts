@@ -9,7 +9,7 @@
 // with post-processing off; `space.fx.reset()` puts everything back.
 import * as THREE from 'three/webgpu';
 import {
-  abs, cameraPosition, dot, exp, float, length, log, max, min, normalize, normalWorld, pass, positionGeometry, positionWorld, pow, select,
+  abs, cameraPosition, dot, exp, float, length, log, max, min, mrt, normalize, normalWorld, output, pass, positionGeometry, positionView, positionWorld, pow, select,
   smoothstep, texture, uniform, uv, vec2, vec3, vec4,
 } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
@@ -627,23 +627,38 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
   // ---------- other scenes (under the ice: render/underwater.ts) ----------
   // A scene drawn instead of the main one (the water under an ice shell has no sky, planets or sun): its own scene
   // pass and bloom through the same uniforms, made the first time it is drawn; the main pipeline is untouched.
-  const others = new Map<THREE.Scene, { pipeline: THREE.RenderPipeline; bloomNode: ReturnType<typeof bloom>; colour: ReturnType<ReturnType<typeof pass>['getTextureNode']>; bloomOn: boolean | null; scale: number }>();
-  /** Draw `other` in place of the main view (through its own HDR pipeline, or plainly if post is off or failed). */
-  function renderScene(other: THREE.Scene) {
+  type Extras = { overlay: THREE.Scene; overlayScale: number; distTarget: { value: THREE.Texture | null } };
+  const others = new Map<THREE.Scene, { pipeline: THREE.RenderPipeline; bloomNode: ReturnType<typeof bloom>; colour: any; bloomOn: boolean | null; scale: number; dist: THREE.Texture | null }>();
+  /**
+   * Draw `other` in place of the main view (through its own HDR pipeline, or plainly if post is off or failed).
+   * With extras: pass 1 also writes each pixel's distance from the eye (MRT 'dist', for the overlay's materials),
+   * and `overlay` is drawn after it at `overlayScale` of the resolution and added on before the bloom.
+   */
+  function renderScene(other: THREE.Scene, extras?: Extras) {
     const t0 = performance.now();
     let p = others.get(other);
     if (!p && settings.post && !failed) {
       try {
         const sp = pass(other, camera);
-        const colour = sp.getTextureNode('output');
+        let colour: any = sp.getTextureNode('output');
+        let dist: THREE.Texture | null = null;
+        if (extras) {
+          sp.setMRT(mrt({ output, dist: vec4(length(positionView), 0, 0, 1) }));
+          colour = sp.getTextureNode('output');
+          dist = sp.getTexture('dist');
+          const op = pass(extras.overlay, camera);
+          op.setResolutionScale(extras.overlayScale);
+          colour = colour.add(op.getTextureNode('output'));
+        }
         const bn = bloom(colour, bStrength, bRadius, bThreshold);
         bn.smoothWidth.value = 0.8;
-        p = { pipeline: new THREE.RenderPipeline(renderer), bloomNode: bn, colour, bloomOn: null, scale: 0 };
+        p = { pipeline: new THREE.RenderPipeline(renderer), bloomNode: bn, colour, bloomOn: null, scale: 0, dist };
         others.set(other, p);
       } catch (e) {
         fail('building a scene pipeline', e);
       }
     }
+    if (p && extras) extras.distTarget.value = p.dist;
     if (p && settings.post && !failed) {
       if (p.bloomOn !== settings.bloom) {
         p.bloomOn = settings.bloom;

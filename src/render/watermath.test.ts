@@ -2,7 +2,8 @@
 // optics from the ocean record, the beams' integral against brute force, the
 // lamps' layouts and choice, the views' framings. With UNDERWATER_PREVIEW set
 // to a folder, also writes software-traced previews of the views (the same
-// light model as the shaders; no textures): e.g.
+// light model, lamp choice, camera and baked ice texture as the shaders; no
+// bloom, simplified models): e.g.
 //   UNDERWATER_PREVIEW=/tmp/uw npx vitest run src/render/watermath.test.ts
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error Node's own module; the project does not otherwise need Node's type definitions.
@@ -16,7 +17,7 @@ import { vec3 } from '../sim/kepler';
 import { encodePNG } from './ships/softraster';
 import {
   ABSORB, FLOODS, LAMP_GAIN, LED, OCEAN_VIEWS, SMACK_LAMPS, chooseLamps, coneInterval, inscatter, inscatterBrute, lampAt, oceanShot, opticsOf, shaftLamps,
-  stationLamps, transmit, WATER_EXPOSURE, whiteBalance, fillAt, waterShare, type Lamp, type LampSite, type Optics, type RGB, type V3,
+  stationLamps, transmit, cameraFor, chooseFor, bakeIce, bakeFloor, sampleTile, ICE_TILE, FLOOR_TILE, crosstalk, fillAt, waterShare, type Lamp, type LampSite, type Optics, type RGB, type V3,
 } from './watermath';
 
 declare const process: { env: Record<string, string | undefined> };
@@ -159,26 +160,40 @@ describe('the water (O3)', () => {
 // ---------------------------------------------------------------- software previews
 
 /** Narkowicz's ACES fit, then sRGB. */
-const tone = (x0: number) => {
-  const x = x0 * WATER_EXPOSURE;
+const tone = (x: number) => {
   const y = Math.max(0, (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
   const c = Math.min(1, y);
   return Math.round(255 * (c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055));
 };
+const smooth = (e0: number, e1: number, x: number) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
+const TEX = 512;
+let iceT: Uint8Array | null = null;
+/** The ice shader's figures at (x, y): height towards the water (m), channels, ridge, strata, bubbles (underwater.ts waterMaterial 'ice'). */
+function iceAt(x: number, y: number) {
+  iceT ??= bakeIce(TEX);
+  const r = (a: number) => [x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a)];
+  const s1 = (c: number) => sampleTile(iceT!, TEX, x / ICE_TILE, y / ICE_TILE, c);
+  const [x2, y2] = r(1.1), [x3, y3] = r(2.3);
+  const s2 = (c: number) => sampleTile(iceT!, TEX, x2 / (ICE_TILE * 0.37) + 0.31, y2 / (ICE_TILE * 0.37) + 0.57, c);
+  const s3 = (c: number) => sampleTile(iceT!, TEX, x3 / (ICE_TILE * 9), y3 / (ICE_TILE * 9), c);
+  const chan = Math.max(s1(2), s2(2) * 0.6), ridge = s1(0);
+  const H = ridge * 0.34 + s2(1) * 0.07 - chan * 0.05 + s3(0) * 0.3;
+  return { H, chan, ridge, strata: smooth(0.25, 0.75, s3(1)), bubble: s1(3) };
+}
 
 function trace(name: string, id: string, W: number, H: number): Uint8Array {
   const { w, env } = wellAt(id);
   const site = lampSiteOf(w, env);
   const shot = oceanShot(name as (typeof OCEAN_VIEWS)[number], { ...site, topZ: env.topZ, floorAt: env.floorAt });
   const o: Optics = opticsOf(w.record);
-  const lamps: Lamp[] = [...stationLamps(site), ...shaftLamps(site, shot.eye.z, 0, env.topZ - 40)];
+  const lamps: Lamp[] = [...stationLamps(site), ...shaftLamps(site, shot.eye.z, 0, env.topZ - 40, 140)];
   let smackQ: [number, number, number, number] | null = null, smackP: V3 | null = null;
   if (shot.smack) {
     smackQ = attitude(shot.smack.heading, shot.smack.pitch ?? 0);
     smackP = shot.smack.p;
     for (const l of SMACK_LAMPS) {
       const p = qrotate(smackQ, vec3(l.p.x, l.p.y, l.p.z), vec3()), d = qrotate(smackQ, vec3(l.d.x, l.d.y, l.d.z), vec3());
-      lamps.push({ ...l, p: { x: smackP.x + p.x, y: smackP.y + p.y, z: smackP.z + p.z }, d, colour: LED, range: 140, group: 'smack' });
+      lamps.push({ ...l, p: { x: smackP.x + p.x, y: smackP.y + p.y, z: smackP.z + p.z }, d, colour: LED, range: 90, group: 'smack' });
     }
   }
   const e = shot.eye;
@@ -188,10 +203,29 @@ function trace(name: string, id: string, W: number, H: number): Uint8Array {
   const rt0 = { x: fw.y, y: -fw.x, z: 0 }, rm = Math.hypot(rt0.x, rt0.y) || 1;
   const rt = { x: rt0.x / rm, y: rt0.y / rm, z: 0 };
   const up = { x: rt.y * fw.z - rt.z * fw.y, y: rt.z * fw.x - rt.x * fw.z, z: rt.x * fw.y - rt.y * fw.x };
-  // The eye's own lamp, a little above it, along the view.
-  lamps.push({ p: { x: e.x + up.x * 1.5, y: e.y + up.y * 1.5, z: e.z + up.z * 1.5 }, d: fw, inner: 14, outer: 30, kW: FLOODS.eye, colour: LED, range: 100, group: 'eye' });
-  const near = chooseLamps(lamps, e, o, 12);
-  const WHITE_BALANCE = whiteBalance(o, fm);
+  lamps.push({ p: { x: e.x + up.x * 1.5, y: e.y + up.y * 1.5, z: e.z + up.z * 1.5 }, d: fw, inner: 14, outer: 30, kW: FLOODS.eye, colour: LED, range: 60, group: 'eye' });
+  // The shader's choices (underwater.ts update): surfaces, the ice, the beams (each clipped where it meets something).
+  const pts: V3[] = [], icePts: V3[] = [];
+  for (const s of [5, 12, 22, 36, 55]) {
+    const p = { x: e.x + fw.x * s, y: e.y + fw.y * s, z: e.z + fw.z * s };
+    pts.push(p);
+    icePts.push({ x: p.x, y: p.y, z: env.ceilingAt(p.x, p.y) - 0.5 });
+  }
+  if (smackP) pts.push(smackP);
+  const S = chooseFor(lamps, pts, o, 6);
+  const I = chooseFor(lamps, icePts, o, 6, (l) => l.d.z > -0.5 || l.group === 'shaft');
+  const reach = (l: Lamp) => {
+    let t = 1.5;
+    while (t < l.range) {
+      const f = env.free(l.p.x + l.d.x * t, l.p.y + l.d.y * t, l.p.z + l.d.z * t);
+      if (f < 0.3 && t > 3) return t + 2;
+      t += Math.max(1, f * 0.8);
+    }
+    return l.range;
+  };
+  const B = chooseLamps(lamps, e, o, 16).map((l) => ({ ...l, range: reach(l) }));
+  const cam = cameraFor(o, Math.min(60, fm));
+  const G = cam.gain.map((g) => g * cam.exposure);
   const sdSmack = (x: number, y: number, z: number) => {
     if (!smackP || !smackQ) return 1e9;
     const inv: [number, number, number, number] = [-smackQ[0], -smackQ[1], -smackQ[2], smackQ[3]];
@@ -200,6 +234,7 @@ function trace(name: string, id: string, W: number, H: number): Uint8Array {
     return Math.hypot(q.x - cx, q.y, q.z) - 3.2;
   };
   const sdf = (x: number, y: number, z: number) => Math.min(env.free(x, y, z), sdSmack(x, y, z));
+  const flT = bakeFloor(256);
   const fov = Math.tan((50 * Math.PI) / 360), out = new Uint8Array(W * H * 4);
   for (let py = 0; py < H; py++) {
     for (let px = 0; px < W; px++) {
@@ -207,36 +242,72 @@ function trace(name: string, id: string, W: number, H: number): Uint8Array {
       const d0 = { x: fw.x + rt.x * sx + up.x * sy, y: fw.y + rt.y * sx + up.y * sy, z: fw.z + rt.z * sx + up.z * sy };
       const dm = Math.hypot(d0.x, d0.y, d0.z), v = { x: d0.x / dm, y: d0.y / dm, z: d0.z / dm };
       let t = 0.3, hit = false;
-      for (let i = 0; i < 160 && t < 220; i++) {
+      for (let i = 0; i < 200 && t < 300; i++) {
         const dist = sdf(e.x + v.x * t, e.y + v.y * t, e.z + v.z * t);
         if (dist < 0.02) { hit = true; break; }
         t += Math.max(0.03, dist * 0.6);
       }
       const col: RGB = [0, 0, 0];
       const jit = ((px * 0.06711056 + py * 0.00583715) % 1 * 52.9829189) % 1;
-      for (const l of near) {
-        const s = inscatter(l, e, v, hit ? t : 220, o, 6, jit);
+      for (const l of B) {
+        const s = inscatter(l, e, v, hit ? t : 600, o, 8, jit);
         col[0] += s[0]; col[1] += s[1]; col[2] += s[2];
+      }
+      // Lamp heads in view (underwater.ts glowMaterial: their own light through the water, the core kept whitish).
+      for (const l of lamps) {
+        const wx = l.p.x - e.x, wy = l.p.y - e.y, wz = l.p.z - e.z, tl = wx * v.x + wy * v.y + wz * v.z;
+        if (tl <= 0 || (hit && tl > t + 0.5)) continue;
+        const miss = Math.hypot(wx - v.x * tl, wy - v.y * tl, wz - v.z * tl);
+        const facing = -(v.x * l.d.x + v.y * l.d.y + v.z * l.d.z);
+        if (miss < 0.35 && facing > 0) {
+          const T = transmit(o.view, tl);
+          for (let c = 0; c < 3; c++) col[c] += 9 * LED[c] * (0.4 * T[c] + 0.6 * T[1]);
+        }
       }
       if (hit) {
         const p = { x: e.x + v.x * t, y: e.y + v.y * t, z: e.z + v.z * t };
         const h = 0.05;
         const n0 = { x: sdf(p.x + h, p.y, p.z) - sdf(p.x - h, p.y, p.z), y: sdf(p.x, p.y + h, p.z) - sdf(p.x, p.y - h, p.z), z: sdf(p.x, p.y, p.z + h) - sdf(p.x, p.y, p.z - h) };
-        const nm = Math.hypot(n0.x, n0.y, n0.z) || 1, n = { x: n0.x / nm, y: n0.y / nm, z: n0.z / nm };
-        const ice = Math.abs(p.z - env.ceilingAt(p.x, p.y)) < 0.6 || (Math.hypot(p.x, p.y) > w.bore / 2 - 0.3 && p.z > -0.5);
-        const alb: RGB = ice ? [0.62, 0.8, 0.95] : sdSmack(p.x, p.y, p.z) < 0.1 ? [0.75, 0.75, 0.73] : [0.72, 0.72, 0.7];
+        const nm = Math.hypot(n0.x, n0.y, n0.z) || 1;
+        let n = { x: n0.x / nm, y: n0.y / nm, z: n0.z / nm };
+        const onIce = Math.abs(p.z - env.ceilingAt(p.x, p.y)) < 0.8 && Math.hypot(p.x, p.y) > w.bore / 2 + 0.5;
+        const onFloor = Math.abs(p.z - env.floorAt(p.x, p.y)) < 0.8;
+        const onSmack = sdSmack(p.x, p.y, p.z) < 0.1;
+        let alb: RGB = onSmack ? [0.82, 0.82, 0.8] : [0.8, 0.8, 0.78];
+        let wrap = 0, extra: RGB | null = null;
+        if (onIce) {
+          const f = iceAt(p.x, p.y), fx = iceAt(p.x + 0.06, p.y), fy = iceAt(p.x, p.y + 0.06);
+          // Height is towards the water (down): the surface's slope tilts the down-facing normal.
+          const gx = (fx.H - f.H) / 0.06, gy = (fy.H - f.H) / 0.06;
+          const nn = { x: n.x + gx, y: n.y + gy, z: n.z };
+          const nnm = Math.hypot(nn.x, nn.y, nn.z);
+          n = { x: nn.x / nnm, y: nn.y / nnm, z: nn.z / nnm };
+          const mixv = (a: RGB, b: RGB, k: number): RGB => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+          const k = (1 - f.ridge) * 0.45 + f.strata * 0.3;
+          alb = mixv([0.8, 0.88, 0.93], [0.5, 0.7, 0.86], k).map((c) => c * (1 - f.chan * 0.4)) as RGB;
+          wrap = 0.5;
+          const g = 0.7 + f.chan * 0.8 + (1 - f.ridge) * 0.4;
+          extra = [0.12 * g, 0.5 * g, 0.95 * g];
+        } else if (onFloor) {
+          const c = sampleTile(flT, 256, p.x / FLOOR_TILE, p.y / FLOOR_TILE, 1);
+          alb = [0.4 * (0.75 + c * 0.4), 0.38 * (0.75 + c * 0.4), 0.33 * (0.75 + c * 0.4)];
+        }
         const T = transmit(o.view, t);
-        for (const l of near) {
+        for (const l of onIce ? I : S) {
           const L = lampAt(l, p, o);
           const lx = l.p.x - p.x, ly = l.p.y - p.y, lz = l.p.z - p.z, lm = Math.hypot(lx, ly, lz);
           const nl = (n.x * lx + n.y * ly + n.z * lz) / lm;
-          const wrap = ice ? Math.max(0, (nl + 0.5) / 1.5) : Math.max(0, nl);
           const F = fillAt(l, p, nl, o);
-          for (let c = 0; c < 3; c++) col[c] += (alb[c] / Math.PI) * (L[c] * wrap + F[c]) * T[c] + (ice ? [0.05, 0.3, 0.6][c] * L[c] * 0.12 * T[c] : 0);
+          const diffuse = Math.max(0, (nl + wrap) / (1 + wrap));
+          // The ice's glow (underwater.ts lightAt): near the spot, and the broad spread through the ice.
+          const Iw = lampAt({ ...l, inner: 179, outer: 180 }, p, o).map((x) => x * lm * lm);
+          const glow = (c: number) => (extra ? extra[c] * 0.45 * (L[c] * Math.max(0, nl + 0.8) * (lm * lm) / (lm * lm + 6) + (Iw[c] * 0.25) / (lm * lm + 400)) : 0);
+          for (let c = 0; c < 3; c++) col[c] += ((alb[c] / Math.PI) * (L[c] * diffuse + F[c]) + glow(c)) * T[c];
         }
       }
       const k = (py * W + px) * 4;
-      out[k] = tone(col[0] * WHITE_BALANCE[0]); out[k + 1] = tone(col[1] * WHITE_BALANCE[1]); out[k + 2] = tone(col[2] * WHITE_BALANCE[2]); out[k + 3] = 255;
+      const C = crosstalk([col[0] * G[0], col[1] * G[1], col[2] * G[2]]);
+      out[k] = tone(C[0]); out[k + 1] = tone(C[1]); out[k + 2] = tone(C[2]); out[k + 3] = 255;
     }
   }
   return out;

@@ -39,13 +39,15 @@ function check(webgl: boolean) {
   const uw = setUp(false);
   const renderer: any = new THREE.WebGPURenderer({ forceWebGL: webgl } as any);
   renderer._bindings = undefined;
+  renderer.hasFeature = () => false; // headless: no backend to ask (the baked textures are plain filterable ones)
   const camera = new THREE.PerspectiveCamera();
   const seen = new Set<THREE.Material>();
   const objs: THREE.Object3D[] = [];
-  uw.scene.traverse((o) => {
+  for (const b of uw.beamScene.children) b.visible = true;
+  [uw.scene, uw.beamScene].forEach((sc) => sc.traverse((o) => {
     const m = (o as THREE.Mesh).material as THREE.Material | undefined;
     if ((o as THREE.Mesh).isMesh && m && (m as any).isNodeMaterial && !seen.has(m)) { seen.add(m); objs.push(o); }
-  });
+  }));
   const errors: string[] = [];
   let built = 0;
   for (const o of objs) {
@@ -71,13 +73,16 @@ it('builds the underwater shaders for the WebGL2 fallback', () => check(true), 1
 
 it('lays the scene out round the eye: ceiling patch with icicles, the station, lamps chosen (the station floods among them); phones fewer', () => {
   const hi = setUp(false), lo = setUp(true);
-  expect(hi.stats.ceilingTris).toBeGreaterThan(50000);
+  expect(hi.stats.ceilingTris).toBeGreaterThan(30000);
+  expect(hi.stats.ceilingTris).toBeLessThan(50000);
   expect(lo.stats.ceilingTris).toBeLessThan(hi.stats.ceilingTris);
   expect(hi.stats.icicles).toBeGreaterThan(50);
-  expect(hi.stats.chosen.length).toBe(12);
-  expect(lo.stats.chosen.length).toBe(6);
-  expect(hi.stats.chosen.some((c) => c.startsWith('station'))).toBe(true);
-  expect(hi.stats.chosen.some((c) => c.startsWith('smack'))).toBe(true);
+  expect(hi.stats.surface.length).toBe(6);
+  expect(lo.stats.surface.length).toBe(4);
+  expect(hi.stats.ice.length).toBeGreaterThan(2);
+  expect(hi.stats.surface.concat(hi.stats.ice).some((c) => c.startsWith('station'))).toBe(true);
+  expect(hi.stats.beams).toBe(16);
+  expect(lo.stats.beams).toBe(8);
   expect(hi.scene.getObjectByName('station-stub')).toBeTruthy();
   expect(hi.scene.getObjectByName('smack-stub')!.visible).toBe(true);
 });
