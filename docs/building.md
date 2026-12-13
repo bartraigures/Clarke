@@ -397,3 +397,21 @@ B0 alone gives the owner a playable loop: buy a core, tow it with the Hoy, found
 13. **Concept renders:** make OpenAI concept renders of modules (core, hub, refinery, surface habitat) before the models, as for ships?
 14. **Printing methods:** offer every method from 2.7 (sintering, solar sintering, binder, sulphur, cement, ice), each with its own trade-off, or only two or three to keep it simple (for example sintering for pads, sulphur or binder for shells)?
 15. **Printing speed:** keep the real slow rates (a sintered habitat takes years for one printer, so you would run many printers or use binder), or speed printing up for play?
+
+## Owner's answers (2026-12-13)
+
+1. Both: ready-made layouts and free assembly from modules.
+2. Stations may grow lopsided; no forced drum/spine look.
+3. NPC companies found stations too, slowly.
+4. Stations are fully capturable (damage, raids and capture).
+5. Build anywhere, free; keep-out only round existing stations and heritage sites.
+6. Real print rates (time warp to wait).
+7. No concept renders; build the module models straight from the plan.
+8. Rings: hard limit 2 rpm.
+9. Low orbits in air allowed, with station-keeping upkeep; neglected stations decay and re-enter.
+10. Income reaches the owner from afar, light-time delayed.
+11. Out of food or money: the station winds down to a derelict that can be restarted.
+12. Building in other star systems from the start (modules carried by Indiaman).
+13. Three printing methods: microwave sintering, regolith cement, ice printing.
+14. Surface modules landed by the player or by a builder.
+15. The player names stations (free text, with a nautical suggestion).
