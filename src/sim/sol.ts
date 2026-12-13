@@ -187,7 +187,9 @@ export const SOL: BodyDef[] = [
     elements: planet(1.00000261, 0.01671123, -0.00001531, 100.46457166, 102.93768193, 0) },
   { tilt: 25.19, dayHours: 24.6229, spin0: 176.6, id: 'mars', rock: 'S', name: 'Mars', kind: 'planet', parent: 'sun', mu: 4.282837e13, radius: 3.3895e6, color: 0xc1552f,
     elements: planet(1.52371034, 0.0933941, 1.84969142, -4.55343205, -23.94362959, 49.55953891) },
-  { tilt: 3.13, dayHours: 9.925, spin0: 0, id: 'jupiter', name: 'Jupiter', kind: 'planet', parent: 'sun', mu: 1.26686534e17, radius: 6.9911e7, color: 0xc9a77c,
+  // The giants (docs/jupiter.md J0): 1-bar equatorial and polar radii (Archinal et al. 2018), as Saturn's: the
+  // 1 bar level is where their air tables start (aero.ts), and below it the air goes on (no surface).
+  { tilt: 3.13, dayHours: 9.925, spin0: 0, id: 'jupiter', name: 'Jupiter', kind: 'planet', parent: 'sun', mu: 1.26686534e17, radius: 7.1492e7, polar: 6.6854e7, color: 0xc9a77c,
     elements: planet(5.202887, 0.04838624, 1.30439695, 34.39644051, 14.72847983, 100.47390909) },
   // Saturn: the real pole (SATURN_POLE) and oblate shape; `radius` is the equatorial radius, so nothing flies through
   // the drawn cloud tops (the crash and safety tests in ship.ts and autopilot.ts are spheres of `radius`).
@@ -195,9 +197,9 @@ export const SOL: BodyDef[] = [
     radius: SATURN_RADII.equatorial, polar: SATURN_RADII.polar, color: 0xdcc793,
     elements: planet(9.53667594, 0.05386179, 2.48599187, 49.95424423, 92.59887831, 113.66242448),
     rings: { inner: 6.69e7, outer: 1.414e8 } },
-  { tilt: 97.77, dayHours: 17.24, spin0: 0, id: 'uranus', name: 'Uranus', kind: 'planet', parent: 'sun', mu: 5.793939e15, radius: 2.5362e7, color: 0x9fd6dc,
+  { tilt: 97.77, dayHours: 17.24, spin0: 0, id: 'uranus', name: 'Uranus', kind: 'planet', parent: 'sun', mu: 5.793939e15, radius: 2.5559e7, polar: 2.4973e7, color: 0x9fd6dc,
     elements: planet(19.18916464, 0.04725744, 0.77263783, 313.23810451, 170.9542763, 74.01692503) },
-  { tilt: 28.32, dayHours: 16.11, spin0: 0, id: 'neptune', name: 'Neptune', kind: 'planet', parent: 'sun', mu: 6.836529e15, radius: 2.4622e7, color: 0x4a6fd8,
+  { tilt: 28.32, dayHours: 16.11, spin0: 0, id: 'neptune', name: 'Neptune', kind: 'planet', parent: 'sun', mu: 6.836529e15, radius: 2.4764e7, polar: 2.4341e7, color: 0x4a6fd8,
     elements: planet(30.06992276, 0.00859048, 1.77004347, -55.12002969, 44.96476227, 131.78422574) },
 
   { id: 'moon', rock: 'S', name: 'Moon', kind: 'moon', parent: 'earth', mu: 4.9048695e12, radius: 1.7374e6, color: 0xa9a7a2,

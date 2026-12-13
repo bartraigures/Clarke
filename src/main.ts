@@ -69,6 +69,7 @@ import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
+import { climbCheck, collapseHeight, giantReadout, heightOfBar, stillAir } from './sim/giant';
 import { GOODS, REACTION_MAX, addSites, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { ARMS, armById, armsOf, armsSoldAt, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
 import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hitAt, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo } from './sim/damage';
@@ -5192,6 +5193,17 @@ function airHud(lines: string[]): void {
   lines.push(`        load ${warn(g > AIR_RULES.gWarn || a.gAxial > 0.8 * AIR_RULES.gAxial || a.gLateral > 0.8 * AIR_RULES.gLateral, `${g.toFixed(2)} g`)} (${a.gAxial.toFixed(2)} along, ${a.gLateral.toFixed(2)} across; limits ${AIR_RULES.gAxial}, ${AIR_RULES.gLateral})   peaks ${(ship.airPeak.heat / 1e3).toFixed(1)} kW/m², ${ship.airPeak.g.toFixed(2)} g${ship.legsLost ? '   <b>legs torn off</b>' : ''}`);
 }
 
+/** HUD lines in a giant's deep air (sim/giant.ts): pressure, temperature, the deck she is in, her crush rating, whether she can climb back out. */
+function giantHud(lines: string[]): void {
+  if (!ship.airNow || ship.crashed) return;
+  const g = giantReadout(ship.parent, ship.r, ship.t, ship);
+  if (!g) return;
+  const c = g.crush;
+  const crush = c.over > 0 ? `<b>CRUSHING: ${Math.round(c.over * 100)}% to collapse at ${(c.collapse / 1e5).toFixed(1)} bar</b>` : `hull rated ${ship.crushBar} bar`;
+  lines.push(`<b>DEEP AIR</b>   ${(g.height / 1e3).toFixed(1)} km ${g.height < 0 ? 'below' : 'above'} 1 bar   <b>${g.bar.toFixed(g.bar < 0.1 ? 3 : 2)} bar</b>   ${g.T.toFixed(0)} K   ${g.deck}   falls at ${fmtSpeed(g.terminal)}   ${crush}`);
+  lines.push(`        ${g.climb.ok ? g.climb.text : `<b>${g.climb.text}</b>`}`);
+}
+
 /** Each frame: fittings the air has torn off come off her account; the mining gear's place under her keel is known to the ship. */
 let airWas: { body: string; apo: number } | null = null;
 function airTick(): void {
@@ -5382,6 +5394,34 @@ const airApi = {
     const air = airOf(sys.get(bodyId).def);
     if (!air) return `${bodyId} has no air`;
     return airApi.pass(bodyId, periKm, air.top / 1e3 + 30, mode, false).replace('Two minutes short', 'Entry: two minutes short');
+  },
+};
+
+// ---------- giants' deep air (src/sim/giant.ts, docs/jupiter.md) ----------
+
+/** window.space.giant: for the console and test scripts. */
+const giantApi = {
+  /** Put the flown ship at rest in a giant's air at `bar` over (lat, lon) deg, moving with the air. Default: Jupiter, 1.2 bar, the equator. */
+  dive: (bodyId = 'jupiter', bar = 1.2, lat = 0, lon = 0) => {
+    const b = sys.get(bodyId), air = airOf(b.def);
+    if (!air?.bottomless) return `${bodyId} is not a giant`;
+    const h = heightOfBar(air, bar);
+    if (!Number.isFinite(h)) return `${bar} bar is outside ${b.def.name}'s air table`;
+    const msg = toOrbit(bodyId, air.top / 1e3 + 50, 0);
+    if (!msg.startsWith('In a')) return msg;
+    const x = stillAir(b, lat, lon, h, state.t);
+    ship.place(b, x.r, x.v, state.t);
+    ship.setFree(true);
+    trajectoryKey = '';
+    placeShip();
+    const c = climbCheck(b, x.r, state.t, ship.accelNow);
+    return `${fleet.current.name} at ${bar} bar in ${b.def.name}'s air, ${(h / 1e3).toFixed(1)} km from 1 bar, at rest in the air: ${c.text}`;
+  },
+  /** Her figures in a giant's air now (null elsewhere): height, bar, K, deck, terminal speed, the crush and the climb check. */
+  state: () => {
+    const g = giantReadout(ship.parent, ship.r, ship.t, ship);
+    const air = airOf(ship.parent.def);
+    return g ? { ...g, crushBar: ship.crushBar, collapseKm: air ? collapseHeight(air, ship.crushBar) / 1e3 : null, hull: ship.hull, crashed: ship.crashed, wreck: ship.wreckedOn } : null;
   },
 };
 
@@ -8176,6 +8216,7 @@ renderer.setAnimationLoop(() => {
     if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
     surfaceHud(lines); // landed, or low over the ground
     airHud(lines); // in air: pressure, heating, skin, loads
+    giantHud(lines); // in a giant's deep air: pressure, deck, crush, climb
     ramaHud(lines); // inside Rama
     fleetHud(lines); // which ship; a pinnace's cradle
     const ss = cross.ship;
@@ -8710,7 +8751,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 /** window.space.shiphit: ship against ship (sim/shiphit.ts), for the console and test scripts. */
 (window as unknown as { space: Record<string, unknown> }).space.shiphit = {
   /**

@@ -29,6 +29,7 @@ import { LUGGER, PRIVATEER, PRIVATEER_YARDS, RAIDER_YARD_NOTE } from './raiders'
 import { PACKET_LAYOUT, layoutForHull, type PartLayout } from './damage';
 import { heatClassOf, type HeatClass } from './heat';
 import { hullFor, type HullSphere } from './hulls';
+import { HULL_CRUSH_BAR } from './giant';
 
 export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'privateer' | 'lugger';
 
@@ -90,6 +91,8 @@ export interface ShipClass {
   aero?: AeroShape;
   /** The hardest air she is rated to come down through and climb back out of (worldground.ts AirRating). */
   airRating: AirRating;
+  /** Her hull's crush rating, bar outside, in a giant's deep air (sim/giant.ts); unset: an ordinary hull's 3 bar. */
+  crushBar?: number;
   /** An air lander's entry figures (shield, flaps, lift over drag). */
   entry?: EntryShape;
   /** A built-in ablative shield's ablator when new, kg/m^2 of its face (the air lander's). */
@@ -559,6 +562,7 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): voi
   // Shape for drag, lift and heating: the class's own figures if it has them (aero.ts aeroShapeOf).
   s.aero = c.aero ?? aeroShapeOf(c as unknown as { id: string; length: number } & Record<string, unknown>);
   s.airRating = c.airRating;
+  s.crushBar = c.crushBar ?? HULL_CRUSH_BAR;
   // A built-in ablative shield: new on a new ship (or one from a save made before it was tracked); otherwise as worn.
   s.builtAbl = c.builtAblator ?? 0;
   if (s.ablPending) {

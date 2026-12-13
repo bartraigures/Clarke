@@ -31,6 +31,7 @@ import {
   type AirCtx, type AirSample, type Attitude, type Push, type Skin,
 } from './airflight';
 import type { AirRating } from './worldground';
+import { HULL_CRUSH_BAR, crushDamage, crushOf, crushText, type CrushState } from './giant';
 import {
   PACKET_LAYOUT, cleanParts, driveFactor, hitAt, hitPart, hullOf, leakRate, rcsFactor, radiatorFactor, setHull, soundParts, uniformParts, casualtiesFrom,
   type Conditions, type HitReport, type PartLayout, type SubId,
@@ -714,6 +715,10 @@ export class Ship {
   aero: AeroShape = PACKET_AERO;
   /** The hardest air she may come down through (worldground.ts AirRating; fitClass sets it; the Packet's by default). */
   airRating: AirRating = 'mild';
+  /** Her hull's crush rating, bar outside (sim/giant.ts; fitClass sets it): damage past it in a giant's deep air, collapse at 1.5 times. */
+  crushBar = HULL_CRUSH_BAR;
+  /** The crush at her depth, while in a giant's deep air (null elsewhere). */
+  crushNow: CrushState | null = null;
   /** Cargo and fittings aboard, kg (shipclass.ts keeps it with her load): counted in her mass in air. */
   loadKg = 0;
   /**
@@ -1634,6 +1639,7 @@ export class Ship {
   /** Out of the air again (or never in it): the HUD's figures go; on rails if she is not being hand-flown. */
   private leaveAir(): void {
     this.airNow = null;
+    this.crushNow = null;
     if (!this.free && !this.burn && !this.crashed && !this.landed && !this.docked) {
       this.setOrbitFromState();
       this.event = findEvent(this.parent, this.el, this.t, true);
@@ -1703,7 +1709,7 @@ export class Ship {
     else if (this.armed && this.node) tMax = Math.min(tMax, Math.max(this.t + 1e-6, this.burnStart()));
     const ground = this.ground;
     const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
-    const clearance = rm - this.parent.def.radius > groundCeiling(this.surf, GROUND_CEILING) ? null : ground ? this.groundClearance(ground) : heightOver(this.parent.def, this.r);
+    const clearance = rm - this.parent.def.radius > groundCeiling(this.surf, GROUND_CEILING) || ctx.air.bottomless ? null : ground ? this.groundClearance(ground) : heightOver(this.parent.def, this.r);
     const t0 = this.t;
     const dt = airGridStep(ctx, c.att, c.push, this.r, this.v, this.t, tMax, s0, { clearance, powered: this.free && (c.main > 0 || c.rcs > 0) });
     this.t = t0 + dt;
@@ -1740,6 +1746,16 @@ export class Ship {
     if (ground) {
       this.checkGround(ground);
       if (this.crashed || this.landed) { this.airNow = null; return; }
+    } else if (ctx.air.bottomless) {
+      // A giant: no surface, only the crush (sim/giant.ts).
+      const cr = crushOf(ctx.air, s1.h, this.crushBar);
+      this.crushNow = cr;
+      if (cr.crushed || (this.hull -= crushDamage(cr, dt)) <= 0) {
+        this.hull = 0;
+        this.wreck(crushText(cr, this.parent.def.name));
+        this.airNow = null;
+        return;
+      }
     } else if (belowSurface(this.parent.def, this.r)) {
       this.burn = null;
       this.nodes = [];

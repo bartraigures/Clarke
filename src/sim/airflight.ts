@@ -401,7 +401,7 @@ export function flyAir(
   const skin = o.skin ? { T: { ...o.skin.T }, Q: { ...o.skin.Q }, abl: o.skin.abl, t } : coldSkin(t);
   let hull = o.hull ?? 1;
   const push = o.push ?? NO_PUSH;
-  const top = ctx.air.top, ground = o.ground ?? 0; // heights over the surface
+  const top = ctx.air.top, ground = o.ground ?? (ctx.air.bottomless ? ctx.air.h0 : 0); // heights over the surface (a giant's: the table's end)
   const path: number[] = [r.x, r.y, r.z];
   const every = o.every ?? 0;
   let mark = t;
