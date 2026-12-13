@@ -34,6 +34,11 @@ import type { NpcShip, NpcWhere, Traffic } from './traffic';
 export const PROMOTE = 200e3;
 export const DEMOTE = 400e3;
 export const CAP = 10;
+/**
+ * How far ahead a pad must be free of NPC ships for the player's landing autopilot to choose it, s: those on
+ * their final approach. Ships due later are moved off it by her claim (setPadClaim).
+ */
+export const PAD_SPAN = 1800;
 export const STILL_CAP = 30;
 /** The caps in force: lowered under graphics-memory pressure (render/membudget.ts poolCaps, set from main.ts). */
 export const nearCaps = { moving: CAP, still: STILL_CAP };
@@ -107,8 +112,10 @@ export class NearField {
   private sweep = 0;
   private seeded = false;
   private readonly w: NpcWhere;
-  private claimed: { station: string; port: number } | null = null;
+  private claimed: { station: string; port: number }[] = [];
   private pilotClaim: { station: string; port: number } | null = null;
+  /** The pad the player's landing autopilot is bound for, or stands on (a ground port's spot index). */
+  private padClaim: { station: string; port: number } | null = null;
   private avoided: Harbour | null = null;
   private moved = new Set<number>();
   private player: PlayerNear | null = null;
@@ -286,15 +293,16 @@ export class NearField {
 
   /** Hold the player's port (docked, or her docking autopilot bound for it), and keep her ground clear. */
   private claims(player: PlayerNear, t: number): void {
-    const want = player.docked ?? this.pilotClaim;
-    const same = (a: typeof want, b: typeof want) => (!a && !b) || (!!a && !!b && a.station === b.station && a.port === b.port);
-    if (!same(want, this.claimed)) {
-      if (this.claimed && this.harbours.map.has(this.claimed.station)) this.harbours.harbour(this.claimed.station).unclaim(t);
-      this.claimed = want;
-      if (want && this.harbours.active.has(want.station)) this.harbours.harbour(want.station).claim(want.port, t);
-    } else if (want && this.harbours.active.has(want.station)) {
-      const h = this.harbours.harbour(want.station);
-      if (!h.claims.some((c) => c.berth === want.port)) h.claim(want.port, t); // re-made after a restart
+    const want = [player.docked ?? this.pilotClaim, this.padClaim].filter((c): c is { station: string; port: number } => !!c);
+    const same = (a: { station: string; port: number }, b: { station: string; port: number }) => a.station === b.station && a.port === b.port;
+    for (const c of this.claimed) {
+      if (!want.some((w) => same(w, c)) && this.harbours.map.has(c.station)) this.harbours.harbour(c.station).unclaim(t, c.port);
+    }
+    this.claimed = want;
+    for (const w of want) {
+      if (!this.harbours.active.has(w.station)) continue;
+      const h = this.harbours.harbour(w.station);
+      if (!h.claims.some((c) => c.berth === w.port)) h.claim(w.port, t); // new, or re-made after a restart
     }
     // On the ground: the harbour of the nearest ground port on her world keeps its pads and spots clear of her.
     let hit: Harbour | null = null, east = 0, north = 0;
@@ -345,6 +353,53 @@ export class NearField {
 
   releasePilot(): void {
     this.pilotClaim = null;
+  }
+
+  /**
+   * Who (an NPC ship) holds pad `pad` (index into the port's pads) of ground
+   * port `portId` at any time from t - 10 min to t + `span`: standing on it,
+   * coming down to it or climbing off it. Null if nobody, or no such port.
+   */
+  padHolder(portId: string, pad: number, t: number, span = PAD_SPAN): NpcShip | null {
+    const p = this.traffic.ports.find((x) => x.id === portId);
+    if (!p || p.kind === 'station' || !p.pads || pad < 0 || pad >= p.pads.length) return null;
+    const h = this.harbours.harbour(portId);
+    if (!this.harbours.active.has(portId)) h.advance(t);
+    return h.usedBy(pad, t - 600, t + span)?.ship ?? null;
+  }
+
+  /** When pad `pad` of ground port `portId` next comes free of NPC ships (as padHolder judges), or null if no such port. */
+  padFreeAt(portId: string, pad: number, t: number, span = PAD_SPAN): number | null {
+    const p = this.traffic.ports.find((x) => x.id === portId);
+    if (!p || p.kind === 'station' || !p.pads || pad < 0 || pad >= p.pads.length) return null;
+    const h = this.harbours.harbour(portId);
+    if (!this.harbours.active.has(portId)) h.advance(t);
+    return h.freeFrom(pad, t, 600, span);
+  }
+
+  /**
+   * Hold pad `pad` of ground port `portId` for the player (her landing
+   * autopilot bound for it, or standing on it), or let go (null): no NPC is
+   * given it (or a spot within her footprint round it) while held, and any
+   * that had it is moved. Kept until set otherwise; cheap to call each frame.
+   */
+  setPadClaim(c: { portId: string; pad: number } | null, t: number): void {
+    const want = c && this.traffic.ports.some((p) => p.id === c.portId && p.kind !== 'station' && !!p.pads && c.pad >= 0 && c.pad < p.pads.length)
+      ? { station: c.portId, port: c.pad } : null;
+    const was = this.padClaim;
+    if ((!want && !was) || (want && was && want.station === was.station && want.port === was.port)) return;
+    this.padClaim = want;
+    if (was && this.harbours.map.has(was.station)) {
+      this.harbours.harbour(was.station).unclaim(t, was.port);
+      this.claimed = this.claimed.filter((x) => !(x.station === was.station && x.port === was.port));
+    }
+    if (want) {
+      // Held at once, even if the harbour is not active yet (as portForPlayer does): a restart carries it over.
+      const h = this.harbours.harbour(want.station);
+      if (!this.harbours.active.has(want.station)) h.advance(t);
+      if (!h.claims.some((x) => x.berth === want.port)) h.claim(want.port, t);
+      this.claimed.push(want);
+    }
   }
 
   // -------------------------------------------------------------- what is shown

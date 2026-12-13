@@ -52,6 +52,8 @@ export const JOIN_MOST = 8 * HOUR;
 const MIN_WORK = HOUR;
 /** Kept clear round the player's ship when giving out pads and spots, m. */
 export const PLAYER_CLEAR = 300;
+/** Ground: kept clear round a pad the player has claimed (her landing footprint and blast), m. */
+export const CLAIM_CLEAR = 150;
 
 /** One ship's time at one port: from her arrival (the timetable's) to her sailing. */
 export interface Stay {
@@ -247,7 +249,37 @@ export class Harbour {
   }
 
   private claimed(k: number, t1: number) {
-    return this.claims.some((c) => c.berth === k && t1 > c.t0);
+    if (this.isStation) return this.claims.some((c) => c.berth === k && t1 > c.t0);
+    // On the ground: the claimed spot, and any spot inside the footprint round it.
+    return this.claims.some((c) => t1 > c.t0 && (c.berth === k || this.near(c.berth, k)));
+  }
+
+  /** Ground: are spots j and k within CLAIM_CLEAR of each other (and not the same)? */
+  private near(j: number, k: number): boolean {
+    if (j === k) return false;
+    const a = groundSpot(this.port.pads, j), b = groundSpot(this.port.pads, k);
+    return Math.hypot(a.east - b.east, a.north - b.north) < CLAIM_CLEAR;
+  }
+
+  /**
+   * Ground: the NPC stay using spot (pad) k at any time from t0 to t1, if any
+   * (its whole use: hover, descent, standing and climb). The player's own
+   * claims are not counted.
+   */
+  usedBy(k: number, t0: number, t1: number): Stay | null {
+    for (const u of this.uses[k] ?? []) if (u.stay && u.t1 > t0 && u.t0 < t1) return u.stay;
+    return null;
+  }
+
+  /** Ground: the first time from t at which spot k has no NPC on it from `before` s earlier to `span` s later (as far as allocated). */
+  freeFrom(k: number, t: number, before: number, span: number): number {
+    for (let i = 0; i < 64; i++) {
+      let end = -Infinity;
+      for (const u of this.uses[k] ?? []) if (u.stay && u.t1 > t - before && u.t0 < t + span) end = Math.max(end, u.t1);
+      if (end === -Infinity) return t;
+      t = end + before;
+    }
+    return t;
   }
 
   private allocStation(st: Stay): void {
@@ -340,16 +372,18 @@ export class Harbour {
     this.claims.push({ berth: k, t0 });
     this.useFor(k).push({ t0, t1: Infinity, stay: null });
     // Anyone given it moves, and at a station anyone given a port too close to her for the time she holds it.
-    this.reshuffle((st) => st.alloc ? st.alloc.berth === k || (st.alloc.berth >= 0 && !!this.geo && berthsClash(this.geo, k, PLAYER, st.alloc.berth, st.ship.cls)) : st.spot === k, t0);
+    // On the ground: anyone given it, or a spot inside her footprint round it.
+    this.reshuffle((st) => st.alloc ? st.alloc.berth === k || (st.alloc.berth >= 0 && !!this.geo && berthsClash(this.geo, k, PLAYER, st.alloc.berth, st.ship.cls)) : st.spot >= 0 && (st.spot === k || this.near(k, st.spot)), t0);
   }
 
-  /** The player has let go of every claim, at t. */
-  unclaim(t: number): void {
+  /** The player has let go of her claims (all, or only that on port or spot k), at t. */
+  unclaim(t: number, k?: number): void {
     for (const c of this.claims) {
+      if (k !== undefined && c.berth !== k) continue;
       const l = this.uses[c.berth];
       if (l) for (const u of l) if (!u.stay && u.t1 === Infinity) u.t1 = t;
     }
-    this.claims = [];
+    this.claims = k === undefined ? [] : this.claims.filter((c) => c.berth !== k);
   }
 
   /** The player stands at (east, north) on this port's ground, or nowhere (null). */

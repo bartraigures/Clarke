@@ -107,7 +107,7 @@ import {
   type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
   inertialToFixed, latLon,
 } from './sim/surface';
-import { PAD_USE, PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, padTaken, parkedAt, type SurfaceTarget } from './sim/surfacepilot';
+import { PAD_USE, PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, noFreePad, padFor, parkedAt, type SurfaceTarget } from './sim/surfacepilot';
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
 import { HEIGHT_MAP_BODIES, descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, surfaceInfo, usesHeightMap } from './sim/landings';
@@ -1493,6 +1493,8 @@ function nearTick() {
   nearT = state.t;
   nearField.on = inSol();
   if (!(docking instanceof DockPilot)) nearField.releasePilot();
+  // Her pad at a base: held for her from the landing's start until she lifts off (no NPC is given it meanwhile).
+  nearField.setPadClaim(inSol() ? playerPadClaim() : null, state.t);
   if (!nearField.on) return nearField.update(state.t, dt, { pos: shipTarget.pos, vel: vec3(), parent: ship.parent, docked: null, landed: false }, null);
   const st = ship.docked?.station;
   let docked: { station: string; port: number } | null = null;
@@ -2567,7 +2569,10 @@ function goToSite(site: SurfaceSite, mode: PlanMode) {
   if (ship.parent === body) {
     try {
       const sb = deck ? surfOf(body) : body;
-      surface = SurfacePilot.land(ship, sb, { kind: 'pad', site: site.id, pad: choosePad(site, ship, sb)?.id ?? '' });
+      const pad = choosePad(site, ship, sb);
+      if (!pad) return void say(noFreePad(site), 8000);
+      surface = SurfacePilot.land(ship, sb, { kind: 'pad', site: site.id, pad: pad.id });
+      nearField.setPadClaim(playerPadClaim(), state.t);
       return void say(surface.status);
     } catch {
       surface = null;
@@ -3051,10 +3056,37 @@ function fleetOnGround(bodyId: string, lat: number, lon: number, within: (other:
   }
   return null;
 }
-PAD_USE.others = (site, pad) => {
+/** One of her own fleet (or a wreck) on a pad. */
+function fleetOnPad(site: SurfaceSite, pad: Pad): string | null {
   const p = padLatLon(site, pad);
   return fleetOnGround(site.body, p.lat, p.lon, (o) => pad.radius + o.gearNow.span, floats.some((f) => f.levels.some((l) => l.site.id === site.id)) ? site.groundRadius : undefined);
+}
+PAD_USE.others = (site, pad) => fleetOnPad(site, pad) ?? npcOnPad(site, pad);
+PAD_USE.freeIn = (site, pad) => {
+  if (!inSol() || PARKED[site.id]?.[pad.id] || fleetOnPad(site, pad)) return null;
+  const at = nearField.padFreeAt(site.id, site.pads.indexOf(pad), state.t);
+  return at === null ? null : at - state.t;
 };
+/** An NPC ship on a pad, or given it by the port's harbour over the next hours (sim/nearfield.ts padHolder): the autopilot keeps off it. */
+function npcOnPad(site: SurfaceSite, pad: Pad): string | null {
+  if (!inSol()) return null;
+  const s = nearField.padHolder(site.id, site.pads.indexOf(pad), state.t);
+  return s ? `the ${npcLabel(s)} (${LINE_NAMES[s.line]})` : null;
+}
+/** The pad the player holds at a ground port: the one her landing autopilot is bound for, or the one she stands on. */
+function playerPadClaim(): { portId: string; pad: number } | null {
+  const tg = surface && surface.mode === 'land' && !surface.done ? surface.target : null;
+  if (tg && tg.kind === 'pad') {
+    const site = siteFor(tg.site);
+    const k = site ? site.pads.findIndex((p) => p.id === tg.pad) : -1;
+    return site && k >= 0 ? { portId: site.id, pad: k } : null;
+  }
+  if (ship.landed && !ship.landed.deck) {
+    const lp = landedPad();
+    if (lp) return { portId: lp.site.id, pad: lp.site.pads.indexOf(lp.pad) };
+  }
+  return null;
+}
 ship.obstacle = (body, lat, lon) => parkedAt(body, lat, lon) ?? heritageObstacle(body, lat, lon)
   ?? fleetOnGround(body, lat, lon, (o) => o.gearNow.span + ship.gearNow.span);
 /** The landing (or lift-off) autopilot, while it has the ship. */
@@ -3445,13 +3477,12 @@ function landAtPad(siteId?: string, padId?: string): string {
     const m = site ? `${site.name} is on ${sys.get(site.body).def.name}: choose it in the autopilot's Go to list` : `No base on ${body.def.name}`;
     return say(m), m;
   }
-  // A pad asked for by name but taken (a shuttle, or one of her own fleet standing there): the next free one instead.
-  const asked = padId ? site.pads.find((p) => p.id === padId) ?? null : null;
-  const taken = asked ? padTaken(site, asked) : null;
-  const pad = asked && !taken ? asked : choosePad(site, ship, body);
-  if (!pad) return say(`No free pad at ${site.name}${taken ? `: pad ${asked!.id} has ${taken} on it` : ''}`), 'No free pad';
-  const m = startSurface(() => SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: pad.id }));
-  if (taken) say(`Pad ${asked!.id} has ${taken} on it: landing on pad ${pad.id} instead`, 7000);
+  // A pad asked for by name but taken (a shuttle, one of her own fleet, an NPC ship on it or due): the next free one instead.
+  const pick = padFor(site, ship, body, padId);
+  if ('refusal' in pick) return say(pick.refusal, 8000), pick.refusal;
+  const m = startSurface(() => SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: pick.pad.id }));
+  nearField.setPadClaim(playerPadClaim(), state.t); // held at once, before any warp
+  if (pick.note) say(pick.note, 7000);
   return m;
 }
 /** Down on the ground track ahead (from orbit), or below (hovering): anywhere, no services. */

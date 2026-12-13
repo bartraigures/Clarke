@@ -104,7 +104,11 @@ export const PARKED: Record<string, Record<string, string>> = { midbay: { '4': '
  * What stands on a pad, if anything: a parked shuttle (PARKED), or whatever else the game knows of (main.ts sets
  * `PAD_USE.others`: the player's own ships standing there). The autopilot never picks a taken pad.
  */
-export const PAD_USE: { others: (site: SurfaceSite, pad: Pad) => string | null } = { others: () => null };
+export const PAD_USE: {
+  others: (site: SurfaceSite, pad: Pad) => string | null;
+  /** How long until a taken pad comes free, s, if known (main.ts: NPC ships' stays, nearfield.ts padFreeAt). */
+  freeIn: (site: SurfaceSite, pad: Pad) => number | null;
+} = { others: () => null, freeIn: () => null };
 export const padTaken = (site: SurfaceSite, pad: Pad): string | null => PARKED[site.id]?.[pad.id] ?? PAD_USE.others(site, pad);
 
 /** A site's pads with nothing standing on them. */
@@ -336,6 +340,28 @@ export function choosePad(site: SurfaceSite, ship: Ship, body: Body): Pad | null
   if (!pads.length) return null;
   const east = dot(cross(ship.r, ship.v), bodyFrame(body, ship.t).z) >= 0;
   return [...pads].sort((a, b) => (east ? a.east - b.east : b.east - a.east) || a.id.localeCompare(b.id))[0];
+}
+
+/** Why no pad will do at a site: what stands on (or is due at) each. */
+export function noFreePad(site: SurfaceSite): string {
+  const why = site.pads.map((p) => `pad ${p.id}: ${padTaken(site, p) ?? 'free'}`).join('; ');
+  const soon = Math.min(...site.pads.map((p) => PAD_USE.freeIn(site, p) ?? Infinity));
+  const wait = Number.isFinite(soon) ? `, or wait: a pad frees in about ${soon < 5400 ? `${Math.max(1, Math.round(soon / 60))} min` : `${Math.round(soon / 3600)} h`}` : ', or wait';
+  return `No free pad at ${site.name} (${why}). Land beside the base instead (2: land here)${wait}`;
+}
+
+/**
+ * The pad to land on at a site: the one asked for if it is free, else the
+ * free one choosePad gives (with a note saying why the asked one was passed
+ * over), or a refusal when every pad is taken.
+ */
+export function padFor(site: SurfaceSite, ship: Ship, body: Body, askedId?: string): { pad: Pad; note: string | null } | { refusal: string } {
+  const asked = askedId ? site.pads.find((p) => p.id === askedId) ?? null : null;
+  const taken = asked ? padTaken(site, asked) : null;
+  if (asked && !taken) return { pad: asked, note: null };
+  const pad = choosePad(site, ship, body);
+  if (!pad) return { refusal: noFreePad(site) };
+  return { pad, note: taken ? `Pad ${asked!.id} has ${taken} on it: landing on pad ${pad.id} instead` : null };
 }
 
 /**
