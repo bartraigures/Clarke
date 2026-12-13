@@ -2890,9 +2890,27 @@ function shipWarpLimit(): number {
   return Math.min(max, airMax(), ringWarpMax()); // easing down to x1,000 by the time she reaches the air; slow in the ring's layer at speed
 }
 
+/** Worlds that can hide a label behind them this frame: centre (from the camera) and radius, m. */
+const occluders: { x: number; y: number; z: number; r: number }[] = [];
+/** Is a point (from the camera) behind a world? Not for the world's own centre, nor a point on its near face. */
+function occluded(x: number, y: number, z: number): boolean {
+  const d = Math.hypot(x, y, z);
+  if (!(d > 0)) return false;
+  const ux = x / d, uy = y / d, uz = z / d;
+  for (const o of occluders) {
+    const along = o.x * ux + o.y * uy + o.z * uz;
+    if (along <= 0) continue;
+    const perp2 = o.x * o.x + o.y * o.y + o.z * o.z - along * along;
+    if (perp2 >= o.r * o.r) continue;
+    if (Math.hypot(x - o.x, y - o.y, z - o.z) < 0.5 * o.r) continue; // the world's own label
+    const enter = along - Math.sqrt(o.r * o.r - perp2);
+    if (enter < d - 0.002 * o.r) return true; // the line of sight goes into the world before it reaches the point
+  }
+  return false;
+}
 function project(x: number, y: number, z: number, out: { x: number; y: number; visible: boolean }) {
   tmp.set(x, y, z).applyMatrix4(camera.matrixWorldInverse);
-  out.visible = tmp.z < 0;
+  out.visible = tmp.z < 0 && !occluded(x, y, z);
   if (!out.visible) return;
   tmp.applyMatrix4(camera.projectionMatrix);
   out.x = (tmp.x * 0.5 + 0.5) * innerWidth;
@@ -7822,7 +7840,14 @@ renderer.setAnimationLoop(() => {
     placeWorld(cx, cy, cz); // labels below are placed for the main view
   }
 
-  // Labels
+  // Labels: none for what a world stands in front of (seen through the night side of Mars, owner 2026-12-13).
+  occluders.length = 0;
+  for (const v of views) {
+    const b = v.target.body;
+    if (!b || !v.object.visible || !(b.def.radius > 1000)) continue;
+    const o = v.object.position;
+    occluders.push({ x: o.x, y: o.y, z: o.z, r: b.def.radius });
+  }
   for (const v of views) {
     const o = v.object.position;
     project(o.x, o.y, o.z, v.screen);
