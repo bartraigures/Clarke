@@ -8,8 +8,9 @@
 // flies on her wet mode only (hydrogen heated to 10 km/s: hot gas, no worse
 // than a rocket's), the torch held off and the mode switch refused. The
 // station tops up her hydrogen from the air. Generic: every floating station
-// (sim/aerostat.ts Float), on any world.
-import type { Vec3 } from './kepler';
+// (sim/aerostat.ts Float), on any world; and every station in orbit (a torch
+// lit beside its hull would do the same to it).
+import { stateAt, vec3, type Vec3 } from './kepler';
 import type { Body } from './system';
 import { floatLatLon, type Float } from './aerostat';
 import { pointFrame } from './surface';
@@ -29,6 +30,8 @@ export function floatCentre(body: Body, f: Float, t: number): Vec3 {
  * null: the nearest floating station on that world within TORCH_KEEP_OUT.
  */
 export function torchKeepOut(floats: readonly Float[], body: Body, r: Vec3, t: number): string | null {
+  const st = nearestStation(body, r, t, TORCH_KEEP_OUT);
+  if (st) return `Torch held: ${(st.d / 1e3).toFixed(1)} km from ${st.body.def.name} (no torch within ${TORCH_KEEP_OUT / 1e3} km of a station: wet mode)`;
   for (const f of floats) {
     if (f.body !== body.def.id) continue;
     const c = floatCentre(body, f, t);
@@ -36,4 +39,22 @@ export function torchKeepOut(floats: readonly Float[], body: Body, r: Vec3, t: n
     if (d < TORCH_KEEP_OUT) return `Torch held: ${(d / 1e3).toFixed(1)} km from ${f.def.name} (no torch within ${TORCH_KEEP_OUT / 1e3} km of a floating station: wet mode)`;
   }
   return null;
+}
+
+/**
+ * The nearest station in orbit round `body` within `range` of r (relative to
+ * `body`'s centre) at t: the station, its distance (m), and its position and
+ * velocity relative to `body`. Null: none that near. Generic: any body of kind
+ * 'station' whose parent is `body`.
+ */
+export function nearestStation(body: Body, r: Vec3, t: number, range: number): { body: Body; d: number; r: Vec3; v: Vec3 } | null {
+  let best: { body: Body; d: number; r: Vec3; v: Vec3 } | null = null;
+  for (const c of body.children) {
+    if (c.def.kind !== 'station' || !c.def.elements) continue;
+    const sr = vec3(), sv = vec3();
+    stateAt(c.def.elements, c.orbitMu, t, sr, sv);
+    const d = Math.hypot(r.x - sr.x, r.y - sr.y, r.z - sr.z);
+    if (d < range && (!best || d < best.d)) best = { body: c, d, r: sr, v: sv };
+  }
+  return best;
 }

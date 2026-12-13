@@ -178,6 +178,10 @@ export interface PlanPanelHooks {
   nearSurface?: () => boolean;
   /** Landing autopilot: down on the nearest free pad, down below (on the ground track), or back up to orbit. */
   landing?: (what: 'pad' | 'here' | 'climb') => void;
+  /** At a giant (deep air, no ground), in a ship built for it: offer the way down ('down', from orbit), the way up ('up', in its air), or both. Null: neither. */
+  giant?: () => { down: boolean; up: boolean } | null;
+  /** The free-air autopilot (src/sim/giantpilot.ts): down to `bar` on the torch or by aero entry, or back up to orbit. */
+  giantAct?: (what: 'down' | 'up', bar: number, way: 'torch' | 'aero') => void;
   /** Near a small rock with the grapple fitted: offer to clamp on ('clamp'), or let go ('release'); null for neither. */
   grapple?: () => 'clamp' | 'release' | null;
   /** Clamp on at the nearer pole or near the equator (the clamping autopilot), or let go. */
@@ -249,6 +253,14 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       <button data-act="landpad" id="plan-land-pad" title="Land on the nearest free pad of a base on this body (1)">Land at pad</button>
       <button data-act="landhere" id="plan-land-here" title="Land on the ground track ahead, or below if hovering (2)">Land here</button>
       <button data-act="climb" id="plan-climb" title="Lift off and climb to a round orbit above the peaks (3)">Climb to orbit</button>
+    </div>
+    <div class="row" data-for="giant"><label>Clouds</label>
+      <span id="plan-giantdown">
+        <input id="plan-giantbar" type="number" min="0.05" max="20" step="0.1" value="1.2" style="width:4em" title="The pressure level to go down to and hover at, bar (a cloud station floats at 1.2). Mind her crush depth"> bar
+        <select id="plan-giantway" title="Torch: braked on the drive the whole way down (about 4.5 t of water from the low port, no heating to speak of). Aero: a short burn into the air, then braked by the air on her lift and ablative base (some ablator, under half a tonne of water, loads up to about 6 g), the drive for the last of it"><option value="torch">on the torch</option><option value="aero">aero entry</option></select>
+        <button data-act="giantdown" title="Back away from any station, then down to that level ahead of her, and hover there (the drive holds her: water or hydrogen burns all the while). Cancel, or r, stops it">Descend</button>
+      </span>
+      <button data-act="giantup" id="plan-giantup" title="Up out of the air to an orbit 600 km under the low port, from which Go to meets the port (3)">Climb to orbit</button>
     </div>
     <div class="row" data-for="boulders"><label>Boulders</label>
       <select id="plan-boulder" title="The nearest loose boulders: type (C carbon-rich, S stony, M metal), mass and distance"></select>
@@ -540,6 +552,10 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     const d = b.dataset;
     if (d.act === 'bgo') return void (boulderSel.value && hooks.boulderGo?.(boulderSel.value));
     if (d.act === 'clampgo' || d.act === 'clampeq' || d.act === 'clamprel') return hooks.grappleAct?.(d.act === 'clampgo' ? 'clamp' : d.act === 'clampeq' ? 'clampeq' : 'release');
+    if (d.act === 'giantdown' || d.act === 'giantup') {
+      const bar = Math.max(0.05, Number(el.querySelector<HTMLInputElement>('#plan-giantbar')!.value) || 1.2);
+      return hooks.giantAct?.(d.act === 'giantdown' ? 'down' : 'up', bar, el.querySelector<HTMLSelectElement>('#plan-giantway')!.value as 'torch' | 'aero');
+    }
     if (d.act === 'landpad' || d.act === 'landhere' || d.act === 'climb') {
       return hooks.landing?.(d.act === 'landpad' ? 'pad' : d.act === 'landhere' ? 'here' : 'climb');
     }
@@ -622,6 +638,12 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       const g = hooks.grapple?.() ?? null;
       show('landing', !!hooks.nearSurface?.() && g !== 'release');
       show('grapple', !!g);
+      const gi = hooks.giant?.() ?? null;
+      show('giant', !!gi);
+      if (gi) {
+        (el.querySelector('#plan-giantdown') as HTMLElement).style.display = gi.down ? '' : 'none';
+        (el.querySelector('#plan-giantup') as HTMLElement).style.display = gi.up ? '' : 'none';
+      }
       (el.querySelector('#plan-clamp') as HTMLElement).style.display = g === 'clamp' ? '' : 'none';
       (el.querySelector('#plan-clampeq') as HTMLElement).style.display = g === 'clamp' ? '' : 'none';
       (el.querySelector('#plan-release') as HTMLElement).style.display = g === 'release' ? '' : 'none';

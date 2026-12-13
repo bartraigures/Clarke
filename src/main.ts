@@ -102,7 +102,7 @@ import { buildRover, poseRover, roverModelClass, roverWheels, setRoverDetail } f
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
 import { torchKeepOut } from './sim/tender';
-import { GiantPilot, lowPortRadius } from './sim/giantpilot';
+import { GiantPilot, lowPortRadius, type GiantPilotSnap } from './sim/giantpilot';
 import { FLAP_MAX, setEngineCovers, setFlap, setLighterLegs } from './render/ships/airlander';
 import { createFleetPanel, type FleetRow, type RoverRow, type RoverShop, type YardView } from './ui/fleet';
 import { createTradeUi } from './ui/trade';
@@ -2643,6 +2643,12 @@ const plan = createPlanPanel(ship, {
   },
   boulders: () => boulderRows,
   boulderGo: (id) => void boulderGo(id),
+  giant: () => {
+    if (cross.ship || ship.docked || ship.landed || ship.crashed || ship.airRating !== 'deep' || !airOf(ship.parent.def)?.bottomless) return null;
+    const air = inDeepAir() || (!!giantPilot && giantPilot.phase !== 'clear' && giantPilot.phase !== 'deorbit');
+    return { down: !air || giantPilot?.phase === 'hover', up: air };
+  },
+  giantAct: (what, bar, way) => void (what === 'down' ? giantDescend(bar, way) : giantClimb()),
   grappleAct: (what) => void (what === 'clamp' ? clampAtPole() : what === 'clampeq' ? clampAtEquator() : releaseRock()),
 });
 
@@ -3797,6 +3803,8 @@ function landAt(lat: number, lon: number): string {
 }
 function climbToOrbit(heightKm?: number): string {
   if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
+  // In a giant's deep air (no ground): the free-air autopilot climbs her out (sim/giantpilot.ts).
+  if (inDeepAir()) return giantClimb(heightKm);
   const body = surfOf(ship.parent);
   if (!ship.landed && !groundFor(body)) return say('Not near any ground'), 'Not near ground';
   return startSurface(() => SurfacePilot.ascend(ship, body, heightKm === undefined ? undefined : heightKm * 1e3));
@@ -3820,10 +3828,11 @@ function inertialLatLon(): { lat: number; lon: number } {
 /** The surface keys. Returns true if the key was one of them. */
 function surfaceKey(key: string, shift: boolean): boolean {
   if (key === ';') {
-    // A tender's two drives (sim/shipclass.ts TENDER, ship.ts DualDrive): the torch, or hydrogen near a floating station.
+    // A tender's two drives (sim/shipclass.ts TENDER, ship.ts DualDrive): the torch, or hydrogen near a station.
     if (!ship.dual) return say('One drive only: drive modes are a tender\'s'), true;
     const want = ship.dual.mode === 'torch' ? 'wet' : 'torch';
     const why = ship.setDriveMode(want);
+    if (!why) autoWet = false; // her choice now: not switched back by the keep-out
     return say(why ?? driveModeLine(), why ? 6000 : 4000), true;
   }
   if (key === 'y') {
@@ -5617,6 +5626,26 @@ const airApi = {
 // ---------- giants' deep air (src/sim/giant.ts, docs/jupiter.md) ----------
 
 /** window.space.giant: for the console and test scripts. */
+/** The free-air autopilot flying her (src/sim/giantpilot.ts), if any. */
+let giantPilot: GiantPilot | null = null;
+// The free-air autopilot carries on after a load (a tender hovering at 1.2 bar must not drop): its own save section.
+registerSaveSection('giantPilot', {
+  save: () => (giantPilot && !giantPilot.done ? giantPilot.snapshot() : null),
+  load: (d) => {
+    giantPilot = null;
+    const x = d as GiantPilotSnap | null;
+    if (!x || ship.crashed || cross.ship || ship.docked || ship.landed || x.body !== ship.parent.def.id) return;
+    try {
+      giantPilot = GiantPilot.restore(ship, ship.parent, x);
+    } catch {
+      giantPilot = null;
+    }
+  },
+  reset: () => {
+    giantPilot = null;
+  },
+});
+
 const giantApi = {
   /** Put the flown ship at rest in a giant's air at `bar` over (lat, lon) deg, moving with the air. Default: Jupiter, 1.2 bar, the equator. */
   dive: (bodyId = 'jupiter', bar = 1.2, lat = 0, lon = 0) => {
@@ -5650,24 +5679,15 @@ const giantApi = {
     const air = airOf(ship.parent.def);
     return g ? { ...g, crushBar: ship.crushBar, collapseKm: air ? collapseHeight(air, ship.crushBar) / 1e3 : null, hull: ship.hull, crashed: ship.crashed, wreck: ship.wreckedOn } : null;
   },
-  /** Down into the flown ship's giant's air to `bar` (default 1.2) under her: 'torch' (default) or 'aero' (entry on her lift and shield, then the drive). */
+  /** Down into the flown ship's giant's air to `bar` (default 1.2) under her: 'torch' (default) or 'aero' (entry on her lift and shield, then the drive). Backs away from a station first. */
   descend: (bar = 1.2, way: 'torch' | 'aero' = 'torch', lat?: number, lon?: number) => {
-    if (ship.docked || ship.landed || ship.burn) return 'Undock, lift off or finish the burn first';
-    if (!airOf(ship.parent.def)?.bottomless) return `${ship.parent.def.name} has no deep air`;
-    if (ship.clampedTo) return 'Let go of the rock first';
-    setFlight(false);
-    giantPilot = GiantPilot.descend(ship, ship.parent, { bar, lat, lon }, way);
-    return giantApi.pilot();
+    const m = giantDescend(bar, way, lat, lon);
+    return giantPilot ? giantApi.pilot() : m;
   },
   /** From the air (or a hover) to a circular orbit of radius km over the 1-bar level (default: the phasing orbit under the low port). */
   climb: (km?: number) => {
-    const R = ship.parent.def.radius, r = km === undefined ? undefined : R + km * 1e3;
-    if (giantPilot && giantPilot.body === ship.parent) giantPilot.climbNow(r);
-    else if (airOf(ship.parent.def)?.bottomless) {
-      setFlight(false);
-      giantPilot = GiantPilot.climb(ship, ship.parent, r);
-    } else return `${ship.parent.def.name} has no deep air`;
-    return giantApi.pilot();
+    const m = giantClimb(km);
+    return giantPilot ? giantApi.pilot() : m;
   },
   /** Stop it (the drive cut: in the deep air she then falls). */
   stop: () => (stopGiantPilot(), 'Stopped'),
@@ -5702,7 +5722,6 @@ const tenderApi = {
 // phasing orbit under the low port, from which the ordinary Go to meets the port.
 // It flies her itself at set times (GiantPilot.flyTo), so warp does not change
 // the flight. Not kept across a reload. Hooks only for now (space.giant).
-let giantPilot: GiantPilot | null = null;
 
 function stopGiantPilot() {
   if (!giantPilot) return;
@@ -5712,9 +5731,63 @@ function stopGiantPilot() {
 
 function giantLine(p: GiantPilot): string {
   const f = p.fig;
-  const what = { descent: 'down on the drive', deorbit: 'deorbit burn', entry: 'entry on her lift', hover: 'holding station in the air', lift: 'climbing out of the thick air',
+  const what = { clear: 'backing away from the station', descent: 'down on the drive', deorbit: 'deorbit burn', entry: 'entry on her lift', hover: 'holding station in the air', lift: 'climbing out of the thick air',
     ascent: 'climbing to orbit', circularize: 'rounding out the orbit', orbit: 'in orbit', failed: 'failed' }[p.phase];
   return `Free-air autopilot: ${what}${p.why ? ` (${p.why})` : ''}; ${(f.waterKg / 1e3).toFixed(2)} t water, ${(f.hydrogenKg / 1e3).toFixed(2)} t hydrogen, peak ${f.peakG.toFixed(1)} g`;
+}
+
+/** In a giant's deep air (below its top, no ground to stand on), not docked or landed. */
+function inDeepAir(): boolean {
+  const air = airOf(ship.parent.def);
+  if (!air?.bottomless || ship.docked || ship.landed || ship.crashed) return false;
+  return Math.hypot(ship.r.x, ship.r.y, ship.r.z) < ship.parent.def.radius + air.top;
+}
+
+/** Down into the giant she is round (panel and hook): to `bar` at the point ahead, on the torch or by aero entry. */
+function giantDescend(bar = 1.2, way: 'torch' | 'aero' = 'torch', lat?: number, lon?: number): string {
+  if (ship.docked || ship.landed) return say('Undock first (u)'), 'Docked';
+  if (ship.burn) return say('Burning: wait for the burn to finish'), 'Burning';
+  if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
+  if (!airOf(ship.parent.def)?.bottomless) return say(`${ship.parent.def.name} has no deep air`), 'No deep air';
+  const ok = ship.airRating === 'deep' ? null : `${fleet.current.name} is not built for a giant's deep air: she would be crushed (a tender is)`;
+  if (ok) return say(ok, 7000), ok;
+  setFlight(false);
+  ship.nodes = [];
+  ship.armed = false;
+  giantPilot = GiantPilot.descend(ship, ship.parent, { bar, lat, lon }, way);
+  const line = giantLine(giantPilot);
+  return say(line, 6000), line;
+}
+
+/** Up from a giant's air to an orbit (key 3 there, the panel, the hook): heightKm over 1 bar, default the phasing orbit under the low port. */
+function giantClimb(heightKm?: number): string {
+  if (!airOf(ship.parent.def)?.bottomless) return say(`${ship.parent.def.name} has no deep air`), 'No deep air';
+  const r = heightKm === undefined ? undefined : ship.parent.def.radius + heightKm * 1e3;
+  if (giantPilot && giantPilot.body === ship.parent && !giantPilot.done) giantPilot.climbNow(r);
+  else {
+    setFlight(false);
+    giantPilot = GiantPilot.climb(ship, ship.parent, r);
+  }
+  const line = giantLine(giantPilot!);
+  return say(line, 6000), line;
+}
+
+/** Set when the keep-out switched her to wet (not her own choice): switched back to the torch once outside it. */
+let autoWet = false;
+/**
+ * Inside a station's torch keep-out (sim/tender.ts: 30 km of any station or
+ * float) a tender flies wet, for the ordinary autopilot's burns too: switched
+ * there between burns, and back to the torch outside if it was this that
+ * switched her. The free-air autopilot does its own.
+ */
+function keepOutTick(): void {
+  if (!ship.dual || ship.burn || giantPilot || !ship.torchGuard || ship.crashed) return;
+  const held = ship.torchGuard(ship.r, ship.parent);
+  if (held && ship.dual.mode === 'torch') {
+    if (!ship.setDriveMode('wet')) autoWet = true;
+  } else if (!held && autoWet && ship.dual.mode === 'wet') {
+    if (!ship.setDriveMode('torch')) autoWet = false;
+  }
 }
 
 function giantTick() {
@@ -8167,6 +8240,7 @@ renderer.setAnimationLoop(() => {
     ship.advance(state.t);
   }
   airTick(); // fittings the air has torn off
+  keepOutTick(); // a tender inside a station's torch keep-out flies wet
   grappleTick(); // a rock clamped or let go, or pushed: drive, tanks and the rock's orbit
   fleetTick(); // the other ships move on; a pinnace may meet a cradle
   roverTick(); // rovers out on the ground: the driven one by her controls, the rest by their own drive-to or parked
@@ -8549,7 +8623,10 @@ renderer.setAnimationLoop(() => {
         : `        Pe ${fmtDist(periapsis(el) - R)}   escape trajectory`,
     );
     const ev = ship.nextEvent;
-    lines.push(`fuel    ${(ship.propellant * 100).toFixed(1)}%   Δv left ${fmtSpeed(ship.dvLeft)}`);
+    const both = ship.dualReserve; // a tender: both tanks, and what each mode has left
+    lines.push(both
+      ? `fuel    ${(both.fill * 100).toFixed(1)}% (both tanks)   Δv left ${fmtSpeed(ship.dvLeft)} on ${ship.dual!.mode === 'torch' ? 'the torch' : 'wet'}   (torch ${fmtSpeed(both.torch)}, wet ${fmtSpeed(both.wet)})`
+      : `fuel    ${(ship.propellant * 100).toFixed(1)}%   Δv left ${fmtSpeed(ship.dvLeft)}`);
     if (ship.dual) lines.push(`        ${driveModeLine()}`); // a tender: which drive, both tanks
     damageHud(lines); // heat and damaged parts, only when they matter
     if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
