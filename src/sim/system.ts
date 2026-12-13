@@ -1,5 +1,6 @@
 import { elementsFromState, stateAt, vec3, type Vec3 } from './kepler';
 import { COMET_REFRESH, cometState } from './comets';
+import { withEph } from './ephemeris';
 import type { BodyDef } from './sol';
 
 export interface Body {
@@ -47,7 +48,10 @@ export class System {
   /** Add more bodies (another star and what goes round it, say). Defs must list parents before children. */
   add(defs: BodyDef[]): Body[] {
     const made: Body[] = [];
-    for (const def of defs) {
+    for (let def of defs) {
+      // A body on a theory has its mean elements remade as time goes (update): its own copy of the def, so that is
+      // this System's business alone and the def keeps one identity (the caches keyed by it).
+      if (def.elements?.eph) def = { ...def };
       const parent = def.parent ? this.byId.get(def.parent) : null;
       if (def.parent && !parent) throw new Error(`${def.id}: parent ${def.parent} not defined yet`);
       const body: Body = {
@@ -113,7 +117,17 @@ export class System {
           b.def = { ...b.def, elements: elementsFromState(b.relPos, b.relVel, b.orbitMu, t) };
           b.soi = sphereOfInfluence(b.def, p.def.mu);
         }
-      } else stateAt(b.def.elements, b.orbitMu, t, b.relPos, b.relVel);
+      } else {
+        const el = b.def.elements;
+        // A body on a theory (ephemeris.ts): keep its mean elements those of near now, for the code that reasons with
+        // elements (and its drawn orbit line). Remade on a fixed grid of times, so the same at any warp.
+        if (el.eph && Math.abs(t - el.epoch) > el.eph.refresh) {
+          const at = Math.round(t / el.eph.refresh) * el.eph.refresh;
+          b.def.elements = withEph(el.eph.mean(at, b.orbitMu), el.eph);
+          b.soi = sphereOfInfluence(b.def, p.def.mu);
+        }
+        stateAt(b.def.elements, b.orbitMu, t, b.relPos, b.relVel);
+      }
       b.pos.x = p.pos.x + b.relPos.x;
       b.pos.y = p.pos.y + b.relPos.y;
       b.pos.z = p.pos.z + b.relPos.z;

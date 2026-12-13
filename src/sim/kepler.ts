@@ -28,6 +28,26 @@ export interface Elements {
   M0: number;
   /** Epoch, s */
   epoch: number;
+  /**
+   * A body whose path is a theory, not a fixed ellipse (the Moon, the planets
+   * with their secular rates, the Galilean moons; src/sim/ephemeris.ts): its
+   * true state relative to the parent. stateAt hands every question to it, so
+   * all code that asks where a body is gets the same answer. The other fields
+   * are then the body's mean orbit near `epoch` (System.update remakes them
+   * now and then), for code that reasons with elements: periods, spheres of
+   * influence, apsides, drawn orbit lines.
+   */
+  eph?: Ephemeris;
+}
+
+/** A body's path from a theory (see Elements.eph). */
+export interface Ephemeris {
+  /** Position (and velocity) relative to the parent at game time t, m and m/s. */
+  state(t: number, pos: Vec3, vel?: Vec3): void;
+  /** The mean orbit at t as plain elements (no eph), epoch t, consistent with mu = the body's orbitMu. */
+  mean(t: number, mu: number): Elements;
+  /** How long the mean elements serve before System.update remakes them, s. */
+  refresh: number;
 }
 
 const TAU = Math.PI * 2;
@@ -130,6 +150,7 @@ export function stateAtAnomaly(el: Elements, mu: number, A: number, pos: Vec3, v
  * Position is a pure function of time, so any time-warp factor is exact.
  */
 export function stateAt(el: Elements, mu: number, t: number, pos: Vec3, vel?: Vec3): void {
+  if (el.eph) return el.eph.state(t, pos, vel);
   stateAtAnomaly(el, mu, anomalyAt(el, mu, t), pos, vel);
 }
 
