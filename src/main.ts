@@ -95,12 +95,12 @@ import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
 // Surface landing (see the "surface" groups below).
 import {
-  RELIEF_SEGMENTS, bodyFrame, enu, heightMapRadius, levelled, levelledFor, noseOf, offsetLatLon, padAt, padLatLon, pointFrame, siteFrame,
+  RELIEF_SEGMENTS, bodyFrame, enu, heightMapRadius, levelled, levelledFor, noseOf, offsetLatLon, padAt, padLatLon, pointFrame, rangeBearing, siteFrame,
   UPRIGHT, smoothGround, surfaceReadout, toFixedAxes,
   type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
   inertialToFixed, latLon,
 } from './sim/surface';
-import { PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, parkedAt, type SurfaceTarget } from './sim/surfacepilot';
+import { PAD_USE, PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, padTaken, parkedAt, type SurfaceTarget } from './sim/surfacepilot';
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
 import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, usesHeightMap } from './sim/landings';
@@ -2851,7 +2851,32 @@ let attitudeSet = false;
 // autopilot's place in the frame, and the station services of a pad.
 ship.groundOf = groundFor;
 ship.frameOf = surfOf;
-ship.obstacle = (body, lat, lon) => parkedAt(body, lat, lon) ?? heritageObstacle(body, lat, lon);
+// Her own fleet standing on a pad: the autopilot keeps off it (surfacepilot.ts PAD_USE), and coming down on her is a crash.
+function fleetOnGround(bodyId: string, lat: number, lon: number, within: (other: Ship) => number, radiusAt?: number): string | null {
+  for (const fs of fleet.ships) {
+    const o = fs.ship, L = o.landed;
+    if (o === ship || fs.carriedBy) continue;
+    if (L) {
+      if (L.clamped || L.body !== bodyId) continue;
+      if (radiusAt !== undefined && Math.abs(L.groundRadius - radiusAt) > 2) continue; // another deck of a floating station
+      if (rangeBearing(L.lat, L.lon, lat, lon, L.groundRadius).range < within(o)) return fs.name;
+    } else if (o.crashed && o.parent.def.id === bodyId) {
+      // A wreck lies where she fell (her own clock and place, in the body's turning frame), and still blocks the pad.
+      const rm = Math.hypot(o.r.x, o.r.y, o.r.z);
+      if (rm - o.parent.def.radius > 30e3) continue; // lost in space, not on the ground
+      const w = latLon(inertialToFixed(o.parent, o.t, o.r).r);
+      if (radiusAt !== undefined && Math.abs(rm - radiusAt) > 30) continue;
+      if (rangeBearing(w.lat, w.lon, lat, lon, rm).range < within(o)) return `the wreck of ${fs.name}`;
+    }
+  }
+  return null;
+}
+PAD_USE.others = (site, pad) => {
+  const p = padLatLon(site, pad);
+  return fleetOnGround(site.body, p.lat, p.lon, (o) => pad.radius + o.gearNow.span, floats.some((f) => f.levels.some((l) => l.site.id === site.id)) ? site.groundRadius : undefined);
+};
+ship.obstacle = (body, lat, lon) => parkedAt(body, lat, lon) ?? heritageObstacle(body, lat, lon)
+  ?? fleetOnGround(body, lat, lon, (o) => o.gearNow.span + ship.gearNow.span);
 /** The landing (or lift-off) autopilot, while it has the ship. */
 let surface: SurfacePilot | null = null;
 /** This frame's landing figures, when within 100 km of known ground (else null). */
@@ -3238,10 +3263,14 @@ function landAtPad(siteId?: string, padId?: string): string {
     const m = site ? `${site.name} is on ${sys.get(site.body).def.name}: choose it in the autopilot's Go to list` : `No base on ${body.def.name}`;
     return say(m), m;
   }
-  const pad = padId ? site.pads.find((p) => p.id === padId) ?? null : choosePad(site, ship, body);
-  if (!pad) return say(`No free pad at ${site.name}`), 'No free pad';
-  if (PARKED[site.id]?.[pad.id]) return say(`Pad ${pad.id} has a shuttle on it`), 'Pad taken';
-  return startSurface(() => SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: pad.id }));
+  // A pad asked for by name but taken (a shuttle, or one of her own fleet standing there): the next free one instead.
+  const asked = padId ? site.pads.find((p) => p.id === padId) ?? null : null;
+  const taken = asked ? padTaken(site, asked) : null;
+  const pad = asked && !taken ? asked : choosePad(site, ship, body);
+  if (!pad) return say(`No free pad at ${site.name}${taken ? `: pad ${asked!.id} has ${taken} on it` : ''}`), 'No free pad';
+  const m = startSurface(() => SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: pad.id }));
+  if (taken) say(`Pad ${asked!.id} has ${taken} on it: landing on pad ${pad.id} instead`, 7000);
+  return m;
 }
 /** Down on the ground track ahead (from orbit), or below (hovering): anywhere, no services. */
 /** Why there is no landing here, when there is none: no ground, an atmosphere, no surface. */

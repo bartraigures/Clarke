@@ -9,7 +9,7 @@ import {
   MIDBAY, MOON_TERRAIN, PACKET_GEAR, TOUCHDOWN, aimAtPad, bodyFrame, levelledFor, noseOf, padAt, pointFrame,
   siteFrame, terrainGround, type HeightMap,
 } from './surface';
-import { PARKED, SurfacePilot, choosePad, freePads, landHereTarget, parkedAt } from './surfacepilot';
+import { PAD_USE, PARKED, SurfacePilot, choosePad, freePads, landHereTarget, padTaken, parkedAt } from './surfacepilot';
 
 const T0 = 3.1e8;
 const sys = new System(SOL);
@@ -273,5 +273,23 @@ describe('the Ship over real ground, by hand', () => {
     const { lat, lon } = { lat: MIDBAY.lat + (pad4.north / MIDBAY.groundRadius) * 180 / Math.PI, lon: MIDBAY.lon + (pad4.east / MIDBAY.groundRadius) * 180 / Math.PI };
     expect(parkedAt('moon', lat, lon)).toMatch(/shuttle/);
     expect(parkedAt('moon', MIDBAY.lat, MIDBAY.lon)).toBeNull();
+  });
+});
+
+describe('pads taken by her own fleet (owner, 2026-12-13: the autopilot kept landing on an occupied pad on Mars)', () => {
+  it('a pad with one of her ships on it is not free, and is never chosen', () => {
+    const sys = new System(SOL), moon = sys.get('moon');
+    const free = freePads(MIDBAY);
+    const first = free[0];
+    PAD_USE.others = (site, pad) => (site.id === MIDBAY.id && pad.id === first.id ? 'Pinnace 1' : null);
+    try {
+      expect(padTaken(MIDBAY, first)).toBe('Pinnace 1');
+      expect(freePads(MIDBAY).map((p) => p.id)).not.toContain(first.id);
+      const R = moon.def.radius + 50e3, v = Math.sqrt(moon.def.mu / R);
+      const ship = new Ship(moon, elementsFromState(vec3(R, 0, 0), vec3(0, v, 0), moon.def.mu, 0), 0);
+      expect(choosePad(MIDBAY, ship, moon)?.id).not.toBe(first.id);
+    } finally {
+      PAD_USE.others = () => null;
+    }
   });
 });

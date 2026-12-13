@@ -100,8 +100,15 @@ const kms = (v: number) => `${(v / 1e3).toFixed(1)} km/s`;
  */
 export const PARKED: Record<string, Record<string, string>> = { midbay: { '4': 'the shuttle parked on pad 4' } };
 
-/** A site's pads with nothing parked on them. */
-export const freePads = (site: SurfaceSite): Pad[] => site.pads.filter((p) => !PARKED[site.id]?.[p.id]);
+/**
+ * What stands on a pad, if anything: a parked shuttle (PARKED), or whatever else the game knows of (main.ts sets
+ * `PAD_USE.others`: the player's own ships standing there). The autopilot never picks a taken pad.
+ */
+export const PAD_USE: { others: (site: SurfaceSite, pad: Pad) => string | null } = { others: () => null };
+export const padTaken = (site: SurfaceSite, pad: Pad): string | null => PARKED[site.id]?.[pad.id] ?? PAD_USE.others(site, pad);
+
+/** A site's pads with nothing standing on them. */
+export const freePads = (site: SurfaceSite): Pad[] => site.pads.filter((p) => !padTaken(site, p));
 
 /** What is parked at (lat, lon), if anything: for Ship.obstacle. Anything within 30 m of a parked shuttle's centre. */
 export function parkedAt(bodyId: string, lat: number, lon: number): string | null {
