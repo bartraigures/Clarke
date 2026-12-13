@@ -1,4 +1,4 @@
-# The Greenlandman: a ring harvest vessel (concept plan)
+# The Whaler: a ring harvest vessel (concept plan)
 
 Owner, 2026-12-13: "a concept plan for a ring harvest vessel whose main job is harvesting ice en masse from planet rings. Heavily armoured, and a mouth like a whale".
 
@@ -6,7 +6,7 @@ Plan only; no game code yet. Concept renders: `art/concepts/harvester-hero.png`,
 
 ## Summary
 
-- **Name: Greenlandman** (proposed). The 19th-century Arctic whaler that went into the ice: "fortified" with doubled planking and iron-sheathed bows. It matches "Indiaman", and the bowhead (the Greenland whale) is the baleen whale with the biggest mouth. Fallback: **Whaler**. Neither name is taken.
+- **Name: Whaler** (proposed). The 19th-century Arctic whaler that went into the ice: "fortified" with doubled planking and iron-sheathed bows. It matches "Indiaman", and the bowhead (the Greenland whale) is the baleen whale with the biggest mouth. Fallback: **Whaler**. Neither name is taken.
 - **What she is:** 260 m. An armoured, flattened head with a 56 m x 20 m mouth between two jaws. Inside, baleen-like screens grade the ice. Then crushers, a melt plant, 30,000 t of water tanks, and a caloric torch at the stern.
 - **How she works:** she matches the ring's orbit (ring-orbit mode exists) and sweeps through the ice layer at centimetres to about a metre a second against the local flow.
 - **She eats en masse.** The A ring holds about 235 kg of ice per m² (the game's own profile). Her mouth takes about 13 t per metre swept, so 0.1 m/s fills her plant (5,000 t/h). She fills in about 6 hours.
@@ -157,7 +157,7 @@ Layout from the bow (x, m, bow +x):
 
 ### Figures (proposed, for `shipclass.ts`)
 
-| | Greenlandman | Barque | Packet |
+| | Whaler | Barque | Packet |
 |---|---|---|---|
 | Length | 260 m | 180 m | 112 m |
 | Dry mass (with the 2,500 t ice belt) | 9,700 t | 2,600 t | 1,800 t |
@@ -289,7 +289,7 @@ Intake is exact per step: constant Σ along a lane, so tonnes = rate x time, cap
 | Trading | 2,300 cr/day on 25,000, 17,000 on 1 M |
 | Hoy hauling | 2,400-5,400 cr/day |
 | Packet grappling | A 5 m ring piece is 260 t: 130,000 cr at today's 500 cr/t, but months of pushing |
-| Greenlandman | More cr a day than anything, less per credit invested than trading. A late-game industry ship |
+| Whaler | More cr a day than anything, less per credit invested than trading. A late-game industry ship |
 
 **Recommendation:** lower `capture.ts`'s price for rock `I` (ice) to the same works price. 500 cr/t of plain ice is generous next to 14 on the market.
 
@@ -358,7 +358,7 @@ Intake is exact per step: constant Σ along a lane, so tonnes = rate x time, cap
 
 ## 10. Open questions (with recommendations)
 
-1. **Name:** Greenlandman or Whaler? *Greenlandman* (ice-strengthened whaler; matches Indiaman).
+1. **Name:** Whaler or Whaler? *Whaler* (ice-strengthened whaler; matches Indiaman).
 2. **Ice price:** a bulk works price (~60 cr/t inner system, capped monthly), and capture's ring ice brought to the same? *Yes to both.*
 3. **A Saturn station** (a ring works in low orbit or at Mimas) to sell and refit near the rings? *Later (H7).* Not needed for H0-H5; she sells in the inner system.
 4. **Armour factor:** 5 (survives a 50 m/s plane crossing laden)? *5.*
