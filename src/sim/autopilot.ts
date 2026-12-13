@@ -25,6 +25,7 @@ import {
 import { isUnbound, isVisitor, VISITOR_STANDOFF } from './rama';
 import type { Body } from './system';
 import type { BodyDef } from './sol';
+import { nextPass, passesOver, planOverfly, siteDir, type OverflyIncl, type OverflyPick, type OverflySite } from './overfly';
 
 /**
  * fast: burn continuously, flip half way, brake into orbit (days, heavy on propellant).
@@ -105,6 +106,18 @@ export interface Arrival {
    * whose delta-v is dear and whose time is cheap, asks for less.
    */
   timeCost?: number;
+  /**
+   * At a planet or moon: line the orbit up so its ground track passes over
+   * this point (sim/overfly.ts), after reaching the height asked for: a plane
+   * change at a node, timed so the turning body brings the point under her.
+   */
+  overfly?: OverflySite & {
+    incl?: OverflyIncl;
+    /** Which pass (overfly.ts OverflyPick; default 'auto'). */
+    pick?: OverflyPick;
+    /** Line up for a lander's descent, not the overflight (OverflyOptions.aimEarly), s; asked of her as she is when the leg is planned. */
+    aimEarly?: (ship: Ship) => number;
+  };
 }
 
 /** How far from a station's (or small moon's) surface the autopilot stops, m. It never aims at the thing itself. */
@@ -171,7 +184,7 @@ function clearanceOf(ship: Ship, G: Body, nodes: ManeuverNode[]): number {
 }
 
 /** The orbit asked for at the final destination, while a leg is being planned. */
-let wanted: { body: Body; rp: number; ra: number } | null = null;
+let wanted: { body: Body; rp: number; ra: number; overfly?: Arrival['overfly'] } | null = null;
 /** Radius the autopilot aims for around a body: the player's choice at the destination, a low parking orbit elsewhere. */
 const park = (b: Body) => (wanted && wanted.body === b ? Math.max(wanted.rp, ringClear(b)) : parkingRadius(b));
 
@@ -948,6 +961,46 @@ function planReshape(ship: Ship, rpW: number, raW: number): LegPlan | null {
   );
 }
 
+/** A pass this close counts as over the site, m: half the landing autopilot's own allowance (surfacepilot.ts TRACK_MISS). */
+export const OVERFLY_TOLERANCE = 1000;
+
+/**
+ * In the orbit asked for round the destination, with a site to pass over
+ * (Arrival.overfly, sim/overfly.ts): the plane change that brings the ground
+ * track over it, at the next node; or arrived, when the orbit already passes
+ * over it no later than the cheapest plan would (a few m/s allowed for).
+ */
+function planOverflyLeg(ship: Ship, o: NonNullable<Arrival['overfly']>): LegPlan {
+  const P = ship.parent, el = ship.el;
+  let early = 0;
+  try { early = o.aimEarly?.(ship) ?? 0; } catch { early = 0; }
+  const opts = { incl: o.incl, pick: o.pick, timeCost, lead: LEAD, accel: ship.accel, aimEarly: early };
+  const plan = planOverfly(P, el, ship.t, o, opts);
+  if (!plan.ok) return failed(plan.reason!);
+  const when = (t: number) => fmtT(Math.max(0, t - ship.t));
+  const dvText = (dv: number) => (dv < 100 ? `${dv.toFixed(1)} m/s` : fmtV(dv));
+  // Passing over it already (for a lander: lined up at her braking point) no later, all told, than the plan would bring.
+  const tol = OVERFLY_TOLERANCE;
+  const already = passesOver(P, el, ship.t, { ...o }, Math.max(plan.tPass - ship.t + 3600, 3600), Infinity)
+    .find((p) => p.miss <= tol && (p.t - ship.t) / 3600 * timeCost <= (plan.tPass - ship.t) / 3600 * timeCost + plan.dv + 5);
+  // The plan's own pass: how far the site lies from her present plane then (for a lander, as it is at her braking point).
+  const h1 = unit(cross(ship.r, ship.v));
+  const offPlane = Math.abs(Math.asin(Math.max(-1, Math.min(1, dot(h1, siteDir(P, plan.tPass - early, o.lat, o.lon)))))) * P.def.radius;
+  const aligned = !plan.node || offPlane <= tol || (early === 0 && !!already);
+  if (aligned) {
+    const p = early !== 0 ? null : already ?? nextPass(P, el, ship.t, o);
+    const line = p ? `passes over ${o.name} in ${when(p.t)} (${(p.miss / 1e3).toFixed(1)} km off)` : `lined up for a landing at ${o.name}, braking point in about ${when(plan.tPass - early)}`;
+    return { status: 'arrived', message: `In orbit around ${P.def.name}: ${line}`, nodes: [] };
+  }
+  if (plan.dv > ship.dvLeft) return failed(`Lining up over ${o.name} needs ${fmtV(plan.dv)}; the tanks hold ${fmtV(ship.dvLeft)}`);
+  const alt = plan.alt ? `. The ${plan.alt.pick} pass instead: ${dvText(plan.alt.dv)}, over it in ${when(plan.alt.tPass)}` : '';
+  const hi = plan.highOrbit ? `. Through a high orbit (${Math.round((plan.highOrbit.apoapsis - P.def.radius) / 1e3).toLocaleString('en')} km, ${fmtT(plan.highOrbit.time)} more) it would cost ${fmtV(plan.highOrbit.dv)}: not flown` : '';
+  return planned(
+    `Lining up over ${o.name}: plane change of ${plan.turn < 0.1 ? plan.turn.toFixed(3) : plan.turn.toFixed(1)}° to ${plan.incl.toFixed(1)}° inclination, burn in ${when(plan.tBurn)}, ${dvText(plan.dv)}; passes over it in ${when(plan.tPass)}${early !== 0 ? ' (timed for a landing)' : ''}${alt}${hi}`,
+    [plan.node!],
+  );
+}
+
 /** The next time from t that an orbit round P crosses its ring plane, or null. */
 function nextNode(P: Body, el: Elements, t: number, H: RingHazard): number | null {
   const T = el.e < 1 ? period(el.a, P.def.mu) : 0;
@@ -1237,7 +1290,7 @@ function planLegRaw(ship: Ship, target: Body, mode: PlanMode, arrival?: Arrival)
       if (H.inBand(ra)) ra = clear;
       ra = Math.max(ra, lo);
     }
-    wanted = { body: target, rp: lo, ra };
+    wanted = { body: target, rp: lo, ra, overfly: arrival.overfly };
   }
   try {
     if (target.soi > 0 || isUnbound(target)) return planLegInner(ship, target, mode);
@@ -1297,7 +1350,9 @@ function planLegInner(ship: Ship, target: Body, mode: PlanMode): LegPlan {
   for (let b: Body | null = target; b; b = b.parent) chain.push(b);
 
   if (target === P && wanted && ship.el.e < 0.95 && apoapsis(ship.el) < 0.9 * P.soi) {
-    return planReshape(ship, wanted.rp, wanted.ra) ?? { status: 'arrived', message: `In orbit around ${P.def.name}`, nodes: [] };
+    return planReshape(ship, wanted.rp, wanted.ra)
+      ?? (wanted.overfly ? planOverflyLeg(ship, wanted.overfly) : null)
+      ?? { status: 'arrived', message: `In orbit around ${P.def.name}`, nodes: [] };
   }
   if (target === P) {
     // Arriving at a planet means a proper round orbit, not merely a captured one.
