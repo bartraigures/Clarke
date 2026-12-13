@@ -26,6 +26,8 @@ export function createUnderPanel(hooks: { view(): PanelView | null; act(act: str
   document.body.append(el);
   let last = '';
   el.addEventListener('click', (e) => {
+    // The title folds the panel to its title and buttons, so it never hides the HUD for long.
+    if ((e.target as HTMLElement).closest('.title')) { el.classList.toggle('folded'); return; }
     const b = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
     if (!b) return;
     b.blur(); // the keyboard back to the game
@@ -40,6 +42,8 @@ export function createUnderPanel(hooks: { view(): PanelView | null; act(act: str
       last = html;
       el.innerHTML = html;
       el.style.display = v ? '' : 'none';
+      // Below the head (bell, hall, station, helm) the ship's autopilot panel has nothing to do: this panel takes its place.
+      document.body.classList.toggle('undersea', !!v && !/WELL HEAD/.test(v.title));
     }
   }
   let at = -Infinity;
