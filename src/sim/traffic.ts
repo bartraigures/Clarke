@@ -2,7 +2,7 @@
 // that move the markets. Pure, DOM-free, deterministic.
 //
 // About 400 named ships (liners, tramps, packets, miners, hoys, cutters,
-// tenders), each on a timetable that is a pure function of the fleet's seed
+// ferries), each on a timetable that is a pure function of the fleet's seed
 // and the clock:
 //  - Her time is cut into slots of fixed length (sized for her longest
 //    passage) from a seeded phase. In slot n she lies at port P(n) for a
@@ -184,10 +184,10 @@ export const SOL_GROUPS: Group[] = [
   { n: 3, cls: 'cutter', role: 'cutter', line: 'revenue', ports: ['tranquil', 'midbay'], mode: 'local', dwell: [1, 5] },
   { n: 2, cls: 'cutter', role: 'cutter', line: 'revenue', ports: ['marsroads', FAIRLEAD], mode: 'local', dwell: [1, 5] },
   // Tenders: short hops, 100.
-  { n: 34, cls: 'lander', role: 'tender', line: 'tranquil', ports: ['tranquil', 'midbay'], mode: 'local', dwell: [1, 4] },
-  { n: 10, cls: 'lander', role: 'tender', line: 'tranquil', ports: ['midbay', 'w-moon-ice'], mode: 'local', dwell: [1, 4], dig: [2, 6] },
-  { n: 26, cls: 'lighter', role: 'tender', line: 'fairlead', ports: ['marsroads', FAIRLEAD], mode: 'local', dwell: [1, 4] },
-  { n: 30, cls: 'sloop', role: 'tender', line: 'cislunar', ports: ['highdock', 'tranquil'], mode: 'fast', dwell: [1, 4], push: 0.5 },
+  { n: 34, cls: 'lander', role: 'ferry', line: 'tranquil', ports: ['tranquil', 'midbay'], mode: 'local', dwell: [1, 4] },
+  { n: 10, cls: 'lander', role: 'ferry', line: 'tranquil', ports: ['midbay', 'w-moon-ice'], mode: 'local', dwell: [1, 4], dig: [2, 6] },
+  { n: 26, cls: 'lighter', role: 'ferry', line: 'fairlead', ports: ['marsroads', FAIRLEAD], mode: 'local', dwell: [1, 4] },
+  { n: 30, cls: 'sloop', role: 'ferry', line: 'cislunar', ports: ['highdock', 'tranquil'], mode: 'fast', dwell: [1, 4], push: 0.5 },
 ];
 
 // Names: plain, plausible, invented; people, virtues, birds, working words and
@@ -413,7 +413,7 @@ export interface TrafficOpts {
  * the group's cadence). Several groups feed most markets, so the sum is a few
  * times this. Set by the 20-year balance test (traffic.test.ts).
  */
-export const LOT_SHARE: Record<NpcRole, number> = { liner: 0.025, tramp: 0.02, packet: 0.005, miner: 0.04, tow: 0.03, cutter: 0, tender: 0.01 };
+export const LOT_SHARE: Record<NpcRole, number> = { liner: 0.025, tramp: 0.02, packet: 0.005, miner: 0.04, tow: 0.03, cutter: 0, ferry: 0.01 };
 /** Most of what is in stock any one ship will load. */
 const TAKE = 0.3;
 
@@ -497,7 +497,7 @@ export class Traffic {
           name = r < 0.2 ? pick(PLACES, s) : r < 0.32 ? `City of ${pick(PLACES, s)}` : r < 0.42 ? `Pride of ${pick(PLACES, s)}`
             : r < 0.52 ? `Lady ${pick(GIVEN, s + 2)}` : person(s);
           break;
-        case 'tender': name = r < 0.45 ? pick(BIRDS, s) : r < 0.85 ? pick(VIRTUES, s + 2) : `Little ${pick(GIVEN, s + 2)}`; break;
+        case 'ferry': name = r < 0.45 ? pick(BIRDS, s) : r < 0.85 ? pick(VIRTUES, s + 2) : `Little ${pick(GIVEN, s + 2)}`; break;
         default:
           name = r < 0.45 ? person(s) : r < 0.8 ? pick(VIRTUES, s) : r < 0.9 ? `${pick(GIVEN, s + 2)} and ${pick(GIVEN, s + 4)}`
             : `${pick(PLACES, s)} Trader`;
@@ -597,7 +597,7 @@ export class Traffic {
    * the seed and the clock. Liners carry contract freight on their route (the
    * goods that sell better there, several lots); tramps take one or two
    * goods by weighted chance among the best; packets a little light freight
-   * with their mail; tenders stores; miners and hoys bring ore from workings.
+   * with their mail; ferries stores; miners and hoys bring ore from workings.
    */
   private cargoFor(s: NpcShip, n: number, from: number, to: number, t: number): CargoLot[] {
     const cls = NPC_CLASSES[s.cls];

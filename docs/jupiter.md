@@ -119,9 +119,21 @@ Each stage ends with tests; each visual one also needs a browser look and a seco
 | **J6** Near clouds and lightning | Ray-marched slabs, quality levels, phone fallback, lightning. | Inside the gap, at dawn and dusk; fps desktop and phone mode. |
 | **J7** Traffic and other giants | NPC tenders and lines; floats at Saturn and in generated giants; the radiative heating term (G2) if aero entries are to be exact. | Traffic board at the float; a generated giant's float. |
 
+**J3 as built (2026-12-13):** the descent and climb are a new free-air autopilot, `sim/giantpilot.ts` (`GiantPilot`), not an extension of `entry.ts`/`surfacepilot.ts` (another agent was working there; it only borrows `liftTrim`/`trimAlpha`). The low port is Jove Roads (`sol.ts`, generic height `lowPortRadius`: 1.5 times the air-safe height, 3,248 km over 1 bar at Jupiter; market in `trade.ts`; yard for tenders). The climb ends on a phasing orbit 600 km under the port (`GIANT_PILOT.phaseBelow`), because the ordinary autopilot cannot plan a meeting from nearly the port's own orbit; from there Go to meets it in one leg. Headless round trip (`giantpilot.test.ts`, tender with 20 t water, no load): down 61 km/s, 4.5 t water, 35 min, 3.6 g, 0.1 kW/m2; 60 s hover 1.3 km/s; up 42 km/s, 3.2 t, 21 min, 3.6 g, 4.5 kW/m2; whole trip with the meeting 7.7 t. Aero option: 9 kg/m2 of ablator, 0.4 t water, 5.7 g, 1.2 MW/m2 peak, about 2 h. Loads: the autopilot keeps to 3.6 g (crew) or 0.9 of the class's axial rating (`AeroShape.gAxial`, new; tender 8 g, others still `AIR_RULES.gAxial`). Hooks `space.giant.descend(bar, way, lat, lon)`, `climb(km)`, `stop()`, `pilot()`, `lowPort()`.
+
 **Risks:** the two-tank drive touches `ship.ts`'s core (warp invariance, saves, autopilot Δv sums). The landing autopilot is noted to fail above about 3.6 g and has never flown at 2.4 g against a 1.7 thrust-to-weight. Without the `'deep'` filter, adding the tender would resize Leeway's decks. Volumetric clouds cost fps (the rings' haze cost about 15). The 27 km/pixel Jupiter photograph and the procedural near clouds may not match. Heating at 30 km/s is low until G2 adds radiation.
 
 ## 6. Open questions (only those that change the build)
+
+**Owner's answers (2026-12-13):**
+1. **Name:** tender, yes. The NPC role formerly called 'tender' (`traffic.ts`, `npcclass.ts`) is renamed **ferry**.
+2. **Station level:** **1.2 bar** (the best views).
+3. **Torch near stations / default way down:** **torch descent by default**; aero entry an option that eats ablator: yes. Wet mode within 30 km.
+4. *(see 3)*
+5. **Tender base:** a **new low orbital port**.
+6. **Size:** **1,000,000 t, about 11 km, six nodes, six habitat spans:** yes.
+
+The questions as asked:
 
 1. **Name:** keep **tender** (your choice) and rename the NPC role to *ferry*? Or call the class *keel*? *Recommended: tender; rename the role.*
 2. **Station level:** 1.2 bar (cold, 177 K, bright, the clearest view between two cloud decks) or 5-6 bar (room temperature but dim, inside the storm deck; the tender's hull and everything else get heavier)? *Recommended: 1.2 bar.*

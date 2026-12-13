@@ -63,8 +63,9 @@ export function createSkyVeil() {
         return;
       }
       const d = Math.hypot(occ.rel.x, occ.rel.y, occ.rel.z);
-      // Never cut more than the body hides: the smaller radius of an oblate world.
-      const R = Math.min(occ.def.radius, occ.def.polar ?? occ.def.radius);
+      // Never cut more than the body hides: the smaller radius of an oblate world (a giant's sky stands on its floor, airsky.ts SkyGas.floor).
+      const sky = skyOf(occ.def, starK);
+      const R = Math.min(occ.def.radius, occ.def.polar ?? occ.def.radius) + (sky?.floor ?? 0);
       if (!(d > 0)) {
         uOn.value = 0;
         return;
@@ -74,7 +75,6 @@ export function createSkyVeil() {
       uUp.value.copy(state.up);
       uMuH.value = horizonMu(R, h);
       uOn.value = 1;
-      const sky = skyOf(occ.def, starK);
       state.def = occ.def; state.sky = sky; state.R = R; state.h = h;
       if (made.def !== occ.def || made.sky !== sky || !(Math.abs(h - made.h) <= 0.002 * Math.max(h, sky ? Math.min(sky.hR, sky.hM) : 1e3))) {
         fillVeil(sky, R, h, data);

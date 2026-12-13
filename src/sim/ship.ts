@@ -31,6 +31,7 @@ import {
   type AirCtx, type AirSample, type Attitude, type Push, type Skin,
 } from './airflight';
 import type { AirRating } from './worldground';
+import { HULL_CRUSH_BAR, crushDamage, crushOf, crushText, type CrushState } from './giant';
 import {
   PACKET_LAYOUT, cleanParts, driveFactor, hitAt, hitPart, hullOf, leakRate, rcsFactor, radiatorFactor, setHull, soundParts, uniformParts, casualtiesFrom,
   type Conditions, type HitReport, type PartLayout, type SubId,
@@ -383,6 +384,27 @@ export interface ShipSnapshot {
   damage?: { parts: Partial<Conditions>; casualties: number };
   /** Her heat store (version 7; absent: cold, radiators out). */
   heat?: HeatState;
+  /** A two-tank ship's drive mode and the idle tank's propellant, kg (version 10: the tender; absent: one tank). */
+  dual?: { mode: DriveMode; idleKg: number };
+}
+
+/**
+ * A two-mode drive (docs/jupiter.md 2: the tender): one engine and two
+ * tanks. 'wet': hydrogen heated to 10 km/s, whose plume is only hot gas;
+ * 'torch': the caloric torch, a thousand times faster on water. The
+ * flown figures (dvCapacity, dvSpent, exhaustVelocity, propKg, accel) are
+ * always the active tank's, with the idle tank's propellant carried as dead
+ * mass; switching swaps them, keeping both masses (exact: no time passes).
+ */
+export type DriveMode = 'wet' | 'torch';
+export interface DualDrive {
+  mode: DriveMode;
+  /** Thrust in either mode, N. */
+  thrust: number;
+  /** Each mode's exhaust speed, m/s, full tank, kg, and its waste heat as a share of jet power (heat.ts WASTE). */
+  drives: Record<DriveMode, { ve: number; fullKg: number; waste: number }>;
+  /** Propellant in the idle tank, kg. */
+  idleKg: number;
 }
 
 /** With the legs stowed she comes down on her drive bell's rim, 56.25 m aft of her origin. */
@@ -714,6 +736,22 @@ export class Ship {
   aero: AeroShape = PACKET_AERO;
   /** The hardest air she may come down through (worldground.ts AirRating; fitClass sets it; the Packet's by default). */
   airRating: AirRating = 'mild';
+  /** Her hull's crush rating, bar outside (sim/giant.ts; fitClass sets it): damage past it in a giant's deep air, collapse at 1.5 times. */
+  crushBar = HULL_CRUSH_BAR;
+  /** The crush at her depth, while in a giant's deep air (null elsewhere). */
+  crushNow: CrushState | null = null;
+  /** Her two-mode drive (the tender), or null for the one-tank ships (shipclass.ts fitClass sets it). */
+  dual: DualDrive | null = null;
+  /**
+   * Why her torch may not burn where she is (the plume keep-out round a
+   * floating station: sim/tender.ts torchKeepOut), or null. main.ts sets it;
+   * a torch held off by it gives no thrust, and the mode will not switch to it.
+   */
+  torchGuard: ((r: Vec3, parent: Body) => string | null) | null = null;
+  /** The keep-out holding her torch now (for the HUD), or null. */
+  torchHeld: string | null = null;
+  /** A two-mode drive's state as restored from a save, until her class is fitted (shipclass.ts). */
+  dualSaved: { mode: DriveMode; idleKg: number } | null = null;
   /** Cargo and fittings aboard, kg (shipclass.ts keeps it with her load): counted in her mass in air. */
   loadKg = 0;
   /**
@@ -772,6 +810,69 @@ export class Ship {
 
   refuel(): void {
     this.dvSpent = 0;
+    if (this.dual) {
+      const tw = this.dual, other: DriveMode = tw.mode === 'wet' ? 'torch' : 'wet';
+      tw.idleKg = tw.drives[other].fullKg;
+      this.retank(tw.drives[tw.mode].fullKg);
+    }
+  }
+
+  /** The active tank's propellant aboard, kg. */
+  get activeKg(): number {
+    return this.propKg * this.propellant;
+  }
+
+  /**
+   * A two-mode drive's flown figures from her masses (dry, load, a clamped
+   * rock, the idle tank) and the active tank's propellant `activeKg`
+   * (undefined: as it is, dvSpent kept: after a load, whose dvSpent was saved
+   * with these masses).
+   */
+  retank(activeKg?: number): void {
+    const tw = this.dual;
+    if (!tw) return;
+    const d = tw.drives[tw.mode];
+    const m = this.dryKg + this.loadKg + this.clampMass + tw.idleKg, P = d.fullKg;
+    this.exhaustVelocity = d.ve;
+    this.propKg = P;
+    this.dvCapacity = d.ve * Math.log((m + P) / m);
+    if (activeKg !== undefined) this.dvSpent = d.ve * Math.log((m + P) / (m + Math.max(0, Math.min(P, activeKg))));
+    this.accel = tw.thrust / (m + P);
+    this.fixedThrust = true;
+    this.heatClass = { ...this.heatClass, drive: d.waste * 0.5 * tw.thrust * d.ve };
+  }
+
+  /** Both tanks, kg: the wet (hydrogen) and the torch's (water), now and full. */
+  get tanks(): Record<DriveMode, { kg: number; fullKg: number }> | null {
+    const tw = this.dual;
+    if (!tw) return null;
+    const act = this.activeKg, other: DriveMode = tw.mode === 'wet' ? 'torch' : 'wet';
+    return {
+      [tw.mode]: { kg: act, fullKg: tw.drives[tw.mode].fullKg },
+      [other]: { kg: tw.idleKg, fullKg: tw.drives[other].fullKg },
+    } as Record<DriveMode, { kg: number; fullKg: number }>;
+  }
+
+  /**
+   * Switch a two-mode drive to `mode`. Null if done (or already so), else why
+   * not: not a two-mode drive, mid-burn, or the torch's keep-out.
+   */
+  setDriveMode(mode: DriveMode): string | null {
+    const tw = this.dual;
+    if (!tw) return 'She has one drive';
+    if (tw.mode === mode) return null;
+    if (this.burn) return 'Not during a planned burn';
+    if (mode === 'torch' && this.torchGuard) {
+      const why = this.torchGuard(this.r, this.parent);
+      if (why) return why;
+    }
+    const act = this.activeKg;
+    tw.mode = mode;
+    const idle = tw.idleKg;
+    tw.idleKg = act;
+    this.retank(idle);
+    this.version++;
+    return null;
   }
 
   /**
@@ -956,7 +1057,10 @@ export class Ship {
       rcsDir.x /= level; rcsDir.y /= level; rcsDir.z /= level;
       rcs = this.rcsAccel * Math.min(1, level) * (fine ? 0.1 : 1);
     }
-    const main = this.dvLeft > 0 ? Math.min(1, Math.max(0, this.controls.main)) * this.accelNow : 0;
+    let main = this.dvLeft > 0 ? Math.min(1, Math.max(0, this.controls.main)) * this.accelNow : 0;
+    // A torch inside a floating station's keep-out: held off (sim/tender.ts).
+    this.torchHeld = main > 0 && this.dual?.mode === 'torch' && this.torchGuard ? this.torchGuard(this.r, this.parent) : null;
+    if (this.torchHeld) main = 0;
     qrotate(this.q, noseAxis, noseDir);
     const x = noseDir.x * main + rcsDir.x * rcs, y = noseDir.y * main + rcsDir.y * rcs, z = noseDir.z * main + rcsDir.z * rcs;
     const a = Math.hypot(x, y, z);
@@ -966,7 +1070,7 @@ export class Ship {
 
   /** Mass for the air's drag, kg: dry, plus the propellant aboard (cargo left out). */
   get dragMass(): number {
-    return this.dryKg + this.propKg * this.propellant;
+    return this.dryKg + this.propKg * this.propellant + (this.dual?.idleKg ?? 0);
   }
 
   /** Fly into a spinning habitat's air (free flight only): from now on it is integrated in its frame. */
@@ -1596,7 +1700,7 @@ export class Ship {
 
   /** Her mass in air, kg: dry, load and the propellant aboard. */
   get airMass(): number {
-    return this.dryKg + this.loadKg + this.propKg * this.propellant;
+    return this.dryKg + this.loadKg + this.propKg * this.propellant + (this.dual?.idleKg ?? 0);
   }
 
   /** Is she in her parent's air now (below its air top, flying)? */
@@ -1641,6 +1745,7 @@ export class Ship {
   /** Out of the air again (or never in it): the HUD's figures go; on rails if she is not being hand-flown. */
   private leaveAir(): void {
     this.airNow = null;
+    this.crushNow = null;
     if (!this.free && !this.burn && !this.crashed && !this.landed && !this.docked) {
       this.setOrbitFromState();
       this.event = findEvent(this.parent, this.el, this.t, true);
@@ -1710,7 +1815,7 @@ export class Ship {
     else if (this.armed && this.node) tMax = Math.min(tMax, Math.max(this.t + 1e-6, this.burnStart()));
     const ground = this.ground;
     const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
-    const clearance = rm - this.parent.def.radius > groundCeiling(this.surf, GROUND_CEILING) ? null : ground ? this.groundClearance(ground) : heightOver(this.parent.def, this.r);
+    const clearance = rm - this.parent.def.radius > groundCeiling(this.surf, GROUND_CEILING) || ctx.air.bottomless ? null : ground ? this.groundClearance(ground) : heightOver(this.parent.def, this.r);
     const t0 = this.t;
     const dt = airGridStep(ctx, c.att, c.push, this.r, this.v, this.t, tMax, s0, { clearance, powered: this.free && (c.main > 0 || c.rcs > 0) });
     this.t = t0 + dt;
@@ -1747,6 +1852,16 @@ export class Ship {
     if (ground) {
       this.checkGround(ground);
       if (this.crashed || this.landed) { this.airNow = null; return; }
+    } else if (ctx.air.bottomless) {
+      // A giant: no surface, only the crush (sim/giant.ts).
+      const cr = crushOf(ctx.air, s1.h, this.crushBar);
+      this.crushNow = cr;
+      if (cr.crushed || (this.hull -= crushDamage(cr, dt)) <= 0) {
+        this.hull = 0;
+        this.wreck(crushText(cr, this.parent.def.name));
+        this.airNow = null;
+        return;
+      }
     } else if (belowSurface(this.parent.def, this.r)) {
       this.burn = null;
       this.nodes = [];
@@ -2137,6 +2252,7 @@ export class Ship {
     Object.assign(c, this);
     // Everything flying changes in place gets its own object before the state is copied over.
     const m = c as unknown as Record<string, unknown>;
+    if (this.dual) m.dual = { ...this.dual };
     m.r = vec3();
     m.v = vec3();
     m.w = vec3();
@@ -2188,6 +2304,7 @@ export class Ship {
       },
       damage: { parts: { ...this.parts }, casualties: this.casualties },
       heat: { ...this.heat },
+      ...(this.dual ? { dual: { mode: this.dual.mode, idleKg: this.dual.idleKg } } : {}),
     };
   }
 
@@ -2243,6 +2360,8 @@ export class Ship {
     this.shield = a?.shield ? shieldById(a.shield) : null;
     this.legsLost = a?.legsLost ?? false;
     this.ablPending = !a?.ablKept;
+    // A two-mode drive's mode and idle tank (version 10); fitClass/setClassLoaded then set the figures.
+    this.dualSaved = s.dual && (s.dual.mode === 'wet' || s.dual.mode === 'torch') && Number.isFinite(s.dual.idleKg) ? { ...s.dual } : null;
     this.airNow = null;
     this.airLosses = [];
     this.event = findEvent(this.parent, this.el, this.t, true);

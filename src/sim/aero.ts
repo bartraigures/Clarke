@@ -52,6 +52,7 @@ import { vec3, type Vec3 } from './kepler';
 import type { BodyDef } from './sol';
 import { rng, seedOf } from './paintcore';
 import { airClassOf, paintedTypeOf } from './worldground';
+import { GIANT_MIX, SOLAR_MIX, condenseDecks, seededMix } from './condense';
 
 const R_GAS = 8.314462618;
 const SIGMA = 5.670374419e-8;
@@ -105,6 +106,13 @@ export interface Air {
    * extinction between two heights over the mean radius.
    */
   clouds?: CloudLayer[];
+  /**
+   * No surface beneath (the giants: docs/jupiter.md J0): the 1 bar level is
+   * only where the table is anchored, and below it the hydrogen thickens
+   * smoothly into hot fluid. A ship there is lost to the crush (sim/giant.ts
+   * crushOf), not to the ground; below the table's end she is crushed anyway.
+   */
+  bottomless?: boolean;
 }
 
 /**
@@ -298,6 +306,21 @@ const VENUS_WIND = {
   source: 'Pioneer Venus probes and VIRA (Schubert 1983); Vega balloons (Sagdeev et al. 1986); cloud tracking',
 };
 
+/**
+ * Jupiter's equatorial zonal wind, m/s by height over the 1 bar level (km),
+ * eastward (with the spin) against System III: about 100 m/s at 1 bar from
+ * cloud tracking (Voyager, Cassini, Juno), rising with depth to about 170 m/s
+ * near 4 bar and steady below, as the 1995 probe's Doppler record found
+ * (Atkinson et al. 1998); dying away in the stratosphere above (taken as 0 by
+ * 150 km). Away from the equator it falls as cos(latitude) (aero.ts's solid
+ * shell), which misses Jupiter's alternating jets. CHECK all of it.
+ */
+const JUPITER_WIND = {
+  h: [-250, -40, -20, 0, 20, 50, 100, 150],
+  u: [170, 170, 140, 100, 90, 60, 20, 0],
+  source: 'Galileo probe Doppler winds (Atkinson et al. 1998); cloud tracking',
+};
+
 /** An air with a zonal wind table (VENUS_WIND's form: km rows) attached. */
 const withWind = (a: Air, w: { h: number[]; u: number[]; source: string }, clouds?: CloudLayer[]): Air => ({
   ...a, wind: { h: w.h.map((x) => x * 1e3), u: [...w.u], source: w.source }, ...(clouds ? { clouds: clouds.map((c) => ({ ...c })) } : {}),
@@ -329,7 +352,7 @@ const SOL_AIRS: Record<string, SolAir> = {
     T: profile([[-4, 38], [0, 38], [10, 45], [50, 60], [100, 75], [200, 90], [400, 100], [5000, 100]]),
     source: 'Voyager 2 occultations',
   }),
-  jupiter: (d) => giant(d, 'jupiter', 0.00222, 1.44, [[-250, 665], [-100, 365], [0, 165], [50, 112], [100, 125], [200, 165], [300, 250], [400, 500], [600, 850], [1000, 950], [30000, 950]], 'NASA Jupiter fact sheet'),
+  jupiter: (d) => withWind(giant(d, 'jupiter', 0.00222, 1.44, [[-250, 665], [-100, 365], [0, 165], [8, 152], [18, 139], [30, 124], [50, 112], [100, 125], [200, 165], [300, 250], [400, 500], [600, 850], [1000, 950], [30000, 950]], 'NASA Jupiter fact sheet'), JUPITER_WIND),
   saturn: (d) => giant(d, 'saturn', 0.00207, 1.44, [[-250, 346], [0, 134], [40, 95], [100, 85], [200, 140], [400, 150], [600, 300], [1000, 420], [30000, 420]], 'NASA Saturn fact sheet'),
   uranus: (d) => giant(d, 'uranus', 0.00264, 1.44, [[-250, 301], [0, 76], [50, 53], [100, 55], [200, 110], [400, 300], [1000, 700], [30000, 700]], 'NASA Uranus fact sheet'),
   neptune: (d) => giant(d, 'neptune', 0.0026, 1.44, [[-250, 322], [0, 72], [50, 52], [100, 55], [200, 150], [500, 400], [1000, 600], [30000, 600]], 'NASA Neptune fact sheet'),
@@ -337,7 +360,11 @@ const SOL_AIRS: Record<string, SolAir> = {
 
 function giant(d: BodyDef, id: string, M: number, gamma: number, rows: [number, number][], source: string): Air {
   const H = (R_GAS * rows.find((r) => r[0] === 0)![1]) / (M * (d.mu / (d.radius * d.radius)));
-  return hydrostatic({ id, gas: 'h2he', M, gamma, R: d.radius, mu: d.mu, p0: 1e5, hBase: 0, hLo: rows[0][0] * 1e3, dh: Math.max(250, Math.min(2000, H / 40)), T: profile(rows), source });
+  const a = hydrostatic({ id, gas: 'h2he', M, gamma, R: d.radius, mu: d.mu, p0: 1e5, hBase: 0, hLo: rows[0][0] * 1e3, dh: Math.max(250, Math.min(2000, H / 40)), T: profile(rows), source });
+  a.bottomless = true;
+  // Cloud decks from the condensation rule (sim/condense.ts; docs/jupiter.md J1).
+  a.clouds = condenseDecks(a, GIANT_MIX[id] ?? SOLAR_MIX);
+  return a;
 }
 
 /**
@@ -364,7 +391,12 @@ function generatedAir(def: BodyDef): Air | null {
     // light low-gravity world's upper air is barely bound (its scale height grows faster than the radius).
     const Tx = Math.max(1.5 * T0, Math.min(5 * T0, 800));
     const T = profile([[-10 * k, 4 * T0], [0, T0], [2 * k, 0.7 * T0], [4 * k, 0.8 * T0], [8 * k, T0], [15 * k, Tx], [1e6, Tx]]);
-    return hydrostatic({ id: def.id, gas: 'h2he', M, gamma: 1.44, R, mu: def.mu, p0: 1e5, hBase: 0, hLo: -10 * H0, dh: Math.max(250, Math.min(2000, H0 / 40)), T, source: 'generated (giant)' });
+    const a = hydrostatic({ id: def.id, gas: 'h2he', M, gamma: 1.44, R, mu: def.mu, p0: 1e5, hBase: 0, hLo: -10 * H0, dh: Math.max(250, Math.min(2000, H0 / 40)), T, source: 'generated (giant)' });
+    a.bottomless = true;
+    // Cloud decks from the condensation rule (sim/condense.ts): 1-5 times solar for a gas giant, 30-80 for an ice giant.
+    const ice = painted.type === 'icegiant';
+    a.clouds = condenseDecks(a, seededMix(ice ? 30 + 50 * roll : 1 + 4 * roll, ice));
+    return a;
   }
   const cls = airClassOf(def);
   if (cls === 'none') return null;
@@ -395,6 +427,9 @@ export function airOf(def: BodyDef): Air | null {
   AIRS.set(def.id, { def, air });
   return air;
 }
+
+/** Has this body a bottomless air (a giant: no surface under the 1 bar level)? */
+export const isBottomless = (def: BodyDef): boolean => !!airOf(def)?.bottomless;
 
 /** Radius (from the body's centre) of its air top, m; 0 for a body without air. */
 export const airTopRadius = (def: BodyDef): number => {
@@ -503,6 +538,8 @@ export const FACES: readonly Face[] = ['tail', 'nose', 'belly', 'side'];
 export interface AeroShape {
   length: number;
   diameter: number;
+  /** Her structure's axial load rating, g (absent: AIR_RULES.gAxial, built for a Packet's push). */
+  gAxial?: number;
   /** Hypersonic continuum (Mach over 5). */
   tail: number; nose: number; cross: number;
   /** Subsonic (Mach under 0.8). */
@@ -921,8 +958,8 @@ export const heatDamage = (T: number, Tmax: number, dt: number) =>
   T > Tmax ? ((dt / AIR_RULES.heatPer) * ((T - Tmax) / AIR_RULES.heatSpan) ** 2) : 0;
 
 /** Hull lost to a load in dt, 0..1, and whether it breaks her at once. */
-export function loadDamage(gAxial: number, gLateral: number, dt: number): { damage: number; broken: boolean } {
-  const ra = gAxial / AIR_RULES.gAxial, rl = gLateral / AIR_RULES.gLateral;
+export function loadDamage(gAxial: number, gLateral: number, dt: number, axialLimit = AIR_RULES.gAxial): { damage: number; broken: boolean } {
+  const ra = gAxial / axialLimit, rl = gLateral / AIR_RULES.gLateral;
   const r = Math.max(ra, rl);
   return { damage: r > 1 ? dt * (r - 1) ** 2 : 0, broken: r > AIR_RULES.breakUp };
 }

@@ -12,6 +12,7 @@ import { buildAirLander } from './airlander';
 import { buildBarque } from './barque';
 import { buildPrivateer } from './privateer';
 import { buildLugger } from './lugger';
+import { buildTender } from './tender';
 import { buildPacketArms } from './packetarms';
 
 let cradleMat: THREE.Material | null = null;
@@ -50,6 +51,7 @@ export function buildShipModel(cls: ClassId): THREE.Group {
   if (cls === 'barque') return buildBarque(); // her cradles are part of her; the ships on them are drawn as ships of their own
   if (cls === 'privateer') return buildPrivateer(); // her fitted arms are shown by setArms (render/ships/raiderkit.ts)
   if (cls === 'lugger') return buildLugger();
+  if (cls === 'tender') return buildTender(); // a plain stand-in until stage J5's concept renders
   const p = buildPacket();
   p.add(buildCradle());
   p.add(buildPacketArms()); // a turret and a clamp, shown when fitted (setArms)

@@ -10,7 +10,7 @@ import { buildAerostat } from './render/aerostat';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
 import { NOSE_TIP, Ship, airWarpRate, findEvent, predict, type Patch } from './sim/ship';
-import { AIR_RULES, FACES, HEAT_SHIELDS, MATERIALS, SKIN_COLD, airOf, coolSkin, density, isAirWreck, shieldById, steadyLimit, type AirTrim, type Face } from './sim/aero';
+import { AIR_RULES, FACES, HEAT_SHIELDS, MATERIALS, SKIN_COLD, airOf, coolSkin, density, isAirWreck, pressure as airPressure, shieldById, temperature as airTemperature, steadyLimit, type AirTrim, type Face } from './sim/aero';
 import { entryState } from './sim/airflight';
 import { berthBehind, parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
 import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_OMEGA, RAMA_REACH, RAMA_TOP, fromBody, inShipAxes, isVisitor, makeRama, ramaDef, spinVector, toBody, visitorBasis, visitorClearance } from './sim/rama';
@@ -71,6 +71,7 @@ import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
+import { climbCheck, collapseHeight, giantReadout, heightOfBar, stillAir } from './sim/giant';
 import { GOODS, REACTION_MAX, addSites, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { ARMS, armById, armsOf, armsSoldAt, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
 import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hitAt, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo } from './sim/damage';
@@ -100,6 +101,8 @@ import {
 import { buildRover, poseRover, roverModelClass, roverWheels, setRoverDetail } from './render/ships/rover';
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
+import { torchKeepOut } from './sim/tender';
+import { GiantPilot, lowPortRadius } from './sim/giantpilot';
 import { FLAP_MAX, setEngineCovers, setFlap, setLighterLegs } from './render/ships/airlander';
 import { createFleetPanel, type FleetRow, type RoverRow, type RoverShop, type YardView } from './ui/fleet';
 import { createTradeUi } from './ui/trade';
@@ -281,6 +284,39 @@ function airAround(cx: number, cy: number, cz: number): Body | null {
     if (Math.abs(b.pos.x - cx) < top && Math.abs(b.pos.y - cy) < top && Math.abs(b.pos.z - cz) < top && Math.hypot(b.pos.x - cx, b.pos.y - cy, b.pos.z - cz) < top) return b;
   }
   return null;
+}
+
+/**
+ * A giant's band colour where the eye is (render/airsky.ts BandColour): the mean of its photograph's row at that
+ * latitude, linear, in 2 degree bands; null for a world with ground, or before the picture is in (generated giants,
+ * painted in code, keep their decks' own colours).
+ */
+const bandRows = new Map<string, ([number, number, number] | null)[] | null>();
+function bandAt(b: Body, cx: number, cy: number, cz: number): [number, number, number] | null {
+  if (!airOf(b.def)?.bottomless) return null;
+  let rows = bandRows.get(b.def.id);
+  if (rows === undefined) {
+    const px = pixelsOf(b);
+    if (!px) return null;
+    const lin = (c: number) => { const x = c / 255; return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
+    rows = [];
+    for (let i = 0; i < 90; i++) {
+      const y = Math.min(px.height - 1, Math.floor(((i + 0.5) / 90) * px.height));
+      const acc: [number, number, number] = [0, 0, 0];
+      const step = Math.max(1, Math.floor(px.width / 256));
+      let n = 0;
+      for (let x = 0; x < px.width; x += step, n++) {
+        const k = 4 * (y * px.width + x);
+        acc[0] += lin(px.data[k]); acc[1] += lin(px.data[k + 1]); acc[2] += lin(px.data[k + 2]);
+      }
+      rows.push(n ? [acc[0] / n, acc[1] / n, acc[2] / n] : null);
+    }
+    bandRows.set(b.def.id, rows);
+  }
+  if (!rows) return null;
+  const f = bodyFrame(b, state.t), dx = cx - b.pos.x, dy = cy - b.pos.y, dz = cz - b.pos.z;
+  const lat = Math.asin(Math.max(-1, Math.min(1, (dx * f.z.x + dy * f.z.y + dz * f.z.z) / Math.max(1, Math.hypot(dx, dy, dz)))));
+  return rows[Math.min(89, Math.max(0, Math.floor(((Math.PI / 2 - lat) / Math.PI) * 90)))];
 }
 
 /** Worlds that hide the sky behind them for the stars' cut (render/skyveil.ts): round enough to be spheres. */
@@ -859,6 +895,8 @@ function groundFor(b: Body): Ground | null {
 // Each world with one has its ground in that station's deck frame (Ship.frameOf): the deck is a pad there.
 // Their decks are sized for the landers that may use them: every class built for thick air on a reaction drive.
 const floats: Float[] = floatsIn(SOL, SOL_FLOATS, Object.values(SHIP_CLASSES).filter((c) => c.airRating === 'thick' && c.fixedThrust).map((c) => sizeOf(c, c.name)));
+// A tender's torch is held within 30 km of any of them (sim/tender.ts): she flies on hydrogen there.
+ship.torchGuard = (r, b) => torchKeepOut(floats, b, r, ship.t);
 const deckGrounds = new Map<string, Ground>();
 function deckGroundOf(f: Float, R: number): Ground {
   let g = deckGrounds.get(f.def.id);
@@ -2581,6 +2619,7 @@ const plan = createPlanPanel(ship, {
     if (auto.target || bgo.target) auto.status = 'Autopilot cancelled';
     if (pairPilot) stopPairPilot(), (auto.status = 'Autopilot cancelled: she stays clamped');
     if (ringPilot) stopRingPilot(), (auto.status = 'Ring orbit autopilot cancelled');
+    if (giantPilot) stopGiantPilot(), (auto.status = 'Free-air autopilot cancelled');
     pairOffer = null;
     ringOffer = null;
     overflyWatch = null;
@@ -2589,7 +2628,7 @@ const plan = createPlanPanel(ship, {
     stopSurface(); // and the landing autopilot
   },
   starAdvice,
-  status: () => (cross.ship ? cross.status : surface ? surface.status : pairPilot ? pairPilot.status : ringPilot ? ringPilot.status : auto.target ? auto.status : overflyLine(auto.status)),
+  status: () => (cross.ship ? cross.status : surface ? surface.status : pairPilot ? pairPilot.status : ringPilot ? ringPilot.status : giantPilot ? giantLine(giantPilot) : auto.target ? auto.status : overflyLine(auto.status)),
   overflyPreview: (index, a) => overflyPreview(index, a),
   // The landing buttons: from any orbit low enough for the descent autopilot (600 km, sim/surfacepilot.ts), not only
   // once the surface readout comes on at 100 km. If the orbit is too lopsided, the pilot says what it needs.
@@ -2991,6 +3030,7 @@ function setFlight(on: boolean) {
   stopHabPilot();
   stopPairPilot();
   stopRingPilot();
+  stopGiantPilot();
   if (takeOver && !on) on = true; // r during an automatic docking hands the ship to the pilot
   flight.on = on;
   held.clear();
@@ -3779,6 +3819,13 @@ function inertialLatLon(): { lat: number; lon: number } {
 
 /** The surface keys. Returns true if the key was one of them. */
 function surfaceKey(key: string, shift: boolean): boolean {
+  if (key === ';') {
+    // A tender's two drives (sim/shipclass.ts TENDER, ship.ts DualDrive): the torch, or hydrogen near a floating station.
+    if (!ship.dual) return say('One drive only: drive modes are a tender\'s'), true;
+    const want = ship.dual.mode === 'torch' ? 'wet' : 'torch';
+    const why = ship.setDriveMode(want);
+    return say(why ?? driveModeLine(), why ? 6000 : 4000), true;
+  }
   if (key === 'y') {
     if (ship.legs && ship.legsLost) return say('No landing legs: the air tore them off (a yard\'s full repair fits new ones). She lands on her base', 7000), true;
     if (ship.landed) return say(ship.landed.clamped ? 'Clamped nose-first: the legs are not in use' : 'Standing on her legs: they stay down until she lifts off'), true;
@@ -5319,6 +5366,27 @@ function airHud(lines: string[]): void {
   lines.push(`        load ${warn(g > AIR_RULES.gWarn || a.gAxial > 0.8 * AIR_RULES.gAxial || a.gLateral > 0.8 * AIR_RULES.gLateral, `${g.toFixed(2)} g`)} (${a.gAxial.toFixed(2)} along, ${a.gLateral.toFixed(2)} across; limits ${AIR_RULES.gAxial}, ${AIR_RULES.gLateral})   peaks ${(ship.airPeak.heat / 1e3).toFixed(1)} kW/m², ${ship.airPeak.g.toFixed(2)} g${ship.legsLost ? '   <b>legs torn off</b>' : ''}${ship.gearAtRisk ? `   <b>legs down: raise them (y) before ${AIR_RULES.tearQ} Pa tears them off</b>` : ''}`);
 }
 
+/** HUD lines in a giant's deep air (sim/giant.ts): pressure, temperature, the deck she is in, her crush rating, whether she can climb back out. */
+/** A tender's drive: the mode, both tanks, and the torch held near a floating station. */
+function driveModeLine(): string {
+  const t = ship.tanks;
+  if (!ship.dual || !t) return '';
+  const tonnes = (kg: number) => `${(kg / 1000).toFixed(kg < 10e3 ? 2 : 1)} t`;
+  const mode = ship.dual.mode === 'torch' ? '<b>TORCH</b> (water, 10,000 km/s)' : '<b>WET</b> (hydrogen, 10 km/s)';
+  const held = ship.torchHeld ? `   <b>${ship.torchHeld}</b>` : '';
+  return `drive ${mode}   water ${tonnes(t.torch.kg)} / ${tonnes(t.torch.fullKg)}   hydrogen ${tonnes(t.wet.kg)} / ${tonnes(t.wet.fullKg)}   ; switches${held}`;
+}
+
+function giantHud(lines: string[]): void {
+  if (!ship.airNow || ship.crashed) return;
+  const g = giantReadout(ship.parent, ship.r, ship.t, ship);
+  if (!g) return;
+  const c = g.crush;
+  const crush = c.over > 0 ? `<b>CRUSHING: ${Math.round(c.over * 100)}% to collapse at ${(c.collapse / 1e5).toFixed(1)} bar</b>` : `hull rated ${ship.crushBar} bar`;
+  lines.push(`<b>DEEP AIR</b>   ${(g.height / 1e3).toFixed(1)} km ${g.height < 0 ? 'below' : 'above'} 1 bar   <b>${g.bar.toFixed(g.bar < 0.1 ? 3 : 2)} bar</b>   ${g.T.toFixed(0)} K   ${g.deck}   falls at ${fmtSpeed(g.terminal)}   ${crush}`);
+  lines.push(`        ${g.climb.ok ? g.climb.text : `<b>${g.climb.text}</b>`}`);
+}
+
 /** Each frame: fittings the air has torn off come off her account; the mining gear's place under her keel is known to the ship. */
 let airWas: { body: string; apo: number } | null = null;
 function airTick(): void {
@@ -5545,6 +5613,121 @@ const airApi = {
     return airApi.pass(bodyId, periKm, air.top / 1e3 + 30, mode, false).replace('Two minutes short', 'Entry: two minutes short');
   },
 };
+
+// ---------- giants' deep air (src/sim/giant.ts, docs/jupiter.md) ----------
+
+/** window.space.giant: for the console and test scripts. */
+const giantApi = {
+  /** Put the flown ship at rest in a giant's air at `bar` over (lat, lon) deg, moving with the air. Default: Jupiter, 1.2 bar, the equator. */
+  dive: (bodyId = 'jupiter', bar = 1.2, lat = 0, lon = 0) => {
+    const b = sys.get(bodyId), air = airOf(b.def);
+    if (!air?.bottomless) return `${bodyId} is not a giant`;
+    const h = heightOfBar(air, bar);
+    if (!Number.isFinite(h)) return `${bar} bar is outside ${b.def.name}'s air table`;
+    const msg = toOrbit(bodyId, air.top / 1e3 + 50, 0);
+    if (!msg.startsWith('In a')) return msg;
+    const x = stillAir(b, lat, lon, h, state.t);
+    ship.place(b, x.r, x.v, state.t);
+    ship.setFree(true);
+    trajectoryKey = '';
+    placeShip();
+    const c = climbCheck(b, x.r, state.t, ship.accelNow);
+    return `${fleet.current.name} at ${bar} bar in ${b.def.name}'s air, ${(h / 1e3).toFixed(1)} km from 1 bar, at rest in the air: ${c.text}`;
+  },
+  /** A giant's cloud decks (sim/condense.ts): name, base and top (km from 1 bar, bar, K), optical depth. Default: the body she is round. */
+  clouds: (bodyId?: string) => {
+    const b = bodyId ? sys.get(bodyId) : ship.parent, air = airOf(b.def);
+    if (!air) return `${b.def.name} has no air`;
+    return (air.clouds ?? []).map((c) => ({
+      name: c.name, baseKm: +(c.base / 1e3).toFixed(1), topKm: +(c.top / 1e3).toFixed(1),
+      baseBar: +(airPressure(air, c.base) / 1e5).toFixed(2), topBar: +(airPressure(air, c.top) / 1e5).toFixed(2),
+      baseK: Math.round(airTemperature(air, c.base)), tau: +c.tau.toFixed(2),
+    }));
+  },
+  /** Her figures in a giant's air now (null elsewhere): height, bar, K, deck, terminal speed, the crush and the climb check. */
+  state: () => {
+    const g = giantReadout(ship.parent, ship.r, ship.t, ship);
+    const air = airOf(ship.parent.def);
+    return g ? { ...g, crushBar: ship.crushBar, collapseKm: air ? collapseHeight(air, ship.crushBar) / 1e3 : null, hull: ship.hull, crashed: ship.crashed, wreck: ship.wreckedOn } : null;
+  },
+  /** Down into the flown ship's giant's air to `bar` (default 1.2) under her: 'torch' (default) or 'aero' (entry on her lift and shield, then the drive). */
+  descend: (bar = 1.2, way: 'torch' | 'aero' = 'torch', lat?: number, lon?: number) => {
+    if (ship.docked || ship.landed || ship.burn) return 'Undock, lift off or finish the burn first';
+    if (!airOf(ship.parent.def)?.bottomless) return `${ship.parent.def.name} has no deep air`;
+    if (ship.clampedTo) return 'Let go of the rock first';
+    setFlight(false);
+    giantPilot = GiantPilot.descend(ship, ship.parent, { bar, lat, lon }, way);
+    return giantApi.pilot();
+  },
+  /** From the air (or a hover) to a circular orbit of radius km over the 1-bar level (default: the phasing orbit under the low port). */
+  climb: (km?: number) => {
+    const R = ship.parent.def.radius, r = km === undefined ? undefined : R + km * 1e3;
+    if (giantPilot && giantPilot.body === ship.parent) giantPilot.climbNow(r);
+    else if (airOf(ship.parent.def)?.bottomless) {
+      setFlight(false);
+      giantPilot = GiantPilot.climb(ship, ship.parent, r);
+    } else return `${ship.parent.def.name} has no deep air`;
+    return giantApi.pilot();
+  },
+  /** Stop it (the drive cut: in the deep air she then falls). */
+  stop: () => (stopGiantPilot(), 'Stopped'),
+  /** The free-air autopilot: phase, why it failed, a status line, figures (delta-v, water, hydrogen, peak g, heating, ablator, time), and its aim. */
+  pilot: () => (giantPilot ? { phase: giantPilot.phase, why: giantPilot.why, line: giantLine(giantPilot), fig: { ...giantPilot.fig }, look: { ...giantPilot.look } } : null),
+  /** The generic low port height over 1 bar for the flown ship's body, km (lowPortRadius). */
+  lowPort: () => (lowPortRadius(ship.parent.def) - ship.parent.def.radius) / 1e3,
+};
+
+// ---------- the tender (docs/jupiter.md J2; sim/shipclass.ts TENDER, ship.ts DualDrive, sim/tender.ts) ----------
+const tenderApi = {
+  /** The flown ship's two-mode drive: mode, both tanks (kg), delta-v left on the active one, the torch held (why) or not. Null: not a tender. */
+  state: () => {
+    const t = ship.tanks;
+    if (!ship.dual || !t) return null;
+    return {
+      mode: ship.dual.mode, water: t.torch, hydrogen: t.wet, dvLeft: ship.dvLeft, accel: ship.accelNow, g: ship.accelNow / 9.80665,
+      torchHeld: ship.torchHeld, keepOut: ship.torchGuard ? ship.torchGuard(ship.r, ship.parent) : null, line: driveModeLine().replace(/<[^>]+>/g, ''),
+    };
+  },
+  /** Switch the drive: 'torch' or 'wet' (no argument: the other one). Returns why not, or the new state. */
+  mode: (m?: 'torch' | 'wet') => {
+    if (!ship.dual) return 'Not a tender';
+    const why = ship.setDriveMode(m ?? (ship.dual.mode === 'torch' ? 'wet' : 'torch'));
+    return why ?? tenderApi.state();
+  },
+};
+
+// ---------- the free-air autopilot (src/sim/giantpilot.ts, docs/jupiter.md J3) ----------
+// A tender (or any ship rated for the deep air) round a giant: down to a pressure
+// level on the torch (or by aero entry), a hover there, and the climb back to a
+// phasing orbit under the low port, from which the ordinary Go to meets the port.
+// It flies her itself at set times (GiantPilot.flyTo), so warp does not change
+// the flight. Not kept across a reload. Hooks only for now (space.giant).
+let giantPilot: GiantPilot | null = null;
+
+function stopGiantPilot() {
+  if (!giantPilot) return;
+  ship.controls.main = 0;
+  giantPilot = null;
+}
+
+function giantLine(p: GiantPilot): string {
+  const f = p.fig;
+  const what = { descent: 'down on the drive', deorbit: 'deorbit burn', entry: 'entry on her lift', hover: 'holding station in the air', lift: 'climbing out of the thick air',
+    ascent: 'climbing to orbit', circularize: 'rounding out the orbit', orbit: 'in orbit', failed: 'failed' }[p.phase];
+  return `Free-air autopilot: ${what}${p.why ? ` (${p.why})` : ''}; ${(f.waterKg / 1e3).toFixed(2)} t water, ${(f.hydrogenKg / 1e3).toFixed(2)} t hydrogen, peak ${f.peakG.toFixed(1)} g`;
+}
+
+function giantTick() {
+  const p = giantPilot!;
+  p.flyTo(state.t);
+  auto.status = giantLine(p);
+  if (p.done) {
+    state.warp = 0;
+    say(p.phase === 'orbit' ? 'In orbit: Go to the port to meet it' : giantLine(p), 8000);
+    giantPilot = null;
+  }
+}
+
 
 // ---------- the ring orbit autopilot (src/sim/ringorbit.ts) ----------
 // Go to a ringed planet with "Ring orbit": the first press flies the whole trip
@@ -7971,6 +8154,8 @@ renderer.setAnimationLoop(() => {
     pairTick(); // the rock's autopilot has the pair
   } else if (ringPilot) {
     ringTick(); // the ring orbit autopilot has her
+  } else if (giantPilot) {
+    giantTick(); // the free-air autopilot has her
   } else if (habPilot) {
     if (habPilot.flyTo(state.t)) {
       state.warp = 0;
@@ -8184,7 +8369,7 @@ renderer.setAnimationLoop(() => {
   placeWorld(cx, cy, cz);
   {
     const airBody = cross.ship ? null : airAround(cx, cy, cz), starK = here().star ? starTemperature(here().star!) ?? 5772 : 5772;
-    airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunRaw / 3.2, starK);
+    airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunRaw / 3.2, starK, airBody ? bandAt(airBody, cx, cy, cz) : null);
     // The direct sunlight left at the eye (the cloud toward the sun; the ground once the sun has set).
     sunVeil = airSky.sunVeil;
     sunLight.intensity = sunRaw * sunVeil;
@@ -8365,10 +8550,12 @@ renderer.setAnimationLoop(() => {
     );
     const ev = ship.nextEvent;
     lines.push(`fuel    ${(ship.propellant * 100).toFixed(1)}%   Δv left ${fmtSpeed(ship.dvLeft)}`);
+    if (ship.dual) lines.push(`        ${driveModeLine()}`); // a tender: which drive, both tanks
     damageHud(lines); // heat and damaged parts, only when they matter
     if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
     surfaceHud(lines); // landed, or low over the ground
     airHud(lines); // in air: pressure, heating, skin, loads
+    giantHud(lines); // in a giant's deep air: pressure, deck, crush, climb
     ramaHud(lines); // inside Rama
     fleetHud(lines); // which ship; a pinnace's cradle
     const ss = cross.ship;
@@ -8903,7 +9090,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 /** window.space.shiphit: ship against ship (sim/shiphit.ts), for the console and test scripts. */
 (window as unknown as { space: Record<string, unknown> }).space.shiphit = {
   /**

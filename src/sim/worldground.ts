@@ -48,6 +48,7 @@ import { BASE_KEEPOUT } from './baseworks';
 import { SOL_SURFACE, cellEdge, clamp01, craterScales, fbm, hash4, makeNoise, quantile, remix, ridged, rng, seedOf, smooth, surfaceTypeFor, type Noise, type SurfaceType } from './paintcore';
 import type { StationSite } from './trade';
 import { LIQUIDS, SHORE_W, liquidFor, unitAt, type Liquid, type UnitMap, type UnitSample } from './liquid';
+import { isBottomless } from './aero'; // (aero.ts imports this file too: used only inside functions)
 
 const D = Math.PI / 180;
 const TAU = 2 * Math.PI;
@@ -1070,10 +1071,15 @@ const ranges = new Map<string, TerrainRange>();
  *   mild   thick but slow air: Titan's (orbital speed under 3 km/s; entry heating a few
  *          kW/m^2): any ship whose drive and hull can take the fall (the Packet);
  *   thick  a fast entry into thick air (Earth, thick generated worlds): an entry
- *          vehicle with a heat shield and entry guidance (the lighter).
+ *          vehicle with a heat shield and entry guidance (the lighter);
+ *   deep   a giant's air, which has no surface (docs/jupiter.md J0): down into
+ *          it and back out to orbit, under a high-thrust drive, rated for the
+ *          crush (the tender). Rated for thick air too.
  */
-export type AirRating = 'thin' | 'mild' | 'thick';
-const RATING_ORDER: Record<AirRating, number> = { thin: 0, mild: 1, thick: 2 };
+export type AirRating = 'thin' | 'mild' | 'thick' | 'deep';
+const RATING_ORDER: Record<AirRating, number> = { thin: 0, mild: 1, thick: 2, deep: 3 };
+/** Is a ship rated `rating` rated for air of severity `air`? */
+export const ratedFor = (rating: AirRating, air: AirRating): boolean => RATING_ORDER[rating] >= RATING_ORDER[air];
 /** Orbital speed at the ground under which a world's thick air counts as 'mild', m/s. */
 export const MILD_AIR_SPEED = 3000;
 
@@ -1162,7 +1168,8 @@ export function landability(def: BodyDef, opts: { accel?: number; rating?: AirRa
   const painted = paintedTypeOf(def);
   const photo = SOL_PHOTO[def.id];
   const type = painted?.type ?? photo?.type ?? null;
-  if (type === 'gas' || type === 'icegiant' || type === null) return { ...base, landable: false, reason: 'no solid surface', type };
+  if (type === 'gas' || type === 'icegiant') return { ...base, landable: false, reason: 'no surface: the air thickens into hot fluid', type };
+  if (type === null) return { ...base, landable: false, reason: isBottomless(def) ? 'no surface: the air thickens into hot fluid' : 'no solid surface', type };
   const temp = painted?.temp ?? photo?.temp ?? 100;
   const air = airClassOf(def);
   const severity = airSeverity(def);

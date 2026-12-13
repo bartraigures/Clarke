@@ -359,6 +359,11 @@ const SOL_TABLE: Record<string, { env: Environment; dev: number; a: Affinities }
   marsroads: { env: 'mars', dev: 0.6, a: {
     water: 0.6, caloric: -0.4, structural: 0.2, alloys: 0.7, rareearths: 0.8, fissiles: 0.6, food: -0.7,
     machinery: 0.2, instruments: -0.6, medicines: -0.7, seedstock: -0.7, finegoods: -0.7, art: -0.6, specimens: -0.3 } },
+  // Jupiter's low port (docs/jupiter.md 3): the giant's own trade (hydrogen, for now as Water & Volatiles; caloric
+  // dear), a yard that builds and hires tenders. Developed enough for a yard (dev 0.5 and more: mining.ts gearSoldAt).
+  joveroads: { env: 'gasgiant', dev: 0.55, a: {
+    water: 0.8, caloric: -0.8, structural: -0.5, food: -0.8, alloys: -0.4, fissiles: -0.2, machinery: -0.5, medicines: -0.6,
+    instruments: -0.3, rareearths: 0, seedstock: -0.5, finegoods: -0.4, art: -0.3, specimens: 0.4 } },
 };
 
 const ENV_TABLE: Record<Exclude<Environment, 'earth' | 'luna' | 'mars' | 'carrier'>, Affinities> = {
