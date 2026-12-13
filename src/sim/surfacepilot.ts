@@ -35,7 +35,7 @@ import { nodeFromDeltaV, type Ship } from './ship';
 import type { Body } from './system';
 import {
   aimAt, aimAtPad, bodyFrame, deorbitTiming, guideAscent, guideDescent, inertialToFixed, latLon, minSafeOrbitHeight,
-  guideHoverTo, noseOf, padLatLon, planAscent, pointFrame, rangeBearing, surfaceReadout, toLocal,
+  groundRangeTo, guideHoverTo, hoverNeed, noseOf, padLatLon, planAscent, pointFrame, rangeBearing, surfaceReadout, toLocal,
   type Aim, type AscentPhase, type AscentPlan, type DescentPhase, type DescentPlan, type Ground, type Pad, type SurfaceSite, type TerrainRange,
 } from './surface';
 import { airLimits, anchorsHold, descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
@@ -320,6 +320,33 @@ export class SurfacePilot {
    * cut the flight into.
    */
   private nextAct = -Infinity;
+  /** The hover path being flown has been checked against her tanks (tooFar); not saved, so a restored one is checked again. */
+  private pathChecked = false;
+
+  /**
+   * About to hover to the aim (the terminal descent, or a floating station's
+   * side approach) from where she is, changing height by dz m: the reason it
+   * cannot be done, or null. Generic (any world, any aim): the ground
+   * distance to the aim against what her tanks have left (surface.ts
+   * hoverNeed). An entry that ends far from its aim, or a pilot started low
+   * and far off, is refused here rather than hovering thousands of km.
+   */
+  private tooFar(dz: number): string | null {
+    const ship = this.ship;
+    const across = groundRangeTo(this.body, this.aim!, ship.t, ship.r);
+    const need = hoverNeed(this.body.def.mu / dot(ship.r, ship.r), across, dz);
+    if (need <= ship.dvLeft) return null;
+    const where = across < 10e3 ? `${(across / 1e3).toFixed(1)} km` : `${Math.round(across / 1e3).toLocaleString('en')} km`;
+    return `${where} from ${this.name}: too far to hover there on what is left in her tanks (about ${kms(need)}; she has ${kms(ship.dvLeft)}). Climb to orbit first (3)`;
+  }
+
+  /** Give up with the reason (main.ts says it; the pilot has her). */
+  private giveUp(why: string): void {
+    this.done = true;
+    this.failed = why;
+    this.status = why;
+    this.idle = 0;
+  }
 
   /** Deep air, powered and between the guidance's moments: carry on to the next (or the frame's end). True if it did. */
   private holdDeep(t: number): boolean {
@@ -385,6 +412,8 @@ export class SurfacePilot {
       // Low and slow: straight down to it.
       const off = rangeBearing(read.lat, read.lon, aim.lat, aim.lon, R).range;
       if (off > 3000) throw new Error(`${name} is ${(off / 1e3).toFixed(1)} km away: too far to hover across; climb to orbit first`);
+      const need = hoverNeed(mu / dot(ship.r, ship.r), off, read.altitude);
+      if (need > ship.dvLeft) throw new Error(`${name} is ${(off / 1e3).toFixed(1)} km away: too far to hover there on what is left in her tanks (about ${kms(need)}; she has ${kms(ship.dvLeft)}); climb to orbit first`);
       phase = 'terminal';
     } else {
       const el = elementsFromState(ship.r, ship.v, mu, ship.t);
@@ -668,6 +697,15 @@ export class SurfacePilot {
   private pathStep(t: number): void {
     const ship = this.ship, c = ship.controls, P = this.path!, aim = this.aim!;
     const pt = P.pts[P.i];
+    if (!this.pathChecked) {
+      this.pathChecked = true;
+      if (this.mode === 'land') {
+        const fr = pointFrame(this.body, aim.lat, aim.lon, aim.groundRadius, ship.t);
+        const h = dot(sub(ship.r, fr.origin), fr.up) - ship.gearNow.foot;
+        const why = this.tooFar(h - Math.min(...P.pts.slice(P.i).map((q) => q.z)));
+        if (why) return this.giveUp(why);
+      }
+    }
     const s = { t: ship.t, r: { ...ship.r }, v: { ...ship.v }, nose: noseOf(ship.q), drag: ship.airNow ? { ...ship.airNow.accel } : undefined };
     const cmd = guideHoverTo(this.body, aim, vec3(pt.x, pt.y, pt.z), ship.gearNow, ship.accelNow, s, pt.tol);
     if (cmd.done && !ship.landed) {
@@ -929,9 +967,12 @@ export class SurfacePilot {
       if (sd) {
         const hNow = Math.max(sd.hover, dot(sub(ship.r, pointFrame(body, aim.lat, aim.lon, aim.groundRadius, ship.t).origin), unit(ship.r)) - gear.foot);
         this.path = { pts: [{ ...sd.via, z: hNow, tol: 40 }, { ...sd.via, z: sd.hover, tol: 8 }, { x: 0, y: 0, z: sd.hover, tol: 3 }], i: 0, then: 'terminal' };
+        this.pathChecked = false; // pathStep checks it against her tanks first
         this.phase = 'slide';
         return;
       }
+      const why = this.tooFar(Math.max(0, hFeet));
+      if (why) return this.giveUp(why);
       this.phase = 'terminal';
       return;
     }

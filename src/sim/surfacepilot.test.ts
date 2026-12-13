@@ -215,6 +215,14 @@ describe('the Ship over real ground, by hand', () => {
     return { ship, fr };
   }
 
+  it('the landing autopilot, started low over a pad, refuses a hover her tanks cannot make (any world: surface.ts hoverNeed)', () => {
+    const full = hovering(2000).ship;
+    expect(() => SurfacePilot.land(full, moon, { kind: 'pad', site: 'midbay', pad: MIDBAY.pads[0].id })).not.toThrow();
+    const dry = hovering(2000).ship;
+    dry.dvSpent = dry.dvCapacity - 50;
+    expect(() => SurfacePilot.land(dry, moon, { kind: 'pad', site: 'midbay', pad: MIDBAY.pads[0].id })).toThrow(/too far to hover there on what is left in her tanks/);
+  });
+
   it('is not wrecked by the mean radius: Midbay lies 680 m below it, and she may hover there', () => {
     const { ship } = hovering(300);
     expect(len(ship.r)).toBeLessThan(R); // below the mean radius

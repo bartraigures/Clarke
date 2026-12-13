@@ -368,8 +368,9 @@ export const MOON_TERRAIN: TerrainRange = { min: -8593, max: 10448 };
  * ground reaches terrain.max: the peaks plus a margin (5 km, or 0.5% of the
  * radius if more). The ship's physics treats the body as a smooth ball; this
  * is what keeps an autopilot out of the mountains. Moon: 19.1 km.
+ * (Airless half of sim/loworbit.ts lowestOrbit, which adds the air.)
  */
-export function minSafeOrbitHeight(body: Body, terrain: TerrainRange = { min: 0, max: 0 }): number {
+export function minSafeOrbitHeight(body: Pick<Body, 'def'>, terrain: TerrainRange = { min: 0, max: 0 }): number {
   return Math.max(0, terrain.max) + Math.max(5000, 0.005 * body.def.radius);
 }
 
@@ -1083,6 +1084,27 @@ export function guideHoverTo(body: Body, aim: Aim, to: Vec3, gear: Gear, A: numb
   const lift = s.nose ? Math.max(0.5, dot(s.nose, fr.up)) : aL.z / len(aL);
   const done = Math.hypot(off, dz) < tol && len(u) < 1;
   return { dir, throttle: clamp(aL.z / lift / A, 0, 1), off, dz, done };
+}
+
+/**
+ * Rough delta-v (m/s) to hover `across` m over the ground and `dz` m up or
+ * down on the main drive, as guideHoverTo and the terminal descent fly it:
+ * gravity held all the way across at guideHoverTo's top speed (20 m/s), the
+ * height changed at least at the cost of a fall from it (sqrt(2 g dz)),
+ * starting and stopping, and a minute's settling at the end. Generous on
+ * purpose: it is the bar a landing autopilot must clear before it commits to
+ * a hover, so that one started far from its aim (5,858 km off a floating
+ * station once) is refused instead of draining her tanks on the way.
+ * Generic: any world, from its gravity g (m/s^2) where she is.
+ */
+export function hoverNeed(g: number, across: number, dz = 0): number {
+  return g * (Math.max(0, across) / 20 + 60) + Math.sqrt(2 * g * Math.abs(dz)) + 40;
+}
+
+/** Ground distance (m, along the surface at the aim's ground radius) from where she is over the body to the aim. */
+export function groundRangeTo(body: Body, aim: Aim, t: number, r: Vec3): number {
+  const ll = latLon(inertialToFixed(body, t, r).r);
+  return rangeBearing(ll.lat, ll.lon, aim.lat, aim.lon, aim.groundRadius).range;
 }
 
 /**

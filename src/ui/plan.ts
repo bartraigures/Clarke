@@ -6,6 +6,7 @@ import { PUSH_DIRS, PUSH_WINDOW, isPushDirName, pushWindow, type PushDirName } f
 import { PACKET_TANK, fullPropellant } from '../sim/trade';
 import { fmtDist, fmtDuration, fmtSpeed } from './format';
 import { airDip, airDipText } from '../sim/airsafe';
+import { landerDv } from '../sim/loworbit';
 
 type Axis = 'prograde' | 'normal' | 'radial';
 const AXES: [Axis, string][] = [['prograde', 'Prograde'], ['normal', 'Normal'], ['radial', 'Radial']];
@@ -68,6 +69,47 @@ export interface Destination {
   standoffKm?: number;
   /** A ringed planet: the named places in its rings (radius from its centre, km), for the ring orbit. */
   rings?: { name: string; km: number }[];
+  /** A planet or moon: its lowest safe orbit (sim/loworbit.ts), the floor the autopilot keeps. Asked for only when shown (the first ask samples the world's relief). */
+  low?: () => LowestChoice;
+}
+
+/** The lowest safe orbit at a destination, as the panel shows it. */
+export interface LowestChoice {
+  /** Lowest safe height, whole km rounded up (sim/loworbit.ts lowestOrbitKm). */
+  km: number;
+  /** What sets it: the air (its top plus margin) or the ground (highest peaks plus margin). */
+  by: 'air' | 'peaks';
+  /** The world's mu (m^3/s^2) and radius (m), for a lander's delta-v. */
+  mu: number;
+  radius: number;
+  /** In plain words, where an orbit that low meets the world's rings (none: no rings). */
+  rings?: string;
+}
+
+/** Ideal delta-v (m/s) for a lander from a circular orbit at height h (m) down to rest on the ground; the climb back is the same. */
+const landerDvAt = (low: LowestChoice, h: number) => landerDv(low.mu, low.radius, low.radius + h);
+
+/**
+ * The line under the orbit height: below the lowest safe orbit, what the
+ * autopilot will do instead; above it, roughly what a lander would save
+ * each way from the lowest; and whether that low an orbit meets the rings.
+ */
+export function lowestNote(low: LowestChoice, typedKm: number): { text: string; warn: boolean } {
+  const parts: string[] = [];
+  let warn = false;
+  const why = low.by === 'air' ? 'above the air' : 'above the highest peaks';
+  if (typedKm < low.km) {
+    warn = true;
+    parts.push(`Below the lowest safe orbit (${low.km.toLocaleString('en')} km, ${why}): the autopilot will stop at ${low.km.toLocaleString('en')} km.`);
+  } else {
+    const save = landerDvAt(low, typedKm * 1e3) - landerDvAt(low, low.km * 1e3);
+    if (save >= 5) {
+      const each = low.by === 'air' ? 'on each climb back up' : 'each way';
+      parts.push(`Lowest safe ${low.km.toLocaleString('en')} km (${why}): from there a lander needs about ${Math.round(save).toLocaleString('en')} m/s less ${each}.`);
+    } else parts.push(`Lowest safe orbit (${why}).`);
+  }
+  if (low.rings) parts.push(low.rings);
+  return { text: parts.join(' '), warn };
 }
 
 /** The Go to menu's entries for your own ships (sim/rendezvous.ts shipsToMeet), under their own heading. */
@@ -134,8 +176,10 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     </div>
     <div class="row" data-for="orbit"><label>Orbit</label>
       <select id="plan-shape"><option value="c">Circular</option><option value="e">Elliptical</option><option value="r" title="A circular orbit in the ring plane, moving with the ring pieces, a few tens of metres from the plane: drift among them and take them with the grapple (5)">Ring orbit</option></select>
-      <span id="plan-altbox"><input id="plan-alt" type="number" min="0" step="10" title="Height above the surface (the low point, if elliptical)"> km</span>
+      <span id="plan-altbox"><input id="plan-alt" type="number" min="0" step="10" title="Height above the surface (the low point, if elliptical)"> km
+        <button id="plan-low" title="Use the lowest safe orbit: above the highest peaks, or above the air with the margin the autopilot keeps. Park a big ship there and her landers spend less going down and back up"></button></span>
     </div>
+    <div class="out" data-for="lownote" id="plan-lownote" style="white-space:normal;line-height:1.4;margin:0 0 4px"></div>
     <div class="row" data-for="ring"><label>In the rings</label>
       <select id="plan-ringat" title="Where in the rings: the named places of the ring profile (the gaps hold only dust)"></select>
       <input id="plan-ringkm" type="number" min="0" step="10" title="Distance from the planet's centre, km"> km
@@ -222,6 +266,28 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
   const shape = el.querySelector<HTMLSelectElement>('#plan-shape')!;
   const altIn = el.querySelector<HTMLInputElement>('#plan-alt')!;
   const apIn = el.querySelector<HTMLInputElement>('#plan-ap')!;
+  const lowBtn = el.querySelector<HTMLButtonElement>('#plan-low')!;
+  const lowOut = el.querySelector<HTMLElement>('#plan-lownote')!;
+  /** The lowest-orbit button and note for the chosen destination (hidden where there is none, or no orbit height to type). */
+  const syncLow = () => {
+    const d = hooks.destinations[Number(dest.value)];
+    const low = d && !d.station && !d.star && !d.surface && shape.value !== 'r' ? d.low?.() : undefined;
+    lowBtn.style.display = low ? '' : 'none';
+    lowOut.style.display = low ? '' : 'none';
+    if (!low) return;
+    lowBtn.textContent = `lowest: ${low.km.toLocaleString('en')} km`;
+    const n = lowestNote(low, Math.max(0, Number(altIn.value) || 0));
+    lowOut.textContent = n.text;
+    lowOut.classList.toggle('warn', n.warn);
+  };
+  lowBtn.addEventListener('click', () => {
+    const low = hooks.destinations[Number(dest.value)]?.low?.();
+    if (!low) return;
+    altIn.value = String(low.km);
+    if (shape.value === 'e' && Number(apIn.value) < low.km) apIn.value = String(low.km);
+    syncLow();
+  });
+  altIn.addEventListener('input', syncLow);
   const standoffIn = el.querySelector<HTMLInputElement>('#plan-standoff')!;
   const ringAt = el.querySelector<HTMLSelectElement>('#plan-ringat')!;
   const ringKm = el.querySelector<HTMLInputElement>('#plan-ringkm')!;
@@ -281,6 +347,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     const dockOpt = holdSel.querySelector<HTMLOptionElement>('option[value="d"]')!;
     dockOpt.hidden = dockOpt.disabled = !d.ports;
     if (reset) holdSel.value = d.ports ? 'd' : 'h';
+    syncLow();
   };
   dest.addEventListener('change', () => syncArrival(true));
   shape.addEventListener('change', () => syncArrival(false));

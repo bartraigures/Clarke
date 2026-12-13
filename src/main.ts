@@ -29,7 +29,8 @@ import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import type { TileInfo } from './render/tilemath';
 import { attachExhaust, carrierDrive } from './render/plume';
 import { createReentry, type ReentryInput } from './render/reentry';
-import { createPlanPanel, shipDestinations, type ArrivalChoice, type Destination } from './ui/plan';
+import { createPlanPanel, shipDestinations, type ArrivalChoice, type Destination, type LowestChoice } from './ui/plan';
+import { lowestOrbit, lowestOrbitKm, ringCrossing } from './sim/loworbit';
 import { createSky } from './render/sky';
 import { buildStation, spinStation } from './render/station';
 import { createDockingDisplay } from './ui/docking';
@@ -2239,6 +2240,7 @@ function destinationList(): Destination[] {
       surface: false,
       // A ringed planet: the ring orbit and its named places (sim/ringorbit.ts).
       rings: hasRings(b) && rings.get(b.def.id) ? ringPresets(rings.get(b.def.id)!) : undefined,
+      low: b.soi > 0 ? () => lowestChoice(b) : undefined,
       ...heading(t),
       pos: place(b),
       text: `${b !== t ? '   ' : ''}${mark(b)}${b.def.name}${sub ? ` (${t.def.name})` : ''}`,
@@ -2261,6 +2263,24 @@ function destinationList(): Destination[] {
   meetable = shipsToMeet(fleet, (b) => sysOf(b) === here());
   list.push(...shipDestinations(meetable));
   return list;
+}
+/**
+ * The plan panel's lowest safe orbit at a planet or moon (sim/loworbit.ts: the
+ * floor the autopilot keeps), and whether an orbit that low meets its rings.
+ */
+function lowestChoice(b: Body): LowestChoice {
+  const lo = lowestOrbit(b.def), R = b.def.radius;
+  // A small body whose sphere of influence is too tight for the margin (Bennu, Apophis, Proteus): the autopilot
+  // orbits as low as the sphere allows (sim/autopilot.ts planLegRaw), so that is the lowest offered.
+  const cap = Math.max(0.4 * b.soi, 1.06 * R) - R;
+  const km = lo.height > cap ? Math.floor(cap / 100) / 10 : lowestOrbitKm(b.def);
+  const c = hasRings(b) ? ringCrossing(b.def.rings, R + km * 1e3, rings.get(b.def.id)?.regions) : null;
+  const up = (r: number) => `${Math.round((r - R) / 1e3).toLocaleString('en')} km up`;
+  const note = !c ? undefined
+    : c.where === 'inside' ? `That low she passes inside the rings (they begin ${up(c.inner)}): clear of them.`
+    : c.where === 'in' ? `That low an inclined orbit crosses the ${c.region ?? 'rings'} twice an orbit: ring pieces can hit her (keep to a gap, the ring plane, or go higher than ${up(c.outer)}).`
+    : undefined;
+  return { km, by: lo.by, mu: b.def.mu, radius: R, rings: note };
 }
 /** The ships listed in the Go to menu, after the bodies, sites and star orders (sim/rendezvous.ts shipsToMeet). */
 let meetable: ReturnType<typeof shipsToMeet> = [];
