@@ -280,6 +280,8 @@ export function buildStarSystem(cat: Catalogue, star: Star): BodyDef[] {
     mu: starMu,
     radius: est.radius,
     color: rgbNumber(temperatureColour(est.temp)),
+    // The heat its ships take from it (heat.ts sunlightAt): its own light, not a main-sequence star's of its mass.
+    luminosity: est.lum,
   };
 
   // Planets, sorted outward.

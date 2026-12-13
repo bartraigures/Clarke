@@ -112,6 +112,13 @@ export interface BodyDef {
   spinAxis?: Vec3;
   /** For a catalogue planet: its kind words (stars.ts classify) and equilibrium temperature, K, for painting its surface. */
   surface?: { kind: string; temp: number | null };
+  /**
+   * For a star: its bolometric luminosity, Suns (a generated system's, from
+   * the catalogue: starsystem.ts estimateStar). Absent: from its mass on the
+   * main sequence (heat.ts starLuminosity), which is far too bright for a
+   * white dwarf.
+   */
+  luminosity?: number;
 }
 
 const D = Math.PI / 180;

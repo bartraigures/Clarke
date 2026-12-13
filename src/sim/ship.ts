@@ -2110,6 +2110,44 @@ export class Ship {
     }
   }
 
+  /**
+   * A copy of her to fly ahead on (a climb flown in advance, surfacepilot.ts):
+   * her build and her hooks shared, her state her own, so nothing done to the
+   * copy touches her. Bodies are shared too (the copy only reads them).
+   */
+  twin(): Ship {
+    const c = Object.create(Ship.prototype) as Ship;
+    Object.assign(c, this);
+    // Everything flying changes in place gets its own object before the state is copied over.
+    const m = c as unknown as Record<string, unknown>;
+    m.r = vec3();
+    m.v = vec3();
+    m.w = vec3();
+    m.controls = { thrust: vec3(), torque: vec3(), fine: false, hold: true, main: 0 };
+    m.parts = { ...this.parts };
+    m.sun = { ...this.sun };
+    m.airPeak = { ...this.airPeak };
+    m.airLosses = [];
+    m.airNow = null;
+    m.pairEvent = null;
+    const known = new Map<string, Body>([[this.parent.def.id, this.parent]]);
+    if (this.docked) known.set(this.docked.station.def.id, this.docked.station);
+    if (this.habitat) known.set(this.habitat.def.id, this.habitat);
+    c.restore(this.snapshot(), (id) => {
+      const b = known.get(id);
+      if (!b) throw new Error(`twin: no body ${id}`);
+      return b;
+    });
+    // restore leaves these as a load would; the copy goes on as she is.
+    c.heat = { ...this.heat };
+    c.heatThrottle = this.heatThrottle;
+    c.skin = { T: { ...this.skin.T }, Q: { ...this.skin.Q }, abl: this.skin.abl, t: this.skin.t };
+    c.ablPending = this.ablPending;
+    Object.assign(c.controls, { fine: this.controls.fine, hold: this.controls.hold, main: this.controls.main });
+    c.version = 0;
+    return c;
+  }
+
   /** The ship's state as plain JSON-safe data, bodies named by id. */
   snapshot(): ShipSnapshot {
     const c = (p: Vec3): Vec3 => ({ x: p.x, y: p.y, z: p.z });
