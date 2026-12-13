@@ -15,7 +15,11 @@
 //     N(>D) = A (D / 0.3)^-2.5        0.3 m .. 14 m
 //   (the steep power law measured on the Moon and Mars), A by what the ground
 //   is (regolith 0.01 /m^2, about the Surveyor counts on lunar maria; bare
-//   rock 0.025, ice 0.003, basalt 0.015, dust 0.002, snow 0.0008, soil
+//   rock 0.025, ice 0.003, basalt 0.015, a desert's ground 0.02 (as regolith) under thin or
+//   no air (a lag of stones the wind has stripped the fines from: the Viking,
+//   Pathfinder and Spirit sites; real rock cover there is 5-20%, about
+//   x15 this; the drawn budget's limit) and 0.002 under thick air (dunes
+//   and drifts bury them), snow 0.0008, soil
 //   0.004), times the place: near a fresh
 //   crater's rim up to x3.5 (ejecta blocks, worldground.ts PointInfo.rim),
 //   on slopes up to x3.5 (blocks shed down them), on a level plain (a mare)
@@ -44,7 +48,7 @@ import { offsetLatLon, rangeBearing, type Ground, type SurfaceSite } from './sur
 import { hash4, remix, smooth } from './paintcore';
 import { BASE_KEEPOUT } from './baseworks';
 import { inSiteDisc } from './apollo11';
-import { groundFor, worldOf, type Material, type PointInfo } from './worldground';
+import { airClassOf, groundFor, worldOf, type Material, type PointInfo } from './worldground';
 import { groundCover } from './groundcover';
 
 const D = Math.PI / 180;
@@ -69,8 +73,10 @@ export const SITE_CLEAR = 150;
 const DENSITY: Record<Material, number> = { regolith: 0.02, rock: 0.025, ice: 0.003, lava: 0, water: 0, soil: 0.004, snow: 0.0008, sand: 0.0005, sea: 0 };
 /** Basalt worlds: their 'rock' is lava crust, blockier than regolith but not a cliff. */
 const BASALT = 0.015;
-/** Dusty deserts: fewer, half-buried. */
+/** Deserts under thick air: fewer, half-buried in dunes and drifts. */
 const DUST = 0.002;
+/** Deserts under thin air or none (Mars): stony plains, the wind's lag (see the header). */
+const STONY = 0.02;
 
 export interface Rock {
   /** Stable id within the body: cell and index. */
@@ -137,6 +143,8 @@ export class RockField {
   private readonly R: number;
   private readonly basalt: boolean;
   private readonly dust: boolean;
+  /** A desert under thin air or none: stony (STONY), from the world's type and air (no world named). */
+  private readonly stony: boolean;
   /** Under a ground cover (sim/groundcover.ts: vegetation, sand sheets, snow fields): fewer stones show, except on slopes. */
   private readonly coverRocks: number;
   private readonly info: PointInfo = { material: 'rock', craterFloor: 0, plain: 0, volcano: 0, canyon: 0, shore: 1 };
@@ -155,6 +163,7 @@ export class RockField {
     this.R = w.R;
     this.basalt = w.type === 'lava' || def.id === 'io';
     this.dust = w.type === 'desert';
+    this.stony = this.dust && airClassOf(def) !== 'thick';
     this.coverRocks = groundCover(def)?.rocks ?? 1;
   }
 
@@ -230,7 +239,7 @@ export class RockField {
     let material = this.info.material;
     if (material === 'regolith' && slope > 30) material = 'rock';
     const rim = this.info.rim ?? 0, plain = this.info.plain;
-    let A = this.dust && material === 'regolith' ? DUST : this.basalt && material === 'rock' ? BASALT : DENSITY[material];
+    let A = this.dust && material === 'regolith' ? (this.stony ? STONY : DUST) : this.basalt && material === 'rock' ? BASALT : DENSITY[material];
     A *= (0.5 + 2 * Math.min(1, rim)) * (1 + 2.5 * smooth(8, 30, slope)) * (1 - 0.4 * Math.min(1, plain));
     if (this.coverRocks !== 1 && material !== 'rock') A *= this.coverRocks + (1 - this.coverRocks) * smooth(8, 30, slope);
     // Levelled round a site: cleared (the apron itself is kept empty rock by rock).

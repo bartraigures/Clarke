@@ -13,7 +13,7 @@ import {
   smoothstep, texture, uniform, uv, vec2, vec3, vec4,
 } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
-import { METER, NIGHT, adaptExposure, apparentSize, beaconFlash, dayBase, exposureFor, floodIntensity, meteredExposure, nightGain, spool } from './fxmath';
+import { METER, NIGHT, adaptExposure, apparentSize, beaconFlash, dayBase, exposureFor, floodIntensity, meteredExposure, nightGain, skyCap, spool } from './fxmath';
 import { colourUniform, exhausts, plumeFx } from './plume';
 import { reentryFx } from './reentry';
 
@@ -69,6 +69,9 @@ export interface ExposureContext {
   /** By day: the sunlight on level ground with the sun overhead, as three shades it (sun intensity / pi), and the sine of the sun's elevation there. */
   sunFlat?: number;
   sunSine?: number;
+  /** By day under an air: its skylight on the ground (ambient intensity / pi), and the zenith's luminance as drawn (before exposure). */
+  skyFlat?: number;
+  skyZenith?: number;
 }
 
 const DEFAULTS: FxSettings = {
@@ -144,6 +147,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
       sceneColour = scenePass.getTextureNode('output');
       bloomNode = bloom(sceneColour, bStrength, bRadius, bThreshold);
       meterTex.value = scenePass.getTexture('output');
+      meterDepth.value = scenePass.getTexture('depth');
       bloomNode.smoothWidth.value = 0.8;
       pipeline = new THREE.RenderPipeline(renderer);
       bloomOn = null;
@@ -182,6 +186,9 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
   // every negative log (all luminance under 1) back as 0 (S1's meter: meanLog 0 at Tranquility Base).
   const METER_W = 64, METER_H = 36, METER_TAPS = 4, METER_EVERY = 8;
   const meterFloor = uniform(1e-3);
+  // The scene's depth: where nothing was drawn (cleared to 1: the sky dome and the stars write none) is sky, and is not
+  // metered (2026-12-13: at Mars the bright dusty sky counted as sunlit ground, lit 0.9998, and set the exposure).
+  const meterDepth = texture(new THREE.DepthTexture(1, 1));
   const meterTarget = new THREE.RenderTarget(METER_W, METER_H, { type: THREE.FloatType, depthBuffer: false, generateMipmaps: false });
   const meterTex = texture(new THREE.Texture());
   const meterMat = new THREE.MeshBasicNodeMaterial({ fog: false, depthTest: false, depthWrite: false });
@@ -191,7 +198,8 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
       for (let j = 0; j < METER_TAPS; j++) {
         const off = vec2(((i + 0.5) / METER_TAPS - 0.5) / METER_W, ((j + 0.5) / METER_TAPS - 0.5) / METER_H);
         const L = dot(meterTex.sample(uv().add(off)).rgb, vec3(0.2126, 0.7152, 0.0722));
-        const lit = select(L.greaterThan(meterFloor), float(1), float(0));
+        const ground = meterDepth.sample(uv().add(off)).r.lessThan(0.99999);
+        const lit = select(L.greaterThan(meterFloor).and(ground), float(1), float(0));
         sum = sum.add(log(max(L, meterFloor).div(meterFloor)).mul(lit)) as unknown as THREE.Node<'float'>;
         n = n.add(lit) as unknown as THREE.Node<'float'>;
       }
@@ -504,9 +512,11 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
         extra = nightGain(ctx.planetshine, settings.nightCap);
       } else {
         // By day: from the sunlight on the ground (sunlit regolith a middle grey), then the screen's reading if fresh.
-        const base = dayBase(prior, ctx.sunFlat ?? 0, ctx.sunSine ?? 0);
+        const base = skyCap(dayBase(prior, ctx.sunFlat ?? 0, ctx.sunSine ?? 0, ctx.skyFlat ?? 0), prior, ctx.skyZenith ?? 0);
         meterFloor.value = (METER.floor * METER.key) / base;
         want = clock - meterReading.at < 1 ? meteredExposure(base, meterReading.meanLog, meterReading.lit) : base;
+        // The sky's cap holds after the screen's correction too.
+        want = skyCap(want, prior, ctx.skyZenith ?? 0);
         day.base = base;
         day.want = want;
       }

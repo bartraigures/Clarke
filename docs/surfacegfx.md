@@ -757,3 +757,52 @@ Browser checks: Tranquility Base, `space.apollo.view('eagle-east')` and `'blast'
 shadows black; `space.fx.metered`: `reads` rising, `meanL` about 0.03-0.1, `shownL` within 0.1-0.25, `exposure` about
 2-4. Repeat at `space.surface.daylight(10)` and `(60)`. `space.fx.timings`: `gpuMs` null with a `gpuNote` on Apple
 GPUs; `space.surface.governor()` should stay on rung 0 at 120 fps.
+
+### Mars from a rover (2026-12-13)
+
+Seen at Fairlead Strand from a rover 1.4 km NE of pad 6 at a 26° sun: sky near-white, ground a flat salmon plane
+(detail `ready: false` after 45 s of making, rocks near 0, far 4), 65 fps (Moon 93-120), SLIDING at 2 km/h.
+
+- **Ground detail never became ready, on any world** (`grounddetail.ts style`): main.ts sets the style every frame;
+  a second call with the same style dropped the mix under way and started it again, so on its 3 ms-a-frame budget it
+  never finished. The detail has most likely been missing in the browser since the third detail pass; the 45 s of
+  "making" was 3 ms of CPU every frame spent restarting. Now a mix under way for the same style carries on (Moon about
+  1 s of work once, then any other world about 40 ms). Test: `grounddetail.test.ts` "becomes ready on a frame budget".
+  **This changes every world's close-up look and its frame time** (the detail shader now actually runs): S0's
+  baselines were measured without it and should be taken again.
+- **Rocks on Mars**: deserts under thin air or none (from the world's type and air class) now take 0.02 rocks/m² over
+  0.3 m (as lunar regolith; was 0.002, the thick-air dune figure). Real Mars landing sites have 5-20% rock cover, about
+  15 times this; more is past the rock layer's budget (the budget test's rim case). Also: no rocks within a base's
+  apron plus 150 m, thinned to 0.3 out to apron + 2 km (Fairlead Strand's apron is 1.5 km): the rover at 1.4 km was on
+  cleared ground. Headless counts within 200 m of a point 3 km and 10 km out: Mars 1,581 and 1,843 (were about 115
+  and 133); the Moon 1,015 and 1,250.
+- **The sky counted as ground in the meter**: now pixels with nothing drawn in the depth buffer (the sky dome and the
+  stars write none) are left out (`lit` is the share of the screen that is sunlit ground).
+- **Exposure under a dusty sky**: the day base ignored the skylight (on Mars at 26° the sky gives the ground more
+  light than the sun does: direct 0.36 x sin 26° = 0.16 of full sun, sky 0.24) and so asked for about 8x, capped at
+  6x the prior. Now the skylight counts (`dayBase(..., sky)`), and under a drawn sky the exposure is capped so the
+  zenith shows at 0.3 after exposure (`skyCap`, about sRGB 165), after the screen's correction too. The sky model
+  itself is unchanged: at 26° its zenith (0.18 of full sun, butterscotch 0.22/0.17/0.12) is about as bright as the
+  horizon at 90° from the sun, darker than the horizon toward the sun (1.9: the aureole), brighter than toward the
+  anti-sun horizon (0.10); this is the dust's forward-scattering phase (g about 0.6) and is what the real Mars sky does
+  at moderate sun. Tested with those figures: zenith sRGB 140-185, ground (albedo 0.25) a darker mid-tone.
+- **fps**: the restart loop above cost 3 ms of CPU every frame on any world with the patch drawn; that is the likeliest
+  share of 65 vs 93. Not measured in a browser here.
+- **Rover SLIDING on level ground**: full throttle on the Light rover asks 2.4 m/s², more than Mars's regolith holds
+  (0.6 x 3.7 = 2.2), so the friction circle clipped it and flagged a slide. Now the drive gives no more than the grip
+  left over from the turn (traction control); SLIDING is for real side slip only. Test in `rover.test.ts`.
+- Not done: the HUD and base-label overlap at the horizon.
+
+Browser repro (the coordinator's): Lighter at Fairlead Strand pad 6 (`space.surface.toOrbit('mars', 300)`,
+`space.surface.landAtPad()`, warp to touchdown), `space.rover.give()`, `space.rover.deploy()`, then drive at least
+3 km from the pad (`space.rover.drive(1, -0.05, 0)` about 60 s at 8 m/s; at 1.4 km the ground is still the base's
+cleared ground), `space.surface.daylight(25)`. Expect:
+- `space.surface.ground().detail.ready` true within about 2 s of the patch appearing, `makingMs` about 1,000 or less
+  (once per session).
+- `space.surface.ground().rocks`: near in the tens to hundreds, `drawCalls` up to 3.
+- `space.fx.metered`: `lit` about the ground's share of the screen (0.4-0.6 with the horizon mid-screen, not 1.0),
+  `exposure` about 3.5-4.5 (`base` with the sky cap: 0.3 / zenith, zenith luminance as drawn about 0.077), `shownL`
+  0.12-0.25.
+- The sky butterscotch, brighter toward the sun, not white; the ground a mid-tone with detail and stones.
+- No SLIDING while driving straight on level ground.
+- fps: compare with `space.surface.layers({ detail: false })`: the detail's own cost.

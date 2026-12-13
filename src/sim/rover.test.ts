@@ -81,6 +81,18 @@ describe('traction', () => {
     expect(d).toBeGreaterThan(brakingDistance(8, g, grip.mu + grip.crr) * 0.95);
   });
 
+  it('full throttle from rest on Mars: traction control, no SLIDING on level ground (seen 2026-12-13 at Fairlead Strand)', () => {
+    const mars = world({ R: 3389.5e3, mu: 4.2828e13 });
+    const s = rover(mars);
+    let slid = false;
+    for (let i = 0; i < 600; i++) {
+      run(s, mars, drive(1, -0.05), 1 / 60);
+      slid ||= s.sliding;
+    }
+    expect(slid).toBe(false);
+    expect(s.vf).toBeGreaterThan(5);
+  });
+
   it('slides in a turn too tight for her speed, not in one she can hold', () => {
     const moon = world(MOON);
     const slow = rover(moon);
