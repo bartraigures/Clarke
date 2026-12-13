@@ -236,7 +236,7 @@ export function sunlightAt(parent: Body, r: Vec3, t: number): { d: number; L: nu
     x += tmp.x; y += tmp.y; z += tmp.z;
     b = b.parent;
   }
-  return { d: Math.hypot(x, y, z), L: b.def.kind === 'star' ? starLuminosity(b.def.mu) : 0 };
+  return { d: Math.hypot(x, y, z), L: b.def.kind === 'star' ? b.def.luminosity ?? starLuminosity(b.def.mu) : 0 };
 }
 const tmp = { x: 0, y: 0, z: 0 };
 

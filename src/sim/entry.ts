@@ -713,6 +713,29 @@ export interface AirAscentPlan {
    * in place of ENTRY.turnTop (absent: ENTRY.turnTop, from the ground).
    */
   turnTop?: number;
+  /**
+   * Her drag area nose first (subsonic) over twice her mass at lift-off,
+   * m^2/kg: with it the climb knows when it is drag-bound (dragBound) and
+   * goes straight up. Absent (older saves): never.
+   */
+  drag?: number;
+}
+
+/**
+ * Is the climb drag-bound here: her terminal speed nose first V_t so low
+ * against the air's scale height H that a path leaned over falls faster than
+ * the air thins (g H / V_t^2 over AIR_DRAG_BOUND)? Then the crossflow on her
+ * hull takes all her nose can lead by, and only a climb straight up gets her
+ * through. Earth, the Lighter: about 1.3 at the ground (not bound); a 1 g
+ * world with two and a half times Earth's air: about 3.
+ */
+export function dragBound(p: AirAscentPlan, h: number, g: number): boolean {
+  const air = airOf(p.body.def);
+  if (!p.drag || !air || g <= 0) return false;
+  const rho = density(air, h);
+  if (!(rho > 0)) return false;
+  const vt2 = g / (p.drag * rho);
+  return (g * scaleHeight(air, h)) / vt2 > AIR_DRAG_BOUND;
 }
 
 /** Her terminal speed nose first at height h, m/s (k: drag area over twice her mass, m^2/kg). */
@@ -865,7 +888,16 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
     const hold = (mu / (rm * rm)) * dot(unit(s.r), d) + Math.max(0, airAlong) + (capV - V) / 5;
     return lim0(Math.min(thr, Math.max(0.02, hold / accel)));
   };
-  const aligned = (thr: number, dir: Vec3) => (s.nose ? thr * clamp((dot(dir, s.nose) - Math.cos(25 * D)) / (Math.cos(4 * D) - Math.cos(25 * D)), 0, 1) : thr);
+  // Cut back while her nose swings to a new heading. Never cut right off in air the thrusters cannot hold her
+  // against (AIR_RULES.holdQ): unlit, she would swing tail first and fall (the drive's gimbal holds her while it burns).
+  const held = q > AIR_RULES.holdQ;
+  // Drag-bound (dragBound): straight up until the air thins enough to let her lean over.
+  const bound = !p.deep && dragBound(p, rm - p.body.def.radius, mu / (rm * rm) - dot(s.v, pro) ** 2 / rm);
+  const aligned = (thr: number, dir: Vec3) => {
+    if (!s.nose) return thr;
+    const k = clamp((dot(dir, s.nose) - Math.cos(25 * D)) / (Math.cos(4 * D) - Math.cos(25 * D)), 0, 1);
+    return thr * (held ? Math.max(k, AIR_HOLD_THROTTLE) : k);
+  };
   if (p.deep && (phase === 'rise' || phase === 'kick' || phase === 'turn') && height <= p.deep.top) {
     // Deep air: her velocity through the air steered to a climb at her terminal speed (capV),
     // its path angle from upright at the ground down to 20 deg where the air thins (p.deep.top).
@@ -885,8 +917,8 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
     return { dir, throttle: aligned(thr, dir), phase, status, wait: 0 };
   }
   if (phase === 'rise') {
-    if (height >= p.rise) return guideAirAscent(p, 'kick', s, accel, q, airAlong);
-    return { dir: up, throttle: aligned(lim(1, up), up), phase, status: 'Lift-off', wait: 0 };
+    if (height >= p.rise && !bound) return guideAirAscent(p, 'kick', s, accel, q, airAlong);
+    return { dir: up, throttle: aligned(lim(1, up), up), phase, status: height >= p.rise ? `Straight up through the thick of the air, ${(height / 1e3).toFixed(1)} km, ${(q / 1e3).toFixed(1)} kPa` : 'Lift-off', wait: 0 };
   }
   const vz = dot(rel, up), vh = dot(rel, pro);
   const tilt = Math.atan2(Math.max(0, vh), Math.max(1e-3, vz));
@@ -906,12 +938,13 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
       const vhr = Math.max(0, dot(rel, pro)), vzr = dot(rel, up);
       const gam = Math.atan2(vzr, Math.max(1e-3, vhr));
       const x = clamp(height / (p.deep ? p.deep.top : 50e3), 0, 1);
-      const want = 90 * D - (90 * D - 20 * D) * Math.sqrt(x);
-      const room = q > 20e3 ? 4 * D : q > 5e3 ? 8 * D : 20 * D;
+      const room = airRoom(q);
+      // Drag-bound again (bound): back toward upright, as far as the air lets her nose lead.
+      const want = bound ? 90 * D : 90 * D - (90 * D - 20 * D) * Math.sqrt(x);
       const pitch = clamp(gam + 2 * (want - gam), gam - room, gam + room);
       let dir = unit(add(mul(up, Math.sin(pitch)), mul(pro, Math.cos(pitch))));
       dir = unit(add(dir, mul(n, clamp(-vn / 2000 - dot(s.r, n) / 4e6, -0.05, 0.05))));
-      const out = p.deep ? height > p.deep.top : (q < 1000 && height > 30e3) || height > (p.turnTop ?? ENTRY.turnTop);
+      const out = p.deep ? height > p.deep.top : (q < 1000 && height > 30e3) || (height > (p.turnTop ?? ENTRY.turnTop) && !bound);
       if (out) return guideAirAscent(p, 'burn', s, accel, q, airAlong);
       return { dir, throttle: aligned(lim(1, dir), dir), phase, status: `Climbing, ${(height / 1e3).toFixed(1)} km, ${(q / 1e3).toFixed(1)} kPa`, wait: 0 };
     }
@@ -931,7 +964,10 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
     const aH = Math.sqrt(Math.max(0, A * A - aZ * aZ - aN * aN));
     const dir = unit(add(add(mul(up, aZ), mul(pro, aH)), mul(n, aN)));
     const ease = clamp((p.radius - apo) / 20000, 0.02, 1);
-    return { dir, throttle: aligned(lim(ease, dir), dir), phase, status: `Climbing, apoapsis ${((apo - p.body.def.radius) / 1e3).toFixed(1)} km`, wait: 0 };
+    // Still in air too thick for the thrusters to hold her (the turn hands over at ENTRY.turnTop, maybe in it):
+    // the nose kept within what the air allows of her motion through it; drag-bound, leading her path upward.
+    const out = held && bound ? keepToPath(dir, rel, up, pro, n, airRoom(q), 90 * D) : dir;
+    return { dir: out, throttle: aligned(lim(ease, out), out), phase, status: `Climbing, apoapsis ${((apo - p.body.def.radius) / 1e3).toFixed(1)} km`, wait: 0 };
   }
   const vcHere = Math.sqrt(mu / rm);
   const want = mul(pro, vcHere);
@@ -957,6 +993,31 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
     return { dir, throttle: aligned(lim(Math.min(1, dvm / accel)), dir), phase, status: `Circularising, ${dvm.toFixed(0)} m/s`, wait: 0 };
   }
   return { dir: pro, throttle: 0, phase: 'orbit', status: 'In orbit', wait: Infinity };
+}
+
+/** The share of full thrust the climb keeps lit, at least, in air the thrusters cannot hold her against (AIR_RULES.holdQ). */
+export const AIR_HOLD_THROTTLE = 0.3;
+
+/** How far the climb lets her nose lead her motion through air of dynamic pressure q, rad. */
+export const airRoom = (q: number): number => (q > 20e3 ? 4 * D : q > 5e3 ? 8 * D : 20 * D);
+
+/** The climb is drag-bound (dragBound) above this g H / V_t^2. */
+export const AIR_DRAG_BOUND = 2;
+
+/**
+ * A direction for her nose kept within `room` of her motion through the air
+ * (rel), and no lower over the horizontal than `floor` (in the up/pro plane;
+ * out of plane parts kept).
+ */
+function keepToPath(dir: Vec3, rel: Vec3, up: Vec3, pro: Vec3, n: Vec3, room: number, floor: number): Vec3 {
+  const vz = dot(rel, up), vh = Math.max(1e-3, dot(rel, pro));
+  const gam = Math.atan2(vz, vh);
+  const dz = dot(dir, up), dh = dot(dir, pro), dn = dot(dir, n);
+  const elev = Math.atan2(dz, Math.max(1e-6, dh));
+  const lo = Math.min(gam + room, Math.max(gam - room, floor));
+  const e = clamp(elev, lo, Math.max(lo, gam + room));
+  const m = Math.hypot(dz, dh) || 1;
+  return unit(add(add(mul(up, m * Math.sin(e)), mul(pro, m * Math.cos(e))), mul(n, dn)));
 }
 
 /** The air's push against her nose (her axis), m/s^2 (positive: pressing her back along it, as on the climb). */
