@@ -93,7 +93,7 @@ describe('cloud optics', () => {
 });
 
 describe('cloud decks as data', () => {
-  it('Venus: sulphuric decks between 47.5 and 70 km, some 27 deep, hazes above and below; no other Sol world has any', () => {
+  it('Venus: sulphuric decks between 47.5 and 70 km, some 27 deep, hazes above and below; no other Sol world with ground has any (the giants\' come from the condensation rule: sim/condense.test.ts)', () => {
     const v = airOf(sol('venus'))!;
     expect(v.clouds!.length).toBeGreaterThanOrEqual(3);
     const total = v.clouds!.reduce((a, l) => a + l.tau, 0);
@@ -101,7 +101,7 @@ describe('cloud decks as data', () => {
     expect(total).toBeLessThan(40);
     expect(deckTop(v.clouds!)).toBe(70e3);
     expect(Math.min(...v.clouds!.filter((l) => l.tau >= 1).map((l) => l.base))).toBe(47.5e3);
-    for (const id of ['earth', 'mars', 'titan', 'jupiter', 'pluto']) expect(airOf(sol(id))!.clouds ?? []).toEqual([]);
+    for (const id of ['earth', 'mars', 'titan', 'pluto']) expect(airOf(sol(id))!.clouds ?? []).toEqual([]);
   });
 
   it('a hot crushing CO2 world gets a deck placed by pressure as Venus\'s; a temperate or cold one none', () => {
@@ -116,14 +116,14 @@ describe('cloud decks as data', () => {
     expect(generatedClouds(airOf(sol('earth'))!, 737)).toEqual([]); // not CO2, not crushing
   });
 
-  it('generated worlds: hot rocky worlds with thick CO2 air carry decks from their own air, none elsewhere', () => {
+  it('generated worlds: hot rocky worlds with thick CO2 air carry decks from their own air, none elsewhere (giants aside: sim/condense.ts)', () => {
     const cat = JSON.parse(readFileSync('public/data/stars.json', 'utf8')) as Catalogue;
     const near = cat.stars.filter((s) => s.pc !== null).sort((a, b) => a.pc! - b.pc!);
     let decks = 0, others = 0;
     for (const star of near.slice(0, 200)) {
       for (const def of buildStarSystem(cat, star)) {
         const a = def.kind === 'star' ? null : airOf(def);
-        if (!a) continue;
+        if (!a || a.bottomless) continue;
         if (a.clouds?.length) {
           decks++;
           expect(a.gas).toBe('co2');

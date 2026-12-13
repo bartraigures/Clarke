@@ -41,6 +41,7 @@ import { columnField, combine, diffuseRadiance, extinctionAt, horizonMu, slantDe
 import { worldOf } from '../sim/worldground';
 import { temperatureColour } from '../sim/stars';
 import type { BodyDef } from '../sim/sol';
+import { surfaceRadius } from '../sim/spheroid';
 
 /**
  * A world's sky: Rayleigh and haze extinction at the ground, /m (r, g, b),
@@ -65,7 +66,28 @@ export interface SkyGas {
   groundAlbedo: number;
   /** The air record itself (its pressure gives the gas column over any height). */
   air?: Air;
+  /**
+   * The sky's ground, m over the body's surface (its 1 bar level for a
+   * giant): 0 for worlds with ground. A giant (aero.ts `bottomless`) has
+   * none, so its sky is drawn over a floor below its deepest deck (FLOOR:
+   * twice the pressure at that deck's base, within the air table), and the
+   * heights here (the decks, `air`'s table) are over that floor.
+   */
+  floor: number;
 }
+
+/** A giant's sky floor: this many times the pressure at the deepest deck's base. */
+const FLOOR_PRESSURE = 2;
+
+/**
+ * A giant's band colour at a latitude (linear RGB, any scale), as main.ts
+ * reads it from the planet's photograph: it stains the decks under the
+ * ceiling (docs/jupiter.md 4: the NH4SH floor takes the belt's tan, the
+ * ammonia ceiling the zone's white). Null: the decks' own colours.
+ */
+export type BandColour = [number, number, number] | null;
+/** How strongly the band colour stains each deck's single-scattering albedo: the deepest decks most. */
+const BAND_STAIN = { deep: 0.03, top: 0.004 };
 
 /** The scene's sunlight intensity for full sunlight (main.ts sunLight): a white Lambert panel facing the sun draws at LIGHT_UNIT / pi. */
 export const LIGHT_UNIT = 3.2;
@@ -128,16 +150,51 @@ export function starTint(T: number): [number, number, number] {
  * none (or air too thin to see).
  */
 const SKY_CACHE = new Map<string, { def: BodyDef; k: number; sky: SkyGas | null }>();
-export function skyOf(def: BodyDef, starK = 5772): SkyGas | null {
-  const hit = SKY_CACHE.get(def.id);
+export function skyOf(def: BodyDef, starK = 5772, band: BandColour = null): SkyGas | null {
+  const key = band ? `${def.id}|${band.map((x) => x.toFixed(3)).join()}` : def.id;
+  const hit = SKY_CACHE.get(key);
   if (hit && hit.def === def && hit.k === starK) return hit.sky;
-  const sky = makeSky(def, starK);
-  SKY_CACHE.set(def.id, { def, k: starK, sky });
+  const sky = makeSky(def, starK, band);
+  if (band && SKY_CACHE.size > 256) SKY_CACHE.clear();
+  SKY_CACHE.set(key, { def, k: starK, sky });
   return sky;
 }
-function makeSky(def: BodyDef, starK: number): SkyGas | null {
-  const air = airOf(def);
-  if (!air) return null;
+
+/** A giant's air seen from a floor `floor` m over its 1 bar level: the table and the decks shifted to stand on it. */
+function onFloor(air: Air, floor: number): Air {
+  return { ...air, h0: air.h0 - floor, top: air.top - floor, clouds: (air.clouds ?? []).map((c) => ({ ...c, base: c.base - floor, top: c.top - floor })) };
+}
+
+/** The floor under a giant's sky (see SkyGas.floor), m over its 1 bar level. */
+export function skyFloor(air0: Air): number {
+  if (!air0.bottomless) return 0;
+  const decks = (air0.clouds ?? []).filter((c) => c.name !== 'upper haze');
+  const base = decks.length ? Math.min(...decks.map((c) => c.base)) : 0;
+  const p = FLOOR_PRESSURE * pressure(air0, base);
+  let h = base;
+  const step = Math.max(250, air0.dh);
+  while (h - step > air0.h0 && pressure(air0, h) < p) h -= step;
+  return Math.max(air0.h0, h);
+}
+
+/** Stain a giant's decks with its band colour: the deepest most (below the ceiling), the highest least. */
+function stain(clouds: CloudLayer[], band: [number, number, number]): CloudLayer[] {
+  const m = Math.max(band[0], band[1], band[2], 1e-6);
+  const c = band.map((x) => x / m);
+  const decks = clouds.filter((l) => l.name !== 'upper haze');
+  return clouds.map((l) => {
+    const i = decks.indexOf(l);
+    if (i < 0) return l;
+    const k = i === decks.length - 1 ? BAND_STAIN.top : BAND_STAIN.deep;
+    return { ...l, albedo: l.albedo.map((a, j) => Math.max(0.5, a - k * (1 - c[j]))) as [number, number, number] };
+  });
+}
+
+function makeSky(def: BodyDef, starK: number, band: BandColour = null): SkyGas | null {
+  const air0 = airOf(def);
+  if (!air0) return null;
+  const floor = skyFloor(air0);
+  const air = floor !== 0 ? onFloor(band && air0.clouds ? { ...air0, clouds: stain(air0.clouds, band) } : air0, floor) : air0;
   const k = density(air, 0) / air.M / EARTH_MOLES;
   if (!(k > 1e-3)) return null;
   const H = scaleHeight(air);
@@ -147,7 +204,7 @@ function makeSky(def: BodyDef, starK: number): SkyGas | null {
   return {
     rayleigh: ray, hR: H, haze: K.ext.map((e) => (e * hz.tau) / hM) as [number, number, number], hM, albedo: K.albedo, g: K.g,
     ozone: air.gas === 'air' ? OZONE : [0, 0, 0], sun: starTint(starK), kind: hz.kind,
-    clouds: air.clouds ?? [], groundAlbedo: GROUND_ALBEDO, air,
+    clouds: air.clouds ?? [], groundAlbedo: GROUND_ALBEDO, air, floor,
   };
 }
 
@@ -432,14 +489,15 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
      * world nearest it with air, `sunDir` (unit, from the eye), `sunLevel`
      * the sunlight's strength (0 at night or in star flight), the star's temperature.
      */
-    update(eye: { x: number; y: number; z: number }, body: { def: BodyDef; pos: { x: number; y: number; z: number } } | null, sunDir: THREE.Vector3, sunLevel: number, starK = 5772) {
-      const s = body && state.enabled ? skyOf(body.def, starK) : null;
+    update(eye: { x: number; y: number; z: number }, body: { def: BodyDef; pos: { x: number; y: number; z: number } } | null, sunDir: THREE.Vector3, sunLevel: number, starK = 5772, band: BandColour = null) {
+      const s = body && state.enabled ? skyOf(body.def, starK, band) : null;
       const air = body ? airOf(body.def) : null;
       let drawn = false;
       if (s && air && body) {
         const dx = eye.x - body.pos.x, dy = eye.y - body.pos.y, dz = eye.z - body.pos.z;
-        const rr = Math.hypot(dx, dy, dz), R = body.def.radius, h = rr - R;
-        if (h < Math.min(air.top, 25 * Math.max(s.hR, s.hM))) {
+        // A giant's sky stands on its floor (SkyGas.floor), on its oblate cloud tops (BodyDef.polar) where she is.
+        const rr = Math.hypot(dx, dy, dz), R = surfaceRadius(body.def, { x: dx, y: dy, z: dz }) + s.floor, h = rr - R;
+        if (h < Math.min(air.top - s.floor, 25 * Math.max(s.hR, s.hM))) {
           drawn = true;
           uUp.value.set(dx / rr, dy / rr, dz / rr);
           uSun.value.copy(sunDir).normalize();

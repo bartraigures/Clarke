@@ -10,7 +10,7 @@ import { buildAerostat } from './render/aerostat';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
 import { NOSE_TIP, Ship, airWarpRate, findEvent, predict, type Patch } from './sim/ship';
-import { AIR_RULES, FACES, HEAT_SHIELDS, MATERIALS, SKIN_COLD, airOf, coolSkin, density, isAirWreck, shieldById, steadyLimit, type AirTrim, type Face } from './sim/aero';
+import { AIR_RULES, FACES, HEAT_SHIELDS, MATERIALS, SKIN_COLD, airOf, coolSkin, density, isAirWreck, pressure as airPressure, shieldById, temperature as airTemperature, steadyLimit, type AirTrim, type Face } from './sim/aero';
 import { entryState } from './sim/airflight';
 import { berthBehind, parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
 import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_OMEGA, RAMA_REACH, RAMA_TOP, fromBody, inShipAxes, isVisitor, makeRama, ramaDef, spinVector, toBody, visitorBasis, visitorClearance } from './sim/rama';
@@ -280,6 +280,39 @@ function airAround(cx: number, cy: number, cz: number): Body | null {
     if (Math.abs(b.pos.x - cx) < top && Math.abs(b.pos.y - cy) < top && Math.abs(b.pos.z - cz) < top && Math.hypot(b.pos.x - cx, b.pos.y - cy, b.pos.z - cz) < top) return b;
   }
   return null;
+}
+
+/**
+ * A giant's band colour where the eye is (render/airsky.ts BandColour): the mean of its photograph's row at that
+ * latitude, linear, in 2 degree bands; null for a world with ground, or before the picture is in (generated giants,
+ * painted in code, keep their decks' own colours).
+ */
+const bandRows = new Map<string, ([number, number, number] | null)[] | null>();
+function bandAt(b: Body, cx: number, cy: number, cz: number): [number, number, number] | null {
+  if (!airOf(b.def)?.bottomless) return null;
+  let rows = bandRows.get(b.def.id);
+  if (rows === undefined) {
+    const px = pixelsOf(b);
+    if (!px) return null;
+    const lin = (c: number) => { const x = c / 255; return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
+    rows = [];
+    for (let i = 0; i < 90; i++) {
+      const y = Math.min(px.height - 1, Math.floor(((i + 0.5) / 90) * px.height));
+      const acc: [number, number, number] = [0, 0, 0];
+      const step = Math.max(1, Math.floor(px.width / 256));
+      let n = 0;
+      for (let x = 0; x < px.width; x += step, n++) {
+        const k = 4 * (y * px.width + x);
+        acc[0] += lin(px.data[k]); acc[1] += lin(px.data[k + 1]); acc[2] += lin(px.data[k + 2]);
+      }
+      rows.push(n ? [acc[0] / n, acc[1] / n, acc[2] / n] : null);
+    }
+    bandRows.set(b.def.id, rows);
+  }
+  if (!rows) return null;
+  const f = bodyFrame(b, state.t), dx = cx - b.pos.x, dy = cy - b.pos.y, dz = cz - b.pos.z;
+  const lat = Math.asin(Math.max(-1, Math.min(1, (dx * f.z.x + dy * f.z.y + dz * f.z.z) / Math.max(1, Math.hypot(dx, dy, dz)))));
+  return rows[Math.min(89, Math.max(0, Math.floor(((Math.PI / 2 - lat) / Math.PI) * 90)))];
 }
 
 /** Worlds that hide the sky behind them for the stars' cut (render/skyveil.ts): round enough to be spheres. */
@@ -5417,6 +5450,16 @@ const giantApi = {
     const c = climbCheck(b, x.r, state.t, ship.accelNow);
     return `${fleet.current.name} at ${bar} bar in ${b.def.name}'s air, ${(h / 1e3).toFixed(1)} km from 1 bar, at rest in the air: ${c.text}`;
   },
+  /** A giant's cloud decks (sim/condense.ts): name, base and top (km from 1 bar, bar, K), optical depth. Default: the body she is round. */
+  clouds: (bodyId?: string) => {
+    const b = bodyId ? sys.get(bodyId) : ship.parent, air = airOf(b.def);
+    if (!air) return `${b.def.name} has no air`;
+    return (air.clouds ?? []).map((c) => ({
+      name: c.name, baseKm: +(c.base / 1e3).toFixed(1), topKm: +(c.top / 1e3).toFixed(1),
+      baseBar: +(airPressure(air, c.base) / 1e5).toFixed(2), topBar: +(airPressure(air, c.top) / 1e5).toFixed(2),
+      baseK: Math.round(airTemperature(air, c.base)), tau: +c.tau.toFixed(2),
+    }));
+  },
   /** Her figures in a giant's air now (null elsewhere): height, bar, K, deck, terminal speed, the crush and the climb check. */
   state: () => {
     const g = giantReadout(ship.parent, ship.r, ship.t, ship);
@@ -8032,7 +8075,7 @@ renderer.setAnimationLoop(() => {
   placeWorld(cx, cy, cz);
   {
     const airBody = cross.ship ? null : airAround(cx, cy, cz), starK = here().star ? starTemperature(here().star!) ?? 5772 : 5772;
-    airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunRaw / 3.2, starK);
+    airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunRaw / 3.2, starK, airBody ? bandAt(airBody, cx, cy, cz) : null);
     // The direct sunlight left at the eye (the cloud toward the sun; the ground once the sun has set).
     sunVeil = airSky.sunVeil;
     sunLight.intensity = sunRaw * sunVeil;

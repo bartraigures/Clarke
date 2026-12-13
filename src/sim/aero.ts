@@ -52,6 +52,7 @@ import { vec3, type Vec3 } from './kepler';
 import type { BodyDef } from './sol';
 import { rng, seedOf } from './paintcore';
 import { airClassOf, paintedTypeOf } from './worldground';
+import { GIANT_MIX, SOLAR_MIX, condenseDecks, seededMix } from './condense';
 
 const R_GAS = 8.314462618;
 const SIGMA = 5.670374419e-8;
@@ -361,6 +362,8 @@ function giant(d: BodyDef, id: string, M: number, gamma: number, rows: [number, 
   const H = (R_GAS * rows.find((r) => r[0] === 0)![1]) / (M * (d.mu / (d.radius * d.radius)));
   const a = hydrostatic({ id, gas: 'h2he', M, gamma, R: d.radius, mu: d.mu, p0: 1e5, hBase: 0, hLo: rows[0][0] * 1e3, dh: Math.max(250, Math.min(2000, H / 40)), T: profile(rows), source });
   a.bottomless = true;
+  // Cloud decks from the condensation rule (sim/condense.ts; docs/jupiter.md J1).
+  a.clouds = condenseDecks(a, GIANT_MIX[id] ?? SOLAR_MIX);
   return a;
 }
 
@@ -390,6 +393,9 @@ function generatedAir(def: BodyDef): Air | null {
     const T = profile([[-10 * k, 4 * T0], [0, T0], [2 * k, 0.7 * T0], [4 * k, 0.8 * T0], [8 * k, T0], [15 * k, Tx], [1e6, Tx]]);
     const a = hydrostatic({ id: def.id, gas: 'h2he', M, gamma: 1.44, R, mu: def.mu, p0: 1e5, hBase: 0, hLo: -10 * H0, dh: Math.max(250, Math.min(2000, H0 / 40)), T, source: 'generated (giant)' });
     a.bottomless = true;
+    // Cloud decks from the condensation rule (sim/condense.ts): 1-5 times solar for a gas giant, 30-80 for an ice giant.
+    const ice = painted.type === 'icegiant';
+    a.clouds = condenseDecks(a, seededMix(ice ? 30 + 50 * roll : 1 + 4 * roll, ice));
     return a;
   }
   const cls = airClassOf(def);
