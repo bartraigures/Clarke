@@ -316,7 +316,7 @@ export const SMACK_LAMPS: Omit<Lamp, 'group' | 'colour' | 'range'>[] = [
 ];
 
 /** Big floods: the station's arrays under each sphere and at its ends lighting the ice, the well foot's round the shaft's mouth (kW). */
-export const FLOODS = { sphere: 60, anchor: 40, ice: 50, collar: 15, wash: 64, foot: 50, shaft: 3, bell: 8, hall: 12, eye: 4, smack: 20 };
+export const FLOODS = { sphere: 60, anchor: 40, ice: 50, hull: 40, collar: 15, wash: 64, foot: 50, shaft: 3, bell: 8, hall: 12, eye: 4, smack: 20 };
 
 /** A well's figures the lamp layout needs (frame: x east, y north, z up, m from the shaft's axis at the ice's underside). */
 export interface LampSite {
@@ -338,12 +338,21 @@ export function stationLamps(s: LampSite): Lamp[] {
   for (const q of s.spheres) add({ x: q.east, y: q.north - 2.2, z: q.z - q.r - 1.4 }, unit((q.east - mid) * 0.006, -0.25, -1), 18, 42, FLOODS.sphere, 'station', LED, 110);
   // An anchor lamp on top of each sphere, up and out at the legs frozen into the ice over it (and the ice itself).
   for (const q of s.spheres) add({ x: q.east, y: q.north - q.r * 0.75, z: q.z + q.r * 0.7 }, unit((q.east - mid) * 0.004, -0.7, 1), 30, 66, FLOODS.anchor, 'station', LED, 80);
-  // Each collar's approach light: down its axis.
   // Ice-wash floods on each sphere's legs, splayed east and west and up: the ice over the station lit wide.
   for (const q of s.spheres) {
     for (const side of [-1, 1]) add({ x: q.east + side * (q.r + 0.8), y: q.north + 1, z: q.z + q.r * 0.4 }, unit(side * 0.75, 0.25, 1), 34, 72, FLOODS.ice, 'station', LED, 70);
   }
-  for (const c of s.collars) add({ x: c.east, y: c.north, z: c.z - 0.3 }, { x: 0, y: 0, z: -1 }, 10, 26, FLOODS.collar, 'station', LED, 80);
+  // Hull-wash floods: two per sphere on outriggers from its south legs' shoulders, aimed back down onto the
+  // modules either side and the sphere's own flank (the white paint pale from below, as in ocean-under.png).
+  for (const q of s.spheres) {
+    for (const side of [-1, 1]) {
+      const p = { x: q.east + side * (q.r * 0.7), y: q.north - q.r * 1.4, z: q.z + q.r * 0.6 };
+      const t = { x: q.east + side * (q.r + 4.5), y: q.north - 2, z: q.z - 1.2 };
+      add(p, unit(t.x - p.x, t.y - p.y, t.z - p.z), 35, 72, FLOODS.hull, 'station', LED, 60);
+    }
+  }
+  // Each collar's approach light: on the throat's hatch, down its axis.
+  for (const c of s.collars) add({ x: c.east, y: c.north, z: c.z + 0.86 }, { x: 0, y: 0, z: -1 }, 10, 26, FLOODS.collar, 'station', LED, 80);
   // Ice wash at the station's ends: out and up along the ceiling (inspection of the ice it is frozen into).
   if (s.spheres.length) {
     const a = s.spheres[0], b = s.spheres[s.spheres.length - 1];

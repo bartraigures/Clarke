@@ -14,7 +14,7 @@ import { buildBell, BELL_LAMPS } from './bell';
 import { renderPreview, type PreviewShot, type PreviewOpts } from './preview';
 import { buildSmack, poseSmack, ARM_WORK, HULL } from './smack';
 import { SMACK, } from '../../sim/smack';
-import { LED, SMACK_LAMPS, opticsOf, type Lamp } from '../watermath';
+import { FLOODS, LED, SMACK_LAMPS, opticsOf, type Lamp } from '../watermath';
 import type { WaterMats } from '../oceanmodels';
 import { buildStation, LOD_NEAR } from './station';
 import { stationLamps, oceanShot, type LampSite } from '../watermath';
@@ -80,11 +80,12 @@ describe('the under-ice station', () => {
     expect(near.triangles).toBeLessThan(400000);
     expect(near.drawCalls).toBeLessThan(30);
     expect(LOD_NEAR).toBeGreaterThan(40);
-    // Lenses where the lamps are (the collars' approach lights excepted: see station.ts).
+    // Lenses where the lamps are (hull-wash outriggers and the collars' approach lights on their hatches included).
     for (const l of lods) { l.levels[0].object.visible = true; l.levels[1].object.visible = false; }
     const glow = st.getObjectByName('station-glow-lamp') as THREE.Mesh;
     const pos = glow.geometry.getAttribute('position');
-    for (const l of lamps.filter((x) => (x.group === 'station' || x.group === 'foot') && !(x.kW < 20 && x.d.z < -0.99))) {
+    expect(lamps.filter((x) => x.kW === FLOODS.hull && x.d.z < 0).length).toBe(2 * site.spheres.length);
+    for (const l of lamps.filter((x) => x.group === 'station' || x.group === 'foot')) {
       let best = Infinity;
       for (let i = 0; i < pos.count; i++) best = Math.min(best, Math.hypot(pos.getX(i) - l.p.x, pos.getY(i) - l.p.y, pos.getZ(i) - l.p.z));
       expect(best, `${l.group} ${l.kW} kW at ${l.p.x.toFixed(1)}, ${l.p.y.toFixed(1)}, ${l.p.z.toFixed(1)}`).toBeLessThan(1.2);
@@ -138,8 +139,8 @@ describe.skipIf(!OUT)('ocean previews', () => {
     const e = shot.eye, t = shot.look;
     const studio: PreviewOpts = { mode: 'studio', sun: [0.3, -0.8, -0.5], bg: [0.05, 0.08, 0.1] };
     writeFileSync(`${OUT}/station-under-studio.png`, encodePNG(1200, 800, renderPreview(scene, { eye: [e.x, e.y, e.z], target: [t.x, t.y, t.z], fov: 55 }, 1200, 800, studio)));
-    writeFileSync(`${OUT}/station-wide-studio.png`, encodePNG(1200, 600, renderPreview(scene, { eye: [0, -95, -30], target: [0, 24, -12], fov: 60 }, 1200, 600, studio)));
-    writeFileSync(`${OUT}/station-close-studio.png`, encodePNG(1200, 800, renderPreview(scene, { eye: [-14, 2, -22], target: [-26, 24, -16], fov: 50 }, 1200, 800, studio)));
+    writeFileSync(`${OUT}/station-wide-studio.png`, encodePNG(1200, 600, renderPreview(scene, { eye: [0, -95, -22], target: [0, 24, -4], fov: 60 }, 1200, 600, studio)));
+    writeFileSync(`${OUT}/station-close-studio.png`, encodePNG(1200, 800, renderPreview(scene, { eye: [-14, 2, -14], target: [-26, 24, -6], fov: 50 }, 1200, 800, studio)));
     const optics = opticsOf({ clarity: 40 });
     const sl: Lamp[] = SMACK_LAMPS.map((l) => {
       const p = new THREE.Vector3(l.p.x, l.p.y, l.p.z).applyQuaternion(sm.quaternion).add(sm.position);

@@ -174,6 +174,7 @@ import { WATER_WARP_MAX, pressureAt as waterPressureAt, advanceSmack, attitude a
 import { SMACK, smackFigures } from './sim/smack';
 import { chaseYaw, enuAxes, patchPoint, viewDir, type Axes3 } from './sim/viewground';
 import { createUnderwater, type Underwater } from './render/underwater';
+import { WEAR_MEM } from './render/ocean/paint';
 import { OCEAN_VIEWS, oceanShot, type LampSite, type OceanViewName } from './render/watermath';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
@@ -7819,7 +7820,7 @@ const allDefs = (): BodyDef[] => sys.bodies.map((b) => b.def);
 // When the eye is in a well's water (or its shaft or hall), the underwater scene is drawn in place of the main one.
 let underwater: Underwater | null = null;
 /** The underwater scene, made the first time it is wanted (phones at the low quality). */
-const underwaterScene = (): Underwater => (underwater ??= createUnderwater(SMALL_DEVICE));
+const underwaterScene = (): Underwater => (underwater ??= (mem.register({ ...WEAR_MEM }), createUnderwater(SMALL_DEVICE)));
 /** A framed view (space.ocean.view): eye and look in a well's frame; riding with the bell if `bell`. */
 let oceanEye: { well: Well; name: string; eye: Vec3; look: Vec3; bell: boolean } | null = null;
 const waterEnvs = new Map<string, WaterEnv>();

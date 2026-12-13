@@ -8,6 +8,7 @@ import {
   type SmackState, type WaterEnv,
 } from './hydro';
 import { vec3 } from './kepler';
+import { qrotate } from './quat';
 import { BAR } from './ocean';
 
 const sites = systemSites({ defs: SOL });
@@ -171,6 +172,31 @@ describe('the smack from her parts (O2)', () => {
     advanceSmack(env, t, { ...noControls(), sway: 1 }, 120);
     expect(Math.hypot(t.p.x, t.p.y)).toBeLessThan(6 - 3);
     expect(t.hull).toBe(1);
+  });
+
+  it('the station is solid: modules, collars (throat open from below), catwalks, legs; she stops against a module', () => {
+    const w = wellOf(sites.find((x) => x.body === 'europa' && x.kind === 'well')!, SOL.find((x) => x.id === 'europa')!, SOL.find((x) => x.id === 'europa')!.ocean!, SOL);
+    const sp = w.station.spheres.map((p) => ({ x: p.east, y: p.north, z: w.shell - p.depth }));
+    const col = w.station.collars.map((c) => ({ x: c.east, y: c.north, z: w.shell - c.depth }));
+    const mid = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) => vec3((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2);
+    const m = mid(sp[0], sp[1]);
+    expect(europa.free(m.x, m.y, m.z)).toBeLessThan(-2); // inside a module
+    expect(europa.free(m.x, m.y - 3.6, m.z - 1.2)).toBeLessThan(0); // on the south walk
+    const c = col[0];
+    expect(europa.free(c.x, c.y, c.z + 4)).toBeLessThan(0); // the collar's trunk
+    expect(europa.free(c.x + 2.4, c.y, c.z + 0.5)).toBeLessThan(0); // its flange
+    expect(europa.free(c.x, c.y, c.z + 0.5)).toBeGreaterThan(0.3); // its throat, open from below
+    expect(europa.free(c.x, c.y, c.z - 1)).toBeGreaterThan(0.9); // clear water under the mouth
+    // Heading north at 1 m/s at the modules' depth, she stops against them, unharmed.
+    const s = newSmack(europa, vec3(m.x, m.y - 28, m.z), 0);
+    s.v.x = 1;
+    advanceSmack(europa, s, noControls(), 40);
+    // Her bow's collision sphere (12.2 m ahead of the hull's middle, 2.6 m) against the module, the walk under it.
+    const f = smackFigures(), b = qrotate(s.q, vec3(12.2 - f.cgX, 0, -f.cgZ), vec3());
+    expect(s.p.y + b.y).toBeLessThan(m.y);
+    expect(europa.free(s.p.x + b.x, s.p.y + b.y, s.p.z + b.z) - 2.6).toBeGreaterThan(-0.1);
+    expect(s.lastHit?.part).toBe('bow');
+    expect(s.hull).toBe(1);
   });
 
   it('let go of her drop weights and she rises; light in the turning basin, she surfaces in the moon-pool hall and floats there', () => {

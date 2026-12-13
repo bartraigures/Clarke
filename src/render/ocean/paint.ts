@@ -18,6 +18,7 @@
 import * as THREE from 'three/webgpu';
 import * as TSL from 'three/tsl';
 import { hash01, sampleTile } from '../watermath';
+import { textureBytes, type MemEntry } from '../membudget';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type N = any;
@@ -80,6 +81,8 @@ export function bakeWear(n: number, seed = 5): Uint8Array {
 }
 
 export const WEAR_PX = 512;
+/** The wear texture as a memory-budget entry (main.ts registers it with the underwater scene; counted, never evicted). */
+export const WEAR_MEM: MemEntry = { name: 'paint:ocean-wear', owner: 'ocean', kind: 'paint', bytes: textureBytes(WEAR_PX, WEAR_PX), resident: true, loadAt: 0 };
 let wearData: Uint8Array | null = null;
 /** The baked wear (shared by the GPU texture and the previews). */
 export function wearPixels(): Uint8Array {
