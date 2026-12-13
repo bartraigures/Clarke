@@ -64,6 +64,7 @@ import { C, G0 } from './sim/voyage';
 import { Starship, type Goal } from './sim/starflight';
 import { applyCore, defaultSections, placesOf, registerSaveSection, resolveSnapshot, SaveError, SaveStore, takeSnapshot, memoryStore, type BerthSnap, type CrossSnap, type Slot, type Snapshot, type VisitorSnap } from './save';
 import { createSaveUi } from './ui/saves';
+import { idbBackend, kvBackend, NamedSaves } from './savefile';
 import { buildStarSystem, estimateStar, parkingOrbit } from './sim/starsystem';
 import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
@@ -7639,6 +7640,23 @@ function loadSlot(slot: Slot): boolean {
   }
 }
 
+/** Load a save from a named slot or a file (src/ui/saves.ts). Nothing is set aside on failure: it is not in a slot. */
+function loadSnapshot(s: Snapshot, what: string): boolean {
+  const mid = { changing: false };
+  try {
+    const problems = restoreGame(s, mid);
+    say(`Loaded ${what}, saved ${new Date(s.savedAt).toLocaleString()}. Time warp x1${problems.length ? `. Not restored: ${problems.join('; ')}` : ''}`, 8000);
+    autosave(); // a reload carries on from here
+    return true;
+  } catch (e) {
+    const why = e instanceof SaveError ? e.message : `restore failed: ${(e as Error).message}`;
+    console.error('Save would not load', e);
+    if (mid.changing) reloadWith(`${what} would not load (${why})`);
+    else say(`${what} would not load (${why})`, 10000);
+    return false;
+  }
+}
+
 function saveTo(slot: Slot): boolean {
   if (leaving) return false;
   const err = saves.write(slot, snapshotGame());
@@ -7685,6 +7703,14 @@ const saveUi = createSaveUi({
   },
   newGame,
   canLoad: () => saves.has('auto') || saves.has('quick'),
+  snapshot: () => (ship.crashed ? 'Wrecked: nothing worth saving. Take command of another ship (6), or load a save' : snapshotGame()),
+  nameOf: (id) => findBody(id)?.def.name ?? id,
+  load: loadSnapshot,
+  loadSlot: (slot) => void loadSlot(slot),
+  slotText: (slot) => saves.raw(slot),
+  say,
+  // Named saves in IndexedDB (room for many; never crowding the autosave out of localStorage), else localStorage.
+  named: new NamedSaves(idbBackend() ?? kvBackend((() => { try { localStorage.getItem(NOTE_KEY); return localStorage; } catch { return memoryStore(); } })())),
   switchTo: (i) => void switchShip(i),
   fleet: () => fleetPanel.toggle(),
 });
