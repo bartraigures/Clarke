@@ -225,7 +225,7 @@ describe('the detail frame and the ground families', () => {
       expect(m.material.colorNode).toBeTruthy();
     }
     m.detail(false);
-    expect(m.material.normalNode).toBeFalsy(); // the plain material: no detail at all
+    expect(m.material.normalNode).toBeTruthy(); // the plain material: no detail, but the rim's hand-over to the globe's normals
     expect(m.material.maskNode).toBeTruthy();
     m.detail(true);
     m.quality('medium');

@@ -322,6 +322,9 @@ export class TerrainShadows {
     sunAng: uniform(0.0093),
     cos2: uniform(1),
     fill: uniform(0.04),
+    /** Distances from the grids' centre over which cast shadows fade out, m (fadeOut): the terrain patch's rim, where the globe beyond casts none. */
+    fadeFrom: uniform(1e12),
+    fadeTo: uniform(2e12),
     grids: [0, 1].map(() => ({ cu: uniform(0), cv: uniform(0), cell: uniform(1), size: uniform(2), bias: uniform(0), soft: uniform(0) })),
   };
 
@@ -383,10 +386,18 @@ export class TerrainShadows {
         }).ElseIf(edge1.greaterThan(0), () => {
           lit.assign(fromGrid(1, g1, z));
         });
+        // Out at the patch's rim the shadows fade (the globe beyond it casts none): no ring where they stop.
+        lit.assign(mix(lit, float(1), smoothstep(u.fadeFrom, u.fadeTo, loc.xy.length())));
         out.assign(u.fill.add(float(1).sub(u.fill).mul(lit)));
       });
       return out;
     })();
+  }
+
+  /** Cast shadows fade out from `from` to `to` m from the grids' centre (Infinity: never). */
+  fadeOut(from: number, to: number): void {
+    this.u.fadeFrom.value = Number.isFinite(from) ? from : 1e12;
+    this.u.fadeTo.value = Number.isFinite(to) ? Math.max(to, from + 1) : 2e12;
   }
 
   /** Quality: the grids' sizes (remade at the next update). */

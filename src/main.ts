@@ -22,6 +22,7 @@ import { radiatorHeat } from './render/hullkit';
 import { createFx } from './render/fx';
 import { createAirSky } from './render/airsky';
 import { globeHaze, hazeFigures, seaSkyNode, setHaze } from './render/groundcover';
+import { TONE, globeTone, tonedColour, type GlobeTone } from './render/groundtone';
 import { groundCover } from './sim/groundcover';
 import { materialColor, materialOpacity, materialReference, normalWorld, texture, uniform, vec4 } from 'three/tsl';
 import { TiledMap, slotsFor, type TexLoader, type TileRenderer } from './render/planettiles';
@@ -118,7 +119,7 @@ import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type T
 import { releaseGeometryAfterUpload, releaseTextureAfterUpload, released } from './render/release';
 import { MemBudget, budgetBytes, geometryBytes, memOverride, objectBytes, pixelsSoon, poolCaps, sphereBytes, textureBytes, type PoolCaps } from './render/membudget';
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
-import { DETAIL_PERIOD, GROUND_FLOOR, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
+import { DETAIL_ALBEDO, DETAIL_PERIOD, GROUND_FLOOR, RIM, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
 import { ShipShadows, airFill, shadowSwitch, sunAngle, type ShadowInput } from './render/shadows';
 import { TerrainShadows, type TerrainInput } from './render/terrainshadow';
 import { CasterShadows, type CasterInput } from './render/castershadows';
@@ -625,6 +626,22 @@ function loadFull(k: Skin, files: string[], bytes: number) {
   }
 }
 
+/**
+ * A landable globe's colour: its map times colour (or its tiled photograph, makeTiles), toned as the close-up
+ * patch's ground is (render/groundtone.ts: the broad patchy variation, and the lift under a thick air), then hazed
+ * under a thick air (render/groundcover.ts globeHaze). Remade whenever a part changes.
+ */
+function composeGlobe(m: THREE.MeshStandardMaterial): void {
+  const base = (m.userData.baseColour ?? vec4(materialColor.rgb, 1)) as THREE.Node<'vec4'>;
+  const tone = m.userData.tone as GlobeTone | undefined;
+  const col = tone ? tonedColour(tone, base, m.userData.wet as THREE.Node<'float'> | undefined) : base;
+  if (m.userData.hazed) {
+    m.userData.hazeColour = undefined;
+    globeHaze(m, col);
+  } else m.colorNode = col;
+  m.needsUpdate = true;
+}
+
 /** A skin's tiles (render/planettiles.ts): the tiled shader on its material, its atlas under the budget. */
 function makeTiles(k: Skin, info: TileInfo): TiledMap {
   const name = `tiles:${k.name}`;
@@ -645,8 +662,9 @@ function makeTiles(k: Skin, info: TileInfo): TiledMap {
   if (k.slot === 'map') {
     const tint = uniform(m.color); // the material's colour alone (materialColor is map times colour)
     const col = t.over(vec4(materialColor.rgb, 1), (s) => vec4(s.rgb.mul(tint), 1));
-    // A globe under thick air has its haze on the colour (render/groundcover.ts globeHaze): kept, over the tiled colour.
-    if (m.colorNode) globeHaze(m, col);
+    // A landable globe's tone and haze (composeGlobe) go over the tiled colour.
+    m.userData.baseColour = col;
+    if (m.userData.tone || m.userData.hazed) composeGlobe(m);
     else m.colorNode = col;
   } else m.opacityNode = t.over(materialOpacity, (s) => (materialReference('opacity', 'float') as unknown as typeof materialOpacity).mul(s.r)); // as materialOpacity: opacity times the picture (three takes its first channel; the clouds are grey)
   m.needsUpdate = true;
@@ -776,8 +794,10 @@ function seaGloss(id: string, map: UnitMap): void {
   // globe beyond the close-up patch then meets the sky at the horizon as the patch's own liquid does, not black.
   if (b && groundCover(b.def)) {
     m.userData.seaLight = seaSkyNode(normalWorld as unknown as THREE.Node<'vec3'>, normalReflectance(liquid)).mul(texture(tex).a);
-    globeHaze(m);
   }
+  // No broad tone on open liquid (render/groundtone.ts).
+  m.userData.wet = texture(tex).a;
+  if (m.userData.tone || m.userData.hazed) composeGlobe(m);
   m.needsUpdate = true;
 }
 const grounds = new Map<string, Ground>(), smoothGrounds = new Map<string, Ground>();
@@ -1065,6 +1085,8 @@ const reliefSegments = (R: number) => Math.min(1536, Math.max(768, 128 * Math.ro
 function updateReliefs(pxOf: (b: Body) => number) {
   let want: Relief | null = null, wantPx = 0;
   const now = performance.now() / 1000;
+  // The globes' tone follows their maps (the lift's local mean).
+  for (const k of reliefs.values()) (k.material.userData.tone as GlobeTone | undefined)?.sync(k.material);
   for (const k of reliefs.values()) {
     if (k.fixed) continue;
     const px = pxOf(k.body);
@@ -1266,13 +1288,17 @@ function makeView(target: Target): View {
       if (landingRule(def).ground && !usesHeightMap(def)) {
         const m = material as THREE.MeshStandardMaterial;
         reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m, sphere) });
-        // Under a thick air the globe round the patch takes the same haze as the patch (render/groundcover.ts; none from outside the air).
-        if (groundCover(def)) globeHaze(m);
+        // The globe's tone as the patch's (render/groundtone.ts); under a thick air the same haze as the patch (render/groundcover.ts; none from outside the air).
+        m.userData.tone = globeTone(def.radius, groundCover(def) ? GROUND_FLOOR : 0);
+        m.userData.hazed = !!groundCover(def);
+        composeGlobe(m);
       } else if (landingRule(def).ground && usesHeightMap(def)) {
         // A height-map body (the Moon, Mars): its relief is loadTerrain's; the close-up patch is drawn in a hole in it as on the generated worlds.
         const m = material as THREE.MeshStandardMaterial;
         reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m, sphere), fixed: true });
-        if (groundCover(def)) globeHaze(m);
+        m.userData.tone = globeTone(def.radius, groundCover(def) ? GROUND_FLOOR : 0);
+        m.userData.hazed = !!groundCover(def);
+        composeGlobe(m);
       }
     }
     if (def.id === 'earth') {
@@ -3157,6 +3183,8 @@ const bases = new Map<string, THREE.Group>();
 const PATCH_ALT = 25e3;
 const PATCH_MS = 5;
 const patchMat = groundMaterial();
+/** The ground's look switches (space.surface.look), for comparing in the browser. */
+const groundLook = { tiles: true, shadowFade: true, detailAlbedo: DETAIL_ALBEDO };
 const rockLayer = new RockLayer();
 /** Bushes near the eye on vegetated ground (render/scrub.ts; nothing on other worlds). */
 const scrubLayer = new ScrubLayer();
@@ -3278,8 +3306,14 @@ function placePatch(cx: number, cy: number, cz: number): void {
   p.mesh.material = patchMat.material; // the quality's (or the plain one, detail off)
   // Ground colours from a map seen from orbit through an air come out too dark for land under that air: lifted to a floor
   // (render/grounddetail.ts set), for any world with air.
-  patchMat.set(k.material.map, k.material.color, airOf(b.def) ? GROUND_FLOOR : 0);
-  patchMat.patch({ r0: p.r0, maskRadius: p.maskRadius, R: b.def.radius, detailAxes: p.detailAxes, lat: p.lat });
+  // Only under a thick air (where the globe is lifted alike: render/groundtone.ts); a thin air's map is the ground's own.
+  // The globe's tiles and normal map too: the patch shows the globe's texels and hands over to its shading at the rim.
+  const skin = skins.find((x) => x.body === b && x.slot === 'map');
+  patchMat.set(k.material.map, k.material.color, groundCover(b.def) ? GROUND_FLOOR : 0, {
+    tiles: groundLook.tiles ? skin?.tiles ?? null : null, normal: k.material.normalMap,
+  });
+  patchMat.patch({ r0: p.r0, maskRadius: p.maskRadius, R: b.def.radius, detailAxes: p.detailAxes, lat: p.lat, lon: p.lon });
+  terrainShadows.fadeOut(groundLook.shadowFade ? RIM[0] * p.maskRadius : Infinity, groundLook.shadowFade ? RIM[1] * p.maskRadius : Infinity);
   rockLayer.setMap(k.material.map, k.material.color);
   rockLayer.cover(!!groundCover(b.def), rockOf(b.def));
   scrubLayer.setMap(k.material.map, k.material.color);
@@ -4276,6 +4310,27 @@ const surfaceApi = {
   quality: (q: DetailQuality = 'medium') => (patchMat.quality(q), shadows.setQuality(q), terrainShadows.setQuality(q), casterShadows.setQuality(q), patchMat.info()),
   /** Grey ground: the detail's own shading and albedo without the globe's colours (to judge the detail). */
   grey: (on = true) => (patchMat.grey(on), on),
+  /**
+   * The ground's look, part by part, to compare (uniforms; none is saved): `macro` the broad patchy tone on globe and
+   * patch (render/groundtone.ts; true, false or a gain), `lift` thick air's lift from the map's local mean, `rim` the
+   * patch handing over to the globe at its rim (normals, cover, detail), `apron` a base's graded ground, `tiles` the
+   * globe's tiles on the patch, `shadowFade` terrain shadows fading at the rim, `detailAlbedo` the detail's albedo gain
+   * (true: DETAIL_ALBEDO, false: 1, or a number). 'old' or 'new' sets them all. Returns the settings.
+   */
+  look: (o: 'old' | 'new' | Partial<Record<'macro' | 'lift' | 'rim' | 'apron' | 'tiles' | 'shadowFade' | 'detailAlbedo', boolean | number>> = {}) => {
+    const all = (v: boolean) => ({ macro: v, lift: v, rim: v, apron: v, tiles: v, shadowFade: v, detailAlbedo: v });
+    const set = o === 'old' ? all(false) : o === 'new' ? all(true) : o;
+    const num = (v: boolean | number, on: number, off: number) => (v === true ? on : v === false ? off : v);
+    if (set.macro !== undefined) TONE.gain.value = num(set.macro, 1, 0);
+    if (set.lift !== undefined) TONE.lift.value = num(set.lift, 1, 0);
+    if (set.rim !== undefined) TONE.rim.value = num(set.rim, 1, 0);
+    if (set.apron !== undefined) TONE.apron.value = num(set.apron, 1, 0);
+    if (set.tiles !== undefined) groundLook.tiles = !!set.tiles;
+    if (set.shadowFade !== undefined) groundLook.shadowFade = !!set.shadowFade;
+    if (set.detailAlbedo !== undefined) groundLook.detailAlbedo = num(set.detailAlbedo, DETAIL_ALBEDO, 1);
+    patchMat.albedoGain(groundLook.detailAlbedo);
+    return { macro: TONE.gain.value, lift: TONE.lift.value, rim: TONE.rim.value, apron: TONE.apron.value, tiles: groundLook.tiles, shadowFade: groundLook.shadowFade, detailAlbedo: groundLook.detailAlbedo };
+  },
   /** Try other ground-cover figures here (sim/groundcover.ts GroundCover: cover, dry, green, sat, contrast, vary, tints), uniforms only, until the next body. */
   cover: (o: Record<string, unknown> = {}) => patchMat.tuneCover(o),
   /** Bushes on vegetated ground on or off (render/scrub.ts). */
