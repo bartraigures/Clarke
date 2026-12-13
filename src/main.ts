@@ -4047,7 +4047,11 @@ function surfaceWarpLimit(): number | null {
   const low = !!sread && !ship.landed && sread.altitude < 2000;
   // The landing autopilot near the ground, free or on rails, in air or not: x1 within 2 km, x10 within 20 km
   // while she is coming down (the owner's Lighter met Mars at 570 m/s with x10,000 asked for above 3 km).
-  if (surface?.mode === 'land' && sread && !ship.landed && sread.altitude < 20e3) return low ? 0 : 1;
+  if (surface?.mode === 'land' && sread && !ship.landed && sread.altitude < 20e3) {
+    // Still coasting on rails, waiting for her de-orbit burn (a low orbit can sit under 20 km): warp down to that burn.
+    if (!low && surface.idle > 60) { let max = 4; while (max > 1 && WARPS[max] * 0.5 > surface.idle) max--; return max; }
+    return low ? 0 : 1;
+  }
   if (surface && ship.free) {
     let max = 4;
     while (max > 2 && WARPS[max] * 0.5 > surface.idle) max--;
