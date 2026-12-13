@@ -38,7 +38,7 @@ import {
   groundRangeTo, guideHoverTo, hoverNeed, noseOf, padLatLon, planAscent, pointFrame, rangeBearing, surfaceReadout, toLocal,
   type Aim, type AscentPhase, type AscentPlan, type DescentPhase, type DescentPlan, type Ground, type Pad, type SurfaceSite, type TerrainRange,
 } from './surface';
-import { airLimits, anchorsHold, descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
+import { airFloorAt, airLimits, anchorsHold, descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
 import { guideHover, type HoverPhase, type HoverPlan } from './rockpilot';
 import { heritageRefusal } from './apollo11';
 import { clampRefusal } from './grapple';
@@ -423,6 +423,14 @@ export class SurfacePilot {
       if (!(el.e < 0.1 && periapsis(el) > safe && apoapsis(el) < R + top)) {
         throw new Error(`Needs a low, round orbit round ${body.def.name} (above ${((safe - R) / 1e3).toFixed(0)} km, below ${(top / 1e3).toFixed(0)} km)`);
       }
+      // Air (a ship coming down on her drive): from an orbit clear of it. Waiting inside it, drag pulls her down
+      // off the descent's timing (from 100 km over Mars she came down nose first at 560 m/s); the descent's own
+      // coast meets the air only at its low point, where she holds her height until the braking (surface.ts).
+      const air = airOf(body.def);
+      if (air && periapsis(el) < R + air.top) {
+        const lim = airLimits(body.def)!;
+        throw new Error(`Her orbit dips into ${body.def.name}'s air (down to ${((periapsis(el) - R) / 1e3).toFixed(0)} km; it reaches ${(air.top / 1e3).toFixed(0)} km), and drag would take her off the descent's plan: raise her orbit to ${(lim.orbit / 1e3).toFixed(0)} km first`);
+      }
       const need = descentNeed(body, len(ship.r));
       if (ship.dvLeft < need) throw new Error(`Not enough propellant to land on ${body.def.name}: the descent takes about ${kms(need)}, she has ${kms(ship.dvLeft)}`);
       const n = unit(cross(ship.r, ship.v)), z = bodyFrame(body, ship.t).z;
@@ -741,7 +749,7 @@ export class SurfacePilot {
     const aim = this.aim!;
     const opt = descentFor(this.body, aim.groundRadius, this.ship.accel);
     // The guidance measures the descent to the legs' feet: the legs go down on the way.
-    this.descent = { body: this.body, aim, accel: this.ship.accel, gear: this.ship.legs ?? this.ship.belly, periapsis: periapsis ?? opt.periapsis, share: opt.share, airFloor: airLimits(this.body.def)?.periapsis };
+    this.descent = { body: this.body, aim, accel: this.ship.accel, gear: this.ship.legs ?? this.ship.belly, periapsis: periapsis ?? opt.periapsis, share: opt.share, airFloor: airLimits(this.body.def)?.periapsis, airFloorAt: airFloorAt(this.body.def) ?? undefined };
   }
 
   /**

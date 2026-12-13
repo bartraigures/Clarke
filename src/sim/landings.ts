@@ -178,6 +178,38 @@ export function airLimits(def: BodyDef): { orbit: number; periapsis: number } | 
   return { orbit: air.top + 30e3, periapsis: h };
 }
 
+const floors = new Map<string, (v: number) => number>();
+/**
+ * airLimits' floor at any speed: the lowest height (m over the mean radius)
+ * where a bare tail (10 m nose radius) moving at v m/s heats at no more than
+ * 80% of what bare hull takes steadily; 0 where even the ground is cool
+ * enough. At circular speed it is airLimits' periapsis; as the braking takes
+ * her speed off, it comes down (Mars: 62 km at 3.4 km/s, about 30 km at
+ * 1.5 km/s), so the powered descent (surface.ts) brakes high and sinks only
+ * as it slows. Tabulated per body (50 m/s apart). Null for airless bodies.
+ */
+export function airFloorAt(def: BodyDef): ((v: number) => number) | null {
+  const air = airOf(def);
+  if (!air) return null;
+  let f = floors.get(def.id);
+  if (f) return f;
+  const lim = 0.8 * steadyLimit('hull'), k = SUTTON_GRAVES[air.gas], dv = 50;
+  const vTop = 1.2 * Math.sqrt(def.mu / def.radius);
+  const table: number[] = [];
+  let h = air.top;
+  for (let i = Math.ceil(vTop / dv); i >= 0; i--) {
+    // Slower is never higher: carry the height down from the faster speed's.
+    while (h > 0 && suttonGraves(k, density(air, h - 1000), 10, i * dv) < lim) h -= 1000;
+    table[i] = h;
+  }
+  f = (v: number) => {
+    const x = Math.max(0, v) / dv, i = Math.min(table.length - 2, Math.floor(x)), u = Math.min(1, x - i);
+    return table[i] + u * (table[i + 1] - table[i]);
+  };
+  floors.set(def.id, f);
+  return f;
+}
+
 // ---------- small rocks ----------
 
 /**

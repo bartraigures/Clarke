@@ -960,10 +960,21 @@ export interface DescentPlan {
   /**
    * A body with air: height over the mean radius below which she must not
    * coast (landings.ts airLimits; heating). Drag takes her below the
-   * vacuum path, so falling under it starts the braking at once (its plume
-   * then shields her tail).
+   * vacuum path; falling under it she holds her height on the drive
+   * (guideDescent's coast: only gravity less what her speed carries, and the
+   * air's push, at near-orbital speed a few percent of her weight) until the
+   * braking would start anyway. Starting the braking there instead, often
+   * thousands of km short, flew a long gentle burn that sagged deep into the
+   * air at km/s (Mars: down to 17 km at 1.9 km/s) and crashed when drag was
+   * a little more than the guidance allowed for.
    */
   airFloor?: number;
+  /**
+   * The same floor at any speed (landings.ts airFloorAt): through the
+   * braking she is kept above the floor for her speed then, so she sinks
+   * into the air only as she slows.
+   */
+  airFloorAt?: (v: number) => number;
 }
 
 /** The ship's state as the guidance needs it: relative to the body's centre, system axes. */
@@ -991,7 +1002,57 @@ function aimPoint(p: DescentPlan, t: number, above: number) {
   return { fr, r: add(fr.origin, mul(fr.up, above)) };
 }
 
-/** Braking target (gate) as position and velocity at time t, and the ZEM/ZEV command for time-to-go tgo. */
+/** The hold's push back along her track, as a share of its push up (holdOverAir): the nose 73 deg up from retrograde. */
+const HOLD_BACK = 0.3;
+
+/**
+ * Coasting down to a world's air floor (DescentPlan.airFloor), before the
+ * braking is due: below it, the push that holds her height (null above it,
+ * where she coasts on). Up: gravity less what her speed across carries (at
+ * near-orbital speed little), the air's push taken off, and the sink rate
+ * eased to a slow climb back to the floor; tilted back a little
+ * (HOLD_BACK), so the nose is part of the way to the braking's direction and
+ * the small push along it takes a little of the speed the braking must take
+ * anyway. Mars, the pinnace from 220 km: about 8 min and 440 m/s.
+ */
+function holdOverAir(p: DescentPlan, s: GuideState, floor: number): { dir: Vec3; need: number } | null {
+  const R = p.body.def.radius, rm = len(s.r), h = rm - R;
+  const up = mul(s.r, 1 / rm);
+  const vUp = dot(s.v, up);
+  if (h > floor) return null;
+  const vAcross = sub(s.v, mul(up, vUp));
+  const vh = len(vAcross);
+  const geff = p.body.def.mu / (rm * rm) - (vh * vh) / rm;
+  const vWant = clamp((floor - h) / 60, 0, 20);
+  const dUp = s.drag ? dot(s.drag, up) : 0;
+  const aUp = Math.max(0, geff + (vWant - vUp) / 15 - dUp);
+  if (aUp <= 0) return null;
+  const back = vh > 1 ? mul(vAcross, -1 / vh) : vec3();
+  const a = add(mul(up, aUp), mul(back, HOLD_BACK * aUp));
+  return { dir: unit(a), need: len(a) };
+}
+
+/**
+ * The braking's acceleration `a` (system axes, the air's push included),
+ * with its upward part raised where needed to keep her over the air's floor
+ * for her present speed (DescentPlan.airFloorAt): sinking toward it no faster
+ * than a 30 s approach, and climbing back to it if under it. The guidance's
+ * fixed arrival time then has her make up the difference on the way.
+ */
+function keepOverFloor(p: DescentPlan, s: GuideState, a: Vec3, floorAt: (v: number) => number): Vec3 {
+  const R = p.body.def.radius, rm = len(s.r), h = rm - R;
+  const up = mul(s.r, 1 / rm);
+  const vUp = dot(s.v, up), vm = len(s.v);
+  const f = floorAt(vm);
+  if (f <= 0 || h > f + 30 * Math.max(0, -vUp) + 2000) return a;
+  const vh2 = Math.max(0, vm * vm - vUp * vUp);
+  const geff = p.body.def.mu / (rm * rm) - vh2 / rm;
+  const vWant = clamp((f - h) / 30, -200, 20);
+  const need = geff + (vWant - vUp) / 10;
+  const aUp = dot(a, up);
+  return aUp >= need ? a : add(a, mul(up, need - aUp));
+}
+
 /**
  * The braking command: the thrust acceleration, quadratic in time, that
  * reaches the gate's position and velocity at time tf AND arrives there
@@ -1160,18 +1221,31 @@ export function guideDescent(p: DescentPlan, phase: DescentPhase, s: GuideState,
 
   if (phase === 'coast' || phase === 'braking') {
     const b = brakingCommand(p, s, phase === 'braking' ? tf : undefined);
-    const need = len(b.a);
     const dir = unit(b.a);
     if (phase === 'coast') {
       if ((b.V * b.V) / (2 * b.R) >= share * A) return guideDescent(p, 'braking', s, s.t + b.tgo);
-      if (p.airFloor !== undefined && rm - p.body.def.radius < p.airFloor && dot(s.r, s.v) < 0) return guideDescent(p, 'braking', s, s.t + b.tgo);
       // Roughly when the braking will start: when V^2 / 2R grows to share * A.
       const due = Math.max(0, (b.R - (b.V * b.V) / (2 * share * A)) / Math.max(b.V, 1));
+      const hold = p.airFloor !== undefined ? holdOverAir(p, s, p.airFloor) : null;
+      // Held at the floor, the air may slow her faster than the braking would (a draggy ship, deep air):
+      // then the braking starts (with three times her drag, held on, she slowed to 450 m/s far short and fell).
+      if (hold && s.drag && -dot(s.drag, s.v) / vm >= (b.V * b.V) / (2 * b.R)) return guideDescent(p, 'braking', s, s.t + b.tgo);
+      if (hold) {
+        return {
+          dir: hold.dir, throttle: Math.min(1, hold.need / A) * (s.nose ? clamp(dot(hold.dir, s.nose), 0, 1) ** 2 : 1), phase,
+          status: `Holding ${(p.airFloor! / 1e3).toFixed(0)} km over the air, braking in ${fmtTime(due)}`, wait: 0,
+        };
+      }
       return { dir, throttle: 0, phase, status: `Coasting, braking in ${fmtTime(due)}`, wait: Math.max(0, 0.5 * due - 30) };
     }
     if (tf === undefined || b.tgo < 1.5) return guideDescent(p, 'terminal', s);
+    // Kept over the air's floor for her speed: she sinks into it only as she slows. The air's push is not fed
+    // forward here (unlike the terminal descent): the guidance, solved afresh each tick for its fixed arrival
+    // time, takes up what the air has done; fed forward, deep air (Titan) swung her nose about with it.
+    const aDrive = p.airFloorAt ? keepOverFloor(p, s, b.a, p.airFloorAt) : b.a;
+    const needD = len(aDrive), dirD = unit(aDrive);
     return {
-      dir, throttle: Math.min(1, need / A) * (s.nose ? clamp(dot(dir, s.nose), 0, 1) ** 2 : 1), phase, tf,
+      dir: dirD, throttle: Math.min(1, needD / A) * (s.nose ? clamp(dot(dirD, s.nose), 0, 1) ** 2 : 1), phase, tf,
       status: `Braking, ${(b.R / 1e3).toFixed(1)} km to the gate, ${fmtTime(b.tgo)}`, wait: 0,
     };
   }
