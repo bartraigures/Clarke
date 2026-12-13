@@ -47,7 +47,7 @@ import { AU, type BodyDef } from './sol';
 import { BASE_KEEPOUT } from './baseworks';
 import { SOL_SURFACE, cellEdge, clamp01, craterScales, fbm, hash4, makeNoise, quantile, remix, ridged, rng, seedOf, smooth, surfaceTypeFor, type Noise, type SurfaceType } from './paintcore';
 import type { StationSite } from './trade';
-import { LIQUIDS, liquidFor, unitAt, type Liquid, type UnitMap, type UnitSample } from './liquid';
+import { LIQUIDS, SHORE_W, liquidFor, unitAt, type Liquid, type UnitMap, type UnitSample } from './liquid';
 
 const D = Math.PI / 180;
 const TAU = 2 * Math.PI;
@@ -470,8 +470,8 @@ function heightMapWorld(def: BodyDef, map: HeightMap, type: GroundType, seed: nu
   // Seas and lakes from the unit map (sim/liquid.ts), of the liquid the world's temperature allows.
   const liquidKind = units ? liquidFor(temp) : null;
   const liquid = liquidKind ? LIQUIDS[liquidKind] : undefined;
-  const us: UnitSample = { unit: 'unmapped', wet: 0, level: NaN };
-  const unitsAt = units ? (lat: number, lon: number) => unitAt(units, lat, lon, { unit: 'unmapped', wet: 0, level: NaN }) : undefined;
+  const us: UnitSample = { unit: 'unmapped', wet: 0, shore: Infinity, level: NaN };
+  const unitsAt = units ? (lat: number, lon: number) => unitAt(units, lat, lon, { unit: 'unmapped', wet: 0, shore: Infinity, level: NaN }) : undefined;
   const acc: Acc = { paint: 0, m: 0, floor: 0, floorR: 0, rim: 0 };
   // How level the broad ground is (a mare is level over 10 km; uplands are not): 1 level .. 0 rough.
   const step = (3 * 360) / map.width;
@@ -1703,7 +1703,8 @@ export interface PatchData {
    * Per vertex, 4 numbers for the ground's detail (render/grounddetail.ts):
    * x the body's second ground (PatchOptions.secondary) 0..1; y steepness
    * (0 under 18 deg .. 1 over 38 deg); z on a site's apron (1, easing to 0
-   * 300 m outside); w how level the broad ground is (World PointInfo.plain).
+   * 300 m outside); w how level the broad ground is (World PointInfo.plain),
+   * or near a shore of open liquid the distance to it (sim/liquid.ts SHORE_W).
    */
   ground: Float32Array;
   /** Detail coordinates, 2 per vertex (PatchOptions.detail; empty without): m east and north in the detail frame, less detailOffset. */
@@ -1992,9 +1993,12 @@ export function* latticePatchJob(def: BodyDef, lat: number, lon: number, opts: P
       const d = rangeBearing(q.lat, q.lon, la, lo, R).range;
       apron = Math.max(apron, 1 - smooth(q.apron!, q.apron! + 300, d));
     }
-    // w: how level the broad ground is, or -1 on open liquid (render/grounddetail.ts draws it as liquid; worlds with a unit map).
-    const onLiquid = !!w.liquid && !!w.unitsAt && w.unitsAt(la, lo).wet >= 0.5;
-    gnd.push(grid(gSec, i - ci, jj - cj), onLiquid ? 0 : smooth(0, 1, (cos18 - cs) / (cos18 - cos38)), apron, onLiquid ? -1 : grid(gPlain, i - ci, jj - cj));
+    // w: how level the broad ground is; near a shore of open liquid instead the distance to it (sim/liquid.ts SHORE_W:
+    // render/grounddetail.ts draws the liquid on its side of the shore; worlds with a unit map).
+    const shoreD = w.liquid && w.unitsAt ? w.unitsAt(la, lo).shore : Infinity;
+    const coast = shoreD < SHORE_W.reach;
+    gnd.push(grid(gSec, i - ci, jj - cj), coast && shoreD < 0 ? 0 : smooth(0, 1, (cos18 - cs) / (cos18 - cos38)), apron,
+      coast ? SHORE_W.base + Math.max(-SHORE_W.reach, shoreD) / 1000 : grid(gPlain, i - ci, jj - cj));
     if (df) {
       // From the place alone (on the mean sphere), not the vertex's height: a vertex morphed or lowered differently by another patch keeps its detail.
       const cl = Math.cos(la * D);

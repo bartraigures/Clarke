@@ -68,16 +68,16 @@
 // Units: metres.
 import * as THREE from 'three/webgpu';
 import {
-  Fn, If, attribute, clamp as clampN, dFdx, dFdy, dot, float, floor, fract, length, max, mix, normalize, normalLocal, positionLocal, saturate, select, sin, smoothstep,
+  Fn, If, attribute, clamp as clampN, dFdx, dFdy, dot, float, floor, fract, length, max, mix, normalize, normalLocal, normalWorld, positionLocal, saturate, select, sin, smoothstep,
   texture, transformNormalToView, uniform, uv, vec2, vec3, vec4,
 } from 'three/tsl';
 import type { BodyDef } from '../sim/sol';
 import { rangeBearing } from '../sim/surface';
 import { airClassOf, worldOf, type Material } from '../sim/worldground';
-import type { Liquid } from '../sim/liquid';
+import { SHORE_W, normalReflectance, type Liquid } from '../sim/liquid';
 import { rng } from '../sim/paintcore';
 import { groundCover, snowLine, type GroundCover } from '../sim/groundcover';
-import { coverColourNode, coverUniforms, hazeNodes } from './groundcover';
+import { coverColourNode, coverUniforms, hazeNodes, seaSkyNode } from './groundcover';
 
 /** Texels a side of each detail texture. */
 export const DETAIL_SIZE = 512;
@@ -811,6 +811,8 @@ const noiseN = (p: THREE.Node<'vec2'>) => {
  * sand). Dark map colours are lifted to this, by at most GROUND_LIFT_MAX.
  */
 export const GROUND_FLOOR = 0.16;
+/** Half the width a shore of open liquid is blended over in the patch's shader, m. */
+export const SEA_EDGE = 12;
 export const GROUND_LIFT_MAX = 3;
 /** The lift the patch shader gives a map colour (linear rgb), for tests. */
 export function liftGround(c: [number, number, number], floor = GROUND_FLOOR): [number, number, number] {
@@ -838,7 +840,7 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
   const coverU = coverUniforms();
   const mapBlur = texture(blank, vec2(fract(uv().x), uv().y)).level(float(3));
   // Open liquid (GroundStyle.liquid): its colour and roughness.
-  const seaCol = uniform(new THREE.Vector3(0, 0, 0)), seaRough = uniform(0.1);
+  const seaCol = uniform(new THREE.Vector3(0, 0, 0)), seaRough = uniform(0.1), seaF0 = uniform(0.02);
   let cover: GroundCover | null = null, coverR = 1, coverSnow = false;
 
   const build = (q: DetailQuality | 'off', covered = false): THREE.MeshStandardMaterial => {
@@ -872,9 +874,14 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     const base = mix(ground.mul(siteAlb), vec3(0.5), greyOn);
     // The air's haze over the ground (render/groundcover.ts): what reaches the eye of its light, and the air's own.
     const haze = covered ? hazeNodes() : null;
-    // Open liquid where the patch's ground w is -1 (sim/worldground.ts latticePatch), only under an air: 1 on it, 0 on land, the
-    // shore where the vertices' -1 and 0..1 meet. Dark, smooth and glossy: what it shows is the sky's and the sun's reflection.
-    const sea = covered ? float(1).sub(smoothstep(-0.6, -0.2, gnd.w)).mul(float(1).sub(greyOn)).toVar() : null;
+    // Open liquid, only under an air: near a shore the patch's ground w carries the distance to it (sim/liquid.ts SHORE_W,
+    // interpolated smoothly over the triangles): 1 on the liquid, 0 on land, the shore blended over SEA_EDGE either side.
+    // Dark, smooth and glossy: what it shows is the sky it mirrors (seaSkyNode, Fresnel) and the sun's glint.
+    const coastD = gnd.w.sub(SHORE_W.base).mul(1000);
+    const sea = covered
+      ? select(gnd.w.lessThan(SHORE_W.base + SHORE_W.reach / 1000 + 0.5), float(1).sub(smoothstep(-SEA_EDGE, SEA_EDGE, coastD)), float(0)).mul(float(1).sub(greyOn)).toVar()
+      : null;
+    const seaSky = sea && haze ? seaSkyNode(normalWorld as unknown as THREE.Node<'vec3'>, seaF0).mul(sea).mul(haze.T) : null;
     if (sea) {
       material.roughnessNode = mix(float(1), seaRough, sea);
       material.specularIntensityNode = sea;
@@ -882,7 +889,7 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     if (q === 'off') {
       const col = sea ? mix(base, seaCol, sea) : base;
       material.colorNode = vec4(haze ? col.mul(haze.T) : col, float(1));
-      if (haze) material.emissiveNode = haze.add;
+      if (haze) material.emissiveNode = seaSky ? haze.add.add(seaSky) : haze.add;
       return material;
     }
     const Q = QUALITY[q];
@@ -1006,6 +1013,7 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       material.colorNode = vec4(col.mul(haze.T), float(1));
       const fill = material.emissiveNode as THREE.Node<'vec3'>;
       material.emissiveNode = (sea ? fill.mul(float(1).sub(sea)) : fill).mul(haze.T).add(haze.add);
+      if (seaSky) material.emissiveNode = (material.emissiveNode as THREE.Node<'vec3'>).add(seaSky);
     }
     return material;
   };
@@ -1065,6 +1073,7 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       const lq = st.liquid ?? null;
       seaCol.value.set(lq?.colour[0] ?? 0, lq?.colour[1] ?? 0, lq?.colour[2] ?? 0);
       seaRough.value = lq?.roughness ?? 0.1;
+      seaF0.value = lq ? normalReflectance(lq) : 0.02;
       // The cover is uniforms only (and which material: the covered one, built once).
       const c = st.cover ?? null;
       if (c !== cover) {

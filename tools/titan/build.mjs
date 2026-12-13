@@ -73,6 +73,11 @@ const BASE = R - 1800; // lowest point is -1764 m; uint16 at 0.05 m reaches R + 
 // Unit codes (src/sim/liquid.ts UNIT_NAMES): land 0..6, liquid LIQUID_CODE + (level - LEVEL_BASE) / LEVEL_STEP.
 const UNITS = ['unmapped', 'plains', 'dunes', 'mountains', 'labyrinth', 'craters', 'basin'];
 const LIQUID_CODE = 64, LEVEL_BASE = -1500, LEVEL_STEP = 10;
+// The land within TAPER height pixels of a sea eases down to its shore (see the height map).
+const TAPER = 6;
+// The shore field: signed distance to the nearest coast of open liquid at each unit cell, SHORE_STEP m a step,
+// int8 (negative on the liquid), clamped at +-127 steps (5 km).
+const SHORE_STEP = 40;
 
 // ---------------------------------------------------------------- topography
 function readCube(file) {
@@ -253,6 +258,86 @@ for (const c of comps) {
 }
 console.log(`basins: ${comps.length}; filled ${filled} (${filledKm2.toFixed(0)} km^2; ${joined} small ones at the sea level), dry ${comps.length - filled} (${dryKm2.toFixed(0)} km^2)`);
 
+// ---------------------------------------------------------------- shore field
+// The unit cells give the shore only to a cell (2.8 km north-south; at 74 N 0.75 km east-west): a staircase.
+// The polygons give it exactly: the distance from each cell's middle to the nearest edge of a filled basin's
+// ring, signed by the cell (inside: liquid, by the same even-odd test). Interpolated between cells it puts
+// the shore where the map's polygons have it, smoothly.
+const shore = new Int8Array(UW * UH);
+{
+  const KM = (Math.PI * 2575) / 180; // km per degree of latitude
+  const isWet = (x, y) => units[y * UW + ((x + UW) % UW)] >= LIQUID_CODE;
+  const cellOf = (lon, lat) => [Math.min(UW - 1, Math.max(0, Math.floor(((lon + 180) * UW) / 360))), Math.min(UH - 1, Math.max(0, Math.floor(((90 - lat) * UH) / 180)))];
+  // Rings of filled basins (islands' rings too): most of their vertices beside a liquid cell.
+  const edges = [];
+  for (const rings of readShp(path.join(src, 'lopes2020/Basins.shp'))) for (const g of rings) {
+    const n = g.length / 2;
+    let wetV = 0;
+    for (let i = 0; i < n; i++) {
+      const [x, y] = cellOf(g[2 * i], g[2 * i + 1]);
+      let any = false;
+      for (let dy = -1; dy <= 1 && !any; dy++) for (let dx = -1; dx <= 1 && !any; dx++) if (y + dy >= 0 && y + dy < UH && isWet(x + dx, y + dy)) any = true;
+      if (any) wetV++;
+    }
+    if (wetV * 2 <= n) continue;
+    for (let i = 0; i < n; i++) { const j = (i + 1) % n; edges.push(g[2 * i], g[2 * i + 1], g[2 * j], g[2 * j + 1]); }
+  }
+  // Edges in 0.25 deg buckets.
+  const B = 0.25, BW = 360 / B, BH = 180 / B, buckets = new Map();
+  for (let e = 0; e < edges.length; e += 4) {
+    const lo0 = Math.min(edges[e], edges[e + 2]), lo1 = Math.max(edges[e], edges[e + 2]), la0 = Math.min(edges[e + 1], edges[e + 3]), la1 = Math.max(edges[e + 1], edges[e + 3]);
+    for (let by = Math.floor((la0 + 90) / B); by <= Math.min(BH - 1, Math.floor((la1 + 90) / B)); by++) for (let bx = Math.floor((lo0 + 180) / B); bx <= Math.min(BW - 1, Math.floor((lo1 + 180) / B)); bx++) {
+      const k = by * BW + bx;
+      let l = buckets.get(k);
+      if (!l) buckets.set(k, (l = []));
+      l.push(e);
+    }
+  }
+  const MAXD = 127 * SHORE_STEP / 1000; // km
+  let near = 0;
+  for (let y = 0; y < UH; y++) {
+    const lat = uLat(y), cl = Math.max(1e-3, Math.cos((lat * Math.PI) / 180));
+    const dLonB = Math.ceil(MAXD / (KM * cl) / B) + 1, dLatB = Math.ceil(MAXD / KM / B) + 1;
+    // Cells within reach of a change from liquid to land: look 3 cells round (and further east-west near the poles).
+    const rx = Math.min(UW / 2, Math.ceil((MAXD / (KM * cl)) * (UW / 360)) + 1), ry = Math.ceil((MAXD / KM) * (UH / 180)) + 1;
+    for (let x = 0; x < UW; x++) {
+      const w0 = isWet(x, y);
+      shore[y * UW + x] = w0 ? -127 : 127;
+      // Quick test: any differing cell in the box? (rows above and below, and the row itself, sampled).
+      let edge = false;
+      for (let dy = -ry; dy <= ry && !edge; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= UH) continue;
+        for (let dx = -rx; dx <= rx && !edge; dx += Math.max(1, Math.floor(rx / 8))) if (isWet(x + dx, yy) !== w0) edge = true;
+      }
+      if (!edge) continue;
+      near++;
+      const lon = uLon(x);
+      const bx0 = Math.floor((lon + 180) / B), by0 = Math.floor((lat + 90) / B);
+      let best = MAXD * MAXD;
+      const seen = new Set();
+      for (let by = Math.max(0, by0 - dLatB); by <= Math.min(BH - 1, by0 + dLatB); by++) for (let i = -dLonB; i <= dLonB; i++) {
+        const l = buckets.get(by * BW + ((((bx0 + i) % BW) + BW) % BW));
+        if (!l) continue;
+        for (const e of l) {
+          if (seen.has(e)) continue;
+          seen.add(e);
+          // In km on the tangent plane at the cell (longitudes unwrapped round it).
+          const wrap = (lo) => { let d = lo - lon; if (d > 180) d -= 360; if (d < -180) d += 360; return d * KM * cl; };
+          const ax = wrap(edges[e]), ay = (edges[e + 1] - lat) * KM, bxx = wrap(edges[e + 2]), byy = (edges[e + 3] - lat) * KM;
+          const vx = bxx - ax, vy = byy - ay, L2 = vx * vx + vy * vy;
+          const t = L2 > 0 ? Math.max(0, Math.min(1, -(ax * vx + ay * vy) / L2)) : 0;
+          const px = ax + t * vx, py = ay + t * vy, d2 = px * px + py * py;
+          if (d2 < best) best = d2;
+        }
+      }
+      const q = Math.min(127, Math.round((Math.sqrt(best) * 1000) / SHORE_STEP));
+      shore[y * UW + x] = w0 ? -q : q;
+    }
+  }
+  console.log(`shore field: ${edges.length / 4} coast edges; ${near} cells within ${MAXD.toFixed(1)} km of a coast`);
+}
+
 // ---------------------------------------------------------------- height map
 const isLiquid = (code) => code >= LIQUID_CODE;
 const levelOf = (code) => LEVEL_BASE + (code - LIQUID_CODE) * LEVEL_STEP;
@@ -278,7 +363,7 @@ for (let y = 0; y < H; y++) {
   let front = [];
   const near = new Float64Array(W * H).fill(NaN), dist = new Int32Array(W * H).fill(-1);
   for (let p = 0; p < W * H; p++) if (wet[p] === wet[p]) { near[p] = wet[p]; dist[p] = 0; front.push(p); }
-  for (let d = 1; d <= 4; d++) {
+  for (let d = 1; d <= TAPER; d++) {
     const next = [];
     for (const p of front) {
       const y = (p / W) | 0, x = p % W;
@@ -292,15 +377,24 @@ for (let y = 0; y < H; y++) {
     }
     front = next;
   }
-  let raised = 0;
+  let raised = 0, lowered = 0;
   for (let p = 0; p < W * H; p++) {
     if (wet[p] === wet[p]) hm[p] = wet[p];
     else if (dist[p] > 0) {
-      const floor = near[p] + 2 + 4 * (dist[p] - 1);
+      const d = dist[p], floor = near[p] + 2 + 4 * Math.min(d - 1, 3);
       if (hm[p] < floor) { hm[p] = floor; raised++; }
+      else {
+        // Eased down towards the shore: the interpolated relief beside a sea comes from the land around it (inside the
+        // sea it stood hundreds of metres above the measured level), so the shore was a cliff one pixel high, up to
+        // 700 m: drawn as a bright and a dark line round every sea. Out to TAPER pixels (34 km) it rises smoothly.
+        const x = d / (TAPER + 1), k = x * x * (3 - 2 * x);
+        const eased = floor + (hm[p] - floor) * k;
+        if (eased < hm[p] - 1) lowered++;
+        hm[p] = eased;
+      }
     }
   }
-  console.log(`height map: ${raised} coastal land pixels raised above their sea`);
+  console.log(`height map: ${raised} coastal land pixels raised above their sea, ${lowered} eased down towards it`);
 }
 const data = Buffer.alloc(W * H * 2);
 let qlo = 65535, qhi = 0;
@@ -347,8 +441,11 @@ console.log(`titan_height: ${W} x ${H}, base ${BASE}, scale ${SCALE}; ${(BASE + 
 fs.mkdirSync(outData, { recursive: true });
 const packed = zlib.deflateSync(units, { level: 9 });
 fs.writeFileSync(path.join(outData, 'titan_units.bin'), packed);
+const packedShore = zlib.deflateSync(new Uint8Array(shore.buffer), { level: 9 });
+fs.writeFileSync(path.join(outData, 'titan_shore.bin'), packedShore);
+console.log(`titan_shore: ${(packedShore.length / 1024).toFixed(0)} kB deflated`);
 fs.writeFileSync(path.join(outData, 'titan_units.json'), JSON.stringify({
-  width: UW, height: UH, units: UNITS, liquidCode: LIQUID_CODE, levelBase: LEVEL_BASE, levelStep: LEVEL_STEP, seaLevel: SEA_LEVEL,
+  width: UW, height: UH, units: UNITS, liquidCode: LIQUID_CODE, levelBase: LEVEL_BASE, levelStep: LEVEL_STEP, seaLevel: SEA_LEVEL, shoreStep: SHORE_STEP,
   source: 'Lopes et al. (2020) Nature Astronomy 4, DOI 10.17632/f6jrtyfp66.2 (CC BY 4.0); levels from Corlies et al. (2017), DOI 10.7298/m4dv-gv95 (CC0); tools/titan/build.mjs',
 }));
 console.log(`titan_units: ${UW} x ${UH}, ${(packed.length / 1024).toFixed(0)} kB deflated`);

@@ -124,11 +124,35 @@ export function hazeNodes(): { T: V3; add: V3 } {
  * colour (map times colour) dimmed, the air's light added. Off (HAZE.on 0)
  * it draws as before.
  */
-export function globeHaze(material: THREE.MeshStandardMaterial, colour: { rgb: V3 } = materialColor as unknown as { rgb: V3 }): void {
+export function globeHaze(material: THREE.MeshStandardMaterial, given?: { rgb: V3 }): void {
+  // `colour`: map times colour, or a tiled photograph's (render/planettiles.ts); kept for a later call (main.ts seaGloss).
+  const colour = given ?? (material.userData.hazeColour as { rgb: V3 } | undefined) ?? (materialColor as unknown as { rgb: V3 });
+  material.userData.hazeColour = colour;
   const { T, add } = hazeNodes();
-  material.colorNode = vec4(colour.rgb.mul(T), 1); // `colour`: map times colour, or a tiled photograph's (render/planettiles.ts)
-  material.emissiveNode = materialEmissive.rgb.mul(T).add(add);
+  material.colorNode = vec4(colour.rgb.mul(T), 1);
+  // Open liquid on the globe (main.ts seaGloss): the sky it mirrors, dimmed by the air as the ground is.
+  const sea = material.userData.seaLight as V3 | undefined;
+  material.emissiveNode = sea ? materialEmissive.rgb.mul(T).add(sea.mul(T)).add(add) : materialEmissive.rgb.mul(T).add(add);
   material.needsUpdate = true;
+}
+
+/**
+ * The sky an open liquid's surface mirrors, by Fresnel (Schlick, from the
+ * reflectance f0 looking straight down): near black looking down at it,
+ * brighter towards grazing views. The sky in the mirrored direction: the air's
+ * own radiance at the horizon (HAZE, towards the sun and away blended by the
+ * bearing, as the haze), dimmer as the mirrored ray climbs towards the zenith.
+ * Under no air (HAZE.on 0) nothing. `normal`: the liquid's surface normal, world axes.
+ */
+export function seaSkyNode(normal: V3, f0: F | number): V3 {
+  const view = normalize(positionWorld.sub(cameraPosition));
+  const c = saturate(dot(view, normal).negate());
+  const k = float(1).sub(c), k2 = k.mul(k);
+  const r0 = (typeof f0 === 'number' ? float(f0) : f0) as F;
+  const fres = r0.add(float(1).sub(r0).mul(k2.mul(k2).mul(k)));
+  const w = saturate(dot(view, vec3(HAZE.sun)).mul(0.5).add(0.5));
+  const horizon = mix(vec3(HAZE.away), vec3(HAZE.toSun), w.mul(w));
+  return horizon.mul(mix(float(1), float(0.45), c)).mul(fres).mul(HAZE.on) as unknown as V3;
 }
 
 // =====================================================================

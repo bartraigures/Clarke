@@ -13,7 +13,7 @@ import { SOL } from './sol';
 import { System } from './system';
 import { HEIGHT_MAP_TERRAIN, TITAN_TERRAIN, minSafeOrbitHeight, offsetLatLon, padLatLon, terrainRange, type Contact } from './surface';
 import { installedHeightMap, installedUnitMap } from './testmaps';
-import { LIQUIDS, UNIT_MAP_BODIES, liquidFor, unitAt } from './liquid';
+import { LIQUIDS, SHORE_W, UNIT_MAP_BODIES, liquidFor, unitAt } from './liquid';
 import { heightMapSmooth, latticePatch, seaAt, systemSites, worldOf, SITE_MOVES, type GeneratedSite } from './worldground';
 import { airOf } from './aero';
 
@@ -109,12 +109,39 @@ describe('Titan\'s measured ground and its seas', () => {
     expect(info(68, 50).material).toBe('sea');
     expect(info(-5, 100).material).toBe('sand');
     expect(info(-10, -100).material).toBe('ice');
-    // The drawn patch marks the liquid (ground w -1) for render/grounddetail.ts.
+    // The drawn patch carries the distance to the shore (sim/liquid.ts SHORE_W) for render/grounddetail.ts: some vertices on the
+    // liquid side, some on land, the values the physics' own.
     const p = latticePatch(titan.def, 74.4, 91.5, { cells: 64, levels: 4 }); // on the shore of the arm east of Foreshore Staithe
     let marked = 0, land = 0;
-    for (let i = 0; i < p.count; i++) (p.ground[4 * i + 3] === -1 ? marked++ : land++);
+    for (let i = 0; i < p.count; i++) {
+      const w = p.ground[4 * i + 3];
+      if (w < SHORE_W.base + SHORE_W.reach / 1000 + 0.5) (w < SHORE_W.base ? marked++ : land++);
+    }
     expect(marked).toBeGreaterThan(0);
     expect(land).toBeGreaterThan(0);
+  });
+
+  it('has its shores smooth: the shore field puts them between the cells, where the map\'s polygons have them', () => {
+    expect(UNITS.shore).toBeDefined();
+    // Along a row across Ligeia's southern shore by Foreshore Staithe: the distance changes smoothly (no step of a cell's size),
+    // and the shore (distance 0) falls between cell middles, not on a cell's edge.
+    const cellLon = 360 / UNITS.width;
+    let prev = NaN, crossings = 0;
+    for (let lon = 89.5; lon <= 92; lon += cellLon / 16) {
+      const d = unitAt(UNITS, 74.4, lon).shore;
+      if (prev === prev && Math.abs(d) < 3000 && Math.abs(prev) < 3000) {
+        // At 74.4 N a 16th of a cell east-west is 47 m: the distance can't change by much more.
+        expect(Math.abs(d - prev)).toBeLessThan(80);
+        if (Math.sign(d) !== Math.sign(prev)) crossings++;
+      }
+      prev = d;
+    }
+    expect(crossings).toBeGreaterThan(0);
+    // The field agrees with the cells: deep in a liquid cell's middle negative, in a dry one's positive (away from shores).
+    expect(unitAt(UNITS, 68, 50).shore).toBeLessThan(0);
+    expect(unitAt(UNITS, -5, 100).shore).toBeGreaterThan(0);
+    expect(unitAt(UNITS, 68, 50).wet).toBe(1);
+    expect(unitAt(UNITS, -5, 100).wet).toBe(0);
   });
 
   it('loses a ship that touches down on the sea, however gently', () => {

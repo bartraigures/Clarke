@@ -21,9 +21,9 @@ import { modelNozzles } from './render/ships/nozzles';
 import { radiatorHeat } from './render/hullkit';
 import { createFx } from './render/fx';
 import { createAirSky } from './render/airsky';
-import { globeHaze, hazeFigures, setHaze } from './render/groundcover';
+import { globeHaze, hazeFigures, seaSkyNode, setHaze } from './render/groundcover';
 import { groundCover } from './sim/groundcover';
-import { materialColor, materialOpacity, materialReference, uniform, vec4 } from 'three/tsl';
+import { materialColor, materialOpacity, materialReference, normalWorld, texture, uniform, vec4 } from 'three/tsl';
 import { TiledMap, slotsFor, type TexLoader, type TileRenderer } from './render/planettiles';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import type { TileInfo } from './render/tilemath';
@@ -112,7 +112,7 @@ import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/ba
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
 import { HEIGHT_MAP_BODIES, descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, surfaceInfo, usesHeightMap } from './sim/landings';
 import { attachUnitMap, attachedUnitMap, paintedTypeOf, reliefRadius, worldOf, seaAt, seaColour, siteMarket, systemSites, SITE_MOVES, type GeneratedSite, type Material } from './sim/worldground';
-import { LIQUIDS, UNIT_MAP_BODIES, liquidFor, unitAt, unitMapOf, type UnitMap } from './sim/liquid';
+import { LIQUIDS, UNIT_MAP_BODIES, liquidFor, normalReflectance, unitAt, unitMapOf, type UnitMap } from './sim/liquid';
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type TerrainPatch } from './render/worldrelief';
 import { releaseGeometryAfterUpload, releaseTextureAfterUpload, released } from './render/release';
 import { MemBudget, budgetBytes, geometryBytes, memOverride, objectBytes, pixelsSoon, poolCaps, sphereBytes, textureBytes, type PoolCaps } from './render/membudget';
@@ -724,10 +724,14 @@ function heightMap(name: string): Promise<HeightMap | null> {
 async function unitMap(name: string): Promise<UnitMap | null> {
   try {
     const info = await (await fetch(`${import.meta.env.BASE_URL}data/${name}_units.json`)).json();
-    const res = await fetch(`${import.meta.env.BASE_URL}data/${name}_units.bin`);
-    if (!res.ok || !res.body) return null;
-    const cells = new Uint8Array(await new Response(res.body.pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
-    const map = unitMapOf(info, cells);
+    const inflate = async (file: string) => {
+      const res = await fetch(`${import.meta.env.BASE_URL}data/${file}`);
+      if (!res.ok || !res.body) return null;
+      return new Response(res.body.pipeThrough(new DecompressionStream('deflate'))).arrayBuffer();
+    };
+    const [cells, shore] = await Promise.all([inflate(`${name}_units.bin`), inflate(`${name}_shore.bin`)]);
+    if (!cells) return null;
+    const map = unitMapOf(info, new Uint8Array(cells), shore ? new Int8Array(shore) : undefined);
     seaGloss(name, map);
     return map;
   } catch {
@@ -766,6 +770,12 @@ function seaGloss(id: string, map: UnitMap): void {
   m.roughnessMap = tex;
   m.specularIntensityMap = tex;
   m.specularIntensity = 1;
+  // Under its air, seen from low down, the liquid mirrors the sky (render/groundcover.ts seaSkyNode, Fresnel): the
+  // globe beyond the close-up patch then meets the sky at the horizon as the patch's own liquid does, not black.
+  if (b && groundCover(b.def)) {
+    m.userData.seaLight = seaSkyNode(normalWorld as unknown as THREE.Node<'vec3'>, normalReflectance(liquid)).mul(texture(tex).a);
+    globeHaze(m);
+  }
   m.needsUpdate = true;
 }
 const grounds = new Map<string, Ground>(), smoothGrounds = new Map<string, Ground>();
@@ -4118,6 +4128,7 @@ function overGround(lat: number, lon: number, heightM = 2000, bodyId = ship.pare
   placeShip();
   setFlight(true);
   state.paused = true;
+  airWas = null; // put here, not flown here: no 'Out of the air' note for the air she was in before
   const sea = seaAt(b.def, lat, lon);
   return `${heightM} m over ${b.def.name} at ${fmtLatLon(lat, lon)}${sea ? ' (open liquid below)' : ''}; paused`;
 }
@@ -5052,10 +5063,11 @@ function airTick(): void {
   else if (!ship.airNow && airWas) {
     // Not while an autopilot is flying her up or down: the climb carries on to its orbit (the owner, at Venus,
     // took the stop and the aerobraking note for the end of the climb).
-    if (!ship.crashed && !ship.landed && !surface && ship.parent.def.name === airWas.body) {
+    const apo = ship.el.e < 1 ? ship.el.a * (1 + ship.el.e) : Infinity;
+    const R = ship.parent.def.radius;
+    // (Not when she was put somewhere by a hook: an apoapsis under the ground is no way out of an air.)
+    if (!ship.crashed && !ship.landed && !surface && ship.parent.def.name === airWas.body && !(apo < R)) {
       state.warp = 0;
-      const apo = ship.el.e < 1 ? ship.el.a * (1 + ship.el.e) : Infinity;
-      const R = ship.parent.def.radius;
       say(Number.isFinite(apo) && Number.isFinite(airWas.apo)
         ? `Out of ${airWas.body}'s air: apoapsis ${fmtDist(apo - R)}, down ${fmtDist(airWas.apo - apo)}; peak ${(ship.airPeak.heat / 1e3).toFixed(1)} kW/m², ${ship.airPeak.g.toFixed(2)} g`
         : `Out of ${airWas.body}'s air`, 10000);

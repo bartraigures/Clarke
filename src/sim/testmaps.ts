@@ -25,13 +25,14 @@ export function installedHeightMap(name: string): HeightMap {
 
 const unitCache = new Map<string, UnitMap>();
 
-/** A unit map as installed in public/data (<name>_units.json + .bin, zlib-deflated), read from disk as main.ts fetches it. */
+/** A unit map as installed in public/data (<name>_units.json + .bin and <name>_shore.bin, zlib-deflated), read from disk as main.ts fetches it. */
 export function installedUnitMap(name: string): UnitMap {
   let m = unitCache.get(name);
   if (!m) {
     const info = JSON.parse(readFileSync(new URL(`../../public/data/${name}_units.json`, import.meta.url), 'utf8'));
     const cells = inflateSync(readFileSync(new URL(`../../public/data/${name}_units.bin`, import.meta.url)));
-    unitCache.set(name, (m = unitMapOf(info, new Uint8Array(cells.buffer, cells.byteOffset, cells.byteLength))));
+    const shore = inflateSync(readFileSync(new URL(`../../public/data/${name}_shore.bin`, import.meta.url)));
+    unitCache.set(name, (m = unitMapOf(info, new Uint8Array(cells.buffer, cells.byteOffset, cells.byteLength), new Int8Array(shore.buffer, shore.byteOffset, shore.byteLength))));
   }
   return m;
 }
