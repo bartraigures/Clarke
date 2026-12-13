@@ -3288,7 +3288,10 @@ function warpLimit(): number {
   let w = shipWarpLimit();
   const wr = wingTest.warpRate(); // a winged test craft in the air (src/wingtest.ts): x100 free, x10,000 in cruise
   if (wr < Infinity) while (w > 0 && WARPS[w] > wr) w--;
-  if (oceanRun.smack && !oceanRun.smack.s.lost) w = Math.min(w, WARPS.indexOf(WATER_WARP_MAX)); // a smack in the water: x100 at most (sim/hydro.ts)
+  // A phorcys in the water, while watched (the eye under the ice or the camera on her): x100 at most (sim/hydro.ts).
+  // Unwatched she is carried on from now after a long warp (oceanTick), so warp elsewhere is not held back.
+  const watched = !!oceanEye || (!!oceanRun.views.smack && state.focus === oceanRun.views.smack.target);
+  if (oceanRun.smack && !oceanRun.smack.s.lost && watched) w = Math.min(w, WARPS.indexOf(WATER_WARP_MAX));
   return roverMoving() ? Math.min(w, 2) : w;
 }
 function shipWarpLimit(): number {
