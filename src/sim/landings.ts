@@ -24,6 +24,7 @@ import {
 } from './surface';
 import type { Body } from './system';
 import { rockGround, rockRange } from './rockground';
+import { rockMake } from './rockshape';
 import { withSite } from './apollo11';
 import { deckOf, judgeDeck } from './aerostat';
 import { SUTTON_GRAVES, airOf, density, steadyLimit, suttonGraves } from './aero';
@@ -67,7 +68,7 @@ export const landingRule = (def: BodyDef, accel = 9.81, rating?: AirRating): Lan
 export function terrainOf(def: BodyDef): TerrainRange {
   const measured = HEIGHT_MAP_TERRAIN.get(def.id);
   if (measured) return measured;
-  if (isLumpy(def)) return rockRange(def.id, def.radius);
+  if (isLumpy(def)) return rockRange(def.id, def.radius, rockMake(def));
   return terrainRangeOf(def);
 }
 
@@ -81,7 +82,7 @@ export function generatedGround(def: BodyDef): Ground | null {
   let g = grounds.get(def.id);
   if (g === undefined) {
     g = HEIGHT_MAP_BODIES.has(def.id) || !landability(def).ground ? null
-      : isLumpy(def) ? rockGround(def.id, def.radius)
+      : isLumpy(def) ? rockGround(def.id, def.radius, rockMake(def))
       : groundFor(def, sitesOn(def.id));
     grounds.set(def.id, g);
   }
@@ -151,7 +152,7 @@ export function descentFor(body: Body, aimGroundRadius: number, accel: number): 
   const def = body.def;
   if (isLumpy(def)) {
     // A big rock (Psyche, Vesta): as any world, but over the rock's own peaks (its long ends).
-    const range = rockRange(def.id, def.radius), R = def.radius;
+    const range = rockRange(def.id, def.radius, rockMake(def)), R = def.radius;
     const safe = Math.max(0, range.max) + Math.max(5000, 0.005 * R);
     const periapsis = Math.max(15000, range.max - (aimGroundRadius - R) + 5000);
     const vp = Math.sqrt(def.mu / (aimGroundRadius + periapsis));

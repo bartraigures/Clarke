@@ -2,8 +2,15 @@
 // are known (Phobos, Deimos, Eros...) those are used; the rest get a random but
 // repeatable shape, less round the smaller they are. Craters and surface
 // mottling are invented, apart from Phobos's great crater Stickney.
+//
+// Loose water ice (rock type 'I', from the body's data: ring pieces taken out
+// of the field, or any small icy aggregate) is drawn as the ring field draws
+// its pieces (render/ringfield.ts iceGeometry): the same uncratered aggregate
+// shape (sim/iceshape.ts), shaded only by the darkening of its creases, so
+// its colour is the body's own (the ring's particle albedo; ringpieces.ts
+// pieceColour), clean and bright, with no dark crater floors or grey mottle.
 import * as THREE from 'three/webgpu';
-import { KNOWN, ROCK_SEGMENTS, rockShape } from '../sim/rockshape';
+import { KNOWN, ROCK_SEGMENTS, rockShape, type RockMake } from '../sim/rockshape';
 
 /** Bodies that get a lumpy shape: asteroids, comet nuclei, and small moons with no photographic map. */
 export function isRock(id: string, kind: string, radius: number): boolean {
@@ -15,8 +22,8 @@ export function isRock(id: string, kind: string, radius: number): boolean {
  * Poles are along y and longitude 0 along +x, matching the plain spheres.
  * Also returns how far its longest axis sticks out, as a multiple of the radius.
  */
-export function buildRock(id: string, radius: number): { geometry: THREE.BufferGeometry; reach: number } {
-  const { surface, fbm } = rockShape(id, radius);
+export function buildRock(id: string, radius: number, make: RockMake = {}): { geometry: THREE.BufferGeometry; reach: number; ice: boolean; craters: number } {
+  const { surface, fbm, ice = false, craters } = rockShape(id, radius, make);
 
   const geometry = new THREE.SphereGeometry(1, ROCK_SEGMENTS.w, ROCK_SEGMENTS.h);
   const pos = geometry.attributes.position, nor = geometry.attributes.normal;
@@ -46,6 +53,13 @@ export function buildRock(id: string, radius: number): { geometry: THREE.BufferG
     pos.setXYZ(n, p0.x, p0.y, p0.z);
     nor.setXYZ(n, p1.x, p1.y, p1.z);
     reach = Math.max(reach, s0.r);
+    if (ice) {
+      // Ice: as the field's lumps (iceGeometry): a little darker low down and in the creases between sub-lumps (less
+      // light gets in), and a faint frost mottle; the colour is the body's.
+      const ao = Math.min(1, Math.max(0.8, 0.8 + 0.25 * s0.r)) * (1 - 0.12 * s0.dug) * (1 + 0.04 * fbm(d.x * 9, d.y * 9, d.z * 9, 2));
+      col[n * 3] = col[n * 3 + 1] = col[n * 3 + 2] = ao;
+      continue;
+    }
     // Mottled regolith, darker in crater floors, with a faint warm/cool drift.
     const shade = Math.min(1.25, Math.max(0.35,
       0.86 + 0.5 * fbm(d.x * 3, d.y * 3, d.z * 3, 4) + 0.35 * fbm(d.x * 24, d.y * 24, d.z * 24, 3) - 0.22 * Math.min(1, s0.dug)));
@@ -56,5 +70,5 @@ export function buildRock(id: string, radius: number): { geometry: THREE.BufferG
   }
   geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
   geometry.computeBoundingSphere();
-  return { geometry, reach };
+  return { geometry, reach, ice, craters };
 }

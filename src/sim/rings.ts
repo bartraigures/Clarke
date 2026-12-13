@@ -105,6 +105,34 @@ export function ringChannels(R: Rings): { colour: Float32Array; dust: Float32Arr
   return { colour, dust };
 }
 
+/** Ring pieces' colour against the region's: nearly pure water ice, so whiter and slightly creamy (the albedo is kept). */
+const ICE_CREAM = [1.03, 1.0, 0.93];
+const ICE_WHITEN = 0.6;
+
+/**
+ * A ring piece's own albedo per channel from its region's (ringChannels'
+ * colour): the same mean albedo, tinted towards clean, faintly cream water
+ * ice. The near field's pieces (render/ringfield.ts) and a piece taken out as
+ * a body (ringpieces.ts pieceBodyDef) are both coloured so.
+ */
+export function iceAlbedo(r: number, g: number, b: number): [number, number, number] {
+  const w = Math.max(1e-3, (r + g + b) / 3), c = [r, g, b];
+  return [0, 1, 2].map((i) => w * ((1 - ICE_WHITEN) * (c[i] / w) + ICE_WHITEN * ICE_CREAM[i])) as [number, number, number];
+}
+
+/** The region colour (albedo x tint, blended as ringChannels does) at radius r, m. */
+export function ringColourAt(R: Rings, r: number): [number, number, number] {
+  const km = r / 1e3;
+  let w = 0, cr = 0, cg = 0, cb = 0;
+  for (const g of R.regions) {
+    const a = Math.min(1, Math.max(0, (km - g.inner) / BLEND_KM + 0.5)), b = Math.min(1, Math.max(0, (g.outer - km) / BLEND_KM + 0.5));
+    const k = a * b;
+    if (k <= 0) continue;
+    w += k; cr += k * g.albedo * g.tint[0]; cg += k * g.albedo * g.tint[1]; cb += k * g.albedo * g.tint[2];
+  }
+  return w > 0 ? [cr / w, cg / w, cb / w] : [0, 0, 0];
+}
+
 // ---------- photometry ----------
 
 /** Henyey-Greenstein phase function (normalised to 1 over the sphere, times 4 pi), as a function of the scattering angle's cosine. */

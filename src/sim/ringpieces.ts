@@ -17,6 +17,7 @@
 // pushed is also a moved rock (it is a body like any other then).
 import { elementsFromState, vec3 } from './kepler';
 import { pieceId, ringBasis, type RingField, type RingPiece } from './ringfield';
+import { iceAlbedo, ringColourAt } from './rings';
 import type { BodyDef } from './sol';
 
 const G = 6.674e-11;
@@ -27,8 +28,29 @@ export const ICE_DENSITY = 500;
 export const CAPTURE_MIN = 1;
 /** Radius of a taken piece's working frame, m (as the boulders' BOULDER_FRAME, smaller: these are metres across). */
 export const PIECE_FRAME = 2000;
-/** Ring ice's colour for its body (creamy white). */
+/** Ring ice's colour for a body where the ring's data gives none (creamy white). */
 export const ICE_COLOR = 0xe9e3d6;
+
+/**
+ * A ring piece's body colour (sRGB hex, as BodyDef.color): its region's
+ * particle albedo tinted towards clean ice (rings.ts iceAlbedo) times the
+ * piece's own shade, exactly as render/ringfield.ts draws it in the field, so
+ * a piece looks the same once taken. Saturn's figures (public/data/
+ * rings_saturn.json; CHECK): single-scattering albedo about 0.64 in the A
+ * ring and 0.7 in the B ring, 0.24 in the dirtier C ring (Cuzzi et al. 2009,
+ * "Ring particle composition and size distribution", in Saturn from
+ * Cassini-Huygens; Porco et al. 2005: A and B ring particle Bond albedos
+ * roughly 0.5 to 0.6). Water ice with a few per cent of reddish dust.
+ */
+export function pieceColour(F: RingField, pc: RingPiece): number {
+  const c = iceAlbedo(...ringColourAt(F.R, pc.a));
+  if (!(c[0] + c[1] + c[2] > 0.01)) return ICE_COLOR;
+  const srgb = (x: number) => {
+    const v = Math.min(1, Math.max(0, x * pc.shade));
+    return Math.round(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055));
+  };
+  return (srgb(c[0]) << 16) | (srgb(c[1]) << 8) | srgb(c[2]);
+}
 
 export const pieceMass = (s: number) => (4 / 3) * Math.PI * s * s * s * ICE_DENSITY;
 
@@ -58,7 +80,7 @@ export function pieceBodyDef(F: RingField, planet: BodyDef, pc: RingPiece, t: nu
   const m = pieceMass(pc.s);
   return {
     id: pieceId(pc), name: `Ring ice ${(2 * pc.s).toFixed(1)} m`, kind: 'asteroid', parent: planet.id,
-    mu: G * m, radius: pc.s, color: ICE_COLOR, rock: 'I',
+    mu: G * m, radius: pc.s, color: pieceColour(F, pc), rock: 'I', lump: pc.shape,
     elements: elementsFromState(toSys(p), toSys(v), planet.mu, t),
     // Turning once an orbit about the ring's pole (the planet's own axis: Rz(node) Rx(tilt), surface.ts bodyFrame).
     tilt: planet.tilt ?? 0, node: planet.node ?? 0,

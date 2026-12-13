@@ -123,6 +123,12 @@ export interface BodyDef {
    * rockOf gives a default from what the body is.
    */
   rock?: 'C' | 'S' | 'M' | 'V' | 'I';
+  /**
+   * For a small body of loose ice (rock 'I'): which aggregate shape it has
+   * (sim/iceshape.ts; a ring piece keeps the shape the field drew it with).
+   * Left out, one is picked from the id.
+   */
+  lump?: number;
   /** A body that spins about a fixed direction in space (a visitor): that direction, a unit vector in system axes. */
   spinAxis?: Vec3;
   /** For a catalogue planet: its kind words (stars.ts classify) and equilibrium temperature, K, for painting its surface. */

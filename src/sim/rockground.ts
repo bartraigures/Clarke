@@ -3,14 +3,14 @@
 // (surface.ts meshGroundRadius), so a landed ship's feet are on what the eye
 // sees. Vertex radii are memoised per body: a ground query costs four shape
 // samples the first time and a lookup after.
-import { ROCK_SEGMENTS, rockShape } from './rockshape';
+import { ROCK_SEGMENTS, rockShape, type RockMake } from './rockshape';
 import { meshGroundRadius, type Ground, type TerrainRange } from './surface';
 
 const TAU = Math.PI * 2;
 
 /** Radius (m) of the drawn rock's vertex at texture coordinate (u, uvY), as SphereGeometry places it. */
-function vertexRadiusOf(id: string, radius: number): (u: number, uvY: number) => number {
-  const shape = rockShape(id, radius);
+function vertexRadiusOf(id: string, radius: number, make: RockMake): (u: number, uvY: number) => number {
+  const shape = rockShape(id, radius, make);
   const out = { r: 0, dug: 0 };
   const memo = new Map<number, number>();
   return (u, uvY) => {
@@ -29,11 +29,11 @@ function vertexRadiusOf(id: string, radius: number): (u: number, uvY: number) =>
 const grounds = new Map<string, Ground>();
 
 /** The ground of rock `id` (mean radius `radius`, m): radius of the drawn surface at (lat, lon), m. */
-export function rockGround(id: string, radius: number): Ground {
-  const key = `${id}|${radius}`;
+export function rockGround(id: string, radius: number, make: RockMake = {}): Ground {
+  const key = `${id}|${radius}|${make.ice ? `ice${make.lump ?? ''}` : ''}`;
   let g = grounds.get(key);
   if (!g) {
-    const vr = vertexRadiusOf(id, radius);
+    const vr = vertexRadiusOf(id, radius, make);
     g = (lat, lon) => meshGroundRadius(lat, lon, vr, ROCK_SEGMENTS.w, ROCK_SEGMENTS.h);
     grounds.set(key, g);
   }
@@ -43,11 +43,11 @@ export function rockGround(id: string, radius: number): Ground {
 const ranges = new Map<string, TerrainRange>();
 
 /** Lowest and highest ground of the rock, m from its mean radius (every vertex looked at once). */
-export function rockRange(id: string, radius: number): TerrainRange {
-  const key = `${id}|${radius}`;
+export function rockRange(id: string, radius: number, make: RockMake = {}): TerrainRange {
+  const key = `${id}|${radius}|${make.ice ? `ice${make.lump ?? ''}` : ''}`;
   let r = ranges.get(key);
   if (!r) {
-    const vr = vertexRadiusOf(id, radius);
+    const vr = vertexRadiusOf(id, radius, make);
     let min = Infinity, max = -Infinity;
     for (let iy = 0; iy <= ROCK_SEGMENTS.h; iy++)
       for (let ix = 0; ix <= ROCK_SEGMENTS.w; ix++) {

@@ -51,6 +51,7 @@ import { HabPilot } from './sim/habpilot';
 import { ENTER, EYE_IN, HAB_WARP, axial, habReadout, hoverState, within } from './sim/spinhab';
 import { HULL, collide } from './sim/collision';
 import { buildRock, isRock } from './render/rocks';
+import { rockMake } from './sim/rockshape';
 import { buildRingDisc, loadRings, ringedGlobeMaterial } from './render/rings';
 import { regionAt, ringViewDirection, sunElevation, tauAt, type RingView } from './sim/rings';
 import { RingPilot, hasRings, planRingOrbit, ringPresets, ringState, type RingPlan } from './sim/ringorbit'; // Go to a ringed planet: the ring orbit
@@ -1240,12 +1241,7 @@ function updateSkins(view: (b: Body) => THREE.Object3D) {
     if (k.built) continue;
     const px = (k.body.def.radius / Math.max(1, view(k.body).position.length())) * pxPerRadian;
     if (px < 3) continue;
-    const rock = buildRock(k.body.def.id, k.body.def.radius);
-    if (k.body.def.id.startsWith('rp:')) {
-      // Ring ice: clean and bright, no dark crater floors (render/ringfield.ts draws the field's pieces so).
-      const c = rock.geometry.getAttribute('color');
-      for (let i = 0; i < c.count; i++) for (let j = 0; j < 3; j++) c.setComponent(i, j, 0.88 + 0.12 * Math.min(1, c.getComponent(i, j)));
-    }
+    const rock = buildRock(k.body.def.id, k.body.def.radius, rockMake(k.body.def)); // loose ice (rock 'I') an uncratered aggregate, as render/ringfield.ts draws the field's pieces
     k.mesh.geometry.dispose();
     k.mesh.geometry = rock.geometry;
     k.material.vertexColors = true;

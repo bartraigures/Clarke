@@ -37,13 +37,13 @@
 import * as THREE from 'three/webgpu';
 import * as TSL from 'three/tsl';
 import type { BodyDef } from '../sim/sol';
-import { PHASE_G, planetShine, regionAt, ringChannels, ringReflectance, type Rings } from '../sim/rings';
+import { PHASE_G, iceAlbedo, planetShine, regionAt, ringChannels, ringReflectance, type Rings } from '../sim/rings';
 import {
   BLOCK, CLASSES, DISPERSION, FADE_IN, FADE_MID, K_MESH, LANE, MESH_CLASS, QUALITY_HAZE, QUALITY_K, QUALITY_MESH, S0, SLOTS, X_TRUNC,
   RingField, radialCap, ringBasis, rowLength, sigmaMax, windowOf, type RingPiece, type RingQuality,
 } from '../sim/ringfield';
-import { rng } from '../sim/paintcore';
 import { parsePieceKey } from '../sim/ringpieces';
+import { iceLump } from '../sim/iceshape';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type N = any;
@@ -110,23 +110,8 @@ export function discFade(id: string): N {
  * creases a little (less light gets into them).
  */
 export function iceGeometry(shape: number, detail: number): THREE.BufferGeometry {
-  const r = rng(0x1ce + 131 * shape);
-  const dir = () => {
-    const z = 2 * r() - 1, a = 2 * Math.PI * r(), q = Math.sqrt(1 - z * z);
-    return [q * Math.cos(a), q * Math.sin(a), z];
-  };
-  // Sub-lumps: a core and smaller clumps stuck round it (each reaching back over the centre, so every ray from it
-  // leaves each lump once).
-  const nSub = 4 + (shape % 4);
-  const subs = Array.from({ length: nSub }, (_, j) => {
-    const d = dir(), core = j === 0;
-    const rad = core ? 0.62 + 0.1 * r() : 0.3 + 0.25 * r();
-    const off = core ? 0.08 + 0.08 * r() : rad * (0.75 + 0.4 * r()) + 0.05;
-    return { c: d.map((x) => x * off), r: rad };
-  });
-  const clods = Array.from({ length: 26 }, () => ({ d: dir(), k: 0.03 + 0.05 * r(), pw: 18 + 40 * r() }));
-  const stretch = [1 + 0.15 * r(), 0.92 + 0.1 * r(), 0.84 + 0.1 * r()];
-  const SOFT = 16; // the union's softness (1 / crease width, in radii)
+  const { radial, stretch } = iceLump(shape); // sim/iceshape.ts: the same lump a taken piece is drawn as (render/rocks.ts)
+  const at = { r: 0, crease: 0 };
   const src = new THREE.IcosahedronGeometry(1, detail);
   const p = src.getAttribute('position');
   // Weld the corners (the icosahedron comes unindexed) so the shape shades smoothly.
@@ -139,22 +124,10 @@ export function iceGeometry(shape: number, detail: number): THREE.BufferGeometry
       j = pos.length / 3;
       seen.set(key, j);
       const v = new THREE.Vector3(p.getX(k), p.getY(k), p.getZ(k)).normalize();
-      // Where the ray from the centre leaves each sub-lump; the soft union of those (a log-sum-exp).
-      let sum = 0, top = 0, second = 0;
-      for (const L of subs) {
-        const b = L.c[0] * v.x + L.c[1] * v.y + L.c[2] * v.z, c = L.c[0] ** 2 + L.c[1] ** 2 + L.c[2] ** 2 - L.r * L.r;
-        const q = b * b - c;
-        if (!(q > 0)) continue; // (a clump this ray misses)
-        const t = b + Math.sqrt(q);
-        if (!(t > 0)) continue;
-        sum += Math.exp(SOFT * t);
-        if (t > top) { second = top; top = t; } else if (t > second) second = t;
-      }
-      let rad = Math.log(sum) / SOFT;
-      for (const l of clods) rad += l.k * Math.pow(Math.max(0, v.x * l.d[0] + v.y * l.d[1] + v.z * l.d[2]), l.pw);
+      radial(v.x, v.y, v.z, at);
+      const rad = at.r;
       pos.push(v.x * rad * stretch[0], v.y * rad * stretch[1], v.z * rad * stretch[2]);
-      // In a seam two lumps are about as far out: the closer, the deeper the crease.
-      crease.push(Math.exp(-((top - second) * SOFT) / 1.5));
+      crease.push(at.crease);
     }
     index.push(j);
   }
@@ -180,10 +153,6 @@ export function iceGeometry(shape: number, detail: number): THREE.BufferGeometry
   return geo;
 }
 
-/** Ring pieces' colour against the region's: nearly pure water ice, so whiter and slightly creamy (the albedo is kept). */
-const ICE_CREAM = [1.03, 1.0, 0.93];
-const ICE_WHITEN = 0.6;
-
 /** The field's profile as float textures read texel by texel (no filtering, so the GPU's tau is the CPU's). */
 export function fieldTextures(F: RingField): { prof: THREE.DataTexture; law: THREE.DataTexture } {
   const R = F.R, n = R.tau.length, { colour, dust } = ringChannels(R);
@@ -193,7 +162,7 @@ export function fieldTextures(F: RingField): { prof: THREE.DataTexture; law: THR
     const w = Math.max(1e-3, (colour[3 * i] + colour[3 * i + 1] + colour[3 * i + 2]) / 3);
     a.set([colour[3 * i], colour[3 * i + 1], colour[3 * i + 2], w], 4 * (n + i));
     // Row 2: the pieces' own colour (the region's albedo, tinted towards clean ice).
-    const ice = [0, 1, 2].map((c) => w * ((1 - ICE_WHITEN) * (colour[3 * i + c] / w) + ICE_WHITEN * ICE_CREAM[c]));
+    const ice = iceAlbedo(colour[3 * i], colour[3 * i + 1], colour[3 * i + 2]); // (sim/rings.ts: a taken piece's body is coloured the same)
     a.set([ice[0], ice[1], ice[2], 0], 4 * (2 * n + i));
   }
   const prof = new THREE.DataTexture(a, n, 3, THREE.RGBAFormat, THREE.FloatType);

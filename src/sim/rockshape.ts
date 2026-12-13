@@ -9,6 +9,8 @@
 // Directions are sphere-local as the drawn globes use them: poles along y,
 // longitude 0 along +x, east towards -z (surface.ts meshGroundRadius).
 
+import { ICE_SHAPES, iceSurface } from './iceshape';
+
 /** Real half-lengths in km: towards the parent / long axis, across, and pole to pole. */
 export const KNOWN: Record<string, [number, number, number]> = {
   phobos: [13.0, 11.4, 9.1],
@@ -83,21 +85,53 @@ function makeNoise(seed: number) {
   };
 }
 
-/** A rock's shape: surface radius (in mean radii) along a unit sphere-local direction, and how much craters dug there. */
+/**
+ * A rock's shape: surface radius (in mean radii) along a unit sphere-local direction, and how much craters dug there
+ * (for an ice aggregate, how deep a crease between its sub-lumps is there instead: it has no craters).
+ */
 export interface RockShape {
   surface(x: number, y: number, z: number, out: { r: number; dug: number }): void;
   /** Mottling noise for the renderer (same seed as the shape). */
   fbm(x: number, y: number, z: number, octaves: number): number;
+  /** A loose aggregate of water ice (sim/iceshape.ts), not a cratered rock. */
+  ice?: boolean;
+  /** Craters cut into it (0 for ice). */
+  craters: number;
 }
+
+/**
+ * What a body's shape is made from (its data, never its name): loose ice
+ * (rock type 'I': ring pieces, or any small body of water ice) is an
+ * uncratered aggregate in shape `lump`; every other rock is cratered stone.
+ */
+export interface RockMake { ice?: boolean; lump?: number }
+export const rockMake = (def: { rock?: string; lump?: number }): RockMake =>
+  def.rock === 'I' ? { ice: true, lump: def.lump } : {};
 
 const shapes = new Map<string, RockShape>();
 
-/** The shape of rock `id` with mean radius `radius` (m), memoised. */
-export function rockShape(id: string, radius: number): RockShape {
-  const key = `${id}|${radius}`;
+/** The shape of rock `id` with mean radius `radius` (m), memoised; `make` from its data (rockMake). */
+export function rockShape(id: string, radius: number, make: RockMake = {}): RockShape {
+  const key = `${id}|${radius}|${make.ice ? `ice${make.lump ?? ''}` : ''}`;
   const hit = shapes.get(key);
   if (hit) return hit;
   const r = rng(id);
+  if (make.ice) {
+    // Loose ice: the ring field's aggregate (no craters: nothing that small and loose keeps one), the shape its data
+    // names or one picked from the id.
+    const fbm = makeNoise(Math.floor(r() * 2 ** 31));
+    const lump = Number.isInteger(make.lump) ? make.lump! : Math.floor(r() * ICE_SHAPES);
+    const ice = iceSurface(lump), at = { r: 0, crease: 0 };
+    // The field's lumps have x, y, z all alike; here y is the pole (sphere-local).
+    const surface = (x: number, y: number, z: number, out: { r: number; dug: number }) => {
+      ice(x, z, y, at);
+      out.r = at.r;
+      out.dug = at.crease;
+    };
+    const shape: RockShape = { surface, fbm, ice: true, craters: 0 };
+    shapes.set(key, shape);
+    return shape;
+  }
   const fbm = makeNoise(Math.floor(r() * 2 ** 31));
 
   // Proportions: real if known, otherwise random, and rounder for bigger bodies
@@ -149,7 +183,7 @@ export function rockShape(id: string, radius: number): RockShape {
     out.dug = dug;
   };
 
-  const shape: RockShape = { surface, fbm };
+  const shape: RockShape = { surface, fbm, craters: craters.length };
   shapes.set(key, shape);
   return shape;
 }
