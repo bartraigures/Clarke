@@ -68,7 +68,8 @@ export const STATION = {
   r: 4,
   spacing: 26,
   offset: 24,
-  drop: 14,
+  /** Was 14: legs of 18-22 m; 6 keeps the collars 13 m under the ice and the legs short (O6 round 2). */
+  drop: 6,
   fitOut: 100,
   sf: 1.5,
   /** No thinner than this whatever the pressure, m (handling, fatigue, knocks). */
@@ -79,6 +80,20 @@ export const STATION = {
   /** A collar under sphere index k (not the hub): its mouth this far under the sphere's centre, m. */
   collarDrop: 7,
   collarsOn: [1, 3] as const,
+  /**
+   * What hangs on the spheres, m (render/ocean/station.ts draws it; sim/hydro.ts
+   * stationSolids collides with it): modules between the spheres (radius, neck);
+   * collar trunks and the collar's flange (radius, height over the mouth) with
+   * its throat (radius, depth); the ring catwalk (this many radii under the
+   * centre, deck width) and the south walk (out from a module); the legs
+   * (the foot this far east and north of the centre, half-width as solid).
+   */
+  shape: {
+    module: 2.8, neck: 1.45, trunk: 1.5,
+    collarR: 2.9, collarH: 1.0, throatR: 1.86, throatH: 0.88,
+    deck: -0.45, deckW: 1.3, walkOut: 0.8,
+    legOut: [6.2, 5.4] as const, legR: 0.8,
+  },
   /** The shallow dome its waste heat melts into the ceiling over it: radius, height, m. */
   dome: { radius: 80, height: 8 },
   /**

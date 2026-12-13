@@ -108,20 +108,21 @@ export function buildSmack(mats: WaterMats): THREE.Group {
   const prof: [number, number][] = xs.map((x) => [x, x >= H.nose - 1e-6 ? 0 : hullR(x)]);
   prof.unshift([H.tailX - 0.3, 0], [H.tailX - 0.3, 0.7]);
   const white = panels(C.white, pw, H.row, 0.55);
+  const band = titanium([0.2, 0.205, 0.215], pw, H.row, 0.35);
   const fairPaint = (c: THREE.Vector3, uv: [number, number]): Paint => {
+    if (c.x > 12.6) return titanium(C.dark, 1.1, 0.9, 0.25); // the bow cap over the crew sphere
     const row = Math.floor(uv[1] / H.row);
-    // Odd rows of plating are staggered by half a panel (two of the lathe's columns), as plating is laid.
+    // The dark titanium band along each side (ocean-smack.png): one continuous strip of plates from the
+    // equator down 45 deg, from the lock's skirt to the bow cap; laid square, so its edges run straight.
+    const ang = uv[0] / H.R, col0 = Math.floor(ang / (pw / H.R));
+    if ((col0 === 4 || col0 === 5 || col0 === 10 || col0 === 11) && c.x > -4.8) return band;
+    // Odd rows of the white plating are staggered by half a panel (two of the lathe's columns), as plating is laid.
     const du = row % 2 ? pw / 2 : 0;
     const col = Math.floor((uv[0] + du) / pw);
-    if (c.x > 12.6) return titanium(C.dark, 1.1, 0.9, 0.25); // the bow cap over the crew sphere
-    // The panel's middle, from the top towards port: a row of darker titanium a little under each side's equator.
-    const ac = (col + 0.5) * (pw / H.R) - du / H.R;
-    const side = Math.abs(ac - Math.PI / 2 - 0.39) < 0.3 || Math.abs(ac - (3 * Math.PI) / 2 + 0.39) < 0.3;
     const sh = (q: Paint): Paint => ({ ...q, du });
-    if (side && c.x > -5.5 && c.x < 12.6) return sh(hash(col, row) < 0.82 ? titanium([0.2, 0.205, 0.215], pw, H.row, 0.35) : white);
     const h = hash(col + 31, row + 7);
-    if (h < 0.1) return sh(panels(C.grey, pw, H.row, 0.6));
-    if (h < 0.16) return sh(panels(C.cream, pw, H.row, 0.7));
+    if (h < 0.06) return sh(panels(C.grey, pw, H.row, 0.6));
+    if (h < 0.1) return sh(panels(C.cream, pw, H.row, 0.7));
     return sh(white);
   };
   k.add('hull', latheX(prof, 64, H.R), null, fairPaint);

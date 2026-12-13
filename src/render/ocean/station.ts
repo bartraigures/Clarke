@@ -29,12 +29,15 @@
 import * as THREE from 'three/webgpu';
 import type { Lamp, LampSite } from '../watermath';
 import type { WaterMats } from '../oceanmodels';
+import { STATION } from '../../sim/well';
 import { C, OKit, V, at, box, cyl, disc, grating, lattice, latheZ, panels, plain, ring, rod, sphere, titanium, torus, type Paint } from './okit';
 
 /** Full detail within this distance of a bay's sphere (m); the plain version beyond. */
 export const LOD_NEAR = 75;
 
-const NECK = 1.45, MODULE = 2.8, TRUNK = 1.5;
+/** Shared with the sim's collision solids (sim/hydro.ts stationSolids). */
+const SH = STATION.shape;
+const NECK = SH.neck, MODULE = SH.module, TRUNK = SH.trunk;
 const deg = Math.PI / 180;
 /** The legs' steel: dark gunmetal (ocean-under.png). */
 const LEG: [number, number, number] = [0.25, 0.26, 0.27];
@@ -130,7 +133,7 @@ export function buildStation(site: LampSite, ceilingAt: (x: number, y: number) =
     }
 
     // ---- the ring catwalk: grating, toe band, brackets, yellow rails
-    const dz = -0.45 * r, ri = Math.sqrt(r * r - dz * dz) - 0.1, ro = ri + 1.3;
+    const dz = SH.deck * r, ri = Math.sqrt(r * r - dz * dz) - 0.1, ro = ri + SH.deckW;
     k.add('hull', ring(ri, ro, 64), at(c.x, c.y, c.z + dz), grating(C.mid, 0.5));
     k.add('hull', cyl(ro, ro, -0.18, 0.08, 64, true), at(c.x, c.y, c.z + dz), plain(C.yellow, 0.5));
     k.add('hull', cyl(ro, ro, -0.18, 0, 64, true), at(c.x, c.y, c.z + dz - 0.01), plain(C.dark));
@@ -145,7 +148,7 @@ export function buildStation(site: LampSite, ceilingAt: (x: number, y: number) =
     for (const [dx, dy] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
       const n = V(dx * 0.55, dy * 0.55, 0.63).normalize();
       const a = c.clone().addScaledVector(n, r + 0.1);
-      const tx = c.x + dx * 6.2, ty = c.y + dy * 5.4;
+      const tx = c.x + dx * SH.legOut[0], ty = c.y + dy * SH.legOut[1];
       const top = ceilingAt(tx, ty);
       const b = V(tx, ty, top + 1.2);
       for (const g of lattice(a, b, 1.4, 0.13, 1.4)) k.add('hull', g, null, plain(LEG, 0.55));
@@ -205,7 +208,7 @@ export function buildStation(site: LampSite, ceilingAt: (x: number, y: number) =
         }
       }
       // The south catwalk along it: deck, toe band, rails on the outer side, brackets.
-      const y = c.y - MODULE - 0.8, zc = c.z + dz;
+      const y = c.y - MODULE - SH.walkOut, zc = c.z + dz;
       const xa = c.x + ro - 0.4, xb = c.x + L - ro + 0.4;
       k.add('hull', box(xb - xa, 1.3, 0.06), at((xa + xb) / 2, y, zc), grating(C.mid, 0.5));
       for (const sy of [-1, 1]) k.add('hull', box(xb - xa, 0.05, 0.2), at((xa + xb) / 2, y + sy * 0.65, zc - 0.05), plain(sy < 0 ? C.yellow : C.dark, 0.5));
@@ -274,7 +277,22 @@ export function buildStation(site: LampSite, ceilingAt: (x: number, y: number) =
       const own = Math.hypot(p.x - c.x, p.y - c.y) < r + 3.2 && Math.abs(p.z - c.z) < r + 3;
       if (!own) continue;
       const m = face(p, d, V(1, 0, 0));
-      if (l.kW >= 60 && l.d.z < -0.5) {
+      if (p.y < c.y - r - 0.5 && p.z > c.z) {
+        // A hull-wash flood on an outrigger from the south leg's shoulder: a can, a yoke, two struts back to the leg.
+        k.add('hull', cyl(0.4, 0.44, -0.6, 0.02, 18), m, plain(C.grey, 0.6));
+        k.add('hull', torus(0.4, 0.055, 6, 20), m.clone().multiply(at(0, 0, 0.02)), plain(C.dark));
+        far.add('hull', cyl(0.42, 0.42, -0.6, 0.02, 8), m, plain(C.grey));
+        glow.add('lamp', disc(0.33, 16), m.clone().multiply(at(0, 0, 0.025)));
+        for (const sx of [-0.5, 0.5]) k.add('hull', rod(V(sx, 0, -0.3).applyMatrix4(m), V(sx * 1.1, 0, -0.75).applyMatrix4(m), 0.04, 5), null, plain(C.mid));
+        const back = p.clone().addScaledVector(d, -0.75);
+        const side = Math.sign(p.x - c.x) || 1;
+        const n = V(side * 0.55, -0.55, 0.63).normalize();
+        const shoulder = c.clone().addScaledVector(n, r + 0.3), up = c.clone().addScaledVector(n, r + 2.4);
+        k.add('hull', rod(back, shoulder, 0.11, 6, false), null, plain(LEG, 0.55));
+        k.add('hull', rod(back, up, 0.08, 6, false), null, plain(LEG, 0.55));
+        k.add('hull', box(0.4, 0.4, 0.4), at(back.x, back.y, back.z), plain(C.dark));
+        far.add('hull', rod(back, shoulder, 0.12, 4, false), null, plain(LEG));
+      } else if (l.kW >= 60 && l.d.z < -0.5) {
         // The flood array under the sphere: a housing of six lamps on struts.
         k.add('hull', box(2.5, 1.2, 0.45), m.clone().multiply(at(0, 0, -0.24)), plain(C.dark, 0.6));
         k.add('hull', box(2.7, 1.4, 0.08), m.clone().multiply(at(0, 0, -0.02)), plain(C.mid, 0.5));
@@ -324,9 +342,8 @@ export function buildStation(site: LampSite, ceilingAt: (x: number, y: number) =
   // ---- collars' approach lights and the foot's arrays (the foot ring is shared)
   for (const l of st) {
     if (l.kW > 20 || l.d.z > -0.99) continue;
-    // The collar's approach light: a small lamp on the throat's hatch (its light is at the mouth: watermath.ts).
-    const mouth = l.p.z + 0.3;
-    glow.add('lamp', disc(0.25, 12, true), at(l.p.x, l.p.y, mouth + 0.86));
+    // The collar's approach light: a small lamp on the throat's hatch (watermath.ts stationLamps).
+    glow.add('lamp', disc(0.25, 12, true), at(l.p.x, l.p.y, l.p.z));
   }
   if (foot.length) footRing(shared, glow, site, foot);
 
@@ -347,7 +364,8 @@ function endBoom(k: OKit, c: THREE.Vector3, r: number, side: number) {
 function collar(k: OKit, far: OKit, glow: OKit, m: THREE.Vector3) {
   const z = m.z;
   // Profile (z, r) running so the outside faces out: up the inside of the throat, then down the outside.
-  const outer: [number, number][] = [[z + 1.0, TRUNK], [z + 0.75, 2.2], [z + 0.6, 2.85], [z + 0.05, 2.9], [z, 2.75], [z, 2.0], [z + 0.05, 1.86], [z + 0.9, 1.86], [z + 0.9, 0]];
+  const R = SH.collarR, T = SH.throatR, H = SH.throatH;
+  const outer: [number, number][] = [[z + SH.collarH, TRUNK], [z + 0.75, 2.2], [z + 0.6, R - 0.05], [z + 0.05, R], [z, R - 0.15], [z, T + 0.14], [z + 0.05, T], [z + H + 0.02, T], [z + H + 0.02, 0]];
   // latheZ faces out on the left of the profile's direction: run it from the throat's hatch outwards so the faces point out and down.
   const prof = outer.slice().reverse();
   k.add('hull', latheZ(prof, 48, 2.9), at(m.x, m.y, 0), titanium(C.mid, (2 * Math.PI * 2.9) / 24, 0.5, 0.6));

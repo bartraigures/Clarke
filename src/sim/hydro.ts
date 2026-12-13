@@ -90,6 +90,7 @@ export function wellWater(w: Well, def: BodyDef): WaterEnv {
   const sc = w.station.spheres[(w.station.spheres.length - 1) >> 1];
   const solid = w.station.spheres.map((p) => ({ x: p.east, y: p.north, z: -(p.depth - w.shell), r: p.r + w.station.wall }));
   const dome = STATION.dome;
+  let parts: ReturnType<typeof stationSolids> | null = null;
   const ceilingAt = (x: number, y: number): number => {
     const r = Math.hypot(x, y);
     // Keels hanging down (negative), eased to level ground within 60 m of the shaft.
@@ -107,9 +108,106 @@ export function wellWater(w: Well, def: BodyDef): WaterEnv {
     const hall = Math.min(WELL.hall.length / 2 - Math.abs(x), WELL.hall.width / 2 - Math.abs(y), roof - z, z - quayZ);
     let f = Math.max(ocean, shaft, basin, hall);
     for (const p of solid) f = Math.min(f, Math.hypot(x - p.x, y - p.y, z - p.z) - p.r);
-    return f;
+    parts ??= stationSolids(
+      solid.map((p) => ({ east: p.x, north: p.y, z: p.z, r: p.r })),
+      w.station.collars.map((c) => ({ east: c.east, north: c.north, z: -(c.depth - w.shell) })),
+      ceilingAt,
+    );
+    return Math.min(f, parts(x, y, z, f));
   };
   return { g: w.g, rec, topZ, topPa: w.hallPa, free, ceilingAt, floorAt };
+}
+
+// ---------------------------------------------------------------- what hangs on the station's spheres
+
+const segDist = (x: number, y: number, z: number, a: Vec3, b: Vec3): number => {
+  const bx = b.x - a.x, by = b.y - a.y, bz = b.z - a.z, px = x - a.x, py = y - a.y, pz = z - a.z;
+  const t = Math.max(0, Math.min(1, (px * bx + py * by + pz * bz) / (bx * bx + by * by + bz * bz || 1)));
+  return Math.hypot(px - bx * t, py - by * t, pz - bz * t);
+};
+/** Signed distance to an axis-aligned box (centre, half sizes). */
+const boxDist = (x: number, y: number, z: number, c: Vec3, h: Vec3): number => {
+  const qx = Math.abs(x - c.x) - h.x, qy = Math.abs(y - c.y) - h.y, qz = Math.abs(z - c.z) - h.z;
+  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0), Math.max(qz, 0)) + Math.min(Math.max(qx, qy, qz), 0);
+};
+/** Signed distance to an upright cylinder (axis at x, y; radius r; z0..z1). */
+const cylDist = (x: number, y: number, z: number, cx: number, cy: number, r: number, z0: number, z1: number): number => {
+  const dr = Math.hypot(x - cx, y - cy) - r, dz = Math.max(z0 - z, z - z1);
+  return Math.hypot(Math.max(dr, 0), Math.max(dz, 0)) + Math.min(Math.max(dr, dz), 0);
+};
+
+/**
+ * The station's hardware outside its spheres as simple solids (STATION.shape;
+ * render/ocean/station.ts draws the same figures): the modules between the
+ * spheres (capsules centre to centre), the tanks and bottle racks under them,
+ * the ring catwalks and south walks, the legs up into the ice, the flood
+ * arrays under the spheres, the collars (trunk, flange, the throat left open
+ * so her lock can rise into it) and the hub's trunk. Returns the distance
+ * from a point to the nearest (m, negative inside); `skip` lets a caller who
+ * already has something nearer pass (a bound round all of them first).
+ */
+export function stationSolids(
+  spheres: { east: number; north: number; z: number; r: number }[],
+  collars: { east: number; north: number; z: number }[],
+  ceilingAt: (x: number, y: number) => number,
+): (x: number, y: number, z: number, skip?: number) => number {
+  const S = STATION.shape;
+  const fns: ((x: number, y: number, z: number) => number)[] = [];
+  if (!spheres.length) return () => Infinity;
+  const hub = spheres.reduce((b, s, i) => (Math.abs(s.east) < Math.abs(spheres[b].east) ? i : b), 0);
+  let lo = { x: Infinity, y: Infinity, z: Infinity }, hi = { x: -Infinity, y: -Infinity, z: -Infinity };
+  const grow = (p: Vec3, m: number) => {
+    lo = { x: Math.min(lo.x, p.x - m), y: Math.min(lo.y, p.y - m), z: Math.min(lo.z, p.z - m) };
+    hi = { x: Math.max(hi.x, p.x + m), y: Math.max(hi.y, p.y + m), z: Math.max(hi.z, p.z + m) };
+  };
+  const capsule = (a: Vec3, b: Vec3, R: number) => { grow(a, R); grow(b, R); fns.push((x, y, z) => segDist(x, y, z, a, b) - R); };
+  const block = (c: Vec3, h: Vec3) => { grow(c, Math.max(h.x, h.y, h.z) * 1.8); fns.push((x, y, z) => boxDist(x, y, z, c, h)); };
+  spheres.forEach((s, i) => {
+    const c = vec3(s.east, s.north, s.z), r = s.r, next = spheres[i + 1];
+    const dz = S.deck * r, zc = c.z + dz, ro = Math.sqrt(r * r - dz * dz) - 0.1 + S.deckW;
+    grow(c, ro + 1);
+    fns.push((x, y, z) => cylDist(x, y, z, c.x, c.y, ro, zc - 0.2, zc + 1.1)); // the ring catwalk
+    block(vec3(c.x, c.y - 2.2, c.z - r - 1.6), vec3(1.4, 0.8, 0.45)); // the flood array
+    for (const [dx, dy] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+      const n = Math.hypot(0.55, 0.55, 0.63), a = vec3(c.x + (dx * 0.55 * (r + 0.1)) / n, c.y + (dy * 0.55 * (r + 0.1)) / n, c.z + (0.63 * (r + 0.1)) / n);
+      const tx = c.x + dx * S.legOut[0], ty = c.y + dy * S.legOut[1];
+      capsule(a, vec3(tx, ty, ceilingAt(tx, ty) + 1.2), S.legR);
+    }
+    if (next) {
+      const L = next.east - c.x;
+      capsule(c, vec3(next.east, next.north, next.z), S.module);
+      const xa = c.x + ro - 0.4, xb = c.x + L - ro + 0.4;
+      block(vec3((xa + xb) / 2, c.y - S.module - S.walkOut, zc + 0.45), vec3((xb - xa) / 2, 0.65, 0.65)); // the south walk
+      const tx = c.x + L / 2;
+      if (i % 2 === 0) {
+        const tL = Math.min(8, L - 2 * r - 6), tz = c.z - S.module - 1.7;
+        capsule(vec3(tx - tL / 2 + 1.2, c.y + 0.6, tz), vec3(tx + tL / 2 - 1.2, c.y + 0.6, tz), 1.2); // the tank
+      } else {
+        const tz = c.z - S.module - 0.4;
+        block(vec3(tx, c.y, tz - 1.35), vec3(2.1, 0.95, 1.45)); // the bottle rack
+      }
+    }
+    if (i === 0) capsule(c, vec3(c.x - r - 1.75, c.y, c.z), 0.95); // end booms
+    if (i === spheres.length - 1) capsule(c, vec3(c.x + r + 1.75, c.y, c.z), 0.95);
+    if (i === hub) capsule(c, vec3(c.x, c.y, ceilingAt(c.x, c.y) + 3), 2.0); // the hub's trunk up into the ice
+  });
+  for (const k of collars) {
+    const m = k.z, at = spheres.find((s) => Math.hypot(s.east - k.east, s.north - k.north) < 1);
+    const top = at ? at.z : m + S.collarH + 1;
+    grow(vec3(k.east, k.north, m), S.collarR + 1);
+    grow(vec3(k.east, k.north, top), S.collarR + 1);
+    fns.push((x, y, z) => cylDist(x, y, z, k.east, k.north, S.trunk, m + S.throatH, top)); // the trunk
+    // The flange, its throat open from below up to the hatch.
+    fns.push((x, y, z) => Math.max(cylDist(x, y, z, k.east, k.north, S.collarR, m, m + S.collarH), -cylDist(x, y, z, k.east, k.north, S.throatR, m - 1, m + S.throatH)));
+  }
+  const bc = vec3((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, (lo.z + hi.z) / 2), bh = vec3((hi.x - lo.x) / 2, (hi.y - lo.y) / 2, (hi.z - lo.z) / 2);
+  return (x, y, z, skip = Infinity) => {
+    let f = boxDist(x, y, z, bc, bh);
+    if (f >= skip) return f;
+    f = Infinity;
+    for (const g of fns) f = Math.min(f, g(x, y, z));
+    return f;
+  };
 }
 
 // ---------------------------------------------------------------- her state
