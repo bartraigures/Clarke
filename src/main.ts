@@ -10,7 +10,7 @@ import { buildAerostat } from './render/aerostat';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
 import { NOSE_TIP, Ship, airWarpRate, findEvent, predict, type Patch } from './sim/ship';
-import { AIR_RULES, FACES, HEAT_SHIELDS, MATERIALS, SKIN_COLD, airOf, coolSkin, isAirWreck, shieldById, steadyLimit, type AirTrim, type Face } from './sim/aero';
+import { AIR_RULES, FACES, HEAT_SHIELDS, MATERIALS, SKIN_COLD, airOf, coolSkin, density, isAirWreck, shieldById, steadyLimit, type AirTrim, type Face } from './sim/aero';
 import { entryState } from './sim/airflight';
 import { berthBehind, parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
 import { RAMA_FLOOR, RAMA_HALF, RAMA_HULL, RAMA_ID, RAMA_OMEGA, RAMA_REACH, RAMA_TOP, fromBody, inShipAxes, isVisitor, makeRama, ramaDef, spinVector, toBody, visitorBasis, visitorClearance } from './sim/rama';
@@ -73,7 +73,7 @@ import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hitAt, hullOf
 import { HEAT_SHOWN, WEAPON_LIMIT, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
 import { setArms } from './render/ships/raiderkit';
 import { buildPacketArms } from './render/ships/packetarms';
-import { MINING_GEAR, rockOf, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
+import { MINING_GEAR, gradeAt, rockOf, bestRefinery, gearById, gearSoldAt, holdStore, mineTo, newMining, restoreMining, shipLoad, siteAt, snapshotMining, startMining, stopMining, fittedMass } from './sim/mining';
 import { createMiningPanel } from './ui/mining';
 import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
 import {
@@ -88,10 +88,16 @@ import { buildGrapple } from './render/ships/grapple';
 import { PAIR_MODES, PairPilot, planPair, type PairMode, type PairOptions, type PairPlan } from './sim/pairpilot';
 import { BoulderCatalogue, berthGap, oreValue, planHop, spinRefusal } from './sim/boulderfield';
 import { Fleet, cradleOrigin, type FleetShip } from './sim/fleet';
+import { Motorpool, STOW_REACH, footOf, type RoverUnit } from './sim/rovers'; // rovers (docs/rovers.md)
+import {
+  GRIP, ROVER_CLASSES, advanceRover, brakingDistance, climbLimit, crestSpeed, driveTo, energyShare, isRoverClass, levelRange, roverMass, speedOf, tipSlope, tripSpeed,
+  type RoverClassId, type RoverEnv, type RoverInput, type RoverState,
+} from './sim/rover';
+import { ROVER_WHEELS, buildRover, poseRover, setRoverDetail } from './render/ships/rover';
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
 import { FLAP_MAX, setEngineCovers, setFlap, setLighterLegs } from './render/ships/airlander';
-import { createFleetPanel, type FleetRow, type YardView } from './ui/fleet';
+import { createFleetPanel, type FleetRow, type RoverRow, type RoverShop, type YardView } from './ui/fleet';
 import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
 // Surface landing (see the "surface" groups below).
@@ -104,8 +110,8 @@ import {
 import { PAD_USE, PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, padTaken, parkedAt, type SurfaceTarget } from './sim/surfacepilot';
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
-import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, usesHeightMap } from './sim/landings';
-import { paintedTypeOf, worldOf, seaAt, seaColour, siteMarket, systemSites, type GeneratedSite } from './sim/worldground';
+import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, surfaceInfo, usesHeightMap } from './sim/landings';
+import { paintedTypeOf, worldOf, seaAt, seaColour, siteMarket, systemSites, type GeneratedSite, type Material } from './sim/worldground';
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type TerrainPatch } from './render/worldrelief';
 import { releaseGeometryAfterUpload, releaseTextureAfterUpload, released } from './render/release';
 import { MemBudget, budgetBytes, geometryBytes, memOverride, objectBytes, pixelsSoon, poolCaps, sphereBytes, textureBytes, type PoolCaps } from './render/membudget';
@@ -2634,6 +2640,8 @@ function controlContext(): ControlContext {
     starFlight: !!cross.ship && !cross.carrier,
     fleetSize: fleet.ships.length,
     armed: armedNow(),
+    driving: !!driving,
+    rover: (!!ship.landed && pool.aboard(fleet.current.id).length > 0) || pool.out(ship.parent.def.id).some((u) => u.st!.hull > 0),
   };
 }
 /** Each frame: a few times a second, the popup and the touch bar follow what she is doing. */
@@ -2780,6 +2788,8 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
   // The star map: m or Esc closes it; while open only its own keys and the time-warp keys work.
   if (key === 'm' || (starMap.open && rawKey === 'Escape')) return starMap.toggle();
   if (starMap.open && (starMap.key(key) || !(rawKey === ',' || rawKey === '.' || rawKey === ' '))) return;
+  if (key === '0') return void roverKey0(); // rovers: drive one off the landed ship, take her wheel, leave her or drive her aboard
+  if (driving && roverKey(key)) return PREVENT; // driving a rover: her keys (W S A D X G C), and the ship's flying keys held off
   if (key === 'p' && !repeat) return shiftKey ? void loadSlot('quick') : quickSave(); // saved games
   if ((key === 'r' || key === 'g') && cross.ship && !cross.carrier) return say('In star flight: use the Go to menu (Sol, Stop or a star), or Clear to cut the drive');
   if (key === 'r') return setFlight(!flight.on);
@@ -2846,8 +2856,12 @@ const tmp = new THREE.Vector3();
 const fwd = new THREE.Vector3(), up = new THREE.Vector3(), side = new THREE.Vector3();
 const burnDir = vec3(), nodePos = vec3();
 
-/** Highest warp that will not rush the ship into an armed burn. */
+/** Highest warp that will not rush the ship into an armed burn, nor a rover out on the ground while she moves (x100: sim/rover.ts steps 50 a second). */
 function warpLimit(): number {
+  const w = shipWarpLimit();
+  return roverMoving() ? Math.min(w, 2) : w;
+}
+function shipWarpLimit(): number {
   if (fight?.engaged) return 0; // weapons engaged: x1 (docs/privateer.md 5.5)
   // In air (sim/airflight.ts): steps of 1/32 to 8 s on a fixed grid, the same at any warp; capped only for the work per frame.
   const airRate = airWarpRate(ship, state.t);
@@ -3002,9 +3016,11 @@ function patchReady(b: Body, k: Relief): boolean {
 }
 /** Each frame, after the landing figures: begin, carry on or drop the patch. */
 function updatePatch(): void {
-  const b = ship.parent, k = reliefs.get(b);
-  const where = eyeOnGround() ?? (ship.landed ? { lat: ship.landed.lat, lon: ship.landed.lon } : sread);
-  const low = !cross.ship && !!k && !ship.crashed && !!where && (!!ship.landed || (!!sread && sread.altitude < PATCH_ALT)) && patchReady(b, k!);
+  // Driving a rover (or looking at one): the ground under her.
+  const rvu = drivenUnit() ?? roverFocused(), rvb = rvu?.st ? roverBody(rvu) : null;
+  const b = rvb ?? ship.parent, k = reliefs.get(b);
+  const where = rvb ? { lat: rvu!.st!.lat, lon: rvu!.st!.lon } : eyeOnGround() ?? (ship.landed ? { lat: ship.landed.lat, lon: ship.landed.lon } : sread);
+  const low = !cross.ship && !!k && !!where && (rvb ? true : !ship.crashed && (!!ship.landed || (!!sread && sread.altitude < PATCH_ALT))) && patchReady(b, k!);
   if (!low || !where || !k) {
     if (closeUp.patch) dropPatch();
     closeUp.job = null;
@@ -5367,7 +5383,7 @@ const grappleApi = {
 interface FleetView { view: View; cls: ClassId }
 const fleetViews = new Map<string, FleetView>();
 const fleetPool: FleetView[] = []; // models no longer needed, kept for reuse
-const fleetPanel = createFleetPanel({ rows: () => fleetRows(), yard: () => yardView(), act: (a, i, cls) => fleetAct(a, i, cls) });
+const fleetPanel = createFleetPanel({ rows: () => fleetRows(), yard: () => yardView(), act: (a, i, cls) => fleetAct(a, i, cls), rovers: () => roverRows(), roverShop: () => roverShop() });
 shipView.object.add(buildCradle()); // the Packet's lander cradle, under her keel
 // Re-entry glow (render/reentry.ts): hot skin on the flown ship's hull, shock layer, wake.
 const reentry = createReentry(shipView.object);
@@ -5836,6 +5852,7 @@ function yardView(): YardView | null {
   };
 }
 function fleetAct(act: string, i: number, cls: string): string {
+  if (ROVER_ACTS.has(act)) return roverAct(act, i, cls); // rovers
   if (act === 'fly') return switchShip(i);
   if (act === 'view') return viewShip(i);
   if (act === 'launch') return launchLander(i);
@@ -5963,6 +5980,497 @@ const fleetApi = {
     return dockedNote();
   },
   fleet,
+};
+
+// ---------- rovers (sim/rover.ts, sim/rovers.ts, render/ships/rover.ts; docs/rovers.md stage 1) ----------
+// Bought at a yard (or a base's) into the flown ship's hold; driven off beside
+// her once she is landed (0), and back aboard within 25 m of her feet (0 again).
+// One rover at a time is driven (`driving`): the keys and the camera are hers
+// while the flown ship stays where she is. Every rover out on the ground is
+// stepped on the sim clock's grid each frame (sim/rover.ts advanceRover):
+// parked ones skip ahead, drawing only their standby power.
+const pool = new Motorpool();
+fleet.extraLoad = (fs) => pool.tonnesAboard(fs.id); // her rovers ride in her hold like cargo
+/** The rover being driven, by id, or null (the flown ship has the helm). */
+let driving: string | null = null;
+/** Controls set from a script (space.rover.drive), held until changed; null: the keys. */
+let roverScript: RoverInput | null = null;
+interface RoverView { view: View; id: string }
+const roverViews = new Map<string, RoverView>();
+const roverSpare: RoverView[] = [];
+const roverMat = new THREE.Matrix4(), roverAx = { f: new THREE.Vector3(), l: new THREE.Vector3(), u: new THREE.Vector3() };
+
+const drivenUnit = (): RoverUnit | null => (driving ? pool.byId(driving) ?? null : null);
+/** A rover's body (null if she is aboard, or her world is not in being). */
+function roverBody(u: RoverUnit): Body | null {
+  if (!u.st) return null;
+  return findBody(u.st.body) ?? null;
+}
+/** The flown ship's tonnes of cargo (the hold's own, beside rovers). */
+const cargoOf = (fs: FleetShip) => cargoMass({ credits: 0, ...fleet.storesOf(fs) });
+
+/** Her world, as sim/rover.ts needs it: ground, gravity, what the ground is made of, air, rocks and sunlight. */
+const roverEnvs = new Map<string, { env: RoverEnv; key: string }>();
+/** The fleet panel's rover buttons (ui/fleet.ts). */
+const ROVER_ACTS = new Set(['rbuy', 'rsell', 'rdeploy', 'rstow', 'rleave', 'rdrive', 'rview']);
+function roverEnv(b: Body, s: RoverState): RoverEnv | null {
+  const ground = groundFor(b);
+  if (!ground) return null;
+  let e = roverEnvs.get(b.def.id);
+  if (!e || e.env.ground !== ground) {
+    const info = surfaceInfo(b.def), air = airOf(b.def), sites = sitesOn(b.def.id);
+    let mk = '', mat: Material = 'regolith';
+    const env: RoverEnv = {
+      ground, mu: b.def.mu,
+      // What the ground is made of: asked again only every few metres (it comes from the painted map's lattice).
+      material: info ? (la, lo) => {
+        const k = `${la.toFixed(4)},${lo.toFixed(4)}`;
+        if (k !== mk) { mk = k; mat = info(la, lo).material; }
+        return mat;
+      } : undefined,
+      rho: air ? (r) => density(air, r - b.def.radius) : undefined,
+      rocks: (la, lo, radius) => rocksNear(b.def, sites, la, lo, radius, 0.4).map((r) => ({ id: r.id, lat: r.lat, lon: r.lon, size: r.size, stands: r.size * r.flat * (1 - r.sink) })),
+    };
+    // The ground has changed under rovers already out (the Moon's height map arriving): each stands on it as it is now.
+    if (e) for (const u of pool.out(b.def.id)) { const t = u.st!; t.r = ground(t.lat, t.lon, t.r + 2); t.vu = 0; t.onGround = true; }
+    roverEnvs.set(b.def.id, (e = { env, key: '' }));
+  }
+  e.env.sun = sunOnLevel(b, s);
+  return e.env;
+}
+/** Sunlight on a level panel where she is, W/m^2 (the star's light at her distance, times the sine of its height; no shadows). */
+function sunOnLevel(b: Body, s: RoverState): number {
+  const fr = pointFrame(b, s.lat, s.lon, s.r, state.t);
+  const sun = here().root.pos;
+  const dx = sun.x - b.pos.x - fr.origin.x, dy = sun.y - b.pos.y - fr.origin.y, dz = sun.z - b.pos.z - fr.origin.z;
+  const d = Math.hypot(dx, dy, dz) || 1;
+  const sinEl = (dx * fr.up.x + dy * fr.up.y + dz * fr.up.z) / d;
+  return sinEl > 0 ? 1361 * (here().star?.lum ?? 1) * (AU / d) ** 2 * sinEl : 0;
+}
+
+/** The driver's controls: a script's, or the keys (W S ahead and back, A D steer, X brakes, Shift gently). */
+function roverControls(): RoverInput {
+  if (roverScript) return { ...roverScript, crewed: true };
+  const on = (k: string) => (held.has(k) ? 1 : 0);
+  const gentle = held.has('shift') ? 0.3 : 1;
+  return { throttle: (on('w') - on('s')) * gentle, steer: (on('d') - on('a')) * (held.has('shift') ? 0.4 : 1), brake: on('x'), crewed: true };
+}
+
+/** Each frame: every rover out on the ground on to now; the driven one by her controls. Returns true if any is moving. */
+function roverTick(): void {
+  for (const u of pool.rovers) {
+    const s = u.st, b = u.st ? roverBody(u) : null;
+    if (!s || !b || sysOf(b) !== here()) continue;
+    const env = roverEnv(b, s);
+    if (!env) continue;
+    const mine = u.id === driving;
+    let inp: RoverInput = mine ? roverControls() : { throttle: 0, steer: 0, brake: 0, crewed: false };
+    // Taking the controls by hand ends her drive-to.
+    if (mine && s.auto && !roverScript && (inp.throttle !== 0 || inp.steer !== 0 || inp.brake !== 0)) {
+      s.auto = null;
+      say('Rover autopilot off: you have her', 4000);
+    }
+    if (mine && s.auto) inp = { ...inp, throttle: 0, steer: 0, brake: 0 };
+    const news = advanceRover(s, state.t, inp, env);
+    for (const n of news) say(mine ? n : `${u.name}: ${n}`, 7000);
+    if (news.some((n) => /^(Wrecked|Hit|Came down|Sliding|She has rolled|Her power)/.test(n))) state.warp = 0;
+  }
+  // Ships of hers gone (sold, scrapped) take the rovers in their holds with them.
+  const lost = pool.dropOrphans(new Set(fleet.ships.map((fs) => fs.id)));
+  if (lost.length) say(`${lost.join(', ')} went with her ship`, 7000);
+  const u = drivenUnit();
+  // The driven rover must be out, and on the flown ship's world (or the ship's world must be hers): else the helm goes back.
+  if (driving && (!u || !u.st || u.st.body !== ship.parent.def.id || cross.ship)) leaveRover(u && u.st ? `Left ${u.name}: the ship has gone from her world` : '');
+}
+/** Some rover out on the ground is moving (or driving to somewhere): warp is held to x100 while she is. */
+function roverMoving(): boolean {
+  return pool.rovers.some((u) => {
+    const s = u.st;
+    return !!s && (!!s.auto || !s.onGround || Math.abs(s.vf) > 1e-3 || Math.abs(s.vs) > 1e-3 || (u.id === driving && roverControls().throttle !== 0));
+  });
+}
+
+/** Each frame, after the camera is set: a model and a label for each rover out on the ground, placed, posed, and the far model when far. */
+function syncRovers(): void {
+  for (const [id, rv] of roverViews) {
+    const u = pool.byId(id);
+    if (u?.st && roverBody(u)) continue;
+    if (state.focus === rv.view.target) setFocus(shipTarget);
+    views.splice(views.indexOf(rv.view), 1);
+    targets.splice(targets.indexOf(rv.view.target), 1);
+    rv.view.object.visible = false;
+    rv.view.label.style.display = 'none';
+    roverViews.delete(id);
+    roverSpare.push(rv);
+  }
+  for (const u of pool.rovers) {
+    const s = u.st, b = u.st ? roverBody(u) : null;
+    if (!s || !b) continue;
+    let rv = roverViews.get(u.id);
+    if (!rv) {
+      rv = roverSpare.pop();
+      if (rv) rv.view.object.visible = true;
+      else {
+        const target: Target = { name: u.name, kind: 'ship', radius: 6, pos: vec3(), body: null };
+        const object = buildRover();
+        scene.add(object);
+        const label = makeLabel(u.name, 'ship');
+        label.addEventListener('click', () => setFocus(target));
+        rv = { view: { target, object, orbit: null, label, spin: null, screen: { x: 0, y: 0, visible: false } }, id: u.id };
+      }
+      rv.id = u.id;
+      views.push(rv.view);
+      targets.push(rv.view.target);
+      roverViews.set(u.id, rv);
+    }
+    const tg = rv.view.target;
+    if (tg.name !== u.name) rv.view.label.textContent = tg.name = u.name;
+    tg.home = b;
+    placeRover(rv.view.object, tg, b, s);
+  }
+}
+/** Put her model where she is, square to the ground under her wheels, wheels steered, turned and on the ground. */
+function placeRover(model: THREE.Object3D, tg: Target, b: Body, s: RoverState): void {
+  const fr = pointFrame(b, s.lat, s.lon, s.r, state.t);
+  tg.pos.x = b.pos.x + fr.origin.x; tg.pos.y = b.pos.y + fr.origin.y; tg.pos.z = b.pos.z + fr.origin.z;
+  const sh = Math.sin(s.heading), ch = Math.cos(s.heading), cp = Math.cos(s.pitch), sp = Math.sin(s.pitch);
+  const V = (e: number, n: number, u: number, out: THREE.Vector3) => out.set(fr.east.x * e + fr.north.x * n + fr.up.x * u, fr.east.y * e + fr.north.y * n + fr.up.y * u, fr.east.z * e + fr.north.z * n + fr.up.z * u);
+  const tip = s.tipped ? Math.PI / 2 : 0; // on her side: drawn lying on her left, raised by half her width
+  const rr = Math.cos(s.roll + tip), rs = Math.sin(s.roll + tip);
+  if (s.tipped) {
+    const h = ROVER_CLASSES[s.cls].width / 2;
+    tg.pos.x += fr.up.x * h; tg.pos.y += fr.up.y * h; tg.pos.z += fr.up.z * h;
+  }
+  V(sh * cp, ch * cp, sp, roverAx.f);
+  // Her right side, raised by the roll; left is its opposite.
+  V(ch * rr, -sh * rr, rs, roverAx.l).negate();
+  roverAx.u.crossVectors(roverAx.f, roverAx.l).normalize();
+  roverAx.l.crossVectors(roverAx.u, roverAx.f).normalize();
+  roverMat.makeBasis(roverAx.f, roverAx.l, roverAx.u);
+  model.quaternion.setFromRotationMatrix(roverMat);
+  const dist = Math.hypot(tg.pos.x - camPos.x, tg.pos.y - camPos.y, tg.pos.z - camPos.z);
+  setRoverDetail(model, dist);
+  if (dist > 600) return;
+  // Each wheel on its arm: the ground under it against the plane of her body.
+  const env = roverEnvs.get(b.def.id)?.env, g = env?.ground;
+  const rise: number[] = [];
+  const R = s.r, kN = 180 / (Math.PI * R), kE = kN / Math.max(1e-6, Math.cos((s.lat * Math.PI) / 180));
+  const grade = Math.tan(s.pitch), cross = Math.tan(s.roll);
+  for (const w of ROVER_WHEELS) {
+    if (!g || !s.onGround || s.tipped) { rise.push(-ROVER_CLASSES[s.cls].travel); continue; }
+    const e = w.x * sh - w.y * ch, n = w.x * ch + w.y * sh;
+    rise.push(g(s.lat + n * kN, s.lon + e * kE, s.r + 2) - (s.r + w.x * grade - w.y * cross));
+  }
+  poseRover(model, { steer: s.steer, spin: s.spin, rise });
+}
+/** Where the eye was last frame (system axes): for the rovers' level of detail. */
+const camPos = { x: 0, y: 0, z: 0 };
+
+/** East, north and up on the ground under a rover (system axes), for the camera. */
+function roverAxes(u: RoverUnit): Axes3 | null {
+  const b = roverBody(u), s = u.st;
+  if (!b || !s) return null;
+  const fr = pointFrame(b, s.lat, s.lon, s.r, state.t);
+  return { e: fr.east, n: fr.north, u: fr.up };
+}
+/** The rover whose model the camera is on, if any. */
+function roverFocused(): RoverUnit | null {
+  for (const [id, rv] of roverViews) if (rv.view.target === state.focus) return pool.byId(id) ?? null;
+  return null;
+}
+/** Chase camera: behind the driven rover, a little above, easing round as she turns. */
+const roverCam = { chase: true };
+function roverCamera(dt: number): void {
+  const u = drivenUnit();
+  if (!u?.st || !roverCam.chase || roverFocused() !== u) return;
+  const s = u.st;
+  const want = Math.atan2(-Math.cos(s.heading), -Math.sin(s.heading)); // yaw (from east towards north) of the eye's direction: behind her
+  let d = want - state.yaw;
+  d = Math.atan2(Math.sin(d), Math.cos(d));
+  state.yaw += d * Math.min(1, dt * 2.5);
+}
+
+/** Take the wheel of rover u: the camera goes behind her. */
+function takeWheel(u: RoverUnit): string {
+  // The flown ship must not need her pilot: nothing is flown unattended (the fleet's rule for switching).
+  if (surface || docking || ship.burn || pairPilot || habPilot) return say('Her ship is under an autopilot or burning: wait until she is down or done', 6000), 'Ship busy';
+  if (flight.on) setFlight(false);
+  held.clear();
+  roverScript = null;
+  driving = u.id;
+  syncRovers();
+  const rv = roverViews.get(u.id);
+  if (rv) {
+    setFocus(rv.view.target);
+    state.dist = 28;
+    state.pitch = 0.3;
+    roverCam.chase = true;
+  }
+  state.warp = Math.min(state.warp, 1);
+  return `Driving ${u.name}: W S ahead and back, A D steer, X brakes, G back to the ship, 0 to leave her (or drive aboard within ${STOW_REACH} m)`;
+}
+/** Give the helm back to the flown ship (the rover stays where she is, braked). */
+function leaveRover(note = ''): string {
+  const u = drivenUnit();
+  driving = null;
+  roverScript = null;
+  held.clear();
+  if (u && roverFocused() === u) setFocus(shipTarget);
+  const m = note || (u ? `Left ${u.name} parked; 0 or the fleet panel to take her again` : '');
+  if (m) say(m, 6000);
+  return m;
+}
+/** Key 0: drive a rover off the landed ship; take the wheel of one out here; or, driving, drive her aboard (near a landed ship) or leave her. */
+function roverKey0(): string {
+  const u = drivenUnit();
+  if (u?.st) {
+    const host = pool.nearestHost(u, fleet.ships.filter((fs) => fs.ship.landed));
+    if (host) {
+      const no = pool.stow(u, host, cargoOf(host));
+      if (no) return say(no, 6000), no;
+      fleet.reload(host);
+      leaveRover(' ');
+      const m = `${u.name} drove aboard ${host.name}`;
+      return say(m, 6000), m;
+    }
+    return leaveRover();
+  }
+  const aboard = pool.aboard(fleet.current.id)[0];
+  if (aboard && ship.landed) return deployRover(pool.rovers.indexOf(aboard));
+  const out = pool.out(ship.parent.def.id).filter((r) => r.st!.hull > 0);
+  if (out.length) {
+    const L = ship.landed;
+    const nearest = L ? out.sort((a, b) => rangeBearing(L.lat, L.lon, a.st!.lat, a.st!.lon, 1).range - rangeBearing(L.lat, L.lon, b.st!.lat, b.st!.lon, 1).range)[0] : out[0];
+    const m = takeWheel(nearest);
+    return say(m, 8000), m;
+  }
+  const m = aboard ? 'Land first: a rover drives off a ship standing on the ground' : pool.rovers.length ? 'No rover aboard her or out on this world' : 'No rover: buy one at a yard (6: fleet panel), docked or on a base\'s pad';
+  return say(m, 6000), m;
+}
+/** Drive rover i off her landed host, and take her wheel. */
+function deployRover(i: number): string {
+  const u = pool.rovers[i];
+  if (!u) return 'No such rover';
+  const host = u.aboard ? fleet.byId(u.aboard) : undefined;
+  const no = pool.deployRefusal(u, host, host?.ship.landed ? groundFor(host.ship.parent) : null);
+  if (no) return say(no, 6000), no;
+  pool.deploy(u, host!, groundFor(host!.ship.parent)!, state.t);
+  fleet.reload(host!);
+  fleetChanged();
+  if (host !== fleet.current) return `${u.name} is out beside ${host!.name}`;
+  const m = takeWheel(u);
+  return say(m, 8000), m;
+}
+/** Where rovers are for sale now: a yard the flown ship is docked at, or the base whose pad she stands on (if it has a yard). */
+function roverYard(): string | null {
+  const st = yardHere();
+  if (st) return st.def.name;
+  const lm = landedMarket();
+  return lm && !ship.landed?.deck && gearSoldAt(econ, lm.id) ? lm.name : null;
+}
+function buyRover(cls: string): string {
+  const where = roverYard();
+  if (!where) return say('Rovers are sold at yards: dock at one, or land on a base\'s pad that has one', 6000), 'No yard here';
+  if (!isRoverClass(cls)) return `No such rover (${Object.keys(ROVER_CLASSES).join(', ')})`;
+  const r = pool.buy(cls, fleet.current, cargoOf(fleet.current), econ.account.credits);
+  if (typeof r === 'string') return say(r, 6000), r;
+  econ.account.credits -= ROVER_CLASSES[cls].price;
+  fleet.reload(fleet.current);
+  const m = `Bought ${r.name} for ${fmtCr(ROVER_CLASSES[cls].price)}: in ${fleet.current.name}'s hold. Land, then 0 to drive her off`;
+  return say(m, 8000), m;
+}
+function sellRover(i: number): string {
+  const u = pool.rovers[i];
+  if (!u) return 'No such rover';
+  if (!roverYard()) return 'Sell her at a yard';
+  const r = pool.sell(u.id, fleet.current.id);
+  if (typeof r === 'string') return say(r, 6000), r;
+  econ.account.credits += r;
+  fleet.reload(fleet.current);
+  const m = `Sold ${u.name} for ${fmtCr(r)}`;
+  return say(m, 6000), m;
+}
+function stowRover(i: number): string {
+  const u = pool.rovers[i];
+  if (!u?.st) return 'She is aboard already';
+  const host = pool.nearestHost(u, fleet.ships.filter((fs) => fs.ship.landed));
+  if (!host) return say(`Drive her within ${STOW_REACH} m of a landed ship of yours first`, 6000), 'No ship near';
+  const no = pool.stow(u, host, cargoOf(host));
+  if (no) return say(no, 6000), no;
+  if (driving === u.id) leaveRover(' ');
+  fleet.reload(host);
+  const m = `${u.name} drove aboard ${host.name}`;
+  return say(m, 6000), m;
+}
+/** Send rover u (default: the driven one) to (lat, lon), or back to the flown ship ('home'). */
+function roverGoto(where: { lat: number; lon: number } | 'home', u = drivenUnit()): string {
+  if (!u?.st) return 'No rover out';
+  const s = u.st;
+  if (where === 'home') {
+    const hosts = fleet.ships.filter((fs) => fs.ship.landed?.body === s.body && !fs.ship.landed.deck);
+    const L = (hosts.find((fs) => fs === fleet.current) ?? hosts[0])?.ship.landed;
+    const fs = hosts.find((h) => h.ship.landed === L);
+    if (!L || !fs) return say('No ship of yours landed on this world to drive back to', 6000), 'No ship';
+    driveTo(s, L.lat, L.lon, footOf(fs) + ROVER_CLASSES[s.cls].length / 2 + STOW_REACH * 0.6, fs.name);
+    return say(`${u.name} driving back to ${fs.name} (${Math.round(rangeBearing(s.lat, s.lon, L.lat, L.lon, s.r).range)} m)`, 6000), 'Driving';
+  }
+  driveTo(s, where.lat, where.lon, 8, `${where.lat.toFixed(3)}°, ${where.lon.toFixed(3)}°`);
+  return say(`${u.name} driving to ${where.lat.toFixed(3)}°, ${where.lon.toFixed(3)}° (${Math.round(rangeBearing(s.lat, s.lon, where.lat, where.lon, s.r).range)} m)`, 6000), 'Driving';
+}
+/** Keys while driving (from pressKey): true if taken. */
+function roverKey(key: string): boolean {
+  if ((key.length === 1 && 'wasdx'.includes(key)) || key === 'shift') {
+    held.add(key);
+    return true;
+  }
+  if (key === 'g') {
+    const s = drivenUnit()?.st;
+    if (s?.auto) {
+      s.auto = null;
+      say('Rover autopilot off: you have her', 4000);
+    } else roverGoto('home');
+    return true;
+  }
+  if (key === 'c') {
+    const u = drivenUnit(), rv = u ? roverViews.get(u.id) : undefined;
+    if (rv) { setFocus(rv.view.target); state.dist = 28; state.pitch = 0.3; roverCam.chase = true; }
+    return true;
+  }
+  // The ship's own flying keys do nothing while she drives (the time, camera, panels and saving keys still work).
+  if (key.length === 1 && 'rqeijkhntuyz=-+_123458'.includes(key)) {
+    say('Driving a rover: 0 to leave her first', 3000);
+    return true;
+  }
+  return false;
+}
+
+/** The fleet panel's rover lines. */
+function roverRows(): RoverRow[] {
+  const shipName = (id: string) => fleet.byId(id)?.name ?? '?';
+  const bodyName = (id: string) => findBody(id)?.def.name ?? id;
+  const yard = !!roverYard();
+  return pool.rovers.map((u, i) => {
+    const acts: RoverRow['acts'] = [];
+    const host = u.aboard ? fleet.byId(u.aboard) : undefined;
+    if (u.aboard && host?.ship.landed) acts.push({ act: 'rdeploy', label: 'drive off', tip: 'Drive her off beside her ship, and take the wheel' });
+    if (u.st && u.id !== driving && u.st.body === ship.parent.def.id && u.st.hull > 0) acts.push({ act: 'rdrive', label: 'drive', tip: 'Take her wheel (the camera goes behind her)' });
+    if (u.id === driving) acts.push({ act: 'rleave', label: 'leave', tip: 'Leave her parked; the flown ship has the helm again' });
+    if (u.st && pool.nearestHost(u, fleet.ships.filter((fs) => fs.ship.landed))) acts.push({ act: 'rstow', label: 'stow', tip: 'Drive her aboard the ship beside her' });
+    if (u.st) acts.push({ act: 'rview', label: 'view', tip: 'Put the camera on her' });
+    if (u.aboard === fleet.current.id && yard) acts.push({ act: 'rsell', label: `sell ${fmtCr(Motorpool.resale(u))}`, tip: 'Sell her to the yard' });
+    const s = u.st;
+    return {
+      i, name: u.name, cls: ROVER_CLASSES[u.cls].name, where: pool.where(u, shipName, bodyName),
+      power: s ? energyShare(s) : 1, hull: s?.hull ?? 1, driven: u.id === driving, acts,
+    };
+  });
+}
+function roverShop(): RoverShop | null {
+  const where = roverYard();
+  if (!where) return null;
+  return {
+    where,
+    items: Object.values(ROVER_CLASSES).map((c) => {
+      const r = c.price > econ.account.credits ? `A ${c.name.toLowerCase()} costs ${fmtCr(c.price)}; you have ${fmtCr(econ.account.credits)}` : pool.carryRefusal(fleet.current, c.id, cargoOf(fleet.current));
+      return { cls: c.id, name: c.name, price: c.price, blurb: c.blurb, ok: !r, reason: r ?? undefined };
+    }),
+  };
+}
+function roverAct(act: string, i: number, cls: string): string {
+  if (act === 'rbuy') return buyRover(cls || 'rover');
+  if (act === 'rsell') return sellRover(i);
+  if (act === 'rdeploy') return deployRover(i);
+  if (act === 'rstow') return stowRover(i);
+  if (act === 'rleave') return leaveRover();
+  const u = pool.rovers[i];
+  if (!u) return 'No such rover';
+  if (act === 'rdrive') { const m = takeWheel(u); return say(m, 8000), m; }
+  if (act === 'rview') {
+    syncRovers();
+    const rv = roverViews.get(u.id);
+    if (!rv) return 'She is aboard';
+    setFocus(rv.view.target);
+    state.dist = 40;
+    return `Camera on ${u.name}`;
+  }
+  return '';
+}
+
+/** The HUD's lines for the rover driven (or looked at). */
+function roverHud(lines: string[]): void {
+  const u = drivenUnit() ?? roverFocused();
+  const s = u?.st, b = u ? roverBody(u) : null;
+  if (!u || !s || !b) return;
+  const c = ROVER_CLASSES[s.cls];
+  const v = speedOf(s);
+  lines.push(`<b>${driving === u.id ? 'DRIVING' : 'ROVER'}</b>  ${u.name.replace(/[<&]/g, '')}   ${(v * 3.6).toFixed(1)} km/h   heading ${((s.heading * 180 / Math.PI + 360) % 360).toFixed(0)}°${s.sliding ? '   <b>SLIDING</b>' : ''}${!s.onGround ? '   <b>OFF THE GROUND</b>' : ''}`);
+  const slope = Math.atan(Math.hypot(Math.tan(s.pitch), Math.tan(s.roll))) * 180 / Math.PI;
+  const env = roverEnvs.get(b.def.id)?.env;
+  const mat = env?.material?.(s.lat, s.lon) ?? 'regolith', g = b.def.mu / (s.r * s.r);
+  lines.push(`        slope ${slope.toFixed(0)}° (holds to ${(Math.atan(GRIP[mat]?.mu ?? 0) * 180 / Math.PI).toFixed(0)}°)   ${mat}   ${(g / 9.81).toFixed(2)} g   stop from here ${brakingDistance(v, g, GRIP[mat]?.mu ?? 0.1).toFixed(0)} m`);
+  const P = energyShare(s), kWh = s.energy / 3.6e6;
+  lines.push(`        power ${(P * 100).toFixed(0)}% (${kWh.toFixed(0)} of ${c.energyKWh} kWh)   condition ${(s.hull * 100).toFixed(0)}%   driven ${fmtDist(s.odometer)}${s.tipped ? '   <b>ON HER SIDE</b>' : ''}${s.hull <= 0 ? '   <b>WRECKED</b>' : ''}`);
+  // Prospecting: the ore grade under her (sim/mining.ts), where the world has a rock type.
+  const rock = rockOf(b.def);
+  const grade = rock ? gradeAt(b.def.id, s.lat, s.lon, b.def.radius) : null;
+  const L = ship.landed && ship.landed.body === s.body ? ship.landed : null;
+  const back = L ? rangeBearing(s.lat, s.lon, L.lat, L.lon, s.r) : null;
+  lines.push(`        ${back ? `${fleet.current.name.replace(/[<&]/g, '')} ${fmtDist(back.range)} at ${back.bearing.toFixed(0)}°   ` : ''}${grade !== null ? `ore grade here ${(grade * 100).toFixed(0)}%   ` : ''}${s.auto ? `<b>AUTO</b> to ${s.auto.name.replace(/[<&]/g, '')} (g: stop)` : driving === u.id ? '0: leave her (or drive aboard within 25 m)   g: back to the ship' : ''}`);
+}
+
+/** window.space.rover: for the console and test scripts. */
+const roverApi = {
+  figures: (bodyId = 'moon') => {
+    const b = findBody(bodyId);
+    if (!b) return null;
+    const c = ROVER_CLASSES.rover, g = b.def.mu / b.def.radius ** 2, grip = GRIP.regolith!;
+    return {
+      massKg: roverMass(c), g, brake8: brakingDistance(8, g, grip.mu), tripSpeed: tripSpeed(c, g), climbDeg: climbLimit(c, g, grip) * 180 / Math.PI,
+      tipDeg: tipSlope(c) * 180 / Math.PI, crest20: crestSpeed(20, g), rangeKm: levelRange(c, c.cruise, g, grip.crr) / 1000,
+    };
+  },
+  list: () => roverRows(),
+  /** Buy one into the flown ship's hold (at a yard, or a base's). */
+  buy: (cls = 'rover') => buyRover(cls),
+  /** Testing: one into the flown ship's hold for nothing. */
+  give: (cls: RoverClassId = 'rover') => {
+    const no = pool.carryRefusal(fleet.current, cls, cargoOf(fleet.current));
+    if (no) return no;
+    const u = pool.add(cls, fleet.current.id);
+    fleet.reload(fleet.current);
+    return `${u.name} in ${fleet.current.name}'s hold`;
+  },
+  /** Drive rover i (default: the first in the flown ship's hold) off the landed ship, and take her wheel. */
+  deploy: (i?: number) => deployRover(i ?? pool.rovers.findIndex((u) => u.aboard === fleet.current.id)),
+  /** Take the wheel (rover i; default the nearest out here) and hold these controls until changed: throttle -1..1, steer -1..1 (right +), brake 0..1. */
+  drive: (throttle = 0, steer = 0, brake = 0, i?: number) => {
+    const u = i === undefined ? drivenUnit() ?? pool.out(ship.parent.def.id)[0] : pool.rovers[i];
+    if (!u?.st) return 'No rover out';
+    if (driving !== u.id) takeWheel(u);
+    roverScript = throttle === 0 && steer === 0 && brake === 0 ? null : { throttle, steer, brake, crewed: true };
+    return `${u.name}: throttle ${throttle}, steer ${steer}, brake ${brake}`;
+  },
+  /** The driven rover's state (or rover i's). */
+  state: (i?: number) => {
+    const u = i === undefined ? drivenUnit() ?? pool.rovers[0] : pool.rovers[i];
+    if (!u) return null;
+    const s = u.st;
+    return { id: u.id, name: u.name, aboard: u.aboard, driven: u.id === driving, ...(s ? { ...s, speed: speedOf(s), power: energyShare(s), auto: s.auto ? { ...s.auto } : null } : {}) };
+  },
+  /** Drive to (lat, lon), or back to the ship ('home'). */
+  goto: (lat: number | 'home', lon?: number) => roverGoto(lat === 'home' ? 'home' : { lat, lon: lon ?? 0 }),
+  stow: (i?: number) => stowRover(i ?? pool.rovers.findIndex((u) => u.id === driving)),
+  leave: () => leaveRover(),
+  sell: (i: number) => sellRover(i),
+  /** Testing: put her back on her wheels. */
+  right: (i?: number) => {
+    const u = i === undefined ? drivenUnit() : pool.rovers[i];
+    if (!u?.st) return 'No rover out';
+    u.st.tipped = false;
+    return `${u.name} righted`;
+  },
+  chase: (on = true) => void (roverCam.chase = on),
+  moving: () => roverMoving(),
 };
 
 function resetTrade() {
@@ -6700,6 +7208,7 @@ function snapshotGame(): Snapshot {
     visitors: sys.bodies.filter(isVisitor).map((b) => ({ id: b.def.id, name: b.def.name, el: { ...b.def.elements! }, axis: { ...b.def.spinAxis! } })),
     moved: movedRocks(sys.bodies),
     fleet: fleet.snapshot(),
+    rovers: pool.snapshot(),
     view: { focus: state.focus === shipTarget ? null : state.focus.body?.def.id ?? null, dist: state.dist, yaw: state.yaw, pitch: state.pitch, orbits: state.orbits },
   });
 }
@@ -6731,6 +7240,9 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
   state.warp = 0;
   sys.update(state.t);
   for (const b of applyCore(s, sys, ship, get)) remakeOrbit(b); // (and rocks moved, or moved back)
+  driving = null; // (the helm is the flown ship's after a load)
+  roverScript = null;
+  pool.restore(s.rovers); // rovers first: those in a hold count in her load
   fleet.restore(s.fleet, ship); // the other ships, each where she was (the flown one's figures again when the economy loads)
   fleetChanged();
   lastClamp = ship.clampedTo?.def.id ?? '';
@@ -6994,6 +7506,7 @@ renderer.setAnimationLoop(() => {
   airTick(); // fittings the air has torn off
   grappleTick(); // a rock clamped or let go, or pushed: drive, tanks and the rock's orbit
   fleetTick(); // the other ships move on; a pinnace may meet a cradle
+  roverTick(); // rovers out on the ground: the driven one by her controls, the rest by their own drive-to or parked
   damageTick(); // cargo spilled by hits; heat news
   shipHullTick(); // her hull as stations and ships meet it: her class's, with any ships on her cradles
   // Structure is solid: check the ship against any station it shares an orbit with.
@@ -7067,6 +7580,7 @@ renderer.setAnimationLoop(() => {
   wasFlying = flying;
   placeShip();
   syncFleet(); // the ships not flown, where they are now
+  syncRovers(); // rovers out on the ground: models placed and posed
   updateSurface(dt); // landing figures, touchdown news, legs
   miningTick(); // ore dug since last frame
   updatePatch(); // the close-up ground under a low ship
@@ -7085,7 +7599,9 @@ renderer.setAnimationLoop(() => {
   const f = state.focus;
   // Low over a surface or landed, yaw and pitch are taken in the ground's east-north-up axes at the ship (pitch 0 is
   // level with the horizon); elsewhere in the system's. Changed over without a jump.
-  const gAxes = f === shipTarget && (sread || ship.landed) && !ship.habitat ? groundAxes() : null;
+  const fRover = roverFocused();
+  roverCamera(dt); // driving: the eye eases round behind her
+  const gAxes = fRover ? roverAxes(fRover) : f === shipTarget && (sread || ship.landed) && !ship.habitat ? groundAxes() : null;
   if (!!gAxes !== !!viewAxes) {
     const d = viewDir(state.yaw, state.pitch, viewAxes ?? gAxes);
     const a = gAxes ?? null;
@@ -7138,10 +7654,11 @@ renderer.setAnimationLoop(() => {
       const a = axial(hab.def, { x: ship.r.x - hab.relPos.x, y: ship.r.y - hab.relPos.y, z: ship.r.z - hab.relPos.z });
       camera.up.set(-a.out.x, -a.out.y, -a.out.z);
     } else if (f === shipTarget && (sread || ship.landed) && rl > 0) camera.up.set(ship.r.x / rl, ship.r.y / rl, ship.r.z / rl);
+    else if (fRover && gAxes) camera.up.set(gAxes.u.x, gAxes.u.y, gAxes.u.z);
     else camera.up.set(0, 0, 1);
     // Near the ground (landed or low), the eye is kept at least 2 m over it: never under the drawn ground.
-    if (f === shipTarget && (sread || ship.landed) && !hab) {
-      const b = ship.parent;
+    if ((f === shipTarget && (sread || ship.landed) && !hab) || (fRover && roverBody(fRover))) {
+      const b = fRover ? roverBody(fRover)! : ship.parent;
       const rx = cx - b.pos.x, ry = cy - b.pos.y, rz = cz - b.pos.z, rc = Math.hypot(rx, ry, rz);
       if (rc < b.def.radius + 50e3) {
         const q = latLon(inertialToFixed(b, state.t, vec3(rx, ry, rz)).r);
@@ -7156,6 +7673,7 @@ renderer.setAnimationLoop(() => {
     camera.lookAt(f.pos.x - cx, f.pos.y - cy, f.pos.z - cz);
   }
   camera.updateMatrixWorld();
+  camPos.x = cx; camPos.y = cy; camPos.z = cz; // (the rovers' level of detail, next frame)
 
   // Subtract in float64, and only then hand the (now small) numbers to the GPU.
   for (const v of views) {
@@ -7340,6 +7858,7 @@ renderer.setAnimationLoop(() => {
     purseLine(econ.account.credits, cargoMass(econ.account), econ.account.holdCapacity) + (performance.now() < farePaid.until ? `   (${farePaid.text})` : ''),
     `focus   <b>${f.name}</b>   camera ${fmtDist(state.dist - f.radius)} away`,
   ];
+  roverHud(lines); // driving a rover, or looking at one
   if (f.body?.parent && !(away() && rides(f))) {
     const b = f.body;
     const r = Math.hypot(b.relPos.x, b.relPos.y, b.relPos.z);
@@ -7866,7 +8385,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, boulders: boulderApi, fleet: fleetApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 /** window.space.shiphit: ship against ship (sim/shiphit.ts), for the console and test scripts. */
 (window as unknown as { space: Record<string, unknown> }).space.shiphit = {
   /**

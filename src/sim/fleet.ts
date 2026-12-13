@@ -180,6 +180,8 @@ export class Fleet {
   ships: FleetShip[];
   active = 0;
   private seq = 1;
+  /** More load in a ship's hold that the fleet does not keep itself, tonnes: the rovers aboard her (sim/rovers.ts). */
+  extraLoad: ((fs: FleetShip) => number) | null = null;
 
   /**
    * `cockpit` is the flown ship (main.ts's `ship`), of class `cls`; `account`
@@ -225,7 +227,7 @@ export class Fleet {
   /** What she carries beyond her dry mass, tonnes: hold, fittings, lander water, and any ship on her cradle. */
   loadOf(fs: FleetShip): number {
     const st = accountOf(this.storesOf(fs));
-    return cargoMass(st) + fittedMass(st) + (fs.water ?? 0) + this.carriedMass(fs);
+    return cargoMass(st) + fittedMass(st) + (fs.water ?? 0) + this.carriedMass(fs) + (this.extraLoad?.(fs) ?? 0);
   }
 
   /** The mass of the ships riding on her cradles, tonnes (propellant aboard included). */
@@ -234,7 +236,7 @@ export class Fleet {
     for (const c of this.ships) {
       if (c.carriedBy !== host.id) continue;
       const st = accountOf(this.storesOf(c));
-      m += massNow(SHIP_CLASSES[c.cls], cargoMass(st) + fittedMass(st) + (c.water ?? 0), c.ship.propellant);
+      m += massNow(SHIP_CLASSES[c.cls], cargoMass(st) + fittedMass(st) + (c.water ?? 0) + (this.extraLoad?.(c) ?? 0), c.ship.propellant);
     }
     return m;
   }

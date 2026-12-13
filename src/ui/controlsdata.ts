@@ -5,7 +5,7 @@
 //
 // No DOM here: plain data and pure functions, so the choices are testable.
 
-export type GroupId = 'camera' | 'time' | 'nav' | 'dock' | 'hand' | 'land' | 'mine' | 'fleet' | 'save' | 'map';
+export type GroupId = 'camera' | 'time' | 'nav' | 'dock' | 'hand' | 'land' | 'rover' | 'mine' | 'fleet' | 'save' | 'map';
 
 export interface ControlEntry {
   /** The keys, as `KeyboardEvent.key.toLowerCase()` (' ' is space). Empty for mouse or touch gestures. */
@@ -94,6 +94,18 @@ export const CONTROL_GROUPS: ControlGroup[] = [
     ],
   },
   {
+    id: 'rover',
+    title: 'Rovers',
+    entries: [
+      { keys: ['0'], text: 'rover: drive one off the landed ship (or take the wheel of one out); driving: leave her, or drive aboard within 25 m' },
+      { keys: ['w', 's'], caps: ['W', 'S'], text: 'driving: ahead / back (against her motion: brakes); Shift: gently' },
+      { keys: ['a', 'd'], caps: ['A', 'D'], text: 'driving: steer left / right' },
+      { keys: ['x'], caps: ['X'], text: 'driving: brakes' },
+      { keys: ['g'], caps: ['G'], text: 'driving: drive back to the ship by herself; again to stop' },
+      { keys: ['c'], caps: ['C'], text: 'driving: chase camera behind her' },
+    ],
+  },
+  {
     id: 'mine',
     title: 'Mining, grapple and rocks',
     entries: [
@@ -107,7 +119,7 @@ export const CONTROL_GROUPS: ControlGroup[] = [
     id: 'fleet',
     title: 'Fleet, contacts and weapons',
     entries: [
-      { keys: ['6'], text: 'fleet panel: switch ship, buy, sell, hire, launch' },
+      { keys: ['6'], text: 'fleet panel: switch ship, buy, sell, hire, launch; rovers' },
       { keys: ['7'], text: 'contacts: other ships, as seen at light speed' },
       { keys: ['9'], text: 'weapons: target, part to aim at, fire (arms fitted)' },
     ],
@@ -175,6 +187,10 @@ export interface ControlContext {
   fleetSize: number;
   /** Weapons fitted (sim/arms.ts: a laser, the coilgun, drones or point defence). */
   armed?: boolean;
+  /** Driving a rover (sim/rovers.ts). */
+  driving?: boolean;
+  /** A rover she can drive now: one in the landed ship's hold, or one out on this world. */
+  rover?: boolean;
 }
 
 export const IDLE_CONTEXT: ControlContext = {
@@ -182,15 +198,16 @@ export const IDLE_CONTEXT: ControlContext = {
   docking: false, handFlying: false, clamped: false, grapple: false, miningGear: false, starFlight: false, fleetSize: 1,
 };
 
-const DEFAULT_ORDER: GroupId[] = ['camera', 'time', 'nav', 'dock', 'hand', 'land', 'mine', 'fleet', 'save', 'map'];
+const DEFAULT_ORDER: GroupId[] = ['camera', 'time', 'nav', 'dock', 'hand', 'land', 'rover', 'mine', 'fleet', 'save', 'map'];
 
 /** The groups that matter most now, most relevant first (may be empty). */
 export function relevantGroups(c: ControlContext): GroupId[] {
   const out: GroupId[] = [];
   const add = (...ids: GroupId[]) => { for (const id of ids) if (!out.includes(id)) out.push(id); };
   if (c.mapOpen) add('map');
+  if (c.driving) add('rover');
   if (c.clamped) add('mine');
-  if (c.landed) add('land', ...(c.miningGear ? (['mine'] as GroupId[]) : []));
+  if (c.landed) add('land', ...(c.miningGear ? (['mine'] as GroupId[]) : []), ...(c.rover ? (['rover'] as GroupId[]) : []));
   if (c.docked) add('dock', 'fleet');
   if (c.docking || (c.nearStation && !c.docked)) add('dock');
   if (c.handFlying) add('hand');
@@ -227,6 +244,10 @@ export function touchButtons(c: ControlContext): TouchButton[] {
   if (c.mapOpen) {
     return [...time, B('mapc', 'Centre', 'c'), B('mapz', 'Ship', 'z'), B('map', 'Close map', 'm'), B('help', '?', '?')];
   }
+  if (c.driving) {
+    // Driving a rover: the pad (touchFlightPad) drives her; these leave her, send her home, and put the camera behind her.
+    return [...time, B('rover', 'Leave rover', '0'), B('home', 'Drive home', 'g'), B('chase', 'Behind', 'c'), B('fleet', 'Fleet', '6'), B('save', 'Save', 'p'), B('help', '?', '?')];
+  }
   const out: TouchButton[] = [...time, B('ship', 'Ship', 'c'), B('prev', '[', '['), B('next', ']', ']'), B('orbits', 'Orbits', 'o'), B('plan', 'Autopilot')];
   // Docking and stations.
   if (c.docked) out.push(B('services', 'Services', 'b'), B('undock', 'Undock', 'u'));
@@ -237,6 +258,7 @@ export function touchButtons(c: ControlContext): TouchButton[] {
     out.push(B('liftoff', c.clamped ? 'Let go' : 'Lift off', 'u'));
     if (!c.clamped) out.push(B('services', 'Services', 'b'));
     if (c.miningGear || c.clamped) out.push(B('dig', 'Dig', '4'));
+    if (c.rover && !c.clamped) out.push(B('rover', 'Rover', '0'));
     out.push(B('climb', 'To orbit', '3'));
   } else if (c.surfacePilot) {
     out.push(B('stopland', 'Autopilot off', '2'));
@@ -258,8 +280,11 @@ export function touchButtons(c: ControlContext): TouchButton[] {
 
 /** The hand-flying pad: held while touched (thrusters and turning). Empty unless flying by hand. */
 export function touchFlightPad(c: ControlContext): TouchButton[] {
-  if (!c.handFlying || c.mapOpen) return [];
   const H = (id: string, label: string, key: string) => B(id, label, key, { hold: true });
+  if (c.driving && !c.mapOpen) {
+    return [H('r-left', 'A left', 'a'), H('r-ahead', 'W ahead', 'w'), H('r-right', 'D right', 'd'), H('r-brake', 'X brake', 'x'), H('r-back', 'S back', 's'), H('r-gentle', 'Gently', 'shift')];
+  }
+  if (!c.handFlying || c.mapOpen) return [];
   return [
     H('roll-l', 'Q roll', 'q'), H('pitch-d', 'W nose dn', 'w'), H('roll-r', 'E roll', 'e'),
     H('yaw-l', 'A left', 'a'), H('pitch-u', 'S nose up', 's'), H('yaw-r', 'D right', 'd'),
