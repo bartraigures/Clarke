@@ -698,3 +698,21 @@ figures; a headless check in `shipcheck.ts` for the main dimensions.
 14. **1969 start:** keep as a "someday" idea (needs the lunar ephemeris and librations in section
     3.3), or drop it?
 15. **Drop tanks:** use the stack model for the game's own ships later (section 4.10)?
+
+## Owner's answers (2026-12-13)
+
+1. Real names (Apollo 11, Columbia, Eagle, the crew) in text; no agency logos or insignia.
+2. A heritage replica flight in the present, free, from the mission menu.
+3. Score only (comparison card against the real flight); no credits.
+4. Visitor landing point about 500 m south of Eagle; blasting the site does lasting damage (sandblasted or toppled hardware stays so).
+5. Plain functional stencilled text on the vehicles; no logos or insignia.
+6. 1202/1201 alarms optional, on by default.
+7. Surface stay: walk-around camera now, a moonwalk (EVA) mode later.
+8. A "Missions" menu entry.
+9. Real mission time with warp, plus checkpoints (start from lunar orbit, TLI, launch, ...).
+10. Spent stages and the descent stage stay in the world for good.
+11. Yes: the stack model becomes general (drop tanks, boosters, landers on descent stages).
+12. Downloads approved: Apollo 11 Mission Report, Saturn V flight evaluation report (AS-506), press kit (public domain), into the untracked data-src/ when the work starts.
+13. Wrong light at Tranquility: the planner waits for the window (low morning sun), as the real flight did.
+14. Model what changes the flight (centre-of-mass shift, the computer's modes and displays); no slosh.
+15. A 1969 start stays a "someday" idea.
