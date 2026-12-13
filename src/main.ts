@@ -168,6 +168,7 @@ import { playerAtPort } from './sim/harbour';
 import { buildHulkModel, createCombatView, type CombatDraw } from './render/combat';
 import { createCombatPanel, estimateParts } from './ui/combat';
 import { BAR, oceanOf, oceanRule, pressures as oceanPressures, wellRefusal } from './sim/ocean';
+import { lifeField, lifeNear, lifeOf, lifeSummary, newLifeSeed, readLifeSave, simulateDive, type Biosphere, type LampLevel } from './sim/oceanlife';
 import { bellGo, bellNow, bellStop, newBell, underMarket, wellOf, type Bell, type Well } from './sim/well';
 import { WATER_WARP_MAX, advanceSmack, attitude as smackAttitude, blow as blowSmack, neutralBallast, newSmack, noControls as noSmackControls, poseAt as smackPoseAt, smackReadout, wellWater, type SmackControls, type SmackState, type WaterEnv } from './sim/hydro';
 import { SMACK, smackFigures } from './sim/smack';
@@ -7913,6 +7914,60 @@ const oceanApi = {
   figures: () => ({ ...smackFigures(), rating: { working: SMACK.workingBar, collapse: SMACK.collapseBar } }),
 };
 
+// ---------- life under the ice (docs/oceanlife.md L0): an easter egg, sim only. Owner, 2026-12-13: nothing in the
+// interface refers to it; these hooks are for the console only. The saved game keeps one seed (section 'life').
+let lifeSeed = newLifeSeed();
+const lifeCache = new Map<string, Biosphere | null>();
+const lifeForce = new Set<string>();
+registerSaveSection('life', {
+  save: () => ({ seed: lifeSeed }),
+  load: (d) => { lifeSeed = readLifeSave(d).seed; lifeCache.clear(); },
+  reset: () => { lifeSeed = newLifeSeed(); lifeCache.clear(); },
+});
+function lifeFor(body: string): Biosphere | null {
+  const key = `${body}:${lifeSeed}:${lifeForce.has(body)}`;
+  if (lifeCache.has(key)) return lifeCache.get(key)!;
+  const b = findBody(body);
+  const defs = allDefs();
+  const bio = b ? lifeOf(b.def, oceanOf(b.def, defs), defs, lifeSeed, { wells: [...wells.values()].filter((w) => w.body === body), force: lifeForce.has(body) }) : null;
+  lifeCache.set(key, bio);
+  return bio;
+}
+/** window.space.life (console only). */
+const lifeApi = {
+  /** A world's biosphere in round figures (gates, power, budget, spark, forms, haunts). */
+  world: (body = ship.parent.def.id) => { const b = lifeFor(body); return b ? lifeSummary(b) : 'no ocean'; },
+  /** Every ocean in the systems made so far. */
+  all: () => allDefs().filter((d) => oceanOf(d, allDefs())).map((d) => ({ id: d.id, ...lifeSummary(lifeFor(d.id)!) })),
+  /** The full record: species with every parameter, haunts. */
+  species: (body = ship.parent.def.id) => lifeFor(body)?.species ?? [],
+  haunts: (body = ship.parent.def.id) => lifeFor(body)?.haunts ?? [],
+  /** Individuals within m of the smack in the water (or of a well's foot, `at` m east, north, up). */
+  near: (m = 300, o: { well?: string; at?: [number, number, number] } = {}) => {
+    const sm = oceanRun.smack, w = sm?.well ?? wellBy(o.well);
+    if (!w) return 'No well';
+    const bio = lifeFor(w.body), def = findBody(w.body)!.def;
+    if (!bio?.alive) return bio ? 'barren' : 'no ocean';
+    const p: [number, number, number] = o.at ?? (sm ? [sm.s.p.x, sm.s.p.y, sm.s.p.z] : [0, -60, -50]);
+    return lifeNear(lifeField(bio, def, oceanOf(def, allDefs())!, w), p, state.t, m).map((x) => ({ ...x, plan: bio.species[x.sp].plan, d: fix(Math.hypot(x.pos[0] - p[0], x.pos[1] - p[1], x.pos[2] - p[2])) }));
+  },
+  /** A simulated patient dive (hours, lamps) at a well's nearest brine field, or at `at`: what would be seen. */
+  dive: (hours = 3, lamp: LampLevel = 'dim', o: { well?: string; at?: [number, number, number] } = {}) => {
+    const w = wellBy(o.well);
+    if (!w) return 'No well';
+    const bio = lifeFor(w.body), def = findBody(w.body)!.def;
+    if (!bio?.alive) return bio ? 'barren' : 'no ocean';
+    const f = lifeField(bio, def, oceanOf(def, allDefs())!, w);
+    const h = f.haunts.filter((x) => x.h.kind === 'ceiling').sort((a, b) => Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y))[0];
+    const at = o.at ?? [h.x, h.y, -60];
+    return { at, kmFromWell: fix(Math.hypot(at[0], at[1]) / 1e3), ...simulateDive(f, at, state.t, hours, lamp, 10) };
+  },
+  /** The game's seed (or set it: a different answer for every world). */
+  seed: (n?: number) => { if (n !== undefined) { lifeSeed = n >>> 0; lifeCache.clear(); } return lifeSeed; },
+  /** Pretend the spark took on a world (testing; not saved). */
+  force: (body = ship.parent.def.id, on = true) => { if (on) lifeForce.add(body); else lifeForce.delete(body); return lifeApi.world(body); },
+};
+
 function resetTrade() {
   econ = createEconomy();
   for (const s of tradeSites) addSites(econ, s);
@@ -9983,7 +10038,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, ocean: oceanApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, ocean: oceanApi, life: lifeApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 /** window.space.shiphit: ship against ship (sim/shiphit.ts), for the console and test scripts. */
 (window as unknown as { space: Record<string, unknown> }).space.shiphit = {
   /**
