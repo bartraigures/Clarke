@@ -99,6 +99,8 @@ const DEFAULTS: FxSettings = {
 
 /** The sun light's intensity in full sunlight at 1 AU (main.ts sunLight: 3.2 there, falling as 1 / d^2). */
 const SUN_AT_1AU = 3.2;
+/** A hazy limb lit from behind is at most this many times as bright as a clear one (the forward peak, held in: the shell's profile is no image of it). */
+const LIMB_FORWARD_MAX = 6;
 const TONE = { aces: THREE.ACESFilmicToneMapping, agx: THREE.AgXToneMapping, neutral: THREE.NeutralToneMapping } as const;
 const STORE = 'space.fx';
 
@@ -435,8 +437,8 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
   const uLimbLight = uniform(1);
   /**
    * A limb glow for a world with air (render/airsky.ts limbOf: from the world's air record; null: nothing): the gas's
-   * part as it is, the particles' (haze, dust) with their Henyey-Greenstein phase function against side lighting, so
-   * a hazy limb is faint lit from the front and bright lit from behind; all scaled by the sunlight.
+   * part as it is, the particles' (haze, dust) with their Henyey-Greenstein phase function, so a hazy limb is faint lit
+   * from the front and bright lit from behind; all scaled by the sunlight.
    */
   function dressAtmosphere(object: THREE.Object3D, a: { colour: [number, number, number]; h: number; k: number; haze?: [number, number, number]; g?: number } | null, radius: number) {
     if (!a) return;
@@ -451,8 +453,10 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     const g = Math.min(0.9, Math.max(0, a.g ?? 0));
     // Scattering angle's cosine: the sunlight's way on (away from the sun) against the way to the eye.
     const cosScatter = dot(sunDir, view).negate();
-    const hg = float(1 - g * g).div(pow(float(1 + g * g).sub(cosScatter.mul(2 * g)), 1.5)).mul(Math.pow(1 + g * g, 1.5) / (1 - g * g)); // 1 lit from the side
-    const col = a.haze ? lin(a.colour).add(lin(a.haze).mul(min(hg, 10))) : lin(a.colour);
+    // Henyey-Greenstein, its mean over the sphere 1 as the gas's (nearly even) scattering is taken: so a hazy limb
+    // lit from the front or the side is a fraction of a clear one, and lit from behind (forward scattering) brighter.
+    const hg = float(1 - g * g).div(pow(float(1 + g * g).sub(cosScatter.mul(2 * g)), 1.5));
+    const col = a.haze ? lin(a.colour).add(lin(a.haze).mul(min(hg, LIMB_FORWARD_MAX))) : lin(a.colour);
     mat.colorNode = vec4(col.mul(profile).mul(lit).mul(a.k).mul(uLimbLight), 1);
     const shell = new THREE.Mesh(new THREE.SphereGeometry(1 + a.h, 96, 48), mat);
     shell.name = 'atmosphere';
