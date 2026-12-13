@@ -279,6 +279,7 @@ export function createTradeUi(hooks: TradeHooks) {
       const part = id.slice('trade-reppart-'.length);
       if (isSubId(part)) {
         const q = buyPartRepair(econ, at.id, t, ship.parts, part);
+        if (q.ok && ship.hull >= 1 - 1e-9) ship.legsLost = false; // made whole part by part: new legs too, as a full repair fits them
         last = q.ok ? { ok: q.cost > 0, text: q.cost > 0 ? `Repaired the ${partName(part)} for ${fmtCr(q.cost)}; now ${fmtCr(econ.account.credits)}` : `The ${partName(part)} is sound` } : { ok: false, text: q.reason ?? 'Not possible' };
       }
     } else {

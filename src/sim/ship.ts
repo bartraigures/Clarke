@@ -791,6 +791,11 @@ export class Ship {
     return this.groundOf(this.surf);
   }
 
+  /** What she lands on: her legs, or with none (or the air having torn them off) her belly or base. */
+  get landingGear(): Gear {
+    return this.legs && !this.legsLost ? this.legs : this.belly;
+  }
+
   /** What she would stand on: her legs, or with them stowed her drive bell. */
   get gearNow(): Gear {
     return this.gear && this.legs && !this.legsLost ? this.legs : this.belly;
@@ -1161,11 +1166,13 @@ export class Ship {
       // A floating station's deck takes reaction-drive landers only (sim/aerostat.ts deckRefusal).
       if (deckOf(surf) && !this.fixedThrust && td.site) td = { ...td, kind: 'crash', damage: 1, reason: TORCH_ON_DECK };
       if (this.noLanding && td.kind !== 'crash') td = { ...td, kind: 'crash', damage: 1, reason: 'came down on a hull never built to stand on a world, and broke her spine' };
-      if (!this.gear && td.kind !== 'crash') {
+      if ((!this.gear || this.legsLost) && td.kind !== 'crash') {
+        // Not on her legs (stowed, or torn off in the air): on her drive bell or base, and it costs hull.
         const damage = Math.min(1, td.damage + 0.5);
+        const how = this.legsLost ? 'came down on her base, her legs torn off' : 'came down on her drive bell with the legs stowed';
         td = damage >= 1
-          ? { ...td, kind: 'crash', damage: 1, reason: 'came down on her drive bell with the legs stowed, and broke her back' }
-          : { ...td, kind: 'hard', damage, reason: 'came down on her drive bell with the legs stowed' };
+          ? { ...td, kind: 'crash', damage: 1, reason: `${how}, and broke her back` }
+          : { ...td, kind: 'hard', damage, reason: how };
       }
       const blocked = td.kind !== 'crash' ? this.obstacle(this.parent.def.id, cs.lat, cs.lon) : null;
       if (blocked) td = { ...td, kind: 'crash', damage: 1, reason: `came down on ${blocked}` };
@@ -1751,6 +1758,16 @@ export class Ship {
       return;
     }
     if (!this.inAirNow() && s1.vUp > 0) this.leaveAir();
+  }
+
+  /**
+   * Flying by hand with her legs down in air pressing on her toward what
+   * tears them off (AIR_RULES.tearQ, from AIR_RULES.gearWarn of it): the HUD
+   * says so (the autopilots raise them on the climb, entry.ts ASCENT_AIR).
+   */
+  get gearAtRisk(): boolean {
+    const a = this.airNow;
+    return !!a && !this.landed && this.gear && !!this.legs && !this.legsLost && a.q > AIR_RULES.gearWarn * AIR_RULES.tearQ;
   }
 
   /** What the air tears off her: deployed legs and the keel's mining gear above AIR_RULES.tearQ (unless the drive's plume shelters her tail end), the grapple when her nose leads. */

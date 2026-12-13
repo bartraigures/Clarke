@@ -49,10 +49,36 @@ import { baseOf, deckOf, deckRefusal, levelOfSite, sideApproach, type DeckLevel,
 const STEFAN = 5.670374e-8;
 import { airSeverity, type AirRating } from './worldground';
 import {
-  DEEP, ENTRY, airAscentAxial, deepAir, deepClimbNeed, entryCheck, glideSteer, heightOfDensity, trackAt, brakeHeight, entryNeed, guideAirAscent, guideAirBrake, liftTrim, newBank, planDeorbit, rollBank, solveBank, trimAlpha,
+  ASCENT_AIR, DEEP, ENTRY, airAscentAxial, ascentFloor, ascentSpeedCap, deepAir, deepClimbNeed, entryCheck, glideSteer, heightOfDensity, trackAt, brakeHeight, entryNeed, guideAirAscent, guideAirBrake, liftTrim, newBank, planDeorbit, rollBank, solveBank, trimAlpha,
   type AirAscentPhase, type AirAscentPlan, type BankState, type EntryPhase, type EntryVehicle,
   modelAir, scaledAir,
 } from './entry';
+
+/**
+ * Her nose's heating limit on a climb through this body's air (entry.ts
+ * ASCENT_AIR.heat, or her nose skin's own radiative limit if lower), for
+ * heatFloor and ascentFloor. Null for airless bodies.
+ */
+function climbHeat(ship: Ship, body: Body): { air: ReturnType<typeof airOf> & object; k: number; rn: number; qMax: number } | null {
+  const air = airOf(body.def);
+  if (!air) return null;
+  const mat = MATERIALS[ship.skinOf('nose')];
+  const skin = ENTRY.climbHeat * mat.eps * STEFAN * Math.pow(Math.min(mat.Tmax, 1800), 4);
+  return { air, k: SUTTON_GRAVES[air.gas], rn: ship.aero.rn.nose, qMax: Math.min(skin, ASCENT_AIR.heat) };
+}
+
+/** The climb's keep-out of the air for guideAscent (thin air: AscentPlan.airKeep), or undefined for airless bodies. */
+function ascentKeep(ship: Ship, body: Body): AscentPlan['airKeep'] {
+  const heat = climbHeat(ship, body);
+  if (!heat) return undefined;
+  return {
+    floor: (V: number) => ascentFloor(heat, ASCENT_AIR.q, V),
+    speedCap: (h: number) => ascentSpeedCap(heat, ASCENT_AIR.q, h),
+  };
+}
+
+/** Why the landing autopilot will not take down a ship whose legs the air tore off (Ship.legsLost). */
+export const LEGLESS = 'Her landing legs were torn off in the air: the landing autopilot will not set her down without them (a yard\'s full repair fits new ones). By hand she comes down on her base, and it costs hull';
 
 // ---------- what stands where ----------
 
@@ -419,6 +445,10 @@ export class SurfacePilot {
   private entry: { alpha: number; bank: BankState; planned: boolean; tf: number | undefined; k?: number; glide?: number } | null = null;
   /** A climb through air (entry.ts). */
   private airAscent: AirAscentPlan | null = null;
+  /** The landing's safeguard (neverIntoGround): pulling up now, how many times it has, and the hover throttle it leaves her on if it gave up. */
+  private pulling = false;
+  pullUps = 0;
+  private hoverOnGiveUp = 0;
   /**
    * Deep air (entry.ts DEEP): the next time the guidance acts in the powered
    * phases (airbrake, terminal). Between, she holds her commands; so the
@@ -492,6 +522,7 @@ export class SurfacePilot {
     if (ship.docked) throw new Error('Undock first');
     if (ship.noLanding) throw new Error(ship.noLanding);
     if (ship.carrying) throw new Error(cradleRefusal(ship.carrying, 'a landing'));
+    if (ship.legs && ship.legsLost) throw new Error(LEGLESS);
     const deck = deckOf(body);
     const refused = deck ? deckRefusal(ship, deck) : autopilotRefusal(body, ship.accel, ship.airRating);
     if (refused) throw new Error(refused);
@@ -619,7 +650,7 @@ export class SurfacePilot {
     const ship = this.ship;
     const ctx = ship.airCtx();
     ctx.air = scaledAir(modelAir(ctx.air), this.entry!.k ?? 1);
-    return { ctx, alpha: this.entry!.alpha, brakeAccel: ship.accelNow, feet: (ship.legs ?? ship.belly).foot };
+    return { ctx, alpha: this.entry!.alpha, brakeAccel: ship.accelNow, feet: ship.landingGear.foot };
   }
 
   /**
@@ -725,8 +756,7 @@ export class SurfacePilot {
       const pa = planAscent(body, lat, lon, groundRadius, ship.t, azimuth, h, ship.accel);
       const p = new SurfacePilot(ship, body, 'ascend', null, ship.landed ? 'rise' : 'turn');
       const air = airOf(body.def)!;
-      const mat = MATERIALS[ship.skinOf('nose')];
-      const heat = { air, k: SUTTON_GRAVES[air.gas], rn: ship.aero.rn.nose, qMax: ENTRY.climbHeat * mat.eps * STEFAN * Math.pow(Math.min(mat.Tmax, 1800), 4) };
+      const heat = climbHeat(ship, body)!;
       p.airAscent = { body, normal: pa.normal, radius: pa.radius, groundRadius, rise: 400, kick: AIR_KICK, gMax: ENTRY.gLimit, heat, drag: ship.aero.noseSub / (2 * ship.airMass) };
       // From a floating station's deck: out from under the deck above to beside the stack (a hover path), then
       // straight up clear above the envelopes, before pitching over.
@@ -749,7 +779,7 @@ export class SurfacePilot {
       return p;
     }
     const p = new SurfacePilot(ship, body, 'ascend', null, phase);
-    p.ascent = { ...planAscent(body, lat, lon, groundRadius, ship.t, azimuth, h, ship.accel), airFloor: airLimits(body.def)?.periapsis };
+    p.ascent = { ...planAscent(body, lat, lon, groundRadius, ship.t, azimuth, h, ship.accel), airKeep: ascentKeep(ship, body) };
     p.name = `orbit ${(h / 1e3).toFixed(0)} km`;
     if (ship.landed) {
       ship.controls.main = 1;
@@ -795,7 +825,7 @@ export class SurfacePilot {
       p.name = `orbit ${((s.airAscent.radius - body.def.radius) / 1e3).toFixed(0)} km`;
     } else {
       if (!s.ascent) throw new Error('ascent with no plan');
-      p.ascent = { body, normal: { ...s.ascent.normal }, radius: s.ascent.radius, accel: s.ascent.accel, groundRadius: s.ascent.groundRadius, airFloor: airLimits(body.def)?.periapsis };
+      p.ascent = { body, normal: { ...s.ascent.normal }, radius: s.ascent.radius, accel: s.ascent.accel, groundRadius: s.ascent.groundRadius, airKeep: ascentKeep(ship, body) };
       p.name = `orbit ${((s.ascent.radius - body.def.radius) / 1e3).toFixed(0)} km`;
     }
     p.begin();
@@ -849,8 +879,15 @@ export class SurfacePilot {
     this.steer(cmd.dir);
     c.main = cmd.throttle;
     c.thrust.x = c.thrust.y = c.thrust.z = 0;
-    // Legs out, once the air's push is low enough not to tear them off (aero.ts AIR_RULES.tearQ).
-    ship.gear = !((ship.airNow?.q ?? 0) > 0.5 * AIR_RULES.tearQ);
+    if (this.mode === 'ascend') {
+      // Leaving: legs in once clear of the deck (ASCENT_AIR.gearUp) or the air pressing at all.
+      const fr = pointFrame(this.body, aim.lat, aim.lon, aim.groundRadius, ship.t);
+      const h = dot(sub(ship.r, fr.origin), fr.up) - ship.gearNow.foot;
+      if (!ship.landed && (h > ASCENT_AIR.gearUp || (ship.airNow?.q ?? 0) > ASCENT_AIR.gearQ * AIR_RULES.tearQ)) ship.gear = false;
+    } else {
+      // Legs out, once the air's push is low enough not to tear them off (aero.ts AIR_RULES.tearQ).
+      ship.gear = !((ship.airNow?.q ?? 0) > 0.5 * AIR_RULES.tearQ);
+    }
     this.idle = 0;
     const leg = P.then === 'terminal' ? ['down beside the stack', 'down to the deck\'s height', 'in under the deck above'] : ['up off the deck', 'across the deck', 'out from under the deck above'];
     this.status = `${this.mode === 'ascend' ? 'Lift-off' : this.name}: ${leg[Math.min(P.i, leg.length - 1)]}, ${cmd.off.toFixed(0)} m to go`;
@@ -870,7 +907,7 @@ export class SurfacePilot {
     const aim = this.aim!;
     const opt = descentFor(this.body, aim.groundRadius, this.ship.accel);
     // The guidance measures the descent to the legs' feet: the legs go down on the way.
-    this.descent = { body: this.body, aim, accel: this.ship.accel, gear: this.ship.legs ?? this.ship.belly, periapsis: periapsis ?? opt.periapsis, share: opt.share, airFloor: airLimits(this.body.def)?.periapsis, airFloorAt: airFloorAt(this.body.def) ?? undefined };
+    this.descent = { body: this.body, aim, accel: this.ship.accel, gear: this.ship.landingGear, periapsis: periapsis ?? opt.periapsis, share: opt.share, airFloor: airLimits(this.body.def)?.periapsis, airFloorAt: airFloorAt(this.body.def) ?? undefined };
   }
 
   /**
@@ -938,10 +975,13 @@ export class SurfacePilot {
         this.tf = cmd.tf;
         // Legs out for the braking burn; they must be down before the ground is. In air, kept in
         // while the air presses on her hard enough to tear them off (aero.ts AIR_RULES.tearQ).
-        if (cmd.phase === 'braking' || cmd.phase === 'terminal') ship.gear = !((ship.airNow?.q ?? 0) > 0.5 * AIR_RULES.tearQ);
+        if (cmd.phase === 'braking' || cmd.phase === 'terminal') ship.gear = !ship.legsLost && !((ship.airNow?.q ?? 0) > 0.5 * AIR_RULES.tearQ);
+        cmd = this.neverIntoGround(cmd);
       } else {
         cmd = guideAscent(this.ascent!, this.phase as AscentPhase, s);
         if (cmd.phase === 'coast' || cmd.phase === 'circularise') ship.gear = false;
+        // In air: legs in once clear of the ground, before the air's push can tear them off (AIR_RULES.tearQ).
+        else if (this.ascent!.airKeep && !ship.landed && len(ship.r) - this.ascent!.groundRadius > ASCENT_AIR.gearUp) ship.gear = false;
       }
       this.phase = cmd.phase;
       this.status = `${this.mode === 'land' ? this.name : 'Lift-off'}: ${cmd.status}`;
@@ -971,6 +1011,52 @@ export class SurfacePilot {
     }
     if (this.done) this.letGo();
     return this.done;
+  }
+
+  /**
+   * The landing's last safeguard, whatever the guidance asks and however
+   * long the frames (time warp): measured against the real ground under her
+   * (not the aim's), if her sink is more than her drive can still stop in
+   * the height left, she pulls up at full thrust against her motion; and a
+   * wait on rails is cut short so she is never carried past the point of no
+   * return between two looks. The guidance takes her back once she is safe.
+   */
+  private neverIntoGround<C extends { dir: Vec3; throttle: number; status: string; wait: number }>(cmd: C): C {
+    const ship = this.ship, ground = ship.groundOf(this.body);
+    if (!ground || ship.landed) return cmd;
+    const h = ship.groundClearance(ground);
+    const up = unit(ship.r);
+    const rel = sub(ship.v, cross(bodyFrame(this.body, ship.t).w, ship.r));
+    const sink = -dot(rel, up);
+    if (!(sink > 1)) return cmd;
+    const g = this.body.def.mu / dot(ship.r, ship.r);
+    const margin = 0.9 * ship.accelNow - g;
+    const stop = margin > 0 ? (sink * sink) / (2 * margin) : Infinity;
+    if (sink > 4 && stop + sink + 5 > 0.9 * h) {
+      const dir = unit(add(mul(unit(mul(rel, -1)), 1), mul(up, 0.5)));
+      if (!this.pulling) {
+        this.pulling = true;
+        this.pullUps++;
+        // Her plan's ground not the real ground under the aim (a ground model come in since, say): aimed again.
+        const aim = this.aim, real = aim ? ground(aim.lat, aim.lon) : NaN;
+        if (aim && Number.isFinite(real) && Math.abs(real - aim.groundRadius) > 5) {
+          aim.groundRadius = real;
+          this.tf = undefined; // the braking's time to go worked out afresh
+        }
+      }
+      return { ...cmd, dir, throttle: 1, wait: 0, status: `Pulling up: sinking ${sink.toFixed(0)} m/s, ${h.toFixed(0)} m over the ground` };
+    }
+    if (this.pulling && sink < 2) {
+      this.pulling = false;
+      if (this.pullUps >= 3) {
+        // The guidance keeps taking her at the ground: hovering on her drive, the pilot has her.
+        this.giveUp(`Landing autopilot off: it kept bringing her down too fast, so she pulled up ${this.pullUps} times; she is hovering ${h.toFixed(0)} m up on her drive. You have control`);
+        this.hoverOnGiveUp = Math.min(1, g / Math.max(1e-6, ship.accelNow));
+        return { ...cmd, dir: up, throttle: this.hoverOnGiveUp, wait: 0 };
+      }
+    }
+    const room = Number.isFinite(stop) ? Math.max(0.25, (0.3 * (h - stop)) / sink) : 0.25;
+    return cmd.wait > room ? { ...cmd, wait: room } : cmd;
   }
 
   /**
@@ -1010,7 +1096,7 @@ export class SurfacePilot {
     const rel = vec3(ship.v.x - (fr.w.y * ship.r.z - fr.w.z * ship.r.y), ship.v.y - (fr.w.z * ship.r.x - fr.w.x * ship.r.z), ship.v.z - (fr.w.x * ship.r.y - fr.w.y * ship.r.x));
     const V = len(rel);
     const rm = len(ship.r);
-    const gear = ship.legs ?? ship.belly;
+    const gear = ship.landingGear;
     const hFeet = rm - aim.groundRadius - gear.foot;
     const s = { t: ship.t, r: { ...ship.r }, v: { ...ship.v }, nose: noseOf(ship.q) };
     if (this.phase === 'entry') {
@@ -1132,7 +1218,8 @@ export class SurfacePilot {
       return;
     }
     // Legs in before the air's push can tear them off (AIR_RULES.tearQ; the climb leads nose first, so the drive does not shelter them).
-    if (!ship.landed && (cmd.phase !== 'rise' || (ship.airNow?.q ?? 0) > 300)) ship.gear = false;
+    // Clear of the ground (ASCENT_AIR.gearUp) or the air pressing at all, whichever first.
+    if (!ship.landed && (cmd.phase !== 'rise' || len(ship.r) - p.groundRadius > ASCENT_AIR.gearUp || (ship.airNow?.q ?? 0) > ASCENT_AIR.gearQ * AIR_RULES.tearQ)) ship.gear = false;
     const err = Math.acos(clamp(dot(s.nose, cmd.dir), -1, 1));
     this.steer(cmd.dir);
     ship.controls.main = cmd.throttle;
@@ -1197,7 +1284,7 @@ export class SurfacePilot {
     if (!on || !this.aim) return;
     const fr = pointFrame(this.body, this.aim.lat, this.aim.lon, this.aim.groundRadius, ship.t);
     const { p, u } = toLocal(fr, ship.r, ship.v);
-    if (p.z - (ship.legs ?? ship.belly).foot > 120) return;
+    if (p.z - ship.landingGear.foot > 120) return;
     const off = Math.hypot(p.x, p.y), creep = Math.min(0.5, 0.1 * off) / Math.max(off, 1e-6);
     const ex = -p.x * creep - u.x, ey = -p.y * creep - u.y;
     const m = Math.hypot(ex, ey);
@@ -1224,7 +1311,8 @@ export class SurfacePilot {
     const ship = this.ship, c = ship.controls;
     c.thrust.x = c.thrust.y = c.thrust.z = 0;
     c.torque.x = c.torque.y = c.torque.z = 0;
-    if (!this.drivingUp()) c.main = 0;
+    if (this.hoverOnGiveUp > 0 && !this.ship.landed && !this.ship.crashed) c.main = this.hoverOnGiveUp; // left hovering (neverIntoGround)
+    else if (!this.drivingUp()) c.main = 0;
   }
 
   /** Part way up through thick air under power: letting go leaves the drive lit (letGo). */
@@ -1398,7 +1486,7 @@ function hoverPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, climbing: b
   const top = body.def.radius + terrainOf(body).max;
   const safeRadius = top + 500;
   const hover = climbing ? Math.max(300, safeRadius - aim.groundRadius) : 200;
-  return { body, aim, ground, gear: ship.legs ?? ship.belly, rcs: ship.rcsAccel, hover, safeRadius };
+  return { body, aim, ground, gear: ship.landingGear, rcs: ship.rcsAccel, hover, safeRadius };
 }
 
 /**
@@ -1407,7 +1495,7 @@ function hoverPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, climbing: b
  */
 function clampPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, line: 'radial' | 'axis'): HoverPlan {
   const p = hoverPlan(ship, body, aim, ground, false);
-  return { ...p, gear: { foot: ship.noseReach, span: ship.grapple?.padRadius ?? (ship.legs ?? ship.belly).span }, noseDown: true, line };
+  return { ...p, gear: { foot: ship.noseReach, span: ship.grapple?.padRadius ?? ship.landingGear.span }, noseDown: true, line };
 }
 
 const fmtKm = (m: number) => (m >= 2000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);

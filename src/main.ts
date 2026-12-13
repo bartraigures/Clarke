@@ -2658,8 +2658,9 @@ function goToSite(site: SurfaceSite, mode: PlanMode) {
       surface = SurfacePilot.land(ship, sb, { kind: 'pad', site: site.id, pad: pad.id });
       nearField.setPadClaim(playerPadClaim(), state.t);
       return void say(surface.status);
-    } catch {
+    } catch (e) {
       surface = null;
+      if (ship.legs && ship.legsLost) return void say((e as Error).message, 9000); // no legs: said, and she stays up
     }
   }
   Object.assign(auto, { target: body, mode, legs: 0, status: 'Plotting…', arrival });
@@ -3697,6 +3698,7 @@ function inertialLatLon(): { lat: number; lon: number } {
 /** The surface keys. Returns true if the key was one of them. */
 function surfaceKey(key: string, shift: boolean): boolean {
   if (key === 'y') {
+    if (ship.legs && ship.legsLost) return say('No landing legs: the air tore them off (a yard\'s full repair fits new ones). She lands on her base', 7000), true;
     if (ship.landed) return say(ship.landed.clamped ? 'Clamped nose-first: the legs are not in use' : 'Standing on her legs: they stay down until she lifts off'), true;
     if (ship.habLanded) return say('Standing on her legs: they stay down until she lifts off'), true;
     ship.gear = !ship.gear;
@@ -3769,6 +3771,9 @@ function surfaceTick(): void {
 function surfaceWarpLimit(): number | null {
   if (ship.burn) return null;
   const low = !!sread && !ship.landed && sread.altitude < 2000;
+  // The landing autopilot near the ground, free or on rails, in air or not: x1 within 2 km, x10 within 20 km
+  // while she is coming down (the owner's Lighter met Mars at 570 m/s with x10,000 asked for above 3 km).
+  if (surface?.mode === 'land' && sread && !ship.landed && sread.altitude < 20e3) return low ? 0 : 1;
   if (surface && ship.free) {
     let max = 4;
     while (max > 2 && WARPS[max] * 0.5 > surface.idle) max--;
@@ -3813,6 +3818,7 @@ function updateSurface(dt: number): void {
   const want = ship.gear ? 1 : 0;
   legDeploy += Math.max(-dt * 0.25, Math.min(dt * 0.25, want - legDeploy));
   setLegDeploy(legs, legDeploy);
+  legs.visible = !ship.legsLost; // torn off in the air: gone from the model too, until a yard fits new ones
 }
 
 /** The floating stations' models (render/aerostat.ts), made when first within 400 km. */
@@ -5228,7 +5234,7 @@ function airHud(lines: string[]): void {
   const g = Math.hypot(a.gAxial, a.gLateral);
   lines.push(`<b>IN AIR</b>   ${ship.parent.def.name} ${fmtDist(a.h)} up   q <b>${a.q < 1e4 ? `${a.q.toFixed(a.q < 10 ? 2 : 0)} Pa` : `${(a.q / 1e3).toFixed(1)} kPa`}</b>   Mach ${a.mach.toFixed(1)}   air ${a.rho.toExponential(2)} kg/m³   ${(a.alpha * 180 / Math.PI).toFixed(0)}° off tail-first: ${trim}`);
   lines.push(`        heat ${warn(heat > lim, `${(heat / 1e3).toFixed(1)} kW/m²`)} on her ${FACE_NAMES[a.hottest]} (${mat.name}, ${(lim / 1e3).toFixed(0)} steady)   skin ${warn(a.near > 0.8, `${T.toFixed(0)} K`)}${Number.isFinite(mat.Tmax) ? ` of ${mat.Tmax}` : ''}   taken ${(ship.skin.Q[a.hottest] / 1e6).toFixed(1)} MJ/m²${ship.shield?.material === 'ablator' || ship.builtAbl > 0 ? `   ablator ${ship.skin.abl.toFixed(1)} kg/m²` : ''}`);
-  lines.push(`        load ${warn(g > AIR_RULES.gWarn || a.gAxial > 0.8 * AIR_RULES.gAxial || a.gLateral > 0.8 * AIR_RULES.gLateral, `${g.toFixed(2)} g`)} (${a.gAxial.toFixed(2)} along, ${a.gLateral.toFixed(2)} across; limits ${AIR_RULES.gAxial}, ${AIR_RULES.gLateral})   peaks ${(ship.airPeak.heat / 1e3).toFixed(1)} kW/m², ${ship.airPeak.g.toFixed(2)} g${ship.legsLost ? '   <b>legs torn off</b>' : ''}`);
+  lines.push(`        load ${warn(g > AIR_RULES.gWarn || a.gAxial > 0.8 * AIR_RULES.gAxial || a.gLateral > 0.8 * AIR_RULES.gLateral, `${g.toFixed(2)} g`)} (${a.gAxial.toFixed(2)} along, ${a.gLateral.toFixed(2)} across; limits ${AIR_RULES.gAxial}, ${AIR_RULES.gLateral})   peaks ${(ship.airPeak.heat / 1e3).toFixed(1)} kW/m², ${ship.airPeak.g.toFixed(2)} g${ship.legsLost ? '   <b>legs torn off</b>' : ''}${ship.gearAtRisk ? `   <b>legs down: raise them (y) before ${AIR_RULES.tearQ} Pa tears them off</b>` : ''}`);
 }
 
 /** Each frame: fittings the air has torn off come off her account; the mining gear's place under her keel is known to the ship. */
@@ -5751,7 +5757,11 @@ function syncFleet(): void {
     tg.home = s.parent;
     if (tg.name !== fs.name) fv.view.label.textContent = tg.name = fs.name;
     fv.view.object.quaternion.set(s.q[0], s.q[1], s.q[2], s.q[3]);
-    if (fs.cls === 'lighter') setLighterLegs(fv.view.object, s.gear || s.landed ? 1 : 0); // her legs fold and unfold on the model
+    if (fs.cls === 'lighter') {
+      setLighterLegs(fv.view.object, s.gear || s.landed ? 1 : 0); // her legs fold and unfold on the model
+      const lg = fv.view.object.getObjectByName('legs');
+      if (lg) lg.visible = !s.legsLost;
+    }
     if (fs.cls === 'barque') spinBarqueRing(fv.view.object);
     if (hardpointsOf(fs.cls).length) setArms(fv.view.object, fleet.storesOf(fs).arms); // her fitted arms on her model
   }
@@ -5816,6 +5826,8 @@ function dressActive(dt: number): void {
   if (cls === 'lighter') {
     const model = altModels.get(cls)!.model;
     setLighterLegs(model, legDeploy); // her own legs, swung as the Packet's are
+    const lg = model.getObjectByName('legs');
+    if (lg) lg.visible = !ship.legsLost; // torn off in the air: gone from the model
     dressLighterAir(model);
   }
   altModels.get(cls)!.plume.update(dt, ship.burn ? 1 : (ship.free || ship.clampedTo) && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
