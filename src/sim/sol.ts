@@ -246,6 +246,11 @@ export const SOL: BodyDef[] = [
     elements: moon(2037.4, 0.001, 0, 0) },
   { id: 'marsroads', name: 'Mars Roads', kind: 'station', parent: 'mars', mu: 0, radius: 1100, design: 'spine', color: 0xe4dccb,
     elements: moon(3889.5, 0.001, 0, 0) },
+  // Jove Roads (placeholder name, docs/jupiter.md 3): Jupiter's low port, where Packets dock and tenders are based.
+  // Its height is the generic rule (sim/giantpilot.ts lowPortRadius: 1.5 times the autopilot's air-safe height,
+  // 3,248 km over the 1-bar equator here; a 3.2 h orbit at 41 km/s), in the equator's plane (Jupiter's tilt is 3 deg).
+  { id: 'joveroads', name: 'Jove Roads', kind: 'station', parent: 'jupiter', mu: 0, radius: 1100, design: 'spine', color: 0xe4dccb,
+    elements: sat(3.13, 74740, 0.0005, 0) },
   // Interstellar carriers, parked well out from Earth between crossings.
   { id: 'meridian', name: 'Indiaman Meridian', kind: 'station', parent: 'earth', mu: 0, radius: 600, design: 'truss', color: 0xc8ccd0,
     elements: moon(60000, 0.001, 5.145, 150, 0, 125.08) },

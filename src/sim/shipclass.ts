@@ -370,6 +370,9 @@ export const TENDER_AERO: AeroShape = {
   rn: { tail: TENDER_ENTRY.noseRadius, nose: 3, belly: TENDER.radius, side: TENDER.radius },
   built: { tail: 'ablator', belly: 'ablator' },
   shadow: Math.atan2(TENDER.radius - 12.5, 12),
+  // Built for her work: a 940 t hull pushed at 4.3 g laden, and aero entries at Jupiter's 2.4 g (about 6 g with
+  // her lift up: docs/jupiter.md 1); rated 8 g along her axis (the Packet's ships 4).
+  gAxial: 8,
 };
 
 const TENDER_WET = { ve: 1e4, tonnes: TENDER.hydrogenTonnes, waste: WASTE.hydrogen };
@@ -590,6 +593,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     port: { pos: vec3(TENDER.port, 0, 0), axis: vec3(1, 0, 0) },
     fits: { gear: false, grapple: false }, cradles: [],
     airRating: 'deep', crushBar: TENDER.crushBar,
+    yards: ['joveroads'], yardNote: 'tenders are built and based at a giant\'s low port (Jove Roads)',
     cradleRefusal: 'A tender is 44 m and 940 t fuelled: no cradle takes her',
     aero: TENDER_AERO, entry: TENDER_ENTRY,
     builtAblator: (TENDER_ABLATOR_TONNES * 1000) / TENDER_ENTRY.endOn,

@@ -365,7 +365,7 @@ export function skinStepAll(ctx: AirCtx, skin: Skin, s0: AirSample, s1: AirSampl
     if (ratio > near) { near = ratio; hottest = f; }
   }
   skin.t += dt;
-  const ld = loadDamage(Math.max(s0.gAxial, s1.gAxial), Math.max(s0.gLateral, s1.gLateral), dt);
+  const ld = loadDamage(Math.max(s0.gAxial, s1.gAxial), Math.max(s0.gLateral, s1.gLateral), dt, ctx.shape.gAxial);
   return { heat, load: ld.damage, broken: ld.broken, hottest, nearLimit: near };
 }
 

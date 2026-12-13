@@ -538,6 +538,8 @@ export const FACES: readonly Face[] = ['tail', 'nose', 'belly', 'side'];
 export interface AeroShape {
   length: number;
   diameter: number;
+  /** Her structure's axial load rating, g (absent: AIR_RULES.gAxial, built for a Packet's push). */
+  gAxial?: number;
   /** Hypersonic continuum (Mach over 5). */
   tail: number; nose: number; cross: number;
   /** Subsonic (Mach under 0.8). */
@@ -956,8 +958,8 @@ export const heatDamage = (T: number, Tmax: number, dt: number) =>
   T > Tmax ? ((dt / AIR_RULES.heatPer) * ((T - Tmax) / AIR_RULES.heatSpan) ** 2) : 0;
 
 /** Hull lost to a load in dt, 0..1, and whether it breaks her at once. */
-export function loadDamage(gAxial: number, gLateral: number, dt: number): { damage: number; broken: boolean } {
-  const ra = gAxial / AIR_RULES.gAxial, rl = gLateral / AIR_RULES.gLateral;
+export function loadDamage(gAxial: number, gLateral: number, dt: number, axialLimit = AIR_RULES.gAxial): { damage: number; broken: boolean } {
+  const ra = gAxial / axialLimit, rl = gLateral / AIR_RULES.gLateral;
   const r = Math.max(ra, rl);
   return { damage: r > 1 ? dt * (r - 1) ** 2 : 0, broken: r > AIR_RULES.breakUp };
 }

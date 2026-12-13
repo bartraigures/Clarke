@@ -102,6 +102,7 @@ import { buildRover, poseRover, roverModelClass, roverWheels, setRoverDetail } f
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
 import { torchKeepOut } from './sim/tender';
+import { GiantPilot, lowPortRadius } from './sim/giantpilot';
 import { FLAP_MAX, setEngineCovers, setFlap, setLighterLegs } from './render/ships/airlander';
 import { createFleetPanel, type FleetRow, type RoverRow, type RoverShop, type YardView } from './ui/fleet';
 import { createTradeUi } from './ui/trade';
@@ -2618,6 +2619,7 @@ const plan = createPlanPanel(ship, {
     if (auto.target || bgo.target) auto.status = 'Autopilot cancelled';
     if (pairPilot) stopPairPilot(), (auto.status = 'Autopilot cancelled: she stays clamped');
     if (ringPilot) stopRingPilot(), (auto.status = 'Ring orbit autopilot cancelled');
+    if (giantPilot) stopGiantPilot(), (auto.status = 'Free-air autopilot cancelled');
     pairOffer = null;
     ringOffer = null;
     overflyWatch = null;
@@ -2626,7 +2628,7 @@ const plan = createPlanPanel(ship, {
     stopSurface(); // and the landing autopilot
   },
   starAdvice,
-  status: () => (cross.ship ? cross.status : surface ? surface.status : pairPilot ? pairPilot.status : ringPilot ? ringPilot.status : auto.target ? auto.status : overflyLine(auto.status)),
+  status: () => (cross.ship ? cross.status : surface ? surface.status : pairPilot ? pairPilot.status : ringPilot ? ringPilot.status : giantPilot ? giantLine(giantPilot) : auto.target ? auto.status : overflyLine(auto.status)),
   overflyPreview: (index, a) => overflyPreview(index, a),
   // The landing buttons: from any orbit low enough for the descent autopilot (600 km, sim/surfacepilot.ts), not only
   // once the surface readout comes on at 100 km. If the orbit is too lopsided, the pilot says what it needs.
@@ -3028,6 +3030,7 @@ function setFlight(on: boolean) {
   stopHabPilot();
   stopPairPilot();
   stopRingPilot();
+  stopGiantPilot();
   if (takeOver && !on) on = true; // r during an automatic docking hands the ship to the pilot
   flight.on = on;
   held.clear();
@@ -5634,6 +5637,31 @@ const giantApi = {
     const air = airOf(ship.parent.def);
     return g ? { ...g, crushBar: ship.crushBar, collapseKm: air ? collapseHeight(air, ship.crushBar) / 1e3 : null, hull: ship.hull, crashed: ship.crashed, wreck: ship.wreckedOn } : null;
   },
+  /** Down into the flown ship's giant's air to `bar` (default 1.2) under her: 'torch' (default) or 'aero' (entry on her lift and shield, then the drive). */
+  descend: (bar = 1.2, way: 'torch' | 'aero' = 'torch', lat?: number, lon?: number) => {
+    if (ship.docked || ship.landed || ship.burn) return 'Undock, lift off or finish the burn first';
+    if (!airOf(ship.parent.def)?.bottomless) return `${ship.parent.def.name} has no deep air`;
+    if (ship.clampedTo) return 'Let go of the rock first';
+    setFlight(false);
+    giantPilot = GiantPilot.descend(ship, ship.parent, { bar, lat, lon }, way);
+    return giantApi.pilot();
+  },
+  /** From the air (or a hover) to a circular orbit of radius km over the 1-bar level (default: the phasing orbit under the low port). */
+  climb: (km?: number) => {
+    const R = ship.parent.def.radius, r = km === undefined ? undefined : R + km * 1e3;
+    if (giantPilot && giantPilot.body === ship.parent) giantPilot.climbNow(r);
+    else if (airOf(ship.parent.def)?.bottomless) {
+      setFlight(false);
+      giantPilot = GiantPilot.climb(ship, ship.parent, r);
+    } else return `${ship.parent.def.name} has no deep air`;
+    return giantApi.pilot();
+  },
+  /** Stop it (the drive cut: in the deep air she then falls). */
+  stop: () => (stopGiantPilot(), 'Stopped'),
+  /** The free-air autopilot: phase, why it failed, a status line, figures (delta-v, water, hydrogen, peak g, heating, ablator, time), and its aim. */
+  pilot: () => (giantPilot ? { phase: giantPilot.phase, why: giantPilot.why, line: giantLine(giantPilot), fig: { ...giantPilot.fig }, look: { ...giantPilot.look } } : null),
+  /** The generic low port height over 1 bar for the flown ship's body, km (lowPortRadius). */
+  lowPort: () => (lowPortRadius(ship.parent.def) - ship.parent.def.radius) / 1e3,
 };
 
 // ---------- the tender (docs/jupiter.md J2; sim/shipclass.ts TENDER, ship.ts DualDrive, sim/tender.ts) ----------
@@ -5654,6 +5682,39 @@ const tenderApi = {
     return why ?? tenderApi.state();
   },
 };
+
+// ---------- the free-air autopilot (src/sim/giantpilot.ts, docs/jupiter.md J3) ----------
+// A tender (or any ship rated for the deep air) round a giant: down to a pressure
+// level on the torch (or by aero entry), a hover there, and the climb back to a
+// phasing orbit under the low port, from which the ordinary Go to meets the port.
+// It flies her itself at set times (GiantPilot.flyTo), so warp does not change
+// the flight. Not kept across a reload. Hooks only for now (space.giant).
+let giantPilot: GiantPilot | null = null;
+
+function stopGiantPilot() {
+  if (!giantPilot) return;
+  ship.controls.main = 0;
+  giantPilot = null;
+}
+
+function giantLine(p: GiantPilot): string {
+  const f = p.fig;
+  const what = { descent: 'down on the drive', deorbit: 'deorbit burn', entry: 'entry on her lift', hover: 'holding station in the air', lift: 'climbing out of the thick air',
+    ascent: 'climbing to orbit', circularize: 'rounding out the orbit', orbit: 'in orbit', failed: 'failed' }[p.phase];
+  return `Free-air autopilot: ${what}${p.why ? ` (${p.why})` : ''}; ${(f.waterKg / 1e3).toFixed(2)} t water, ${(f.hydrogenKg / 1e3).toFixed(2)} t hydrogen, peak ${f.peakG.toFixed(1)} g`;
+}
+
+function giantTick() {
+  const p = giantPilot!;
+  p.flyTo(state.t);
+  auto.status = giantLine(p);
+  if (p.done) {
+    state.warp = 0;
+    say(p.phase === 'orbit' ? 'In orbit: Go to the port to meet it' : giantLine(p), 8000);
+    giantPilot = null;
+  }
+}
+
 
 // ---------- the ring orbit autopilot (src/sim/ringorbit.ts) ----------
 // Go to a ringed planet with "Ring orbit": the first press flies the whole trip
@@ -8080,6 +8141,8 @@ renderer.setAnimationLoop(() => {
     pairTick(); // the rock's autopilot has the pair
   } else if (ringPilot) {
     ringTick(); // the ring orbit autopilot has her
+  } else if (giantPilot) {
+    giantTick(); // the free-air autopilot has her
   } else if (habPilot) {
     if (habPilot.flyTo(state.t)) {
       state.warp = 0;
