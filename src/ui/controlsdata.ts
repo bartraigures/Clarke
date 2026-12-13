@@ -124,6 +124,9 @@ export const CONTROL_GROUPS: ControlGroup[] = [
       { keys: ['y'], caps: ['Y'], text: 'at the helm: trim to neutral here (the pump holds it)' },
       { keys: ['f'], caps: ['F'], text: 'at the helm: lamps, off / dim / full' },
       { keys: ['g'], caps: ['G'], text: 'at the helm: dock at the collar above her, or moor in the moon pool (within reach and slow)' },
+      { keys: ['h'], caps: ['H'], text: 'at the helm: autopilot, return and dock (nearest free collar, else the moon pool); again to stop' },
+      { keys: ['h'], caps: ['Shift+H'], text: 'at the helm: autopilot, home to the moon pool (up the shaft, nose first)' },
+      { keys: ['t'], caps: ['T'], text: 'at the helm: autopilot, hold this depth, heading and speed; again to stop. Any helm key takes her back' },
       { keys: ['c'], caps: ['C'], text: 'at the helm: the camera behind her' },
       { keys: ['shift'], caps: ['Shift'], text: 'at the helm: hold for fine planes, rudder, thrusters and pump' },
     ],
@@ -275,7 +278,7 @@ export function touchButtons(c: ControlContext): TouchButton[] {
   }
   if (c.phorcys) {
     // At a phorcys's helm: the pad (touchFlightPad) flies her; these set the throttle, dock, trim, lamps and the camera.
-    return [...time, B('thr+', 'Thr +', '='), B('thr-', 'Thr -', '-'), B('allstop', 'Stop', 'x'), B('dock', 'Dock', 'g'), B('trim', 'Trim', 'y'), B('lamps', 'Lamps', 'f'), B('chase', 'Behind', 'c'), B('save', 'Save', 'p'), B('help', '?', '?')];
+    return [...time, B('thr+', 'Thr +', '='), B('thr-', 'Thr -', '-'), B('allstop', 'Stop', 'x'), B('dock', 'Dock', 'g'), B('home', 'Home', 'h'), B('hold', 'Hold', 't'), B('trim', 'Trim', 'y'), B('lamps', 'Lamps', 'f'), B('chase', 'Behind', 'c'), B('save', 'Save', 'p'), B('help', '?', '?')];
   }
   if (c.under) {
     // In the bell, at the hall or the station: the panel has the bell and the yard; these launch and open the market.

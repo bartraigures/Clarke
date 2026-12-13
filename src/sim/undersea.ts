@@ -23,7 +23,8 @@
 import { vec3, type Vec3 } from './kepler';
 import { qrotate, type Quat } from './quat';
 import { BAR } from './ocean';
-import { STEP, WATER_WARP_MAX, attitude, neutralBallast, newSmack, noControls, pressureAt, smackReadout, type SmackControls, type SmackState, type WaterEnv } from './hydro';
+import { STEP, WATER_WARP_MAX, advanceSmack, attitude, neutralBallast, newSmack, noControls, pressureAt, smackReadout, stepSmack, type SmackControls, type SmackState, type WaterEnv } from './hydro';
+import { newPilot, pilotStep, type PilotGoal, type PilotState, type PilotWorld } from './phorcyspilot';
 import { SMACK, smackFigures } from './smack';
 import { WELL, bellGo, bellNow, newBell, rideTime, type Bell, type Collar, type Well } from './well';
 
@@ -81,6 +82,8 @@ export interface SmackUnit {
   out: number;
   /** Being drawn into a berth. */
   haul: Haul | null;
+  /** Her autopilot (phorcyspilot.ts), or null: flown by hand. */
+  pilot: PilotState | null;
 }
 
 export type Place =
@@ -177,7 +180,7 @@ export function helmControls(u: SmackUnit, held: ReadonlySet<string>): void {
 export interface UnderSnap {
   seq: number;
   place: Place;
-  smacks: (Omit<SmackUnit, 'haul'>)[];
+  smacks: (Omit<SmackUnit, 'haul' | 'pilot'> & { pilot?: PilotState | null })[];
   /** Each well's bell: where it is, m below the head, and the stop it was riding to (null: at rest). */
   bells: { well: string; z: number; to: Stop | null }[];
 }
@@ -331,7 +334,7 @@ export class Undersea {
     const env = this.envOf(w);
     const n = this.smacks.length + 1;
     const s = newSmack(env, vec3(), t);
-    const u: SmackUnit = { id: `k${this.seq++}`, name: `Phorcys ${n}`, well: w.id, berth: b, s, c: noControls(), throttle: 0, lamps: 'full', hire, out: t, haul: null };
+    const u: SmackUnit = { id: `k${this.seq++}`, name: `Phorcys ${n}`, well: w.id, berth: b, s, c: noControls(), throttle: 0, lamps: 'full', hire, out: t, haul: null, pilot: null };
     this.place_(w, u, b);
     u.s.ballast = neutralBallast(env, u.s);
     this.smacks.push(u);
@@ -419,6 +422,7 @@ export class Undersea {
     u.s.ballast = Math.min(SMACK.ballastCap, neutralBallast(env, u.s) + (fromCollar ? 200 : 0));
     u.c = noControls();
     u.throttle = 0;
+    u.pilot = null;
     u.out = t;
     this.place = { at: 'helm', well: w.id, smack: u.id };
     return u;
@@ -466,7 +470,13 @@ export class Undersea {
   dock(t: number): string {
     const u = this.helm();
     if (!u) return 'Not at a phorcys\'s helm';
+    return this.dockUnit(u, t);
+  }
+
+  /** The guides draw a smack in the water into the berth in reach (the helm's g, or her autopilot). */
+  dockUnit(u: SmackUnit, t: number): string {
     if (u.haul) return 'The guides have her';
+    if (u.berth) return `${u.name} is berthed`;
     if (u.s.lost) return `${u.name} is lost`;
     const ck = this.dockCheck(u);
     if (typeof ck === 'string') return ck;
@@ -478,7 +488,87 @@ export class Undersea {
     u.haul = { berth: b, from: { p: { ...u.s.p }, q: [...u.s.q] as Quat }, to, t0: t, T: Math.max(DOCK_FUNNEL.minT, d / DOCK_FUNNEL.haulSpeed) };
     u.throttle = 0;
     u.c = noControls();
+    u.pilot = null;
     return `The guides have her: into ${berthName(w, b)} in ${Math.round(u.haul.T)} s`;
+  }
+
+  // ------------------------------------------------------------ the autopilot (phorcyspilot.ts)
+
+  /** Engage her autopilot on a goal (the smack at the helm). Returns what she will do, or why not. */
+  autopilot(goal: PilotGoal, t: number): string {
+    const u = this.helm();
+    if (!u) return 'Not at a phorcys\'s helm';
+    if (u.haul) return 'The guides have her';
+    if (u.s.lost) return `${u.name} is lost`;
+    u.pilot = newPilot(goal, t, headingOf(u.s.q));
+    const w = this.wellOf(u.well)!;
+    if (goal.kind === 'home') {
+      const W = this.pilotWorld(u, w);
+      const free = goal.to === 'auto' && W.freeCollars.length;
+      if (!free && !W.poolFree) {
+        u.pilot = null;
+        return `No free collar at ${w.station.name} and no free mooring in the moon pool`;
+      }
+      return goal.to === 'pool' || !free ? `Autopilot: home to the moon pool of ${w.name} (up the shaft)` : `Autopilot: home to ${w.station.name}, to dock`;
+    }
+    return `Autopilot: ${goal.kind}`;
+  }
+
+  /** Hand her back to the helm (the player's keys take over): what the pilot left on is kept steady. */
+  manual(u: SmackUnit | null = this.helm()): boolean {
+    if (!u?.pilot) return false;
+    u.pilot = null;
+    u.throttle = Math.max(-1, Math.min(1, Math.round(u.c.throttle * 50) / 50));
+    Object.assign(u.c, { planes: 0, rudder: 0, heave: 0, sway: 0, pump: 0 });
+    return true;
+  }
+
+  /** What her autopilot needs to know of the well: free collars and moorings (others' berths and hauls). */
+  pilotWorld(u: SmackUnit, w: Well = this.wellOf(u.well)!): PilotWorld {
+    const taken = this.smacks.filter((x) => x !== u && x.well === w.id).map((x) => x.berth ?? x.haul?.berth).filter((b): b is Berth => !!b);
+    const freeCollars = w.station.collars.filter((c) => !taken.some((b) => b.kind === 'collar' && b.id === c.id));
+    let poolFree = false;
+    for (let slot = 0; slot < WELL.hall.moorings; slot++) if (!taken.some((b) => b.kind === 'pool' && b.slot === slot)) poolFree = true;
+    return { well: w, env: this.envOf(w), freeCollars, poolFree };
+  }
+
+  /**
+   * Step a smack in the water to home time tEnd (whole grid steps; not past
+   * maxSteps): her autopilot, if engaged, sets her controls before every
+   * step (the same at any warp), and calls the guides when she is in reach.
+   * Returns news (docking, the autopilot done).
+   */
+  advance(u: SmackUnit, tEnd: number, maxSteps = 40000): string[] {
+    if (u.berth || u.haul) return [];
+    const w = this.wellOf(u.well)!, env = this.envOf(w);
+    if (!u.pilot) {
+      advanceSmack(env, u.s, u.c, tEnd, maxSteps);
+      return [];
+    }
+    const news: string[] = [];
+    const W = this.pilotWorld(u, w);
+    let n = 0;
+    while (u.pilot && u.s.t + STEP <= tEnd + 1e-9 && n < maxSteps) {
+      const act = pilotStep(W, u.s, u.pilot, u.c, STEP);
+      if (act && 'done' in act) {
+        news.push(`Autopilot off: ${act.done}`);
+        this.manual(u);
+        u.throttle = 0;
+        u.c.throttle = 0;
+        break;
+      }
+      if (act && 'dock' in act) {
+        const r = this.dockUnit(u, u.s.t);
+        if (u.haul) {
+          news.push(r);
+          return news;
+        }
+      }
+      stepSmack(env, u.s, u.c);
+      n++;
+    }
+    if (!u.pilot && !u.haul) advanceSmack(env, u.s, u.c, tEnd, maxSteps - n);
+    return news;
   }
 
   /** Lamps: off, dim, full, and round again (or set). */
@@ -593,6 +683,7 @@ export class Undersea {
         id: u.id, name: u.name, well: u.well, berth: u.haul ? u.haul.berth : u.berth,
         s: { ...s, p: { ...s.p }, q: [...s.q] as Quat, v: { ...s.v }, w: { ...s.w }, parts: { ...s.parts }, lastHit: s.lastHit ? { ...s.lastHit } : null },
         c: { ...u.c }, throttle: u.throttle, lamps: u.lamps, hire: u.hire ? { ...u.hire } : null, out: u.out,
+        pilot: u.pilot && !u.haul ? (JSON.parse(JSON.stringify(u.pilot)) as PilotState) : null,
       };
     });
     let place: Place = { ...this.place };
@@ -616,7 +707,7 @@ export class Undersea {
     this.seq = d.seq;
     for (const x of d.smacks) {
       if (!this.wellOf(x.well)) continue;
-      this.smacks.push({ ...x, haul: null });
+      this.smacks.push({ ...x, haul: null, pilot: x.pilot ?? null });
     }
     for (const b of d.bells) {
       const w = this.wellOf(b.well);
@@ -698,12 +789,32 @@ export function readUnderSave(d: unknown): UnderSnap | null {
       lamps: LAMP_SETTINGS.includes(x.lamps) ? x.lamps : 'full',
       hire: x.hire && isNum(x.hire.rate) && isNum(x.hire.since) ? { rate: x.hire.rate, since: x.hire.since } : null,
       out: isNum(x.out) ? x.out : s.t,
+      pilot: berth ? null : readPilot(x.pilot),
     });
   }
   const bells: UnderSnap['bells'] = [];
   for (const b of Array.isArray(o.bells) ? o.bells : []) if (isStr(b?.well) && isNum(b.z)) bells.push({ well: b.well, z: b.z, to: isStop(b.to) ? b.to : null });
   const seq = Number.isInteger(o.seq) && o.seq > 0 ? o.seq : smacks.length + 1;
   return { seq: Math.max(seq, smacks.length + 1), place: readPlace(o.place), smacks, bells };
+}
+
+/** A saved autopilot, checked (null: none, or not usable). */
+function readPilot(p: any): PilotState | null {
+  const g = p?.goal;
+  if (!g || typeof p.phase !== 'string' || !isNum(p.since) || !isNum(p.heading)) return null;
+  const ok = (g.kind === 'home' && (g.to === 'auto' || g.to === 'pool'))
+    || (g.kind === 'hold' && isNum(g.depth) && isNum(g.heading) && isNum(g.speed))
+    || (g.kind === 'goto' && isNum(g.x) && isNum(g.y) && (g.depth === null || isNum(g.depth)) && isNum(g.speed))
+    || (g.kind === 'follow' && (g.surface === 'ceiling' || g.surface === 'floor') && isNum(g.height) && isNum(g.heading) && isNum(g.speed))
+    || (g.kind === 'shaft' && (g.dir === 'up' || g.dir === 'down'));
+  if (!ok) return null;
+  const i = p.i && typeof p.i === 'object' ? p.i : {};
+  const berth = p.berth?.kind === 'pool' ? { kind: 'pool' as const } : p.berth?.kind === 'collar' && isStr(p.berth.id) ? { kind: 'collar' as const, id: p.berth.id } : null;
+  return {
+    goal: { ...g }, phase: p.phase, since: p.since, heading: p.heading, at: isVec(p.at) ? { x: p.at.x, y: p.at.y, z: p.at.z } : null, berth,
+    i: { ay: isNum(i.ay) ? i.ay : 0, az: isNum(i.az) ? i.az : 0, vx: isNum(i.vx) ? i.vx : 0, vy: isNum(i.vy) ? i.vy : 0, vz: isNum(i.vz) ? i.vz : 0 },
+    note: isStr(p.note) ? p.note : '',
+  };
 }
 
 /** An empty section (the save migration from version 10 adds it). */
@@ -735,6 +846,7 @@ export function helmLines(env: WaterEnv, w: Well, u: SmackUnit, t: number): stri
   const inPool = s.p.z > env.topZ - WELL.basin.depth;
   const where = inPool ? `${Math.max(0, env.topZ - s.p.z).toFixed(1)} m under the moon pool's surface` : s.p.z > 0 ? `in the well, ${f0(s.p.z)} m above its foot` : `${f0(r.depth)} m under the ice at the well's foot`;
   lines.push(`<b>PHORCYS</b> ${u.name}${u.hire ? ' (hired)' : ''}   ${where}   <b>${bar.toFixed(bar < 10 ? 1 : 0)} bar</b>${u.haul ? '   <b>DOCKING</b>: the guides have her' : ''}`);
+  if (u.pilot) lines.push(`        <b>AUTOPILOT</b> ${pilotName(u.pilot)}: ${u.pilot.note || 'starting'}   (any helm key takes her back)`);
   lines.push(`        crush <b>${r.ratingPct.toFixed(0)}%</b> of her ${SMACK.workingBar} bar rating (collapse ${SMACK.collapseBar})${r.warn ? '   <b>CREAKING: rise</b>' : ''}   hull <b>${Math.round(s.hull * 100)}%</b>${s.lastHit && t - s.lastHit.t < 6 ? `   struck at ${s.lastHit.speed.toFixed(1)} m/s` : ''}`);
   lines.push(`        speed <b>${r.speed.toFixed(2)} m/s</b>   heading ${deg3(r.heading)}°   pitch ${r.pitch.toFixed(0)}°   roll ${r.roll.toFixed(0)}°   ${r.vUp >= 0 ? 'rising' : 'sinking'} ${Math.abs(r.vUp).toFixed(2)} m/s   throttle <b>${Math.round(Math.abs(u.throttle) * 100)}% ${u.throttle < 0 ? 'astern' : 'ahead'}</b>`);
   const off = s.ballast - r.neutral;
@@ -773,8 +885,20 @@ export function bellLines(w: Well, b: Bell, place: Extract<Place, { at: 'bell' }
 
 // ---------------------------------------------------------------- the panel
 
+/** What her autopilot is doing, in words. */
+export function pilotName(p: PilotState): string {
+  const g = p.goal;
+  switch (g.kind) {
+    case 'home': return g.to === 'pool' ? 'home to the moon pool' : p.berth?.kind === 'pool' ? 'home (the moon pool: no collar free)' : `home to collar ${p.berth?.kind === 'collar' ? p.berth.id : ''}`.trim();
+    case 'hold': return 'holding';
+    case 'goto': return 'going to a point';
+    case 'follow': return `following the ${g.surface === 'ceiling' ? 'ice' : 'floor'}`;
+    case 'shaft': return g.dir === 'up' ? 'up the shaft' : 'down the shaft';
+  }
+}
+
 export interface PanelButton {
-  act: 'bell' | 'stopbell' | 'buy' | 'hire' | 'launch' | 'sell' | 'repair' | 'dock' | 'lamps' | 'trim' | 'allstop' | 'services';
+  act: 'bell' | 'stopbell' | 'buy' | 'hire' | 'launch' | 'sell' | 'repair' | 'dock' | 'lamps' | 'trim' | 'allstop' | 'services' | 'pilot';
   arg?: string;
   label: string;
   ok: boolean;
@@ -827,18 +951,33 @@ export function panelView(u: Undersea, o: { t: number; credits: number; atHead: 
   if (p.at === 'helm') {
     const k = u.helm()!;
     const ck = k.haul ? 'the guides have her' : (() => { const c = u.dockCheck(k); return typeof c === 'string' ? c : `in reach of ${berthName(w, c.berth)}: g to dock`; })();
+    const W = u.pilotWorld(k, w);
+    const inShaft = k.s.p.z > -1 && Math.hypot(k.s.p.x, k.s.p.y) < WELL.basin.radius + 2;
+    const pl = k.pilot;
+    const on = (kind: string, to?: string) => !!pl && pl.goal.kind === kind && (to === undefined || (pl.goal as { to?: string; dir?: string; surface?: string }).to === to || (pl.goal as { dir?: string }).dir === to || (pl.goal as { surface?: string }).surface === to);
+    const buttons: PanelButton[] = [
+      { act: 'pilot', arg: 'home', label: on('home', 'auto') ? 'Returning… (h: off)' : 'Return and dock (h)', ok: !k.haul && (W.freeCollars.length > 0 || W.poolFree), tip: 'the autopilot takes her to the nearest free collar (or the moon pool) and docks' },
+      { act: 'pilot', arg: 'pool', label: on('home', 'pool') ? 'To the moon pool… (off)' : 'Home to the moon pool (Shift+H)', ok: !k.haul && W.poolFree, tip: 'up the shaft, nose first, to moor in the moon pool' },
+      { act: 'pilot', arg: 'hold', label: on('hold') ? 'Holding (t: off)' : 'Hold depth and heading (t)', ok: !k.haul },
+      { act: 'pilot', arg: 'ceiling', label: on('follow', 'ceiling') ? 'Following the ice (off)' : 'Follow the ice, 40 m', ok: !k.haul && !inShaft },
+      { act: 'pilot', arg: 'floor', label: on('follow', 'floor') ? 'Following the floor (off)' : 'Follow the floor, 20 m', ok: !k.haul && !inShaft },
+    ];
+    if (inShaft) buttons.push({ act: 'pilot', arg: 'down', label: on('shaft', 'down') ? 'Down the shaft… (off)' : 'Down the shaft', ok: !k.haul });
+    else buttons.push({ act: 'pilot', arg: 'up', label: on('shaft', 'up') ? 'Up the shaft… (off)' : 'Up the shaft to the pool', ok: !k.haul });
+    if (pl) buttons.push({ act: 'pilot', arg: 'off', label: 'Autopilot off', ok: true });
+    buttons.push(
+      { act: 'dock', label: 'Dock (g)', ok: !k.haul },
+      { act: 'lamps', label: `Lamps: ${k.lamps} (f)`, ok: true },
+      { act: 'trim', label: 'Trim (y)', ok: true },
+      { act: 'allstop', label: 'All stop (x)', ok: true },
+    );
     return {
       title: `${k.name.toUpperCase()}${k.hire ? ' (HIRED)' : ''}`,
       lines: [
-        'W S planes (dive, rise)  A D rudder  = - throttle  X all stop  I K up, down  J L sideways  Q E flood, pump out  Y trim  F lamps  G dock  C behind her',
-        `Docking: ${ck}`,
+        'W S planes (dive, rise)  A D rudder  = - throttle  X all stop  I K up, down  J L sideways  Q E flood, pump out  Y trim  F lamps  G dock  C behind her  H home  T hold',
+        pl ? `Autopilot: ${pilotName(pl)}: ${pl.note || 'starting'}` : `Docking: ${ck}`,
       ],
-      buttons: [
-        { act: 'dock', label: 'Dock (g)', ok: !k.haul },
-        { act: 'lamps', label: `Lamps: ${k.lamps} (f)`, ok: true },
-        { act: 'trim', label: 'Trim (y)', ok: true },
-        { act: 'allstop', label: 'All stop (x)', ok: true },
-      ],
+      buttons,
     };
   }
   // At a stop.
