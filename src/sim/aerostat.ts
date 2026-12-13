@@ -547,6 +547,16 @@ export function deckGround(f: Float, R: number): Ground {
   };
 }
 
+/**
+ * The lowest the orbit camera may go at (lat, lon), as a radius: the ground
+ * there (a deck's top on it, 0 off it in a giant's air); with no ground, a
+ * giant's air has no floor (0) and any other world its mean radius.
+ */
+export function eyeFloor(ground: Ground | null, def: BodyDef, lat: number, lon: number): number {
+  if (ground) return ground(lat, lon);
+  return airOf(def)?.bottomless ? 0 : def.radius;
+}
+
 /** Above this height over the mean radius the ship looks for no ground (ship.ts): the deck's height plus the usual 30 km. */
 export const groundCeiling = (b: Body, usual: number): number => usual + Math.max(0, deckOf(b)?.deckHeight ?? 0);
 

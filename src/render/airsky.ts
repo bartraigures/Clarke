@@ -538,6 +538,16 @@ export function fillSkyLut(s: SkyGas, R: number, h: number, muSun: number, out: 
  * the table (fillSkyLut), made again on the CPU when the sun or her height
  * has moved enough to show.
  */
+/**
+ * The scene fog's extinction per channel (/m) for an eye at height h over the
+ * sky's floor: the cloud deck she is in (Beer-Lambert over the distance from
+ * the eye: render on everything drawn with fog on), 0 in the clear air
+ * between decks. createAirSky's fog uniform is this.
+ */
+export function fogSigma(s: SkyGas, h: number): RGB {
+  return extinctionAt(s.clouds, Math.max(0, h));
+}
+
 export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   const uUp = uniform(new THREE.Vector3(0, 0, 1));
   const uSun = uniform(new THREE.Vector3(0, 0, 1));
@@ -677,7 +687,7 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
             state.sunTint = [1, 1, 1];
             const f = cs.field[1];
             state.light = Math.min(1, state.sunVeil * Math.max(0, muS) + (f.down + f.up) / 2);
-            const sg = extinctionAt(s.clouds, hh);
+            const sg = fogSigma(s, hh);
             uFogSigma.value.set(sg[0], sg[1], sg[2]);
             // The fog's colour: the deck's light looking level (the same sum as the sky's), in drawn units.
             const L = skyRadiance(s, R, hh, 0, muS, 0, { cloud: cs });
