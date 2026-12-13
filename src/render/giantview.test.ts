@@ -12,7 +12,7 @@ import { SHIP_CLASSES } from '../sim/shipclass';
 import { airOf } from '../sim/aero';
 import { heightOfBar } from '../sim/giant';
 import { deckGround, eyeFloor, floatsIn, sizeOf } from '../sim/aerostat';
-import { createAirSky, fogSigma, skyOf } from './airsky';
+import { createAirSky, fogSigma, gasSigma, skyOf } from './airsky';
 import { createSkyVeil } from './skyveil';
 
 const floats = floatsIn(SOL, SOL_FLOATS, (rating) => Object.values(SHIP_CLASSES).filter((c) => c.airRating === rating && c.fixedThrust).map((c) => sizeOf(c, c.name)));
@@ -61,7 +61,12 @@ describe("inside a giant's air: nothing in front of the scene", () => {
     const eye = { x: sp.x + u.x * r, y: sp.y + u.y * r, z: sp.z + u.z * r };
     sky.update(eye, jup, new THREE.Vector3(u.x, u.y, u.z), 1, 5772, null, 0);
     expect(sky.last.drawn).toBe(true);
-    expect(sky.last.cloud?.fogSigma).toBe(0);
+    // Between the decks only the clear gas's own aerial perspective: hundreds of km of visibility (a cluster 5 km off keeps 95%).
+    const g = gasSigma(s, heightOfBar(airOf(jupiter)!, 1.2) - s.floor)[1];
+    expect(sky.last.cloud!.fogSigma).toBeGreaterThan(0.5 * g);
+    expect(sky.last.cloud!.fogSigma).toBeLessThan(2 * g);
+    expect(sky.last.cloud!.visibility).toBeGreaterThan(200e3);
+    expect(Math.exp(-sky.last.cloud!.fogSigma * 5e3)).toBeGreaterThan(0.9);
     expect(sky.sheets.last.drawn).toBe(4);
     const dome = scene.getObjectByName('air-sky') as THREE.Mesh;
     const dm = dome.material as THREE.Material;
