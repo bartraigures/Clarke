@@ -58,6 +58,7 @@ import { liftTrim, trimAlpha } from './entry';
 import { heightOver, surfaceRadius } from './spheroid';
 import { TORCH_KEEP_OUT, nearestStation } from './tender';
 import { qrotate, type Quat } from './quat';
+import { stationClearance } from './collision';
 
 const add = (a: Vec3, b: Vec3) => vec3(a.x + b.x, a.y + b.y, a.z + b.z);
 const sub = (a: Vec3, b: Vec3) => vec3(a.x - b.x, a.y - b.y, a.z - b.z);
@@ -141,6 +142,8 @@ export const CLEAR = {
   /** Speed away she builds up to, m/s, and the most she pushes on the drive, m/s^2. */
   vMax: 60,
   aDrive: 1,
+  /** Within this of the structure (from her centre, m) she moves only along it or away from it, never towards it. */
+  margin: 400,
 };
 
 export const AERO = {
@@ -611,9 +614,22 @@ export class GiantPilot {
     const back = unit(add(mul(unit(st.v), -1), mul(unit(st.r), -1)));
     const goal = mul(back, this.clearTo * 1.1);
     const toGoal = sub(goal, p);
-    // Close in, straight away from its centre first (out of the port's line, clear of its structure).
+    // Close in, straight out from its structure first (the way its clearance grows fastest: off a long spine
+    // that is square to it, not along it towards the far end), and never on towards the structure until well clear.
     const near = Math.max(0, (CLEAR.rcsOnly + 1500 - d) / 1500);
-    const dir = unit(add(unit(toGoal), mul(unit(p), 3 * near)));
+    let out = unit(p), toward = unit(toGoal);
+    if (near > 0) {
+      const e = 2, c0 = stationClearance(st.body, p.x, p.y, p.z, s.t);
+      const g = vec3(
+        stationClearance(st.body, p.x + e, p.y, p.z, s.t) - stationClearance(st.body, p.x - e, p.y, p.z, s.t),
+        stationClearance(st.body, p.x, p.y + e, p.z, s.t) - stationClearance(st.body, p.x, p.y - e, p.z, s.t),
+        stationClearance(st.body, p.x, p.y, p.z + e, s.t) - stationClearance(st.body, p.x, p.y, p.z - e, s.t),
+      );
+      if (len(g) > 1e-9) out = unit(g);
+      const into = dot(toward, out);
+      if (c0 < CLEAR.margin && into < 0) toward = unit(sub(toward, mul(out, into)));
+    }
+    const dir = unit(add(toward, mul(out, 3 * near)));
     const rcsOnly = d < CLEAR.rcsOnly;
     const aUse = rcsOnly ? 0.8 * s.rcsAccel : Math.min(CLEAR.aDrive, s.accelNow);
     const vDes = mul(dir, Math.min(CLEAR.vMax, Math.sqrt(2 * 0.5 * aUse * len(toGoal)), rcsOnly ? 20 : Infinity));
