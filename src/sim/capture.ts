@@ -24,7 +24,8 @@
 //             Packet's excavator would load from it (mining.ts). Paid only by
 //             a refinery that buys that ore (Mars Roads: stony and metal;
 //             Port Tranquil: stony and carbon-rich; frontier refineries by
-//             world). Ice (ring pieces) counts as water.
+//             world). Ice (ring pieces) counts as water, and its mass part is
+//             HAUL_PRICE.icePerT (bulk water), not massPerT.
 //
 // Base prices, not the market's price of the day: a whole rock goes to the
 // works, not onto the market floor, so it neither moves the price nor
@@ -81,8 +82,9 @@ export interface Haul {
 export const HAUL_ORE: Record<HaulRock, GoodId> = { C: 'carbonore', S: 'stonyore', V: 'stonyore', M: 'metalore', I: 'water' };
 export const HAUL_ROCK_NAME: Record<HaulRock, string> = { C: 'carbon-rich', S: 'stony', V: 'basaltic', M: 'metal', I: 'ice' };
 
-/** The price of a rock delivered whole (see the header). */
-export const HAUL_PRICE = { massPerT: 500 };
+/** The price of a rock delivered whole (see the header). Ice (ring pieces, rock 'I') is bulk water at the
+ *  works, not building mass: 60 cr/t, so that a whaler's 30,000 t (docs/harvester.md) pays ~1.8 M cr, not 15 M. */
+export const HAUL_PRICE = { massPerT: 500, icePerT: 60 };
 
 /** How close and how still a rock must be to be handed over at a station. */
 export const DELIVER = { range: 5000, speed: 5 };
@@ -113,7 +115,7 @@ export function haulValue(econ: Economy, stationId: string, h: Haul): HaulQuote 
   const name = stationProfile(econ, stationId)?.name ?? stationId;
   const b = haulBuyer(econ, stationId, h.rock);
   if (!b.takes) return { ok: false, reason: `${name} has no yard or refinery to take rock`, credits: 0, mass: 0, ore: 0, tonnes };
-  const mass = HAUL_PRICE.massPerT * tonnes;
+  const mass = (h.rock === 'I' ? HAUL_PRICE.icePerT : HAUL_PRICE.massPerT) * tonnes;
   const ore = b.ore ? h.grade * tonnes * (goodById(HAUL_ORE[h.rock])?.base ?? 0) : 0;
   return { ok: true, credits: Math.round(mass + ore), mass, ore, tonnes };
 }

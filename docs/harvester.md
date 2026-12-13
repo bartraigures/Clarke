@@ -22,7 +22,7 @@ Plan only; no game code yet. Concept renders: `art/concepts/harvester-hero.png`,
   - About 1.8 M cr a load at a proposed bulk-water price of 60 cr/t.
   - About a 75-day round trip to the inner system: roughly 23,000 cr a day.
   - Price 6 M cr. A big earner, but less per credit invested than trading.
-  - **Needs an owner decision:** the market's water price (14 cr/t) and the captured-rock price for ice (500 cr/t) disagree by 35 times (section 6).
+  - **Decided (owner, 2026-12-13):** ring ice delivered whole now pays 60 cr/t (`HAUL_PRICE.icePerT` in `capture.ts`), not the 500 cr/t of rock; see section 6.
 
 ## 1. How harvesting works (real physics)
 
