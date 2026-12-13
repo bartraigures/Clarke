@@ -3938,7 +3938,15 @@ function landAt(lat: number, lon: number): string {
   if (no) return no;
   return seaRefusal(ship.parent, { kind: 'point', lat, lon }) ?? startSurface(() => SurfacePilot.land(ship, ship.parent, { kind: 'point', lat, lon }, linedUpOver(ship.parent)));
 }
+/** Is the player below a well's head (in a bell, at a station or the hall, at a phorcys's helm)? Then the ship stays put. */
+function belowDecks(): string | null {
+  const p = under.place;
+  if (p.at === 'ship') return null;
+  return say('You are down the well: ride the bell back up to the head first', 6000), 'Below';
+}
 function climbToOrbit(heightKm?: number): string {
+  const below = belowDecks();
+  if (below) return below;
   if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
   // In a giant's deep air (no ground): the free-air autopilot climbs her out (sim/giantpilot.ts).
   if (inDeepAir() || (ship.landed && airOf(ship.parent.def)?.bottomless)) return giantClimb(heightKm);
@@ -3948,7 +3956,7 @@ function climbToOrbit(heightKm?: number): string {
 }
 /** Lift off by hand: hand control, the drive at half again her weight; the pilot takes it from there. */
 function liftOffByHand(): void {
-  if (!ship.landed) return;
+  if (!ship.landed || belowDecks()) return;
   stopSurface();
   setFlight(true);
   const rm = Math.hypot(ship.r.x, ship.r.y, ship.r.z), g = ship.parent.def.mu / (rm * rm);
@@ -4046,6 +4054,9 @@ function surfaceTick(): void {
  */
 function surfaceWarpLimit(): number | null {
   if (ship.burn) return null;
+  // Clamped and coasting, the pair rides the rock's rails (ship.ts advanceClamped): exact at any warp. The rock under
+  // her nose is not ground she is hovering over (it held a rock's trip home at x10 for hours between pushes).
+  if (ship.clampedTo && !surface) return null;
   const low = !!sread && !ship.landed && sread.altitude < 2000;
   // The landing autopilot near the ground, free or on rails, in air or not: x1 within 2 km, x10 within 20 km
   // while she is coming down (the owner's Lighter met Mars at 570 m/s with x10,000 asked for above 3 km).
