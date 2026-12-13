@@ -624,6 +624,54 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     readGpu();
   }
 
+  // ---------- other scenes (under the ice: render/underwater.ts) ----------
+  // A scene drawn instead of the main one (the water under an ice shell has no sky, planets or sun): its own scene
+  // pass and bloom through the same uniforms, made the first time it is drawn; the main pipeline is untouched.
+  const others = new Map<THREE.Scene, { pipeline: THREE.RenderPipeline; bloomNode: ReturnType<typeof bloom>; colour: ReturnType<ReturnType<typeof pass>['getTextureNode']>; bloomOn: boolean | null; scale: number }>();
+  /** Draw `other` in place of the main view (through its own HDR pipeline, or plainly if post is off or failed). */
+  function renderScene(other: THREE.Scene) {
+    const t0 = performance.now();
+    let p = others.get(other);
+    if (!p && settings.post && !failed) {
+      try {
+        const sp = pass(other, camera);
+        const colour = sp.getTextureNode('output');
+        const bn = bloom(colour, bStrength, bRadius, bThreshold);
+        bn.smoothWidth.value = 0.8;
+        p = { pipeline: new THREE.RenderPipeline(renderer), bloomNode: bn, colour, bloomOn: null, scale: 0 };
+        others.set(other, p);
+      } catch (e) {
+        fail('building a scene pipeline', e);
+      }
+    }
+    if (p && settings.post && !failed) {
+      if (p.bloomOn !== settings.bloom) {
+        p.bloomOn = settings.bloom;
+        p.pipeline.outputNode = settings.bloom ? p.colour.add(p.bloomNode) : p.colour;
+        p.pipeline.needsUpdate = true;
+      }
+      renderer.getDrawingBufferSize(drawSize);
+      const scale = Math.min(0.5, settings.bloomWidth / Math.max(1, drawSize.x));
+      if (Math.abs(scale - p.scale) > 1e-3) {
+        p.scale = scale;
+        p.bloomNode.setResolutionScale(scale);
+      }
+      try {
+        p.pipeline.render();
+        timings.mode = 'post';
+      } catch (e) {
+        fail('rendering a scene', e);
+        renderer.render(other, camera);
+        timings.mode = 'plain';
+      }
+    } else {
+      renderer.render(other, camera);
+      timings.mode = 'plain';
+    }
+    timings.renderMs += (performance.now() - t0 - timings.renderMs) * 0.1;
+    readGpu();
+  }
+
   /** Before drawing something else entirely (the star map): plain exposure. */
   function plain() {
     renderer.toneMappingExposure = 1;
@@ -690,7 +738,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
   }
 
   return {
-    settings, timings, update, render, plain, addGlow, markBeacon, dressStar, dressAtmosphere, addBeam, floods, sunVeil, debug,
+    settings, timings, update, render, renderScene, plain, addGlow, markBeacon, dressStar, dressAtmosphere, addBeam, floods, sunVeil, debug,
     get gain() { return gain; },
     /** The exposure's opening past the light-level prior (night on the ground; 1 otherwise). */
     get nightExtra() { return nightExtra; },

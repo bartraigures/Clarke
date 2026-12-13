@@ -169,8 +169,10 @@ import { buildHulkModel, createCombatView, type CombatDraw } from './render/comb
 import { createCombatPanel, estimateParts } from './ui/combat';
 import { BAR, oceanOf, oceanRule, pressures as oceanPressures, wellRefusal } from './sim/ocean';
 import { bellGo, bellNow, bellStop, newBell, underMarket, wellOf, type Bell, type Well } from './sim/well';
-import { WATER_WARP_MAX, advanceSmack, attitude as smackAttitude, blow as blowSmack, neutralBallast, newSmack, noControls as noSmackControls, poseAt as smackPoseAt, smackReadout, wellWater, type SmackControls, type SmackState, type WaterEnv } from './sim/hydro';
+import { WATER_WARP_MAX, pressureAt as waterPressureAt, advanceSmack, attitude as smackAttitude, blow as blowSmack, neutralBallast, newSmack, noControls as noSmackControls, poseAt as smackPoseAt, smackReadout, wellWater, type SmackControls, type SmackState, type WaterEnv } from './sim/hydro';
 import { SMACK, smackFigures } from './sim/smack';
+import { createUnderwater, type Underwater } from './render/underwater';
+import { OCEAN_VIEWS, oceanShot, type LampSite, type OceanViewName } from './render/watermath';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
 const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
@@ -7808,6 +7810,138 @@ function oceanTick(): void {
 }
 /** Every body's def in the systems made so far (the rule finds parents and stars by id). */
 const allDefs = (): BodyDef[] => sys.bodies.map((b) => b.def);
+
+// ---------- under the ice, drawn (docs/oceans.md O3: render/underwater.ts) ----------
+// When the eye is in a well's water (or its shaft or hall), the underwater scene is drawn in place of the main one.
+let underwater: Underwater | null = null;
+/** The underwater scene, made the first time it is wanted (phones at the low quality). */
+const underwaterScene = (): Underwater => (underwater ??= createUnderwater(SMALL_DEVICE));
+/** A framed view (space.ocean.view): eye and look in a well's frame; riding with the bell if `bell`. */
+let oceanEye: { well: Well; name: string; eye: Vec3; look: Vec3; bell: boolean } | null = null;
+const waterEnvs = new Map<string, WaterEnv>();
+function waterOf(w: Well): WaterEnv {
+  let e = waterEnvs.get(w.id);
+  if (!e) waterEnvs.set(w.id, (e = wellWater(w, findBody(w.body)!.def)));
+  return e;
+}
+/** A well's frame now (x east, y north, z up from the shaft's axis at the ice's underside), or null if its world is not here. */
+function wellFrameNow(w: Well) {
+  const b = findBody(w.body);
+  if (!b) return null;
+  return { b, fr: pointFrame(b, w.lat, w.lon, w.groundRadius - w.shell, state.t) };
+}
+/** A point (system frame) in a well's frame. */
+function toWellFrame(w: Well, x: number, y: number, z: number): Vec3 | null {
+  const f = wellFrameNow(w);
+  if (!f) return null;
+  const dx = x - f.b.pos.x - f.fr.origin.x, dy = y - f.b.pos.y - f.fr.origin.y, dz = z - f.b.pos.z - f.fr.origin.z;
+  return vec3(dot3(vec3(dx, dy, dz), f.fr.east), dot3(vec3(dx, dy, dz), f.fr.north), dot3(vec3(dx, dy, dz), f.fr.up));
+}
+/** A point of a well's frame in the system frame. */
+function fromWellFrame(w: Well, p: Vec3): Vec3 | null {
+  const f = wellFrameNow(w);
+  if (!f) return null;
+  const { b, fr } = f;
+  return vec3(
+    b.pos.x + fr.origin.x + fr.east.x * p.x + fr.north.x * p.y + fr.up.x * p.z,
+    b.pos.y + fr.origin.y + fr.east.y * p.x + fr.north.y * p.y + fr.up.y * p.z,
+    b.pos.z + fr.origin.z + fr.east.z * p.x + fr.north.z * p.y + fr.up.z * p.z,
+  );
+}
+/** Room round a point of a well's frame: the sim's free water (ceiling, floor, shaft, basin, hall, the station's spheres) or the dry shaft over the hall. */
+function roomAt(w: Well, p: Vec3): number {
+  const e = waterOf(w);
+  const dry = Math.min(w.bore / 2 - Math.hypot(p.x, p.y), w.shell - p.z, p.z - (e.topZ + 20));
+  return Math.max(e.free(p.x, p.y, p.z), dry);
+}
+/** The well whose water (or shaft or hall) a point of the system frame is in, with the point in its frame; null if none. */
+function wellAround(x: number, y: number, z: number): { well: Well; p: Vec3 } | null {
+  const cands = [oceanEye?.well, oceanRun.smack?.well, oceanRun.bellOf ? wells.get(oceanRun.bellOf) : undefined].filter((w): w is Well => !!w);
+  for (const w of cands) {
+    const p = toWellFrame(w, x, y, z);
+    if (p && p.z < w.shell - 0.5 && Math.hypot(p.x, p.y) < 5000) return { well: w, p };
+  }
+  return null;
+}
+/** Keep an eye following something in the water out of the ice: pulled in towards the focus to the last point with room. */
+function eyeInWater(w: Well, focus: Vec3, eye: Vec3): Vec3 {
+  if (roomAt(w, eye) > 0.8) return eye;
+  let best = focus;
+  for (let i = 1; i <= 48; i++) {
+    const k = i / 48, p = vec3(focus.x + (eye.x - focus.x) * k, focus.y + (eye.y - focus.y) * k, focus.z + (eye.z - focus.z) * k);
+    if (roomAt(w, p) > 0.8) best = p; else break;
+  }
+  return best;
+}
+/** The lamps' layout figures for a well (render/watermath.ts). */
+function lampSiteOf(w: Well): LampSite {
+  const e = waterOf(w);
+  return {
+    spheres: w.station.spheres.map((p) => ({ east: p.east, north: p.north, z: w.shell - p.depth, r: p.r + w.station.wall })),
+    collars: w.station.collars.map((c) => ({ east: c.east, north: c.north, z: w.shell - c.depth })),
+    bore: w.bore, topZ: e.topZ, roof: e.topZ + 20,
+  };
+}
+const uwOrigin = new THREE.Vector3(), uwQ = new THREE.Quaternion(), uwFwd = new THREE.Vector3(), uwUp = new THREE.Vector3();
+/** Before drawing the underwater scene: its frame, the eye, the smack and bell, her way through the water. */
+function updateUnderwater(at: { well: Well; p: Vec3 }, cx: number, cy: number, cz: number): Underwater {
+  const uw = underwaterScene();
+  const w = at.well, f = wellFrameNow(w)!;
+  uw.setWell(w, waterOf(w));
+  uwOrigin.set(f.b.pos.x + f.fr.origin.x - cx, f.b.pos.y + f.fr.origin.y - cy, f.b.pos.z + f.fr.origin.z - cz);
+  uwQ.set(f.fr.q[0], f.fr.q[1], f.fr.q[2], f.fr.q[3]);
+  const m = oceanRun.smack && oceanRun.smack.well === w && !oceanRun.smack.s.lost ? oceanRun.smack : null;
+  const pose = m ? smackPoseAt(m.s, state.t) : null;
+  const bw = oceanRun.bellOf === w.id ? w : null;
+  camera.getWorldDirection(uwFwd);
+  uwUp.setFromMatrixColumn(camera.matrixWorld, 1);
+  const following = m && state.focus === oceanRun.views.smack?.target && !oceanEye;
+  const vel = following && m ? qrotate(m.s.q, m.s.v, vec3()) : vec3();
+  const subject = oceanEye ? Math.hypot(oceanEye.look.x - oceanEye.eye.x, oceanEye.look.y - oceanEye.eye.y, oceanEye.look.z - oceanEye.eye.z) : state.dist;
+  uw.update({
+    origin: uwOrigin, q: uwQ, eye: at.p, forward: uwFwd, up: uwUp,
+    smack: pose ? { p: pose.p, q: pose.q } : null,
+    bell: bw ? bw.shell - bellNow(bw, bellFor(bw), state.t).z : null,
+    t: state.t, vel, subject: Math.min(60, subject), pixel: (2 * Math.tan((camera.fov * Math.PI) / 360)) / Math.max(1, innerHeight),
+  });
+  return uw;
+}
+/** Frame a view (space.ocean.view): put the smack (and the bell) where it wants them and the eye on it. */
+function oceanViewSet(name: OceanViewName | null, wellId?: string): unknown {
+  if (name === null) {
+    oceanEye = null;
+    return 'Camera back';
+  }
+  if (!OCEAN_VIEWS.includes(name)) return `Views: ${OCEAN_VIEWS.join(', ')}`;
+  let w = wellBy(wellId);
+  if (!w) return 'No well';
+  if (name === 'floor') {
+    // The floor within her working rating: this well's, or another's.
+    const reach = (x: Well) => waterPressureAt(waterOf(x), waterOf(x).floorAt(0, -66) + 12) / BAR < SMACK.workingBar;
+    if (!reach(w)) {
+      const other = [...wells.values()].find(reach);
+      if (!other) return `The floor under ${w.name} is past her rating (${fix(waterPressureAt(waterOf(w), waterOf(w).floorAt(0, -66)) / BAR, 0)} bar) and no well has one within it`;
+      w = other;
+    }
+  }
+  const env = waterOf(w);
+  const shot = oceanShot(name, { ...lampSiteOf(w), topZ: env.topZ, floorAt: env.floorAt });
+  if (shot.smack) {
+    const s = newSmack(env, vec3(shot.smack.p.x, shot.smack.p.y, shot.smack.p.z), state.t, shot.smack.heading);
+    s.q = smackAttitude(shot.smack.heading, shot.smack.pitch ?? 0);
+    oceanRun.smack = { well: w, env, s, c: noSmackControls() };
+  }
+  if (shot.bell !== undefined) {
+    oceanRun.bellOf = w.id;
+    const b = bellFor(w);
+    b.z = w.shell - shot.bell;
+    b.ride = null;
+    bellGo(w, b, 'under', state.t);
+  }
+  oceanEye = { well: w, name, eye: shot.eye, look: shot.look, bell: shot.bell !== undefined };
+  oceanTick();
+  return { view: name, well: w.name, note: shot.note };
+}
 const fix = (x: number, d = 1) => Math.round(x * 10 ** d) / 10 ** d;
 /** window.space.ocean: for the console and test scripts (docs/oceans.md 8). */
 const oceanApi = {
@@ -7857,7 +7991,8 @@ const oceanApi = {
     const s = newSmack(env, vec3(o.east ?? 0, o.north ?? -60, -depth), state.t, o.heading ?? 0);
     oceanRun.smack = { well: w, env, s, c: noSmackControls() };
     oceanTick();
-    if (o.look !== false && oceanRun.views.smack) { setFocus(oceanRun.views.smack.target); state.dist = 120; }
+    oceanEye = null;
+    if (o.look !== false && oceanRun.views.smack) { setFocus(oceanRun.views.smack.target); state.dist = 45; }
     return smackReadout(env, s);
   },
   /** Hold these controls until changed: throttle, planes (+ up), rudder (+ starboard), heave, sway, pump (-1..1). */
@@ -7899,16 +8034,48 @@ const oceanApi = {
     const v = oceanRun.views[what];
     if (!v) return `No ${what} out`;
     setFocus(v.target);
-    state.dist = what === 'smack' ? 120 : 40;
+    oceanEye = null;
+    state.dist = what === 'smack' ? 45 : 22;
     return v.target.name;
   },
   /** Take the smack out of the water (and the bell's placeholder away). */
   clear: () => {
     oceanRun.smack = null;
     oceanRun.bellOf = null;
+    oceanEye = null;
     oceanTick();
     return 'cleared';
   },
+  /**
+   * Framed views under the ice (docs/oceans.md 12; render/watermath.ts oceanShot): 'station', 'under' (the concept's
+   * framing), 'ceiling', 'lamps', 'well' (riding under the bell), 'mouth' (the well foot from below), 'floor' (a well
+   * whose floor is within her rating), 'hall'; null puts the camera back. Puts the smack (and the bell) where the view wants.
+   */
+  view: (name: OceanViewName | null = 'station', well?: string) => oceanViewSet(name, well),
+  /** Lamps on or off by group: 'smack', 'station', 'foot', 'shaft', 'bell', 'hall', 'eye' (the camera's own), or 'all'. No argument: the groups. */
+  lamps: (group?: string, on = true) => {
+    const uw = underwaterScene();
+    if (group === 'all') for (const k of Object.keys(uw.on) as (keyof typeof uw.on)[]) uw.on[k] = on;
+    else if (group && group in uw.on) uw.on[group as keyof typeof uw.on] = on;
+    return { ...uw.on };
+  },
+  /**
+   * The water's look (render/watermath.ts): exposure, snow (gain), b (scattering /m; null: from the record's clarity),
+   * g and iso (phase function), fill, wb (white balance on). No argument: the settings and the optics now.
+   */
+  optics: (patch: Partial<Underwater['settings']> = {}) => {
+    const uw = underwaterScene();
+    Object.assign(uw.settings, patch);
+    return { settings: { ...uw.settings }, optics: uw.optics };
+  },
+  /** 'high' (desktop) or 'low' (phones: fewer lamps a pixel, fewer beam samples, half the snow, coarser ice). */
+  quality: (level?: 'high' | 'low') => {
+    const uw = underwaterScene();
+    if (level) uw.quality(level);
+    return uw.stats.quality;
+  },
+  /** The underwater scene's figures: lamps in play and chosen, the ceiling's triangles, icicles, snow, rebuild ms, quality. */
+  scene: () => (underwater ? { ...underwater.stats, drawn: !!wellAround(camPos.x, camPos.y, camPos.z) } : 'not made yet'),
   /** The smack's figures from her parts. */
   figures: () => ({ ...smackFigures(), rating: { working: SMACK.workingBar, collapse: SMACK.collapseBar } }),
 };
@@ -9110,6 +9277,16 @@ renderer.setAnimationLoop(() => {
     cx = b.pos.x + at.x; cy = b.pos.y + at.y; cz = b.pos.z + at.z;
     camera.up.set(upv.x, upv.y, upv.z);
     camera.lookAt(ahead.x - at.x, ahead.y - at.y, ahead.z - at.z);
+  } else if (oceanEye && !cross.ship && wellFrameNow(oceanEye.well)) {
+    // Framed views under the ice (space.ocean.view): an eye fixed in the well's frame, or riding under the bell.
+    const w = oceanEye.well;
+    const bz = oceanEye.bell && oceanRun.bellOf === w.id ? w.shell - bellNow(w, bellFor(w), state.t).z : 0;
+    const e = fromWellFrame(w, vec3(oceanEye.eye.x, oceanEye.eye.y, oceanEye.eye.z + bz))!;
+    const l = fromWellFrame(w, vec3(oceanEye.look.x, oceanEye.look.y, oceanEye.look.z + bz))!;
+    cx = e.x; cy = e.y; cz = e.z;
+    const fr = wellFrameNow(w)!.fr;
+    camera.up.set(fr.up.x, fr.up.y, fr.up.z);
+    camera.lookAt(l.x - cx, l.y - cy, l.z - cz);
   } else if (giantEye && floatMarks.get(giantEye.id)?.frame && !cross.ship) {
     // Showcase views of a floating station (space.giant.view): an eye fixed in its frame, carried with it on the wind.
     const fr = floatMarks.get(giantEye.id)!.frame!, b = sys.get(floats.find((x) => x.def.id === giantEye!.id)!.body);
@@ -9175,10 +9352,23 @@ renderer.setAnimationLoop(() => {
         }
       }
     }
+    // Following something in a well's water: the eye kept out of the ice, "up" the well's up.
+    const ow = (f === oceanRun.views.smack?.target && oceanRun.smack?.well) || (f === oceanRun.views.bell?.target && oceanRun.bellOf ? wells.get(oceanRun.bellOf) : null);
+    if (ow) {
+      const fp = toWellFrame(ow, f.pos.x, f.pos.y, f.pos.z), ep = toWellFrame(ow, cx, cy, cz);
+      if (fp && ep) {
+        const e = fromWellFrame(ow, eyeInWater(ow, fp, ep))!;
+        cx = e.x; cy = e.y; cz = e.z;
+        const fr = wellFrameNow(ow)!.fr;
+        camera.up.set(fr.up.x, fr.up.y, fr.up.z);
+      }
+    }
     camera.lookAt(f.pos.x - cx, f.pos.y - cy, f.pos.z - cz);
   }
   camera.updateMatrixWorld();
   camPos.x = cx; camPos.y = cy; camPos.z = cz; // (the rovers' level of detail, next frame)
+  /** The eye is in a well's water, shaft or hall: the underwater scene is drawn instead (render/underwater.ts). */
+  const inWater = cross.ship || starMap.open ? null : wellAround(cx, cy, cz);
 
   // Subtract in float64, and only then hand the (now small) numbers to the GPU.
   for (const v of views) {
@@ -9322,14 +9512,15 @@ renderer.setAnimationLoop(() => {
   } else {
     starUi.update();
     // Exposure (by day metered from the screen near the ground; by night on airless ground opened for planetshine), glows, glare (in or under a cloud deck: the light it lets through).
-    const onGround = !!closeUp.patch?.mesh.visible;
-    fx.update(dt, (sunRaw / 3.2) * airSky.light, { surface: onGround, night: onGround && patchSunZ < -0.01 && !airSky.last.drawn, planetshine: planetShare, sunFlat: sunLight.intensity / Math.PI, sunSine: patchSunZ,
+    const onGround = !!closeUp.patch?.mesh.visible && !inWater;
+    fx.update(dt, inWater ? 1 : (sunRaw / 3.2) * airSky.light, { surface: onGround, night: onGround && patchSunZ < -0.01 && !airSky.last.drawn, planetshine: planetShare, sunFlat: sunLight.intensity / Math.PI, sunSine: patchSunZ,
       skyFlat: skyLight.intensity / Math.PI, skyZenith: airSky.last.drawn ? (0.2126 * airSky.last.zenith[0] + 0.7152 * airSky.last.zenith[1] + 0.0722 * airSky.last.zenith[2]) * airSky.last.gain : 0 });
     // What the night's opening would blow out: the ambient, the stars.
     ambientLight.intensity = AMBIENT / fx.nightExtra;
     (sky.mesh.material as THREE.Material).opacity /= fx.nightExtra;
     updateShadows(); // the ship's shadow map, while she is low over drawn ground (render/shadows.ts)
-    fx.render(); // render/fx.ts: through the HDR pipeline, or plain renderer.render if that is off or failed
+    if (inWater) fx.renderScene(updateUnderwater(inWater, cx, cy, cz).scene); // under the ice: its own scene (render/underwater.ts)
+    else fx.render(); // render/fx.ts: through the HDR pipeline, or plain renderer.render if that is off or failed
     shadows.renderDebug(renderer);
     governFrame(dt); // render scale stepped down (or up) to hold the tier's frame rate near the ground
   }
@@ -9371,6 +9562,8 @@ renderer.setAnimationLoop(() => {
   for (const v of views) {
     const s = v.screen;
     let show = s.visible && v.object.visible;
+    // Under the ice nothing outside it can be seen: only the smack's and the bell's labels.
+    if (inWater && v !== oceanRun.views.smack && v !== oceanRun.views.bell) show = false;
     const isFocus = v.target === f;
     const parentBody = v.target.body ? (fieldOf(v.target.body) ?? v.target.body.parent) : ship.parent; // a boulder's label gives way to its field's asteroid
     const parent = parentBody && viewOfBody.get(parentBody)!.screen;
@@ -9379,7 +9572,7 @@ renderer.setAnimationLoop(() => {
     placeLabel(v.label, s, show);
     v.label.classList.toggle('focus', isFocus);
   }
-  trafficView.labels(project);
+  if (!inWater) trafficView.labels(project);
   const nodePatch = patches.find((p) => p.end === 'node');
   if (nodePatch && ship.node) {
     stateAt(nodePatch.el, nodePatch.parent.def.mu, ship.node.t, nodePos);
