@@ -5,7 +5,7 @@ import { reachOf } from './sim/carrier';
 import * as THREE from 'three/webgpu';
 import { apoapsis, elementsFromState, hyperbolaSpan, periapsis, periapsisTime, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
 import { AU, J2000_UNIX, SOL, SOL_FLOATS, type BodyDef, type BodyKind } from './sim/sol';
-import { deckBody, deckGround, deckOf, deckRefusal, deckToBodyLon, floatLatLon, floatsIn, type Float } from './sim/aerostat';
+import { deckBody, deckGround, deckOf, deckRefusal, deckToBodyLon, floatLatLon, floatsIn, levelOfSite, sizeOf, type Float } from './sim/aerostat';
 import { buildAerostat } from './render/aerostat';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
@@ -684,7 +684,8 @@ function groundFor(b: Body): Ground | null {
 }
 // Floating stations (sim/aerostat.ts; sol.ts SOL_FLOATS): Sol's, with their figures against their worlds.
 // Each world with one has its ground in that station's deck frame (Ship.frameOf): the deck is a pad there.
-const floats: Float[] = floatsIn(SOL, SOL_FLOATS);
+// Their decks are sized for the landers that may use them: every class built for thick air on a reaction drive.
+const floats: Float[] = floatsIn(SOL, SOL_FLOATS, Object.values(SHIP_CLASSES).filter((c) => c.airRating === 'thick' && c.fixedThrust).map((c) => sizeOf(c, c.name)));
 const deckGrounds = new Map<string, Ground>();
 function deckGroundOf(f: Float, R: number): Ground {
   let g = deckGrounds.get(f.def.id);
@@ -700,9 +701,11 @@ function surfOf(b: Body): Body {
   return f ? deckBody(b, f) : b;
 }
 /** A landing site by id: a base on the ground, or a floating station's deck. */
-const siteFor = (id: string): SurfaceSite | undefined => siteById(id) ?? floats.find((f) => f.site.id === id)?.site;
-/** The floating station whose deck site this is, if it is one. */
-const floatOfSite = (site: SurfaceSite): Float | null => floats.find((f) => f.site === site) ?? null;
+const siteFor = (id: string): SurfaceSite | undefined => siteById(id) ?? floats.map((f) => levelOfSite(f, id)).find((l) => l)?.site;
+/** The floating station whose deck (any level) this site is, if it is one. */
+const floatOfSite = (site: SurfaceSite): Float | null => floats.find((f) => f.levels.some((l) => l.site === site)) ?? null;
+/** Every deck of every floating station, as landing sites. */
+const deckSites = (): SurfaceSite[] => floats.flatMap((f) => f.levels.map((l) => l.site));
 /** True while a body's real ground is still on its way. */
 const groundPending = (b: Body) => TERRAIN_BODIES.has(b.def.id) && !grounds.has(b.def.id);
 
@@ -1292,7 +1295,7 @@ const tradeSites: StationSite[][] = [];
 }
 // Floating stations (sim/aerostat.ts): markets like the stations' (sim/trade.ts SOL_TABLE).
 {
-  const markets: StationSite[] = floats.map((f) => ({ id: f.site.id, name: f.def.name, system: 'sol', distancePc: 0, parent: SOL.find((d) => d.id === f.body), carrier: false }));
+  const markets: StationSite[] = floats.map((f) => ({ id: f.def.id, name: f.def.name, system: 'sol', distancePc: 0, parent: SOL.find((d) => d.id === f.body), carrier: false }));
   tradeSites.push(markets);
   addSites(econ, markets);
 }
@@ -3143,23 +3146,28 @@ const fmtLatLon = (lat: number, lon: number) =>
 function landingSites(): SurfaceSite[] {
   if (cross.ship) return [];
   const H = here();
-  return [...knownSites(), ...floats.map((f) => f.site)].filter((s) => sysOf(sys.get(s.body)) === H);
+  return [...knownSites(), ...deckSites()].filter((s) => sysOf(sys.get(s.body)) === H);
 }
 /** The site and pad she stands on, if she is landed on a pad (or on a floating station's deck: its nearest pad). */
 function landedPad(): { site: SurfaceSite; pad: Pad } | null {
   const L = ship.landed;
   if (!L) return null;
   const deck = L.deck ? floats.find((f) => f.def.id === L.deck) : null;
-  const on = padAt(L.lat, L.lon, L.body, ship.gearNow.span, deck ? [deck.site] : sitesOn(L.body));
+  // On a floating station: the deck she stands on (by its height), its spot under her, or its first.
+  const lv = deck ? deck.levels.find((l) => Math.abs(l.site.groundRadius - L.groundRadius) < 0.5) ?? deck.levels[0] : null;
+  const on = padAt(L.lat, L.lon, L.body, ship.gearNow.span, lv ? [lv.site] : sitesOn(L.body));
   if (on) return { site: on.site, pad: on.pad };
-  // Down on the deck between the pads: still aboard, and the station's services are hers.
-  if (deck) return { site: deck.site, pad: deck.site.pads[0] };
+  // Down on the deck between the spots: still aboard, and the station's services are hers.
+  if (lv) return { site: lv.site, pad: lv.site.pads[0] };
   return null;
 }
 /** Landed on a pad of a base: its market and yard, as tradeUi's dockedAt sees a station. */
 function landedMarket() {
   const lp = landedPad();
   if (!lp || away()) return null;
+  // A floating station's decks share its market (its id).
+  const deck = ship.landed?.deck ? floats.find((f) => f.def.id === ship.landed!.deck) : null;
+  if (deck) return { id: deck.def.id, name: deck.def.name, body: `in ${ship.parent.def.name}'s air, ${lp.site.name.replace(`${deck.def.name} `, '')}, spot ${lp.pad.id}`, system: here().name };
   return { id: lp.site.id, name: lp.site.name, body: `on the ${ship.parent.def.name}, pad ${lp.pad.id}`, system: here().name };
 }
 
@@ -3385,7 +3393,7 @@ function updateSurface(dt: number): void {
   const ground = cross.ship ? null : groundFor(b);
   sread = null;
   if (ground && !ship.crashed && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - b.def.radius < 100e3) {
-    sread = surfaceReadout(b, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accelNow, gear: ship.gearNow, sites: deckOf(b) ? [deckOf(b)!.site] : sitesOn(b.def.id) });
+    sread = surfaceReadout(b, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accelNow, gear: ship.gearNow, sites: deckOf(b) ? deckOf(b)!.levels.map((l) => l.site) : sitesOn(b.def.id) });
   }
   const td = ship.touchdown;
   if (td && td.t !== lastTouchdown) {
@@ -3730,7 +3738,7 @@ function drawLanding(showDock: boolean): boolean {
   if (!show || !h) return false;
   const b = surfOf(ship.parent);
   const deckHere = deckOf(b);
-  const marks = padMarks(deckHere ? [deckHere.site] : sitesOn(b.def.id), b.def.id, padLatLon, (s, p) => !!PARKED[s]?.[p]);
+  const marks = padMarks(deckHere ? deckHere.levels.map((l) => l.site) : sitesOn(b.def.id), b.def.id, padLatLon, (s, p) => !!PARKED[s]?.[p]);
   if (surface?.aim && surface.mode === 'land') marks.push({ lat: surface.aim.lat, lon: surface.aim.lon, label: 'aim', radius: 20, kind: 'aim' });
   // Tranquility Base and its protected ring.
   if (b.def.id === 'moon' && Math.abs(h.lat - EAGLE.lat) < 2 && Math.abs(h.lon - EAGLE.lon) < 2) {
@@ -7802,15 +7810,17 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
       massT: f.mass / 1000, envelopes: f.count, envelopeDiameterM: 2 * f.envelope, liftKgM3: +f.lift.toFixed(4),
       liftMarginT: Math.round(f.margin / 1000), liftMarginPct: +(100 * f.marginShare).toFixed(1),
       oneEnvelopeLost: { levelKm: +(f.levelOneLost / 1e3).toFixed(3), liftMarginT: Math.round(f.marginOneLost / 1000) },
-      columnClearM: Math.round(f.gate), swayPeriodIfPendulumS: Math.round(f.swayPeriod),
+      liftMN: +(f.liftN / 1e6).toFixed(0), envelopeVolumeKm3: +(f.volume / 1e9).toFixed(3), swayPeriodIfPendulumS: Math.round(f.swayPeriod),
+      decks: f.levels.map((l) => ({ site: l.site.id, heightKm: +(l.height / 1e3).toFixed(3), pressureBar: +(l.pressure / 1e5).toFixed(3), temperatureK: +l.temperature.toFixed(1) })),
+      stack: { clearM: f.stack.clear, spacingM: f.stack.spacing, deckDiameterM: 2 * f.deckRadius, spotRadiusM: f.stack.padRadius, openingM: +f.stack.opening.toFixed(0), sizedFor: f.stack.tallest.name, fits: f.stack.fit },
       bobPeriodS: +((2 * Math.PI) / f.omega).toFixed(0),
       lat: at.lat, lon: +at.lon.toFixed(4), windMs: +f.wind.toFixed(1), driftDays: +(f.period / 86400).toFixed(2),
       deckFrame: { lat: f.site.lat, lon: f.site.lon, venusLon: +deckToBodyLon(f, f.site.lon, state.t).toFixed(4) },
       landed: ship.landed?.deck === f.def.id,
     };
   },
-  /** From a low orbit round its world: down onto the deck (the entry guidance, as space.air.land). */
-  land: (id?: string) => landAtPad((id ? floats.find((x) => x.def.id === id) : floats[0])?.site.id ?? 'none'),
+  /** From a low orbit round its world: down onto a deck (the entry guidance, as space.air.land), from the side: level 1 (top) to 5; id the station's (default the first). */
+  land: (level = 1, id?: string) => landAtPad((id ? floats.find((x) => x.def.id === id) : floats[0])?.levels[level - 1]?.site.id ?? 'none'),
   /** Go to it from anywhere (the autopilot to a low orbit round its world, then down to the deck). Landers only. */
   goto: (id?: string, mode: PlanMode = 'now') => {
     const f = id ? floats.find((x) => x.def.id === id) : floats[0];

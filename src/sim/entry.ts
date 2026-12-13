@@ -649,7 +649,9 @@ export function rollBank(b: BankState, dt: number): void {
 export function guideAirBrake(body: Body, aim: Aim, gear: Gear, A: number, s: { t: number; r: Vec3; v: Vec3; nose?: Vec3 }, drag: Vec3): { dir: Vec3; throttle: number; tgo: number; hGate: number; need: number } {
   const fr = pointFrame(body, aim.lat, aim.lon, aim.groundRadius, s.t);
   const d = sub(s.r, fr.origin), rel = sub(s.v, cross(fr.w, s.r));
-  const p = vec3(dot(d, fr.east), dot(d, fr.north), dot(d, fr.up));
+  // A side approach (Aim.side): the gate is over the point beside, not over the aim.
+  const via = aim.side?.via ?? { x: 0, y: 0 };
+  const p = vec3(dot(d, fr.east) - via.x, dot(d, fr.north) - via.y, dot(d, fr.up));
   const u = vec3(dot(rel, fr.east), dot(rel, fr.north), dot(rel, fr.up));
   const dl = vec3(dot(drag, fr.east), dot(drag, fr.north), dot(drag, fr.up));
   const g = body.def.mu / dot(s.r, s.r);

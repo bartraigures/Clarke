@@ -43,21 +43,29 @@
 // body. Everything is a closed form of time: the same at any time warp.
 //
 // Shape (the owner, 2026-12-13: "longer tethers with vertical landing on a
-// deck and multiple balloons"). Several envelopes on a ring, tied by a truss
-// ring at their centres, so losing one does not drop her (she sinks to where
-// the rest hold her: Float.levelOneLost). The deck hangs on tethers from the
-// truss ring's nodes, a few hundred metres below the envelopes, under the
-// open middle of the ring: the column of sky over the deck is open, so a
-// lander comes straight down onto it and goes straight up, her exhaust (10
-// km/s steam) touching no envelope. A keep-out volume (margins round every
-// envelope and tether: keepOutClearance) is respected by the autopilots: the
-// landing's airbrake ends at a gate above its top (Aim.gate) and the terminal
-// descent comes straight down the column; the climb rises straight up the
-// column to the same height before it pitches over. The deck is held rigid
-// to the cluster: its tethers are splayed (from the deck's rim out to the
-// ring), which holds it sideways far more stiffly than a pendulum, so no
-// sway is flown (Float.swayPeriod gives what a single-line pendulum of the
-// tether's length would swing at, for scale).
+// deck and multiple balloons"; then "much longer lines with platforms on
+// multiple levels the same width. Needs to be enormous"). Many envelopes on
+// a ring, tied by a truss ring through their centres, so losing one does not
+// drop her (she sinks to where the rest hold her: Float.levelOneLost). Under
+// the open middle of the ring hangs a stack of decks, all the same width,
+// strung on vertical lines round their rims and bridled up to the truss
+// ring, the top one about a kilometre down. Every deck but the top has a
+// deck overhead, so a lander comes in from the side (SurfacePilot, Aim.side):
+// down beside the stack in open air to a point `approach.out` beyond the
+// rim (the airbrake ends `approach.above` over the top deck there), down to
+// hover with her feet `approach.hover` over her deck, in sideways under the
+// deck above (the levels are far enough apart for her whole height and
+// more), then straight down. Lift-off is the same backwards, then straight
+// up beside the stack and through the open middle of the ring, clear above
+// the envelopes, before she pitches over. Keep-out volumes (margins round
+// every envelope and line, keepOutClearance; the decks as solid) and her
+// plume (plumeClearance: it never reaches an envelope) are checked along the
+// autopilots' flights in the tests. Hand flying does all this too: the
+// ground under her (deckGround, given her height) is the deck below her.
+// The stack is held rigid to the cluster: its bridles splay from the rims
+// out to the ring, which holds it sideways far more stiffly than a
+// pendulum, so no sway is flown (Float.swayPeriod gives what a single
+// pendulum of the whole hang would swing at, for scale).
 //
 // One floating station per world for now (deckBody picks the first): a
 // world with two would need the landing code to take its frame from the
@@ -145,6 +153,15 @@ export function bob(x0: number, v0: number, t: number, w: number, zeta = BOB.zet
 // ---------------------------------------------------------------- one station
 
 /** A floating station's figures, from its data and its world's air. */
+/** One deck of the stack: its height over the mean radius (its top), and the deck as a landing site (positions in the DECK FRAME). */
+export interface DeckLevel {
+  n: number;
+  height: number;
+  site: SurfaceSite;
+  pressure: number;
+  temperature: number;
+}
+
 export interface Float {
   def: BodyDef;
   /** The world it floats in. */
@@ -158,6 +175,8 @@ export interface Float {
   volume: number;
   /** Height of the envelopes' centres over the mean radius, m (the station's level). */
   level: number;
+  /** Lift now, N (equal to her weight at the level). */
+  liftN: number;
   /** With one envelope lost: the level she sinks to, m (NaN: she cannot float), and the margin then left before 1 bar, kg. */
   levelOneLost: number;
   marginOneLost: number;
@@ -180,42 +199,120 @@ export interface Float {
   rate: number;
   /** Time to drift once round the body, s. */
   period: number;
-  /** Deck: height of its surface over the mean radius, m, and its radius from the centre. */
+  /** The top deck's height over the mean radius, m; every deck's radius from the stack's axis. */
   deckHeight: number;
   deckRadius: number;
-  /** The deck as a landing site (positions in the DECK FRAME). */
+  /** The decks, top first. */
+  levels: DeckLevel[];
+  /** The top deck's site (levels[0].site). */
   site: SurfaceSite;
   /**
    * The station's shape in its local axes (x east, y north, z up; origin on
-   * its axis at the level): the envelopes' centres, the tethers (from the
-   * truss ring's nodes to the deck's rim), the deck's centre.
+   * its axis at its level): the envelopes' centres; the lines (vertical
+   * down the stack, and the bridles up to the truss ring); each deck's
+   * top centre (z), its thickness and radius.
    */
-  shape: { envelopes: Vec3[]; tethers: [Vec3, Vec3][]; deck: Vec3 };
-  /** Keep-out margins round envelopes and tethers, m (data). */
+  shape: { envelopes: Vec3[]; tethers: [Vec3, Vec3][]; decks: number[]; thick: number };
+  /** Keep-out margins round envelopes and lines, m (data). */
   keepOut: { envelope: number; tether: number };
-  /**
-   * The open column over the deck: from this height over the deck's surface
-   * (the top of the keep-out volume, with 50 m to spare) down, a lander goes
-   * straight up and down; the landing's airbrake gate (Aim.gate) and the
-   * climb's straight rise are set to it.
-   */
-  gate: number;
-  /** The open column's radius over the deck the landing keeps to below the gate, m (half the deck's radius). */
-  column: number;
-  /** The deck's sway, were it a pendulum on its tethers' length: period, s (not flown: the splayed tethers hold it; see the head of the file). */
+  /** The stack's sizes from the landers (stackFit): clear height between decks, spacing, spot radius, the opening between lines, and the biggest lander that fits. */
+  stack: ReturnType<typeof stackFit>;
+  /** The side approach (data: sol.ts float.approach). */
+  approach: { out: number; hover: number; above: number };
+  /** Height over a deck to climb straight up to before pitching over (clear above the envelopes' keep-out), m, per level. */
+  climb: number[];
+  /** A pendulum the length of the whole hang (bridles and stack): its period, s (not flown: the bridles hold it; see the head of the file). */
   swayPeriod: number;
 }
 
-/** A point's clearance from a station's keep-out volume, m (negative: inside it), p in its local axes (Float.shape). */
-export function keepOutClearance(f: Float, p: Vec3): number {
+/** A lander's size, as the decks are sized for it: her height legs down (feet to top) and her width (her feet's circle, or her hull, whichever is wider), m. */
+export interface LanderSize {
+  name: string;
+  height: number;
+  width: number;
+}
+
+/** When no lander is known (a world with none listed), the decks are sized for one this big. */
+export const DEFAULT_LANDER: LanderSize = { name: 'a 40 m lander', height: 40, width: 20 };
+
+/**
+ * The stack's sizes from the landers that may use it (the tallest and the
+ * widest), the station's data (headroom, margins, lines, approach.hover,
+ * keepOut.tether, minRadius):
+ *   clear height between decks = the larger of headroom x the tallest, and
+ *     her hover height over the deck + her height + the vertical error, the
+ *     sway and the clear air over her top (rounded up to 10 m);
+ *   landing spot radius = the larger of half the widest x 1.5 and half her
+ *     width + 2 x the lateral error (rounded up to 5 m);
+ *   the opening between two lines at the rim (less their keep-out) at least
+ *     headroom x the widest: sets the decks' radius, with room for four spots;
+ *   the biggest lander that still fits: what is left after the margins.
+ */
+export function stackFit(fl: NonNullable<BodyDef['float']>, landers: readonly LanderSize[]): {
+  clear: number; spacing: number; padRadius: number; padAt: number; radius: number; opening: number; fit: { height: number; width: number }; tallest: LanderSize; widest: LanderSize;
+} {
+  const st = fl.stack, m = st.margins, ls = landers.length ? landers : [DEFAULT_LANDER];
+  const tallest = ls.reduce((a, b) => (b.height > a.height ? b : a));
+  const widest = ls.reduce((a, b) => (b.width > a.width ? b : a));
+  const H = tallest.height, W = widest.width;
+  const up = (x: number, k: number) => Math.ceil(x / k - 1e-9) * k;
+  const clear = up(Math.max(st.headroom * H, fl.approach.hover + H + m.vertical + m.sway + m.top), 10);
+  const padRadius = up(Math.max(0.75 * W, W / 2 + 2 * m.lateral), 5);
+  // Four spots on the axes: neighbours a lateral error apart, edge to edge.
+  const padAt = up((2 * padRadius + 2 * m.lateral) / Math.SQRT2, 5);
+  const half = Math.sin(Math.PI / st.lines);
+  const radius = up(Math.max(st.minRadius, (st.headroom * W + 2 * fl.keepOut.tether) / (2 * half), padAt + padRadius + 2 * m.lateral), 10);
+  const opening = 2 * radius * half - 2 * fl.keepOut.tether;
+  const fit = {
+    height: clear - fl.approach.hover - m.vertical - m.sway - m.top,
+    width: Math.min(opening - 2 * m.lateral, 2 * (padRadius - 2 * m.lateral) + 0 * W),
+  };
+  return { clear, spacing: clear + st.thick, padRadius, padAt, radius, opening, fit, tallest, widest };
+}
+
+/** A ship's size for the decks (LanderSize), from her landing gear and nose. */
+export function sizeOf(ship: { legs?: { foot: number; span: number } | null; belly: { foot: number; span: number }; noseTip: number }, name = 'she'): LanderSize {
+  const g = ship.legs ?? ship.belly;
+  return { name, height: g.foot + ship.noseTip, width: 2 * Math.max(g.span, ship.belly.span) };
+}
+
+/** The deck level a site id names, or null. */
+export const levelOfSite = (f: Float, id: string): DeckLevel | null => f.levels.find((l) => l.site.id === id) ?? (id === f.def.id ? f.levels[0] : null);
+
+/** A point's clearance from a station's keep-out volume, m (negative: inside it), p in its local axes (Float.shape). The decks count as solid, with no margin (she lands on them). */
+export function keepOutClearance(f: Float, p: Vec3, opts: { decks?: boolean } = {}): number {
   let c = Infinity;
   const rEnv = f.envelope + f.keepOut.envelope;
   for (const e of f.shape.envelopes) c = Math.min(c, Math.hypot(p.x - e.x, p.y - e.y, p.z - e.z) - rEnv);
-  for (const [a, b] of f.shape.tethers) {
-    const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z, L2 = dx * dx + dy * dy + dz * dz;
-    const k = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy + (p.z - a.z) * dz) / L2));
-    c = Math.min(c, Math.hypot(p.x - a.x - k * dx, p.y - a.y - k * dy, p.z - a.z - k * dz) - f.keepOut.tether);
+  for (const [a, b] of f.shape.tethers) c = Math.min(c, segDist(p, a, b) - f.keepOut.tether);
+  if (opts.decks !== false) {
+    const rr = Math.hypot(p.x, p.y);
+    for (const z of f.shape.decks) {
+      const dz = p.z > z ? p.z - z : p.z < z - f.shape.thick ? z - f.shape.thick - p.z : 0;
+      const dr = Math.max(0, rr - f.deckRadius);
+      c = Math.min(c, Math.hypot(dz, dr));
+    }
   }
+  return c;
+}
+
+function segDist(p: Vec3, a: Vec3, b: Vec3): number {
+  const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z, L2 = dx * dx + dy * dy + dz * dz;
+  const k = L2 > 0 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy + (p.z - a.z) * dz) / L2)) : 0;
+  return Math.hypot(p.x - a.x - k * dx, p.y - a.y - k * dy, p.z - a.z - k * dz);
+}
+
+/**
+ * Her plume against the envelopes: the least clearance, m, from the line `len`
+ * m long from her drive (p, local axes) along `dir` (local, unit: the way the
+ * exhaust goes) to any envelope's skin (negative: it reaches one). The jet of
+ * 10 km/s steam is taken as a line a kilometre long, generously: in half a
+ * bar it mixes out within a few hundred metres.
+ */
+export function plumeClearance(f: Float, p: Vec3, dir: Vec3, len = 1000): number {
+  const b = vec3(p.x + dir.x * len, p.y + dir.y * len, p.z + dir.z * len);
+  let c = Infinity;
+  for (const e of f.shape.envelopes) c = Math.min(c, segDist(e, p, b) - f.envelope);
   return c;
 }
 
@@ -226,7 +323,14 @@ export function toStation(view: Body, f: Float, r: Vec3, t: number): Vec3 {
   return toLocal(fr, r, vec3()).p;
 }
 
-const FLOATS = new Map<string, { base: BodyDef; f: Float }>();
+/** A direction (system axes) in the station's local axes. */
+export function dirToStation(view: Body, f: Float, d: Vec3, t: number): Vec3 {
+  const fl = f.def.float!;
+  const fr = pointFrame(view, fl.lat, fl.lon, view.def.radius + f.level, t);
+  return vec3(d.x * fr.east.x + d.y * fr.east.y + d.z * fr.east.z, d.x * fr.north.x + d.y * fr.north.y + d.z * fr.north.z, d.x * fr.up.x + d.y * fr.up.y + d.z * fr.up.z);
+}
+
+const FLOATS = new Map<string, { base: BodyDef; f: Float; key: string }>();
 
 /** The body's own turn rate about its axis, rad/s: its sidereal day; a tidally locked moon, its orbit's mean motion (parentMu its parent's GM). */
 function bodyRate(base: BodyDef, parentMu = 0): number {
@@ -240,14 +344,16 @@ function bodyRate(base: BodyDef, parentMu = 0): number {
  * its world has no air, or the air cannot hold it up. parentMu: the world's
  * parent's GM, needed only for a tidally locked world (no sidereal day).
  */
-export function floatOf(def: BodyDef, base: BodyDef, parentMu = 0): Float {
+export function floatOf(def: BodyDef, base: BodyDef, parentMu = 0, landers: readonly LanderSize[] = []): Float {
+  const key = landers.map((l) => `${l.height},${l.width}`).join(';');
   const hit = FLOATS.get(def.id);
-  if (hit && hit.base === base && hit.f.def === def) return hit.f;
+  if (hit && hit.base === base && hit.f.def === def && hit.key === key) return hit.f;
   const fl = def.float;
   if (!fl) throw new Error(`${def.id} is not a floating station`);
   const air = airOf(base);
   if (!air) throw new Error(`${def.name}: ${base.name} has no air to float in`);
-  const env = fl.envelopes, count = env.count, envelope = env.radius;
+  const env = fl.envelopes, count = env.count, envelope = env.radius, st = fl.stack;
+  const sf = stackFit(fl, landers);
   const mass = fl.tonnes * 1000, volume = count * (4 / 3) * Math.PI * envelope ** 3;
   const level = floatLevel(air, volume, mass);
   if (!Number.isFinite(level)) throw new Error(`${def.name}: cannot float in ${base.name}'s air`);
@@ -260,42 +366,66 @@ export function floatOf(def: BodyDef, base: BodyDef, parentMu = 0): Float {
   const vLost = ((count - 1) / count) * volume;
   const levelOneLost = count > 1 ? floatLevel(air, vLost, mass) : NaN;
   const marginOneLost = count > 1 ? liftDensity(air, floor) * vLost - mass : -mass;
-  // Shape, local axes: envelopes on the ring; truss nodes between them; tethers from the nodes to the deck's rim.
-  const envelopes: Vec3[] = [], tethers: [Vec3, Vec3][] = [];
-  const deckC = vec3(0, 0, -fl.deck.drop);
+  // Shape, local axes: envelopes on the ring; the stack's decks under its middle; vertical lines round the decks' rims; bridles up to the truss ring.
+  const envelopes: Vec3[] = [], tethers: [Vec3, Vec3][] = [], decks: number[] = [];
   for (let i = 0; i < count; i++) {
-    const a = (i * TAU) / count, b = a + Math.PI / count;
+    const a = (i * TAU) / count;
     envelopes.push(vec3(env.ring * Math.cos(a), env.ring * Math.sin(a), 0));
-    const node = env.ring * Math.cos(Math.PI / count);
-    tethers.push([vec3(node * Math.cos(b), node * Math.sin(b), 0), vec3(fl.deck.radius * Math.cos(b), fl.deck.radius * Math.sin(b), deckC.z)]);
   }
-  const gate = fl.deck.drop + envelope + fl.keepOut.envelope + 50;
-  const tetherLen = Math.hypot(tethers[0][0].x - tethers[0][1].x, tethers[0][0].y - tethers[0][1].y, tethers[0][0].z - tethers[0][1].z);
+  for (let k = 0; k < st.levels; k++) decks.push(-st.drop - k * sf.spacing);
+  const zBottom = decks[decks.length - 1] - st.thick;
+  const node = env.ring * Math.cos(Math.PI / count);
+  for (let i = 0; i < st.lines; i++) {
+    // Lines midway between the landing spots' directions (sol.ts puts the spots on the axes); bridles to the truss ring between two envelopes.
+    const a = ((i + 0.5) * TAU) / st.lines;
+    const rim = vec3(sf.radius * Math.cos(a), sf.radius * Math.sin(a), 0);
+    tethers.push([vec3(rim.x, rim.y, decks[0]), vec3(rim.x, rim.y, zBottom)]);
+    const an = Math.round(a / (TAU / count) - 0.5) * (TAU / count) + Math.PI / count;
+    tethers.push([vec3(rim.x, rim.y, decks[0]), vec3(node * Math.cos(an), node * Math.sin(an), 0)]);
+  }
+  const wind = zonalWind(air, level);
   const dh = 10;
   const stiffness = -(restoring(air, volume, mass, level + dh) - restoring(air, volume, mass, level - dh)) / (2 * dh);
-  const wind = zonalWind(air, level);
   const spin = bodyRate(base, parentMu);
   const sense = Math.sign(spin) || 1;
   const drift = (sense * wind) / (R + level);
   const rate = spin + drift;
-  const deckHeight = level - fl.deck.drop;
-  const deckRadius = R + deckHeight;
-  const at = { lat: fl.lat, lon: fl.lon };
-  const pads: Pad[] = fl.deck.pads.map((p) => ({ ...p }));
-  const site: SurfaceSite = {
-    id: def.id, name: def.name, body: base.id, lat: at.lat, lon: at.lon, groundRadius: deckRadius, pads,
-    level: { reach: fl.deck.radius, fade: 0, apron: fl.deck.radius }, blurb: fl.blurb,
-  };
+  const pads: Pad[] = [[1, 0], [0, 1], [-1, 0], [0, -1]].map(([e, n], i) => ({ id: `${i + 1}`, east: e * sf.padAt, north: n * sf.padAt, radius: sf.padRadius }));
+  const levels: DeckLevel[] = decks.map((z, k) => {
+    const height = level + z;
+    const site: SurfaceSite = {
+      id: `${def.id}:${k + 1}`, name: `${def.name} deck ${k + 1}`, body: base.id, lat: fl.lat, lon: fl.lon, groundRadius: R + height, pads: pads.map((p) => ({ ...p })),
+      level: { reach: sf.radius, fade: 0, apron: sf.radius }, blurb: fl.blurb,
+    };
+    return { n: k + 1, height, site, pressure: pressure(air, height), temperature: temperature(air, height) };
+  });
+  const clearTop = envelope + fl.keepOut.envelope + 100;
+  const g = base.mu / (R + level) ** 2;
   const f: Float = {
-    def, body: base.id, air, gas: liftGasFor(air).gas, mass, envelope, count, volume, level, levelOneLost, marginOneLost,
+    def, body: base.id, air, gas: liftGasFor(air).gas, mass, envelope, count, volume, level, liftN: buoyancy(air, level, volume), levelOneLost, marginOneLost,
     pressure: pressure(air, level), temperature: temperature(air, level), lift: liftDensity(air, level),
     margin, marginShare: margin / mass, stiffness, omega: Math.sqrt(Math.max(0, stiffness)),
-    wind, drift, rate, period: Math.abs(TAU / drift), deckHeight, deckRadius: fl.deck.radius, site,
-    shape: { envelopes, tethers, deck: deckC }, keepOut: { ...fl.keepOut }, gate, column: 0.5 * fl.deck.radius,
-    swayPeriod: TAU * Math.sqrt(tetherLen / (base.mu / (R + deckHeight) ** 2)),
+    wind, drift, rate, period: Math.abs(TAU / drift), deckHeight: levels[0].height, deckRadius: sf.radius, levels, site: levels[0].site,
+    shape: { envelopes, tethers, decks, thick: st.thick }, keepOut: { ...fl.keepOut }, stack: sf, approach: { ...fl.approach },
+    climb: decks.map((z) => clearTop - z),
+    swayPeriod: TAU * Math.sqrt(-zBottom / g),
   };
-  FLOATS.set(def.id, { base, f });
+  FLOATS.set(def.id, { base, f, key });
   return f;
+}
+
+/**
+ * The side approach to a landing spot (Aim.side), in the spot's local axes
+ * (east, north from it): the point beside the stack she comes down to (out
+ * beyond the rim along the spot's own direction from the stack's axis), her
+ * feet's height over the deck when sliding in, and how far over the deck the
+ * airbrake ends (over the top deck by approach.above).
+ */
+export function sideApproach(f: Float, level: DeckLevel, pad: Pad): { via: { x: number; y: number }; hover: number; gate: number; climb: number } {
+  const d = Math.hypot(pad.east, pad.north);
+  const ux = d > 1e-6 ? pad.east / d : 1, uy = d > 1e-6 ? pad.north / d : 0;
+  const k = f.deckRadius + f.approach.out - d;
+  return { via: { x: ux * k, y: uy * k }, hover: f.approach.hover, gate: f.deckHeight - level.height + f.approach.above, climb: f.climb[level.n - 1] };
 }
 
 // ---------------------------------------------------------------- where it is
@@ -354,15 +484,21 @@ export const deckOf = (b: Body | null | undefined): Float | null => (b ? ((b as 
 export const baseOf = (b: Body): Body => (b as unknown as Record<symbol, Body | undefined>)[BASE] ?? b;
 
 /**
- * The ground in the deck frame: the deck (its flat top, deckRadius round its
- * centre) and, everywhere else, the world's mean radius (no ship stands on
- * Venus's ground: touching it is judged in judgeDeck).
+ * The ground in the deck frame: under a point at radius r (or, without r,
+ * from above everything), the top of the highest deck at or just below it
+ * (4 m: a foot just through a deck's top still stands on it) within the
+ * decks' radius of the stack's axis; everywhere else, and below the bottom
+ * deck, the world's mean radius (no ship stands on Venus's ground: touching
+ * it is judged in judgeDeck).
  */
 export function deckGround(f: Float, R: number): Ground {
-  const s = f.site, rDeck = s.groundRadius, reach = f.deckRadius;
-  return (lat, lon) => {
-    if (Math.abs(lat - s.lat) * D * rDeck > reach * 1.5) return R;
-    return rangeBearing(s.lat, s.lon, lat, lon, rDeck).range <= reach ? rDeck : R;
+  const s = f.site, reach = f.deckRadius, tops = f.levels.map((l) => l.site.groundRadius);
+  return (lat, lon, r) => {
+    if (Math.abs(lat - s.lat) * D * tops[0] > reach * 1.5) return R;
+    if (rangeBearing(s.lat, s.lon, lat, lon, tops[0]).range > reach) return R;
+    if (r === undefined) return tops[0];
+    for (const top of tops) if (top <= r + 4) return top;
+    return R;
   };
 }
 
@@ -375,17 +511,19 @@ export const groundCeiling = (b: Body, usual: number): number => usual + Math.ma
  * frame), a gentle one off the pads but on the deck counting as down on the
  * deck; anywhere else she has met the world itself.
  */
-export function judgeDeck(c: Contact, body: Body, gear: Gear = PACKET_GEAR): Touchdown {
+export function judgeDeck(c: Contact & { ground?: number }, body: Body, gear: Gear = PACKET_GEAR): Touchdown {
   const f = deckOf(body)!;
-  const s = f.site;
-  const off = rangeBearing(s.lat, s.lon, c.lat, c.lon, s.groundRadius).range;
-  if (off > f.deckRadius) {
+  const top = f.site;
+  const off = rangeBearing(top.lat, top.lon, c.lat, c.lon, top.groundRadius).range;
+  const lv = c.ground !== undefined ? f.levels.find((l) => Math.abs(l.site.groundRadius - c.ground!) < 0.5) : f.levels[0];
+  if (off > f.deckRadius || !lv) {
     const why = landability(baseOf(body).def).reason;
     return { kind: 'crash', site: null, pad: null, damage: 1, impact: c.down, reason: `came down on ${baseOf(body).def.name} itself (${why})` };
   }
-  if (off + gear.span > f.deckRadius) return { kind: 'crash', site: null, pad: null, damage: 1, impact: c.down, reason: `came down on the edge of ${s.name}'s deck and went over the side` };
+  const s = lv.site;
+  if (off + gear.span > f.deckRadius) return { kind: 'crash', site: null, pad: null, damage: 1, impact: c.down, reason: `came down on the edge of ${s.name} and went over the side` };
   const td = classifyTouchdown(c, s.body, gear, [s]);
-  if (td.kind === 'ground') return { ...td, site: s, reason: `down on the deck of ${s.name}` };
+  if (td.kind === 'ground') return { ...td, site: s, reason: `down on ${s.name}` };
   return td.site ? td : { ...td, site: s };
 }
 
@@ -399,11 +537,14 @@ export function judgeDeck(c: Contact, body: Body, gear: Gear = PACKET_GEAR): Tou
  * never take a torch drive. Reaction-mass craft (the landers: 10 km/s
  * water or hydrogen) only.
  */
-export function deckRefusal(ship: { airRating: string; fixedThrust: boolean; noLanding?: string | null }, f: Float): string | null {
+export function deckRefusal(ship: { airRating: string; fixedThrust: boolean; noLanding?: string | null; legs?: { foot: number; span: number } | null; belly: { foot: number; span: number }; noseTip: number }, f: Float): string | null {
   const name = f.def.name;
   if (ship.noLanding) return `${name}: ${ship.noLanding}`;
   if (ship.airRating !== 'thick') return `${name} floats in thick air: she is not built for it. Take a lander (the Lighter)`;
   if (!ship.fixedThrust) return `${name} takes reaction-drive landers only: a torch drive's plume would burn the station's air and envelope. Take a lander (the Lighter)`;
+  const z = sizeOf(ship), fit = f.stack.fit;
+  if (z.height > fit.height) return `${name}'s decks are ${f.stack.clear} m apart, clear: room for a lander ${fit.height.toFixed(0)} m tall with the margins for sliding in under the deck above; she stands ${z.height.toFixed(0)} m`;
+  if (z.width > fit.width) return `${name}'s landing spots and the openings between its lines take a lander ${fit.width.toFixed(0)} m across; she is ${z.width.toFixed(0)} m across`;
   return null;
 }
 
@@ -413,11 +554,11 @@ export const TORCH_ON_DECK = 'brought a torch drive down onto the deck: its plum
 // ---------------------------------------------------------------- the list
 
 /** The floating stations of a list of body definitions, with their figures against their worlds there. */
-export function floatsIn(defs: readonly BodyDef[], floats: readonly BodyDef[]): Float[] {
+export function floatsIn(defs: readonly BodyDef[], floats: readonly BodyDef[], landers: readonly LanderSize[] = []): Float[] {
   const out: Float[] = [];
   for (const d of floats) {
     const base = defs.find((b) => b.id === d.parent);
-    if (base) out.push(floatOf(d, base, defs.find((b) => b.id === base.parent)?.mu ?? 0));
+    if (base) out.push(floatOf(d, base, defs.find((b) => b.id === base.parent)?.mu ?? 0, landers));
   }
   return out;
 }

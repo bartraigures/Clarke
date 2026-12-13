@@ -177,7 +177,13 @@ export function offsetLatLon(lat: number, lon: number, east: number, north: numb
 // =====================================================================
 
 /** Ground radius (distance from the body's centre to the surface, m) at a latitude and longitude in degrees. */
-export type Ground = (lat: number, lon: number) => number;
+/**
+ * The ground's radius at (lat, lon), m. r, if given, is the radius of the
+ * point asking (her feet, say): ground that is layered (a floating station's
+ * stacked decks, sim/aerostat.ts deckGround) answers with the layer under
+ * that point; all other ground ignores it.
+ */
+export type Ground = (lat: number, lon: number, r?: number) => number;
 
 /** No height data: the smooth sphere the physics has always used. */
 export const meanGround = (body: Body): Ground => () => body.def.radius;
@@ -187,8 +193,8 @@ export const meanGround = (body: Body): Ground => () => body.def.radius;
  * ground's own radii a quarter degree either way (about a third of a drawn
  * rock's triangle; on a big world far finer than its relief).
  */
-export function groundNormal(ground: Ground, lat: number, lon: number, step = 0.25): Vec3 {
-  const P = (la: number, lo: number) => mul(fixedDir(la, lo), ground(la, lo));
+export function groundNormal(ground: Ground, lat: number, lon: number, step = 0.25, r?: number): Vec3 {
+  const P = (la: number, lo: number) => mul(fixedDir(la, lo), ground(la, lo, r));
   const la = Math.max(-90 + step, Math.min(90 - step, lat));
   const de = sub(P(la, lon + step), P(la, lon - step)), dn = sub(P(la + step, lon), P(la - step, lon));
   let n = unit(cross(de, dn));
@@ -608,7 +614,7 @@ export const noseOf = (q: Quat): Vec3 => qrotate(q, vec3(1, 0, 0), vec3());
  * against it. r, v relative to the body's centre in system axes; q, w the
  * ship's attitude and turn rate (ship axes, as Ship.q, Ship.w).
  */
-export function contactState(body: Body, t: number, r: Vec3, v: Vec3, q: Quat, w: Vec3, ground: Ground, gear: Gear = PACKET_GEAR): Contact & { height: number } {
+export function contactState(body: Body, t: number, r: Vec3, v: Vec3, q: Quat, w: Vec3, ground: Ground, gear: Gear = PACKET_GEAR): Contact & { height: number; ground: number } {
   const nose = noseOf(q);
   const feet = sub(r, mul(nose, gear.foot));
   const f = bodyFrame(body, t);
@@ -618,9 +624,11 @@ export function contactState(body: Body, t: number, r: Vec3, v: Vec3, q: Quat, w
   const rel = sub(v, cross(f.w, r));
   const vUp = dot(rel, up);
   const side = len(sub(rel, mul(up, vUp)));
-  const n = fromFixedAxes(f, groundNormal(ground, ll.lat, ll.lon));
+  const n = fromFixedAxes(f, groundNormal(ground, ll.lat, ll.lon, 0.25, ll.radius));
+  const g = ground(ll.lat, ll.lon, ll.radius);
   return {
-    height: ll.radius - ground(ll.lat, ll.lon),
+    ground: g,
+    height: ll.radius - g,
     down: -vUp, side, tilt: Math.acos(clamp(dot(nose, up), -1, 1)), rate: len(w), lat: ll.lat, lon: ll.lon,
     slope: Math.acos(clamp(dot(n, up), -1, 1)), normalTilt: Math.acos(clamp(dot(nose, n), -1, 1)),
   };
@@ -689,7 +697,7 @@ export function settle(body: Body, t: number, r: Vec3, q: Quat, ground: Ground, 
   const hd = Math.atan2(hx, hy); // from north towards east
   const roofL = vec3(Math.sin(hd), Math.cos(hd), 0), noseL = vec3(0, 0, 1);
   const portL = cross(roofL, noseL);
-  return { body: body.def.id, lat: ll.lat, lon: ll.lon, groundRadius: ground(ll.lat, ll.lon), height: gear.foot, q: qFromAxes(noseL, portL, roofL) };
+  return { body: body.def.id, lat: ll.lat, lon: ll.lon, groundRadius: ground(ll.lat, ll.lon, ll.radius), height: gear.foot, q: qFromAxes(noseL, portL, roofL) };
 }
 
 /**
@@ -707,7 +715,7 @@ export function settleSquare(body: Body, t: number, r: Vec3, q: Quat, ground: Gr
   const toF = (v: Vec3) => add(add(mul(l.east, v.x), mul(l.north, v.y)), mul(l.up, v.z)); // local -> fixed
   const toL = (v: Vec3) => vec3(dot(v, l.east), dot(v, l.north), dot(v, l.up)); // fixed -> local
   const centre = mul(fixedDir(base.lat, base.lon), base.groundRadius);
-  const onGround = (pF: Vec3) => { const ll = latLon(pF); return mul(fixedDir(ll.lat, ll.lon), ground(ll.lat, ll.lon)); };
+  const onGround = (pF: Vec3) => { const ll = latLon(pF); return mul(fixedDir(ll.lat, ll.lon), ground(ll.lat, ll.lon, base.groundRadius + 1)); };
   const roof0 = qrotate(base.q, vec3(0, 0, 1), vec3());
   // Start from the slope over the feet's own spread, then refine on the feet themselves.
   const step = Math.max(1e-4, (gear.span / base.groundRadius) / D);
@@ -753,7 +761,7 @@ export function settleNose(body: Body, t: number, r: Vec3, q: Quat, ground: Grou
   const back = mul(nose, -1);
   const up = unit(vec3(dot(back, fr.east), dot(back, fr.north), dot(back, fr.up)));
   const inv: Quat = [-fr.q[0], -fr.q[1], -fr.q[2], fr.q[3]];
-  return { body: body.def.id, lat: ll.lat, lon: ll.lon, groundRadius: ground(ll.lat, ll.lon), height: reach, q: qmul(inv, q), up, clamped: true };
+  return { body: body.def.id, lat: ll.lat, lon: ll.lon, groundRadius: ground(ll.lat, ll.lon, ll.radius), height: reach, q: qmul(inv, q), up, clamped: true };
 }
 
 /** Where a landed ship is at time t: position and velocity relative to the body's centre (system axes) and attitude. */
@@ -827,7 +835,7 @@ export function surfaceReadout(
   const nose = noseOf(q);
   const rf = toFixedAxes(f, r);
   const ll = latLon(rf);
-  const g0 = ground(ll.lat, ll.lon);
+  const g0 = ground(ll.lat, ll.lon, ll.radius);
   const up = unit(r);
   const rel = sub(v, cross(f.w, r));
   const vVert = dot(rel, up);
@@ -896,16 +904,18 @@ export interface Aim {
   groundRadius: number;
   /**
    * Through air (entry.ts): the airbrake's gate over the aim, m (default
-   * ENTRY.gate). A floating station's deck sets it above its keep-out
-   * volume (sim/aerostat.ts), so the last of the way down is straight down.
+   * ENTRY.gate); with `side`, over the side point `via`.
    */
   gate?: number;
   /**
-   * With `gate`: the radius, m, of the open column over the aim. The
-   * terminal descent goes no lower than the gate while she is further off
-   * the aim than this (she crosses over to it first, then comes down).
+   * A side approach (a floating station's lower decks, sim/aerostat.ts
+   * sideApproach): the airbrake ends over `via` (m east and north of the
+   * aim, beside the stack); she comes down there to `hover` m (her feet)
+   * over the aim's height, slides in level to over the aim, and comes
+   * straight down; lifting off, the same backwards, then straight up to
+   * `climb` m over the aim before she pitches over (SurfacePilot).
    */
-  column?: number;
+  side?: { via: { x: number; y: number }; hover: number; climb: number };
 }
 
 export const aimAt = (lat: number, lon: number, ground: Ground): Aim => ({ lat, lon, groundRadius: ground(lat, lon) });
@@ -1045,6 +1055,37 @@ function brakingCommand(p: DescentPlan, s: GuideState, tf?: number) {
  * 3.2 deg, within 2 m of the aim.
  */
 /**
+ * Hover and move to a point `to` (m east, north of the aim, and her feet's
+ * height over the aim's ground), on the main drive: the across loop soft
+ * (0.1 of the distance a second, at most 20 m/s, eased over 5 s; her nose
+ * turns slowly, and a stiffer loop sets her swinging), the height held
+ * against gravity and the air's push (s.drag, system axes) at up to 30 m/s.
+ * For the side approach to a floating station's decks (Aim.side) and the
+ * way back out. `done` when within `tol` m of it, at rest to within 1 m/s.
+ */
+export function guideHoverTo(body: Body, aim: Aim, to: Vec3, gear: Gear, A: number, s: { t: number; r: Vec3; v: Vec3; nose?: Vec3; drag?: Vec3 }, tol = 4): { dir: Vec3; throttle: number; off: number; dz: number; done: boolean } {
+  const fr = pointFrame(body, aim.lat, aim.lon, aim.groundRadius, s.t);
+  const { p: x, u } = toLocal(fr, s.r, s.v);
+  const g0 = body.def.mu / dot(s.r, s.r);
+  const dx = to.x - x.x, dy = to.y - x.y, dz = to.z - (x.z - gear.foot);
+  const off = Math.hypot(dx, dy);
+  const aSide = g0 * Math.tan(15 * D);
+  const vAcross = Math.min(0.1 * off, Math.sqrt(0.5 * aSide * off), 20);
+  const wantE = off > 1e-6 ? (dx / off) * vAcross : 0, wantN = off > 1e-6 ? (dy / off) * vAcross : 0;
+  const vz = Math.sign(dz) * Math.min(Math.abs(dz) / 4, Math.sqrt(3 * Math.abs(dz)), 30);
+  let aE = (wantE - u.x) / 5, aN = (wantN - u.y) / 5;
+  const aH = Math.hypot(aE, aN);
+  if (aH > aSide) { aE *= aSide / aH; aN *= aSide / aH; }
+  const aZ = g0 + (vz - u.z) / 1.5;
+  const dr = s.drag ? vec3(dot(s.drag, fr.east), dot(s.drag, fr.north), dot(s.drag, fr.up)) : vec3();
+  const aL = vec3(aE - dr.x, aN - dr.y, Math.max(aZ - dr.z, 0.05));
+  const dir = unit(add(add(mul(fr.east, aL.x), mul(fr.north, aL.y)), mul(fr.up, aL.z)));
+  const lift = s.nose ? Math.max(0.5, dot(s.nose, fr.up)) : aL.z / len(aL);
+  const done = Math.hypot(off, dz) < tol && len(u) < 1;
+  return { dir, throttle: clamp(aL.z / lift / A, 0, 1), off, dz, done };
+}
+
+/**
  * When guideDescent's de-orbit burn falls due, from a state on a roughly
  * round orbit: `wait` s from s.t, then `half` s down the transfer orbit to
  * the braking start (so braking starts at about s.t + wait + half). Half a
@@ -1127,10 +1168,7 @@ export function guideDescent(p: DescentPlan, phase: DescentPhase, s: GuideState,
     // Across: fly to the aim no faster than can be stopped, at half the side
     // push available, in the distance left; then hold over it.
     const off = Math.hypot(x.x, x.y);
-    // Down an open column (Aim.column) she starts high, a long way above the aim: the across
-    // loop is softened there (gain and time constant), so her slow-turning nose cannot set it swinging.
-    const col = p.aim.column !== undefined;
-    const vAcross = Math.min((col ? 0.06 : 0.15) * off, Math.sqrt(2 * 0.5 * aSide * off), col ? 12 : 30);
+    const vAcross = Math.min(0.15 * off, Math.sqrt(2 * 0.5 * aSide * off), 30);
     const wantE = off > 1e-6 ? (-x.x / off) * vAcross : 0, wantN = off > 1e-6 ? (-x.y / off) * vAcross : 0;
     const herr = Math.hypot(wantE - u.x, wantN - u.y);
     // Down: quick high up, gentle low down, never slower than 0.8 m/s; low
@@ -1138,12 +1176,9 @@ export function guideDescent(p: DescentPlan, phase: DescentPhase, s: GuideState,
     // so she arrives over the spot before she arrives on the ground.
     const law = Math.max(0.8, Math.min(hgt / 6, Math.sqrt(2 * 1.2 * hgt), 40));
     const slack = Math.max(0, off - (3 + 0.3 * hgt)) / 10 + Math.max(0, herr - (0.3 + 0.05 * hgt)) / 1;
-    let vz = -law * (hgt > 150 ? 1 : 1 / (1 + 3 * slack));
-    // An open column over the aim (a floating station's deck, Aim.column): over to it at the gate's height before coming down it.
-    if (p.aim.column !== undefined && p.aim.gate !== undefined && off > p.aim.column) vz = clamp((p.aim.gate - hgt) / 4, -law, 5);
+    const vz = -law * (hgt > 150 ? 1 : 1 / (1 + 3 * slack));
     const aZ = g0 + (vz - u.z) / 1.5;
-    const tau = col ? 6 : 3;
-    let aE = (wantE - u.x) / tau, aN = (wantN - u.y) / tau;
+    let aE = (wantE - u.x) / 3, aN = (wantN - u.y) / 3;
     const aH = Math.hypot(aE, aN);
     if (aH > aSide) { aE *= aSide / aH; aN *= aSide / aH; }
     // In air: what the air already pushes is taken off what the drive must give.

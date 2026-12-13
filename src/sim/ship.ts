@@ -1123,7 +1123,7 @@ export class Ship {
     for (const k of [-this.gearNow.foot, this.noseReach]) {
       const p = toFixedAxes(f, vec3(this.r.x + nose.x * k, this.r.y + nose.y * k, this.r.z + nose.z * k));
       const ll = latLon(p);
-      lo = Math.min(lo, ll.radius - ground(ll.lat, ll.lon));
+      lo = Math.min(lo, ll.radius - ground(ll.lat, ll.lon, ll.radius));
     }
     return lo;
   }
@@ -1144,7 +1144,7 @@ export class Ship {
     const reach = this.noseReach;
     const P = vec3(this.r.x + nose.x * reach, this.r.y + nose.y * reach, this.r.z + nose.z * reach);
     const tip = latLon(toFixedAxes(f, P));
-    const tipH = tip.radius - ground(tip.lat, tip.lon);
+    const tipH = tip.radius - ground(tip.lat, tip.lon, tip.radius);
     const low = Math.min(cs.height, tipH);
     if (low > 0) return;
     if (tipH < cs.height && this.grapple && !clampRefusal(this.parent)) {
@@ -1159,7 +1159,7 @@ export class Ship {
     } else {
       td = this.judge(cs, surf, gear);
       // A floating station's deck takes reaction-drive landers only (sim/aerostat.ts deckRefusal).
-      if (deckOf(surf) && !this.fixedThrust && td.kind !== 'crash') td = { ...td, kind: 'crash', damage: 1, reason: TORCH_ON_DECK };
+      if (deckOf(surf) && !this.fixedThrust && td.site) td = { ...td, kind: 'crash', damage: 1, reason: TORCH_ON_DECK };
       if (this.noLanding && td.kind !== 'crash') td = { ...td, kind: 'crash', damage: 1, reason: 'came down on a hull never built to stand on a world, and broke her spine' };
       if (!this.gear && td.kind !== 'crash') {
         const damage = Math.min(1, td.damage + 0.5);
@@ -1202,7 +1202,7 @@ export class Ship {
    * her; otherwise she rebounds off the pads, or is wrecked.
    */
   private noseDown(ground: Ground, f: ReturnType<typeof bodyFrame>, nose: Vec3, P: Vec3, lat: number, lon: number, tipH: number): void {
-    const n = fromFixedAxes(f, groundNormal(ground, lat, lon));
+    const n = fromFixedAxes(f, groundNormal(ground, lat, lon, 0.25, Math.hypot(P.x, P.y, P.z)));
     const wSys = qrotate(this.q, this.w, vec3());
     const off = vec3(P.x - this.r.x, P.y - this.r.y, P.z - this.r.z);
     // The pads' velocity (her own plus her turn), less the ground's under them.
@@ -1305,7 +1305,7 @@ export class Ship {
    */
   resettle(ground: Ground): void {
     if (!this.landed) return;
-    const g = ground(this.landed.lat, this.landed.lon);
+    const g = ground(this.landed.lat, this.landed.lon, this.landed.groundRadius + 1);
     if (!Number.isFinite(g)) return;
     this.landed.groundRadius = g;
     this.carryLanded();
