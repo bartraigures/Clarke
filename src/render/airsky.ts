@@ -548,6 +548,17 @@ export function fogSigma(s: SkyGas, h: number): RGB {
   return extinctionAt(s.clouds, Math.max(0, h));
 }
 
+/**
+ * The clear gas's own extinction per channel (/m) at height h over the sky's
+ * floor: Rayleigh and the residual haze (the sky table's own figures). On a
+ * giant it is the aerial perspective between the decks (Jupiter at 1.2 bar:
+ * about 9e-6 /m in green, a visibility of some 400 km, bluer far off).
+ */
+export function gasSigma(s: SkyGas, h: number): RGB {
+  const hh = Math.max(0, h);
+  return [0, 1, 2].map((c) => s.rayleigh[c] * Math.exp(-hh / s.hR) + s.haze[c] * Math.exp(-hh / s.hM)) as RGB;
+}
+
 export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   const uUp = uniform(new THREE.Vector3(0, 0, 1));
   const uSun = uniform(new THREE.Vector3(0, 0, 1));
@@ -687,7 +698,10 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
             state.sunTint = [1, 1, 1];
             const f = cs.field[1];
             state.light = Math.min(1, state.sunVeil * Math.max(0, muS) + (f.down + f.up) / 2);
-            const sg = fogSigma(s, hh);
+            // (On a giant, with the clear gas's own: far structure fades into the air between the decks as the decks do.
+            // Elsewhere the ground's own haze does that: render/groundcover.ts.)
+            const sc = fogSigma(s, hh), sgas = air.bottomless ? gasSigma(s, hh) : [0, 0, 0];
+            const sg = [sc[0] + sgas[0], sc[1] + sgas[1], sc[2] + sgas[2]];
             uFogSigma.value.set(sg[0], sg[1], sg[2]);
             // The fog's colour: the deck's light looking level (the same sum as the sky's), in drawn units.
             const L = skyRadiance(s, R, hh, 0, muS, 0, { cloud: cs });

@@ -4068,9 +4068,9 @@ function placeFloatTargets(): void {
   }
 }
 /** A showcase eye fixed in a floating station's frame (space.giant.view), local axes (x east, y north, z up, from its centre at its level); null: the usual camera. */
-let giantEye: { id: string; name: string; eye: Vec3; look: Vec3 } | null = null;
+let giantEye: { id: string; name: string; eye: Vec3; look: Vec3; track?: boolean } | null = null;
 /** The night's light on the floating stations (render/aerostat.ts setAerostatNight): tunable (space.giant.lights). */
-const FLOAT_NIGHT = { fill: 0.12, flash: 3 };
+const FLOAT_NIGHT = { fill: 0.12, flash: 0.25 };
 /** Put each floating station where the wind has carried it (its deck frame: sim/aerostat.ts deckBody), seen within 400 km. */
 function placeFloats(cx: number, cy: number, cz: number): void {
   for (const f of floats) {
@@ -6030,7 +6030,7 @@ const giantApi = {
    * the landing deck's rail, looking up at a node), 'street' (beside a habitat street, along it), 'under' (below the
    * deck, looking up through the ring); null: back to the usual camera. The eye rides with the station.
    */
-  view: (name: 'station' | 'deck' | 'street' | 'under' | null = 'station', id?: string) => {
+  view: (name: 'station' | 'deck' | 'street' | 'under' | 'tender' | null = 'station', id?: string) => {
     if (name === null) return (giantEye = null), 'Camera back';
     const f = (id ? floats.find((x) => x.def.id === id) : floats.find((x) => x.body === ship.parent.def.id && x.air.bottomless)) ?? floats.find((x) => x.def.id === 'weatherfloat');
     if (!f) return 'No floating station';
@@ -6046,6 +6046,12 @@ const giantApi = {
       const ox = mx / Math.hypot(mx, my), oy = my / Math.hypot(mx, my);
       eye = vec3(mx + ox * 90, my + oy * 90, A.z + 12);
       look = vec3(B.x, B.y, B.z);
+    } else if (name === 'tender') {
+      // Her on her pad, from the deck's edge beyond her, looking back in and up: the station's envelopes over her.
+      // (Followed each frame while she stands on this deck; else the empty pad 1.)
+      const pad = f.levels[0].site.pads[0];
+      giantEye = { id: f.def.id, name, eye: vec3(pad.east, pad.north, deck), look: vec3(), track: true };
+      return `Camera: ${f.def.name}, ${ship.landed?.deck === f.def.id ? 'her on the deck' : 'pad 1 (she is not on this deck)'} (space.giant.view(null) to end it)`;
     } else if (name === 'under') {
       eye = vec3(-Rd * 3, -Rd * 2, deck - 600);
       look = vec3(0, 0, -f.envelope);
@@ -8846,7 +8852,20 @@ renderer.setAnimationLoop(() => {
       y: b.pos.y + fr.origin.y + fr.east.y * p.x + fr.north.y * p.y + fr.up.y * p.z,
       z: b.pos.z + fr.origin.z + fr.east.z * p.x + fr.north.z * p.y + fr.up.z * p.z,
     });
-    const e = W(giantEye.eye), l = W(giantEye.look);
+    let e = W(giantEye.eye), l = W(giantEye.look);
+    if (giantEye.track) {
+      // The tender view: her base on the deck (or the pad), in the station's axes; the eye 95 m out beyond her, 9 m up.
+      let hx = giantEye.eye.x, hy = giantEye.eye.y, hz = giantEye.eye.z;
+      if (ship.landed?.deck === giantEye.id) {
+        const d = { x: shipTarget.pos.x - b.pos.x - fr.origin.x, y: shipTarget.pos.y - b.pos.y - fr.origin.y, z: shipTarget.pos.z - b.pos.z - fr.origin.z };
+        hx = d.x * fr.east.x + d.y * fr.east.y + d.z * fr.east.z;
+        hy = d.x * fr.north.x + d.y * fr.north.y + d.z * fr.north.z;
+        hz = d.x * fr.up.x + d.y * fr.up.y + d.z * fr.up.z - ship.gearNow.foot;
+      }
+      const m = Math.hypot(hx, hy) || 1, ox = hx / m, oy = hy / m;
+      e = W(vec3(hx + ox * 95 - oy * 30, hy + oy * 95 + ox * 30, hz + 9));
+      l = W(vec3(hx - ox * 20, hy - oy * 20, hz + 38));
+    }
     cx = e.x; cy = e.y; cz = e.z;
     camera.up.set(fr.up.x, fr.up.y, fr.up.z);
     camera.lookAt(l.x - cx, l.y - cy, l.z - cz);
@@ -8942,9 +8961,12 @@ renderer.setAnimationLoop(() => {
     veilSky(cx, cy, cz, cross.ship ? null : airBody, starK);
     // The floating stations' own lights at night, and lightning below, on their structure (render/aerostat.ts).
     {
-      const night = airSky.last.drawn ? Math.max(0, Math.min(1, 1 - airSky.light / 0.15)) : 0;
-      const day = sunRaw / 3.2;
-      setAerostatNight(FLOAT_NIGHT.fill * night * day, FLOAT_NIGHT.flash * airSky.sheets.last.flash * day * 0.5);
+      // Night by the sun's height (under a ceiling the day is dim, not night: no lamp light thrown on the structure then,
+      // which by day drew it flat and white). A flash lights it in the decks' own flash units (render/clouddecks.ts), a
+      // fraction of that by day.
+      const a = airSky.last, night = a.drawn ? Math.max(0, Math.min(1, (0.05 - a.muSun) / 0.1)) : 0;
+      const day = sunRaw / 3.2, flashLight = DECK_SHEETS.flashGain * 0.5 * a.gain;
+      setAerostatNight(FLOAT_NIGHT.fill * night * day, FLOAT_NIGHT.flash * airSky.sheets.last.flash * flashLight * (0.15 + 0.85 * night));
     }
     // Among a world's cloud decks (render/clouddecks.ts) its globe is not drawn: its picture is the cloud tops seen from
     // space, a shell at the 1 bar level that would stand between the eye and the decks below (restored by veilSky).
