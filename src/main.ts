@@ -20,7 +20,7 @@ import { buildRcs } from './render/ships/rcs';
 import { modelNozzles } from './render/ships/nozzles';
 import { radiatorHeat } from './render/hullkit';
 import { createFx } from './render/fx';
-import { THICK_AIR, createAirSky, setThickAir, skyOf, skyRadiance, skyTransmission } from './render/airsky';
+import { THICK_AIR, createAirSky, limbOf, setThickAir, skyOf, skyRadiance, skyTransmission } from './render/airsky';
 import { globeHaze, hazeFigures, seaSkyNode, setHaze } from './render/groundcover';
 import { TONE, globeTone, tonedColour, type GlobeTone } from './render/groundtone';
 import { groundCover } from './sim/groundcover';
@@ -30,6 +30,7 @@ import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import type { TileInfo } from './render/tilemath';
 import { attachExhaust, carrierDrive } from './render/plume';
 import { createReentry, type ReentryInput } from './render/reentry';
+import { nextPass, planOverfly, type OverflySite } from './sim/overfly'; // lining an orbit up over a place
 import { createPlanPanel, shipDestinations, type ArrivalChoice, type Destination, type LowestChoice } from './ui/plan';
 import { lowestOrbit, lowestOrbitKm, ringCrossing } from './sim/loworbit';
 import { createSky } from './render/sky';
@@ -1366,7 +1367,7 @@ const plumeUp = new THREE.Vector3(), plumeGround = new THREE.Vector3();
 for (const v of views) {
   const d = v.target.body?.def;
   if (d?.kind === 'star') fx.dressStar(v.object, d.radius);
-  else if (d) fx.dressAtmosphere(v.object, d.id, d.radius);
+  else if (d) fx.dressAtmosphere(v.object, limbOf(d), d.radius);
 }
 const rcs = buildRcs(); // manoeuvring-thruster gas puffs, in the hull's design units
 shipView.object.add(rcs.group);
@@ -2510,6 +2511,7 @@ function destinationList(): Destination[] {
       // A ringed planet: the ring orbit and its named places (sim/ringorbit.ts).
       rings: hasRings(b) && rings.get(b.def.id) ? ringPresets(rings.get(b.def.id)!) : undefined,
       low: b.soi > 0 ? () => lowestChoice(b) : undefined,
+      sites: b.soi > 0 ? () => overflySites(b) : undefined,
       ...heading(t),
       pos: place(b),
       text: `${b !== t ? '   ' : ''}${mark(b)}${b.def.name}${sub ? ` (${t.def.name})` : ''}`,
@@ -2597,7 +2599,7 @@ const plan = createPlanPanel(ship, {
     ship.setFree(false);
     if (ship.free) return void say('On a path into the ground: climb to orbit first (3)'); // (landing) rails would see only the mean radius
     ship.nodes = [];
-    Object.assign(auto, { target: destinations[index], mode, legs: 0, status: 'Plotting…', arrival });
+    Object.assign(auto, { target: destinations[index], mode, legs: 0, status: 'Plotting…', arrival: withOverfly(destinations[index], arrival) });
   },
   burn: (index, way, dvKms) => {
     const nb = destinations.length + landingSites().length;
@@ -2615,12 +2617,14 @@ const plan = createPlanPanel(ship, {
     if (ringPilot) stopRingPilot(), (auto.status = 'Ring orbit autopilot cancelled');
     pairOffer = null;
     ringOffer = null;
+    overflyWatch = null;
     auto.target = null;
     bgo.target = null;
     stopSurface(); // and the landing autopilot
   },
   starAdvice,
-  status: () => (cross.ship ? cross.status : surface ? surface.status : pairPilot ? pairPilot.status : ringPilot ? ringPilot.status : auto.status),
+  status: () => (cross.ship ? cross.status : surface ? surface.status : pairPilot ? pairPilot.status : ringPilot ? ringPilot.status : auto.target ? auto.status : overflyLine(auto.status)),
+  overflyPreview: (index, a) => overflyPreview(index, a),
   // The landing buttons: from any orbit low enough for the descent autopilot (600 km, sim/surfacepilot.ts), not only
   // once the surface readout comes on at 100 km. If the orbit is too lopsided, the pilot says what it needs.
   nearSurface: () => nearGround(),
@@ -2636,6 +2640,83 @@ const plan = createPlanPanel(ship, {
   boulderGo: (id) => void boulderGo(id),
   grappleAct: (what) => void (what === 'clamp' ? clampAtPole() : what === 'clampeq' ? clampAtEquator() : releaseRock()),
 });
+
+// ---------- lining an orbit up over a place (src/sim/overfly.ts) ----------
+// Go to a planet or moon with "Pass over" chosen: after the orbit asked for,
+// the autopilot turns its plane (one burn at a node) so the ground track
+// passes over the place as the world turns. "Time it for a landing" sets the
+// plane for where the place will be when a lander's descent starts braking:
+// the lander on her cradle (a Lighter, else a pinnace), or the ship herself.
+// Released from the cradle, a lander keeps her host's orbit and its line-up.
+/** The place being passed over, for the status line: kept after arrival until another course or Cancel. */
+let overflyWatch: { body: Body; site: OverflySite; landing: boolean } | null = null;
+/** Was the orbit lined up over a place on this world with Pass over? Then the landing autopilot waits for the pass it was lined up for (SurfacePilot.land lineUp). */
+function linedUpOver(b: Body): boolean {
+  return !!overflyWatch && overflyWatch.body === b;
+}
+/** The places on a world to offer (its bases, floating stations' decks), degrees. */
+function overflySites(b: Body): { id: string; name: string; lat: number; lon: number }[] {
+  return landingSites().filter((s) => s.body === b.def.id).map((s) => ({ id: s.id, name: s.name, lat: s.lat, lon: s.lon }));
+}
+/** The lander a line-up for a landing is timed for: one on her cradle that can land (a Lighter first, then a pinnace), else the ship herself. */
+function overflyLander(): Ship {
+  const riders = fleet.carried(fleet.current);
+  return (riders.find((c) => c.cls === 'lighter') ?? riders.find((c) => c.cls === 'lander'))?.ship ?? ship;
+}
+/** That lander's lead for a line-up from where `from` is (SurfacePilot.landingLead), s. */
+function overflyLead(body: Body, o: { lat: number; lon: number }, from: Ship): number {
+  const probe = Object.create(overflyLander()) as Ship; // (her drive, legs and air figures; the orbit of the ship planning)
+  Object.assign(probe, { parent: from.parent, el: from.el, t: from.t, r: { ...from.r }, v: { ...from.v } });
+  return SurfacePilot.landingLead(probe, body, { kind: 'point', lat: o.lat, lon: o.lon });
+}
+/** The arrival with its line-up wired to the lander's lead, and the place remembered for the status line. */
+function withOverfly(target: Body, a: ArrivalChoice): ArrivalChoice {
+  const o = a.overfly;
+  if (!o || !(target.soi > 0)) {
+    overflyWatch = null;
+    return a;
+  }
+  overflyWatch = { body: target, site: { name: o.name, lat: o.lat, lon: o.lon }, landing: o.landing };
+  return { ...a, overfly: { ...o, aimEarly: o.landing ? (s: Ship) => overflyLead(target, o, s) : undefined } };
+}
+let overflyCache: { at: number; text: string } = { at: 0, text: '' };
+/** The status line once arrived: when she next passes over the place, kept up to date (once a second). */
+function overflyLine(status: string): string {
+  const w = overflyWatch;
+  if (!w || ship.parent !== w.body || ship.landed || ship.crashed || ship.burn || !(ship.el.e < 0.95)) return status;
+  const wall = performance.now();
+  if (wall - overflyCache.at > 1000) {
+    const p = nextPass(w.body, ship.el, ship.t, w.site);
+    overflyCache = {
+      at: wall,
+      text: p ? `Passes over ${w.site.name} in ${fmtDuration(p.t - ship.t)} (cross-track ${p.miss < 10e3 ? (p.miss / 1e3).toFixed(1) : Math.round(p.miss / 1e3).toLocaleString('en')} km)` : `No pass over ${w.site.name} soon`,
+    };
+  }
+  return overflyCache.text;
+}
+let previewCache: { key: string; at: number; text: string } = { key: '', at: 0, text: '' };
+/** The plan panel's line under "Pass over": what lining up would take from her orbit now (every two seconds at most). */
+function overflyPreview(index: number, a: ArrivalChoice): string {
+  const b = destinations[index], o = a.overfly;
+  if (!b || !o || !(b.soi > 0)) return '';
+  const key = `${b.def.id}|${o.lat}|${o.lon}|${o.incl}|${o.pick}|${o.landing}|${ship.parent.def.id}`;
+  const wall = performance.now();
+  if (key === previewCache.key && wall - previewCache.at < 2000) return previewCache.text;
+  let text: string;
+  if (ship.parent !== b || ship.landed || !(ship.el.e < 0.95)) {
+    text = `Once in orbit round ${b.def.name}: one plane change at a node, timed so it turns ${o.name} under her${o.landing ? ' (for a landing)' : ''}.`;
+  } else {
+    const p = planOverfly(b, ship.el, ship.t, o, { incl: o.incl, pick: o.pick, accel: ship.accel, aimEarly: o.landing ? overflyLead(b, o, ship) : 0 });
+    const dv = (x: number) => (x < 100 ? `${x.toFixed(1)} m/s` : `${(x / 1e3).toFixed(2)} km/s`);
+    text = !p.ok ? p.reason! : !p.node
+      ? `This orbit already passes over ${o.name}, in ${fmtDuration(p.tPass - ship.t)}.`
+      : `From this orbit: turn the plane ${p.turn.toFixed(1)}° (to ${p.incl.toFixed(1)}° inclination), ${dv(p.dv)}, burn in ${fmtDuration(p.tBurn - ship.t)}; first pass over ${o.name} in ${fmtDuration(p.tPass - ship.t)}.`
+        + (p.alt ? ` (${p.picked}; the ${p.alt.pick} pass: ${dv(p.alt.dv)}, over it in ${fmtDuration(p.alt.tPass - ship.t)})` : '')
+        + (p.highOrbit ? ` Through a high orbit it would cost ${dv(p.highOrbit.dv)} (${fmtDuration(p.highOrbit.time)} more): not flown.` : '');
+  }
+  previewCache = { key, at: wall, text };
+  return text;
+}
 
 /** The parking orbit for a surface site, m over its body's mean radius: 50 km, or higher over tall peaks (sim/landings.ts descentFor). */
 function siteOrbit(site: SurfaceSite): number {
@@ -2690,7 +2771,7 @@ function goToSite(site: SurfaceSite, mode: PlanMode) {
       const sb = deck ? surfOf(body) : body;
       const pad = choosePad(site, ship, sb);
       if (!pad) return void say(noFreePad(site), 8000);
-      surface = SurfacePilot.land(ship, sb, { kind: 'pad', site: site.id, pad: pad.id });
+      surface = SurfacePilot.land(ship, sb, { kind: 'pad', site: site.id, pad: pad.id }, linedUpOver(sb));
       nearField.setPadClaim(playerPadClaim(), state.t);
       return void say(surface.status);
     } catch (e) {
@@ -3639,7 +3720,7 @@ function landAtPad(siteId?: string, padId?: string): string {
   // A pad asked for by name but taken (a shuttle, one of her own fleet, an NPC ship on it or due): the next free one instead.
   const pick = padFor(site, ship, body, padId);
   if ('refusal' in pick) return say(pick.refusal, 8000), pick.refusal;
-  const m = startSurface(() => SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: pick.pad.id }));
+  const m = startSurface(() => SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: pick.pad.id }, linedUpOver(body)));
   nearField.setPadClaim(playerPadClaim(), state.t); // held at once, before any warp
   if (pick.note) say(pick.note, 7000);
   return m;
@@ -3701,12 +3782,12 @@ function landHere(): string {
   const no = noGround();
   if (no) return no;
   const target = landHereTarget(ship, ship.parent);
-  return seaRefusal(ship.parent, target) ?? startSurface(() => SurfacePilot.land(ship, ship.parent, target));
+  return seaRefusal(ship.parent, target) ?? startSurface(() => SurfacePilot.land(ship, ship.parent, target, linedUpOver(ship.parent)));
 }
 function landAt(lat: number, lon: number): string {
   const no = noGround();
   if (no) return no;
-  return seaRefusal(ship.parent, { kind: 'point', lat, lon }) ?? startSurface(() => SurfacePilot.land(ship, ship.parent, { kind: 'point', lat, lon }));
+  return seaRefusal(ship.parent, { kind: 'point', lat, lon }) ?? startSurface(() => SurfacePilot.land(ship, ship.parent, { kind: 'point', lat, lon }, linedUpOver(ship.parent)));
 }
 function climbToOrbit(heightKm?: number): string {
   if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
@@ -8962,6 +9043,55 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
   /** The last blow: who, when, and the figures. */
   last: () => lastShipHit,
 };
+/**
+ * Lining an orbit up over a place (src/sim/overfly.ts): `site` is a base's id
+ * or name on the body, or { lat, lon } in degrees.
+ *   plan(body, site, { incl, landing })  what it would take from her orbit now
+ *   go(body, site, { incl, landing, km }) Go to the body (or reshape the orbit she is in) and line up
+ *   next()                               the next pass over the place being watched
+ *   sites(body)                          the places offered
+ *   lead(body, site)                     the lander's lead for "time it for a landing", s
+ */
+(window as unknown as { space: Record<string, unknown> }).space.overfly = (() => {
+  const where = (bodyId: string, site: string | { lat: number; lon: number; name?: string }) => {
+    const b = sys.get(bodyId);
+    if (typeof site !== 'string') return { b, o: { name: site.name ?? `${site.lat}, ${site.lon}`, lat: site.lat, lon: site.lon } };
+    const s = overflySites(b).find((x) => x.id === site || x.name.toLowerCase() === site.toLowerCase());
+    if (!s) throw new Error(`No place ${site} on ${b.def.name}: ${overflySites(b).map((x) => x.name).join(', ') || 'none listed'}`);
+    return { b, o: { name: s.name, lat: s.lat, lon: s.lon } };
+  };
+  type Opt = { incl?: 'match' | 'polar'; pick?: 'auto' | 'cheapest' | 'soonest'; landing?: boolean; km?: number };
+  return {
+    sites: (bodyId: string) => overflySites(sys.get(bodyId)),
+    lead: (bodyId: string, site: string | { lat: number; lon: number }) => { const { b, o } = where(bodyId, site); return overflyLead(b, o, ship); },
+    plan: (bodyId: string, site: string | { lat: number; lon: number }, opt: Opt = {}) => {
+      const { b, o } = where(bodyId, site);
+      if (ship.parent !== b) return `Not in orbit round ${b.def.name}`;
+      const p = planOverfly(b, ship.el, ship.t, o, { incl: opt.incl, pick: opt.pick, accel: ship.accel, aimEarly: opt.landing ? overflyLead(b, o, ship) : 0 });
+      return { ...p, burnIn: p.tBurn - ship.t, passIn: p.tPass - ship.t };
+    },
+    go: (bodyId: string, site: string | { lat: number; lon: number }, opt: Opt = {}) => {
+      const { b, o } = where(bodyId, site);
+      const i = destinations.indexOf(b);
+      if (i < 0) return `${b.def.name} is not in the Go to list here`;
+      if (ship.docked || ship.landed || ship.burn || surface || cross.ship || ship.clampedTo) return 'Free in space first: undock, lift off, or let the burn finish';
+      flight.on = false;
+      ship.setFree(false);
+      if (ship.free) return 'On a path into the ground: climb to orbit first (3)';
+      const km = opt.km ?? (ship.parent === b && ship.el.e < 0.1 ? (ship.el.a - b.def.radius) / 1e3 : (parkingRadius(b) - b.def.radius) / 1e3);
+      Object.assign(auto, { target: b, mode: 'now', legs: 0, status: 'Plotting…', arrival: withOverfly(b, { altitude: km * 1e3, overfly: { ...o, incl: opt.incl ?? 'match', pick: opt.pick ?? 'auto', landing: !!opt.landing } }) });
+      ship.nodes = [];
+      return `Going to ${b.def.name}, ${Math.round(km)} km, lining up over ${o.name}`;
+    },
+    next: () => {
+      const w = overflyWatch;
+      if (!w || ship.parent !== w.body) return null;
+      const p = nextPass(w.body, ship.el, ship.t, w.site);
+      return p && { site: w.site.name, inS: p.t - ship.t, missKm: p.miss / 1e3, landing: w.landing };
+    },
+    watch: () => overflyWatch && { body: overflyWatch.body.def.id, ...overflyWatch.site, landing: overflyWatch.landing },
+  };
+})();
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 // Floating stations (sim/aerostat.ts; docs/giants.md G5): figures, and the Lighter down to the deck.
 (window as unknown as { space: Record<string, unknown> }).space.aerostat = {

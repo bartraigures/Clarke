@@ -57,6 +57,12 @@ export interface ArrivalChoice {
   by?: number;
   /** At a ringed planet: a circular orbit in the ring plane, moving with the ring, this far from its centre, m (src/sim/ringorbit.ts). */
   ring?: number;
+  /**
+   * At a planet or moon: line the orbit up so its ground track passes over
+   * this point (src/sim/overfly.ts), degrees. `incl` 'polar' asks for a polar
+   * orbit; `landing` times it for a lander's descent (src/main.ts works out whose).
+   */
+  overfly?: { name: string; lat: number; lon: number; incl: 'match' | 'polar'; pick?: 'auto' | 'cheapest' | 'soonest'; landing: boolean; site?: string; aimEarly?: (ship: Ship) => number };
 }
 
 /** One entry of the "Go to" menu. `label` is its full name; in the menu it shows as `text` under the heading `group`. */
@@ -72,6 +78,8 @@ export interface Destination {
   rings?: { name: string; km: number }[];
   /** A planet or moon: its lowest safe orbit (sim/loworbit.ts), the floor the autopilot keeps. Asked for only when shown (the first ask samples the world's relief). */
   low?: () => LowestChoice;
+  /** A planet or moon: the bases and other places on it to pass over (src/sim/overfly.ts), degrees. */
+  sites?: () => { id: string; name: string; lat: number; lon: number }[];
 }
 
 /** The lowest safe orbit at a destination, as the panel shows it. */
@@ -178,6 +186,8 @@ export interface PlanPanelHooks {
   boulders?: () => { id: string; text: string }[] | null;
   /** Fly to that boulder and hold station beside it. */
   boulderGo?: (id: string) => void;
+  /** What lining up over a point would take from where she is now (src/sim/overfly.ts), in plain words; '' when she is not round that body. */
+  overflyPreview?: (index: number, arrival: ArrivalChoice) => string;
 }
 
 export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
@@ -195,6 +205,19 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
         <button id="plan-low" title="Use the lowest safe orbit: above the highest peaks, or above the air with the margin the autopilot keeps. Park a big ship there and her landers spend less going down and back up"></button></span>
     </div>
     <div class="out" data-for="lownote" id="plan-lownote" style="white-space:normal;line-height:1.4;margin:0 0 4px"></div>
+    <div class="row" data-for="overfly"><label>Pass over</label>
+      <select id="plan-over" title="Line the orbit up so its ground track passes over this place: a plane change at a node, timed so the turning world brings it under her. Line up a big ship before releasing a lander, so the lander spends nothing turning its own orbit"><option value="">anywhere</option></select>
+      <select id="plan-overincl" title="Nearest: the inclination nearest her own that reaches the place's latitude. Polar: over the poles (passes over everything in time, at a higher price)"><option value="match">nearest</option><option value="polar">polar</option></select>
+      <select id="plan-overpick" title="Which pass. Best: the cheapest (Δv, plus about 1 m/s for each hour of waiting) if it comes within a day, else the soonest. Cheapest: wait as long as it pays. Soonest: the least Δv among the passes in the next turn of the world plus two orbits (a day at most)"><option value="auto">best</option><option value="cheapest">cheapest</option><option value="soonest">soonest</option></select>
+    </div>
+    <div class="row" data-for="overpt"><label>Point</label>
+      <input id="plan-overlat" type="number" min="-90" max="90" step="0.1" value="0" title="Latitude, degrees north (negative: south)"> °N
+      <input id="plan-overlon" type="number" min="-180" max="360" step="0.1" value="0" title="Longitude, degrees east"> °E
+    </div>
+    <div class="row" data-for="overland"><label></label>
+      <label style="width:auto" title="Time the line-up for a landing rather than the overflight: the descent starts braking short of the place while the world turns on, so the plane is set for where the place is then. For the lander on her cradle, or for her own descent"><input type="checkbox" id="plan-overland"> time it for a landing</label>
+    </div>
+    <div class="out" data-for="overnote" id="plan-overnote" style="white-space:normal;line-height:1.4;margin:0 0 4px"></div>
     <div class="row" data-for="ring"><label>In the rings</label>
       <select id="plan-ringat" title="Where in the rings: the named places of the ring profile (the gaps hold only dust)"></select>
       <input id="plan-ringkm" type="number" min="0" step="10" title="Distance from the planet's centre, km"> km
@@ -313,6 +336,54 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     ringAt.value = d?.rings?.some((p) => String(p.km) === ringKm.value) ? ringKm.value : '';
   });
   const holdSel = el.querySelector<HTMLSelectElement>('#plan-hold')!;
+  const overSel = el.querySelector<HTMLSelectElement>('#plan-over')!;
+  const overIncl = el.querySelector<HTMLSelectElement>('#plan-overincl')!;
+  const overPick = el.querySelector<HTMLSelectElement>('#plan-overpick')!;
+  const overLat = el.querySelector<HTMLInputElement>('#plan-overlat')!;
+  const overLon = el.querySelector<HTMLInputElement>('#plan-overlon')!;
+  const overLand = el.querySelector<HTMLInputElement>('#plan-overland')!;
+  const overNote = el.querySelector<HTMLElement>('#plan-overnote')!;
+  let overSites: { id: string; name: string; lat: number; lon: number }[] = [];
+  /** The place chosen to pass over, or undefined for none. */
+  const overflyChoice = (): ArrivalChoice['overfly'] => {
+    const v = overSel.value;
+    if (!v) return undefined;
+    const incl = overIncl.value === 'polar' ? 'polar' : 'match';
+    const pick = overPick.value === 'cheapest' || overPick.value === 'soonest' ? overPick.value : 'auto';
+    if (v === 'here') {
+      const lat = Math.max(-90, Math.min(90, Number(overLat.value) || 0)), lon = Number(overLon.value) || 0;
+      return { name: `${lat.toFixed(1)}°${lat >= 0 ? 'N' : 'S'} ${lon.toFixed(1)}°E`, lat, lon, incl, pick, landing: overLand.checked };
+    }
+    const st = overSites.find((x) => x.id === v);
+    return st ? { name: st.name, lat: st.lat, lon: st.lon, incl, pick, landing: overLand.checked, site: st.id } : undefined;
+  };
+  let overNoteAt = 0;
+  /** The line under the pass-over row: what it would take from here. */
+  const syncOverNote = (force = false) => {
+    const wall = performance.now();
+    if (!force && wall - overNoteAt < 1000) return;
+    overNoteAt = wall;
+    const o = overflyChoice();
+    const on = !!o && el.querySelector<HTMLElement>('[data-for="overfly"]')!.style.display !== 'none';
+    const text = on && hooks.overflyPreview ? hooks.overflyPreview(Number(dest.value), arrivalChoice()) : '';
+    overNote.style.display = text ? '' : 'none';
+    if (overNote.textContent !== text) overNote.textContent = text;
+  };
+  const syncOver = (reset: boolean) => {
+    const d = hooks.destinations[Number(dest.value)];
+    const on = !!d && !d.station && !d.star && !d.surface && shape.value !== 'r' && !!d.sites;
+    show('overfly', on);
+    if (on && reset) {
+      overSites = d.sites!();
+      overSel.innerHTML = '<option value="">anywhere</option>' + overSites.map((x) => `<option value="${esc(x.id)}">${esc(x.name)} (${Math.abs(x.lat).toFixed(1)}°${x.lat >= 0 ? 'N' : 'S'})</option>`).join('') + '<option value="here">a point: latitude, longitude</option>';
+      overSel.value = '';
+    }
+    show('overpt', on && overSel.value === 'here');
+    show('overland', on && !!overSel.value);
+    syncOverNote(true);
+  };
+  for (const x of [overSel, overIncl, overPick, overLand]) x.addEventListener('change', () => syncOver(false));
+  for (const x of [overLat, overLon]) x.addEventListener('input', () => syncOverNote(true));
   const show = (name: string, on: boolean) =>
     (el.querySelector<HTMLElement>(`[data-for="${name}"]`)!.style.display = on ? '' : 'none');
   /** A star, Sol or Stop is chosen: say in plain words what will happen, and offer only what can be done now. */
@@ -363,6 +434,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     dockOpt.hidden = dockOpt.disabled = !d.ports;
     if (reset) holdSel.value = d.ports ? 'd' : 'h';
     syncLow();
+    syncOver(reset);
   };
   dest.addEventListener('change', () => syncArrival(true));
   shape.addEventListener('change', () => syncArrival(false));
@@ -378,7 +450,8 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     }
     if (shape.value === 'r') return { ring: Math.max(0, Number(ringKm.value) || 0) * 1e3 };
     const altitude = Math.max(0, Number(altIn.value) || 0) * 1e3;
-    return shape.value === 'e' ? { altitude, apoapsis: Math.max(altitude, (Number(apIn.value) || 0) * 1e3) } : { altitude };
+    const overfly = overflyChoice();
+    return { ...(shape.value === 'e' ? { altitude, apoapsis: Math.max(altitude, (Number(apIn.value) || 0) * 1e3) } : { altitude }), ...(overfly ? { overfly } : {}) };
   };
   const statusOut = el.querySelector<HTMLElement>('#plan-status')!;
   el.querySelector<HTMLButtonElement>('#plan-burn')!.addEventListener('click', () => {
@@ -544,6 +617,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     refresh(patches: Patch[]) {
       statusOut.textContent = hooks.status();
       syncStar();
+      syncOverNote();
       syncBoulders();
       const g = hooks.grapple?.() ?? null;
       show('landing', !!hooks.nearSurface?.() && g !== 'release');
