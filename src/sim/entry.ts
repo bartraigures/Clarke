@@ -268,7 +268,7 @@ function coastTime(mu: number, r: Vec3, v: Vec3): number {
  */
 export function flyEntry(
   ctx: AirCtx, alpha: number, sigma: number, r0: Vec3, v0: Vec3, t0: number,
-  o: { aimRadius: number; brakeAccel: number; feet: number; tMax?: number; coarse?: boolean; maxSteps?: number },
+  o: { aimRadius: number; brakeAccel: number; feet: number; tMax?: number; coarse?: boolean; maxSteps?: number; gate?: number },
 ): EntryEnd {
   const att: Attitude = { trim: liftTrim(alpha, sigma), q: [0, 0, 0, 1] };
   const r = { ...r0 }, v = { ...v0 };
@@ -288,7 +288,7 @@ export function flyEntry(
     const aD = Math.hypot(smp.accel.x, smp.accel.y, smp.accel.z);
     // Still slowing (the air's push over her weight): the air will take her down to its terminal speed first.
     if (aD > 1.05 * g && hFeet > 3000) return Infinity;
-    return hFeet - brakeHeight(fall, Math.min(aD, 3 * g), ENTRY.brakeShare * o.brakeAccel - g);
+    return hFeet - brakeHeight(fall, Math.min(aD, 3 * g), ENTRY.brakeShare * o.brakeAccel - g, o.gate ?? ENTRY.gate);
   };
   let end: EntryEnd['end'] = 'time';
   while (t < tMax && steps < maxSteps) {
@@ -417,7 +417,7 @@ export function planDeorbit(body: Body, aim: Aim, veh: EntryVehicle, s: { t: num
     const dvm = deep ? deorbitDvFor(body, veh.ctx, r, v) : deorbitDv(r, v, mu, rEI, gamma);
     const dv = mul(unit(v), -dvm);
     const v1 = add(v, dv);
-    const e = flyEntry(veh.ctx, veh.alpha, ENTRY.sigmaPlan, r, v1, tb, { aimRadius: aim.groundRadius, brakeAccel: veh.brakeAccel, feet: veh.feet, coarse: true });
+    const e = flyEntry(veh.ctx, veh.alpha, ENTRY.sigmaPlan, r, v1, tb, { aimRadius: aim.groundRadius, brakeAccel: veh.brakeAccel, feet: veh.feet, coarse: true, gate: aim.gate });
     const a = pointFrame(body, aim.lat, aim.lon, aim.groundRadius, e.t).up;
     const e1 = unit(r), e2 = cross(n, e1);
     const thEnd = Math.atan2(dot(e.r, e2), dot(e.r, e1));
@@ -467,7 +467,7 @@ export const newBank = (sigma = ENTRY.sigmaPlan): BankState => ({ cmd: sigma, no
  * drift, nearest the aim. Mutates b.cmd and the miss figures.
  */
 export function solveBank(body: Body, aim: Aim, veh: EntryVehicle, s: { t: number; r: Vec3; v: Vec3 }, b: BankState): void {
-  const fly = (sig: number) => flyEntry(veh.ctx, veh.alpha, sig, s.r, s.v, s.t, { aimRadius: aim.groundRadius, brakeAccel: veh.brakeAccel, feet: veh.feet, coarse: true });
+  const fly = (sig: number) => flyEntry(veh.ctx, veh.alpha, sig, s.r, s.v, s.t, { aimRadius: aim.groundRadius, brakeAccel: veh.brakeAccel, feet: veh.feet, coarse: true, gate: aim.gate });
   const fr = pointFrame(body, aim.lat, aim.lon, aim.groundRadius, s.t);
   const rel = sub(s.v, cross(fr.w, s.r));
   const V = len(rel);
@@ -649,11 +649,13 @@ export function rollBank(b: BankState, dt: number): void {
 export function guideAirBrake(body: Body, aim: Aim, gear: Gear, A: number, s: { t: number; r: Vec3; v: Vec3; nose?: Vec3 }, drag: Vec3): { dir: Vec3; throttle: number; tgo: number; hGate: number; need: number } {
   const fr = pointFrame(body, aim.lat, aim.lon, aim.groundRadius, s.t);
   const d = sub(s.r, fr.origin), rel = sub(s.v, cross(fr.w, s.r));
-  const p = vec3(dot(d, fr.east), dot(d, fr.north), dot(d, fr.up));
+  // A side approach (Aim.side): the gate is over the point beside, not over the aim.
+  const via = aim.side?.via ?? { x: 0, y: 0 };
+  const p = vec3(dot(d, fr.east) - via.x, dot(d, fr.north) - via.y, dot(d, fr.up));
   const u = vec3(dot(rel, fr.east), dot(rel, fr.north), dot(rel, fr.up));
   const dl = vec3(dot(drag, fr.east), dot(drag, fr.north), dot(drag, fr.up));
   const g = body.def.mu / dot(s.r, s.r);
-  const hGate = p.z - gear.foot - ENTRY.gate;
+  const hGate = p.z - gear.foot - (aim.gate ?? ENTRY.gate);
   const fall = Math.max(0, -u.z), gs = ENTRY.gateSpeed;
   const h = Math.max(1, hGate);
   const decel = fall > gs ? (fall * fall - gs * gs) / (2 * h) : (gs - fall) / 2;
@@ -705,6 +707,12 @@ export interface AirAscentPlan {
    * air, the apoapsis topped up as drag wears it down.
    */
   deep?: { k: number; cap: number; top: number };
+  /**
+   * From aloft (a floating station's deck, sim/aerostat.ts): the pitch
+   * schedule hands over to the burn this high over the launch point, m,
+   * in place of ENTRY.turnTop (absent: ENTRY.turnTop, from the ground).
+   */
+  turnTop?: number;
 }
 
 /** Her terminal speed nose first at height h, m/s (k: drag area over twice her mass, m^2/kg). */
@@ -903,7 +911,7 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
       const pitch = clamp(gam + 2 * (want - gam), gam - room, gam + room);
       let dir = unit(add(mul(up, Math.sin(pitch)), mul(pro, Math.cos(pitch))));
       dir = unit(add(dir, mul(n, clamp(-vn / 2000 - dot(s.r, n) / 4e6, -0.05, 0.05))));
-      const out = p.deep ? height > p.deep.top : (q < 1000 && height > 30e3) || height > ENTRY.turnTop;
+      const out = p.deep ? height > p.deep.top : (q < 1000 && height > 30e3) || height > (p.turnTop ?? ENTRY.turnTop);
       if (out) return guideAirAscent(p, 'burn', s, accel, q, airAlong);
       return { dir, throttle: aligned(lim(1, dir), dir), phase, status: `Climbing, ${(height / 1e3).toFixed(1)} km, ${(q / 1e3).toFixed(1)} kPa`, wait: 0 };
     }

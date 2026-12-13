@@ -35,7 +35,7 @@ import { nodeFromDeltaV, type Ship } from './ship';
 import type { Body } from './system';
 import {
   aimAt, aimAtPad, bodyFrame, deorbitTiming, guideAscent, guideDescent, inertialToFixed, latLon, minSafeOrbitHeight,
-  noseOf, padLatLon, planAscent, pointFrame, rangeBearing, surfaceReadout, toLocal,
+  guideHoverTo, noseOf, padLatLon, planAscent, pointFrame, rangeBearing, surfaceReadout, toLocal,
   type Aim, type AscentPhase, type AscentPlan, type DescentPhase, type DescentPlan, type Ground, type Pad, type SurfaceSite, type TerrainRange,
 } from './surface';
 import { airLimits, anchorsHold, descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
@@ -44,6 +44,7 @@ import { heritageRefusal } from './apollo11';
 import { clampRefusal } from './grapple';
 import { AIR_RULES, G0, MATERIALS, SUTTON_GRAVES, airOf, density } from './aero';
 import { gridEnd } from './airflight';
+import { baseOf, deckOf, deckRefusal, levelOfSite, sideApproach, type DeckLevel, type Float } from './aerostat';
 
 const STEFAN = 5.670374e-8;
 import { airSeverity, type AirRating } from './worldground';
@@ -119,7 +120,15 @@ export function parkedAt(bodyId: string, lat: number, lon: number): string | nul
 // ---------- the autopilot ----------
 
 export type SurfaceTarget = { kind: 'pad'; site: string; pad: string } | { kind: 'point'; lat: number; lon: number };
-export type SurfacePhase = 'align' | DescentPhase | AscentPhase | HoverPhase | EntryPhase | AirAscentPhase;
+/** slide: hovering along a path of points (a floating station's decks: Aim.side). */
+export type SurfacePhase = 'align' | DescentPhase | AscentPhase | HoverPhase | EntryPhase | AirAscentPhase | 'slide';
+
+/** A hover path (SurfacePilot, Aim.side): points in the aim's local axes (m east, north; z her feet's height over the aim's ground), each with its tolerance, m; then the terminal descent, or the climb's rise. */
+export interface HoverPath {
+  pts: { x: number; y: number; z: number; tol: number }[];
+  i: number;
+  then: 'terminal' | 'rise';
+}
 
 /**
  * Does a landing here fly an entry (entry.ts) rather than a powered descent
@@ -161,6 +170,8 @@ export interface SurfacePilotSnap {
   entry?: { alpha: number; bank: BankState; planned: boolean; tf: number | null; k?: number; glide?: number };
   /** A climb through air (entry.ts guideAirAscent). */
   airAscent?: Omit<AirAscentPlan, 'body'>;
+  /** A hover path being flown (a floating station's decks). */
+  path?: HoverPath;
 }
 
 /** Seconds between control decisions under power. */
@@ -173,6 +184,13 @@ const EQUATORIAL = 0.2 * Math.PI / 180;
 export const TRACK_MISS = 2000;
 /** The largest plane change the autopilot will plan to bring a ground track over a point (not a base: any for those), rad. */
 const MAX_PLANE_CHANGE = 10 * Math.PI / 180;
+/**
+ * From a floating station's deck (sim/aerostat.ts) the climb's pitch schedule
+ * runs this far over the deck before the burn takes over, m (from the ground,
+ * ENTRY.turnTop's 10 km): she starts in air as thick as a low Earth sky but
+ * slow, and must be well up and over before the burn's steering can take her.
+ */
+export const DECK_TURN_TOP = 35e3;
 /** Default height of the orbit the ascent makes for, m above the mean radius (at least 10 km above the safe height). */
 export const ASCENT_HEIGHT = 50e3;
 
@@ -186,15 +204,46 @@ const len = (a: Vec3) => Math.hypot(a.x, a.y, a.z);
 const unit = (a: Vec3) => { const m = len(a) || 1; return vec3(a.x / m, a.y / m, a.z / m); };
 const add = (a: Vec3, b: Vec3) => vec3(a.x + b.x, a.y + b.y, a.z + b.z);
 const mul = (a: Vec3, k: number) => vec3(a.x * k, a.y * k, a.z * k);
+const sub = (a: Vec3, b: Vec3) => vec3(a.x - b.x, a.y - b.y, a.z - b.z);
+
+/**
+ * The way out from a floating station's deck where she stands (Aim.side):
+ * up to her hover height, across to the nearest landing spot (inside the
+ * rim, clear of the lines), out from under the deck above to the point
+ * beside the stack; the aim is that spot, with its side approach.
+ */
+export function deckExit(f: Float, lv: DeckLevel, lat: number, lon: number): { aim: Aim; path: HoverPath } {
+  const site = lv.site;
+  const rb = rangeBearing(site.lat, site.lon, lat, lon, site.groundRadius);
+  const e0 = rb.range * Math.sin(rb.bearing * D), n0 = rb.range * Math.cos(rb.bearing * D);
+  let pad = site.pads[0];
+  for (const p of site.pads) if (Math.hypot(p.east - e0, p.north - n0) < Math.hypot(pad.east - e0, pad.north - n0)) pad = p;
+  const sa = sideApproach(f, lv, pad);
+  const aim: Aim = { ...aimAtPad(site, pad), gate: sa.gate, side: { via: sa.via, hover: sa.hover, climb: sa.climb } };
+  const path: HoverPath = {
+    pts: [{ x: e0 - pad.east, y: n0 - pad.north, z: sa.hover, tol: 4 }, { x: 0, y: 0, z: sa.hover, tol: 6 }, { ...sa.via, z: sa.hover, tol: 8 }],
+    i: 0, then: 'rise',
+  };
+  return { aim, path };
+}
 
 /** Where a target is, and what to call it. */
 export function resolveTarget(target: SurfaceTarget, body: Body, ship: Ship): { aim: Aim; name: string } {
   if (target.kind === 'pad') {
-    const s0 = siteById(target.site);
+    // A floating station's deck (sim/aerostat.ts): its site, in the deck frame `body` turns with.
+    const deck = deckOf(body);
+    const lv = deck ? levelOfSite(deck, target.site) : null;
+    const s0 = lv ? lv.site : siteById(target.site);
     const site = s0 && s0.body === body.def.id ? s0 : undefined;
     const pad = site?.pads.find((p) => p.id === target.pad);
     if (!site || !pad) throw new Error(`No pad ${target.pad} at ${target.site} on ${body.def.name}`);
-    return { aim: aimAtPad(site, pad), name: `${site.name} pad ${pad.id}` };
+    const aim = aimAtPad(site, pad);
+    // A deck: in from the side (Aim.side), the airbrake ending beside the stack, over the top deck.
+    if (deck && lv) {
+      const sa = sideApproach(deck, lv, pad);
+      return { aim: { ...aim, gate: sa.gate, side: { via: sa.via, hover: sa.hover, climb: sa.climb } }, name: `${site.name} spot ${pad.id}` };
+    }
+    return { aim, name: `${site.name} pad ${pad.id}` };
   }
   const ground = ship.groundOf(body);
   const aim = ground ? aimAt(target.lat, target.lon, ground) : { lat: target.lat, lon: target.lon, groundRadius: body.def.radius };
@@ -254,6 +303,8 @@ export class SurfacePilot {
   private aligns = 0;
   /** On a small rock (landings.ts anchorsHold): the hover guidance's plan (rockpilot.ts) instead of a descent orbit. */
   private hover: HoverPlan | null = null;
+  /** A hover path (Aim.side: in under a floating station's deck, or out from it). */
+  private path: HoverPath | null = null;
   /** For a clamp: the line she comes down along. */
   private line: 'radial' | 'axis' = 'radial';
   /** A landing through air (entry.ts): trim angle, bank guidance, deorbit planned yet, airbrake arrival time. */
@@ -303,12 +354,13 @@ export class SurfacePilot {
    */
   static land(ship: Ship, body: Body, target: SurfaceTarget): SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
-    if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
+    if (ship.parent !== baseOf(body)) throw new Error(`Not near ${body.def.name}`);
     if (ship.landed) throw new Error('Already down: lift off first');
     if (ship.docked) throw new Error('Undock first');
     if (ship.noLanding) throw new Error(ship.noLanding);
     if (ship.carrying) throw new Error(cradleRefusal(ship.carrying, 'a landing'));
-    const refused = autopilotRefusal(body, ship.accel, ship.airRating);
+    const deck = deckOf(body);
+    const refused = deck ? deckRefusal(ship, deck) : autopilotRefusal(body, ship.accel, ship.airRating);
     if (refused) throw new Error(refused);
     const ground = ship.groundOf(body);
     if (!ground) throw new Error(`No ground model for ${body.def.name}`);
@@ -435,7 +487,7 @@ export class SurfacePilot {
    */
   static clamp(ship: Ship, body: Body, target: { lat: number; lon: number }, line: 'radial' | 'axis' = 'radial'): SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
-    if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
+    if (ship.parent !== baseOf(body)) throw new Error(`Not near ${body.def.name}`);
     if (ship.landed?.clamped) throw new Error('Already clamped on: let go first (u)');
     if (ship.landed) throw new Error('Standing on her legs: lift off first, then come down nose first');
     if (ship.docked) throw new Error('Undock first');
@@ -457,10 +509,11 @@ export class SurfacePilot {
   /** Climb to a round orbit `height` above the mean radius (from the ground, or as an abort from low flight). */
   static ascend(ship: Ship, body: Body, height = ASCENT_HEIGHT): SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
-    if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
+    if (ship.parent !== baseOf(body)) throw new Error(`Not near ${body.def.name}`);
     if (ship.docked) throw new Error('Undock first');
     if (ship.carrying) throw new Error(cradleRefusal(ship.carrying, 'a lift-off'));
-    const refused = autopilotRefusal(body, ship.accel, ship.airRating);
+    const deck = deckOf(body);
+    const refused = deck ? deckRefusal(ship, deck) : autopilotRefusal(body, ship.accel, ship.airRating);
     if (refused) throw new Error(refused.replace('fly her down by hand', 'fly her up by hand'));
     if (anchorsHold(body.def)) {
       // A small rock: up her own axis clear of its long ends, then round into an orbit (rockpilot.ts).
@@ -489,8 +542,11 @@ export class SurfacePilot {
       // Through thick air the heat-limited climb costs more (Earth: 9.5-9.6 km/s measured, entry.test.ts);
       // through deep air, the slow climb at her terminal speed (Titan, the lighter: about 5.5 km/s; deepair.test.ts).
       const deep = deepAir(body) && climbsThroughAir(body, ship);
-      const need = deep ? deepClimbNeed(body, ship.aero.noseSub / (2 * ship.airMass), body.def.radius + h)
-        : fliesEntry(body, ship) ? 1.25 * Math.sqrt(body.def.mu / (body.def.radius + h)) + 100 : ascentNeed(body, h);
+      // From a floating station's deck, the way out from under the deck above first: hovering, at about 10 m/s, plus 20 s.
+      const lvl = deck ? deck.levels.find((l) => Math.abs(l.site.groundRadius - groundRadius) < 0.5) : undefined;
+      const exit = deck && lvl ? (body.def.mu / groundRadius ** 2) * ((deck.deckRadius + deck.approach.out) / 10 + 20) : 0;
+      const need = exit + (deep ? deepClimbNeed(body, ship.aero.noseSub / (2 * ship.airMass), body.def.radius + h)
+        : fliesEntry(body, ship) ? 1.25 * Math.sqrt(body.def.mu / (body.def.radius + h)) + 100 : ascentNeed(body, h));
       if (ship.dvLeft < need) throw new Error(`Not enough propellant to reach orbit: the climb takes about ${kms(need)}${deep ? ` (${body.def.name}'s deep air: a slow climb through it, drag and gravity both)` : ''}, she has ${kms(ship.dvLeft)}. Refuel here first (b), if there is a base`);
     } else {
       const ground = ship.groundOf(body);
@@ -512,8 +568,18 @@ export class SurfacePilot {
       const mat = MATERIALS[ship.skinOf('nose')];
       const heat = { air, k: SUTTON_GRAVES[air.gas], rn: ship.aero.rn.nose, qMax: ENTRY.climbHeat * mat.eps * STEFAN * Math.pow(Math.min(mat.Tmax, 1800), 4) };
       p.airAscent = { body, normal: pa.normal, radius: pa.radius, groundRadius, rise: 400, kick: AIR_KICK, gMax: ENTRY.gLimit, heat };
+      // From a floating station's deck: out from under the deck above to beside the stack (a hover path), then
+      // straight up clear above the envelopes, before pitching over.
+      const lv = deck && ship.landed ? deck.levels.find((l) => Math.abs(l.site.groundRadius - groundRadius) < 0.5) : undefined;
+      if (deck && lv && ship.landed) {
+        const ex = deckExit(deck, lv, ship.landed.lat, ship.landed.lon);
+        p.aim = ex.aim;
+        p.path = ex.path;
+        p.airAscent.rise = ex.aim.side!.climb;
+      }
       // Deep air (Titan): up through the thick of it no faster than her terminal speed, nose first.
       if (deepAir(body)) p.airAscent.deep = { k: ship.aero.noseSub / (2 * ship.airMass), cap: DEEP.climbCap, top: heightOfDensity(air, DEEP.climbRho) };
+      if (deck) p.airAscent.turnTop = DECK_TURN_TOP;
       p.name = `orbit ${(h / 1e3).toFixed(0)} km`;
       if (ship.landed) {
         ship.controls.main = 1;
@@ -538,6 +604,7 @@ export class SurfacePilot {
     const p = new SurfacePilot(ship, body, s.mode, s.target, s.phase);
     p.tf = s.tf ?? undefined;
     p.aligns = s.aligns;
+    if (s.path) p.path = { ...s.path, pts: s.path.pts.map((q) => ({ ...q })) };
     const ground = ship.groundOf(body);
     if (s.mode === 'clamp') {
       if (!s.aim || !ground) throw new Error('clamp with no aim');
@@ -564,6 +631,7 @@ export class SurfacePilot {
       if (s.entry) p.entry = { alpha: s.entry.alpha, bank: { ...s.entry.bank }, planned: s.entry.planned, tf: s.entry.tf ?? undefined, k: s.entry.k, glide: s.entry.glide };
     } else if (s.airAscent) {
       p.airAscent = { body, ...s.airAscent, normal: { ...s.airAscent.normal } };
+      if (s.aim) p.aim = { ...s.aim };
       p.name = `orbit ${((s.airAscent.radius - body.def.radius) / 1e3).toFixed(0)} km`;
     } else {
       if (!s.ascent) throw new Error('ascent with no plan');
@@ -585,7 +653,43 @@ export class SurfacePilot {
       ...(this.mode === 'clamp' ? { line: this.line } : {}),
       ...(this.entry ? { entry: { alpha: this.entry.alpha, bank: { ...this.entry.bank }, planned: this.entry.planned, tf: this.entry.tf ?? null, k: this.entry.k ?? 1, ...(this.entry.glide !== undefined ? { glide: this.entry.glide } : {}) } } : {}),
       ...(this.airAscent ? { airAscent: (({ body: _b, ...rest }) => ({ ...rest, normal: { ...rest.normal } }))(this.airAscent) } : {}),
+      ...(this.path ? { path: { ...this.path, pts: this.path.pts.map((q) => ({ ...q })) } } : {}),
     };
+  }
+
+  /**
+   * One step along a hover path (Aim.side; surface.ts guideHoverTo): the main
+   * drive holds her up and leans her along, the attitude thrusters idle. At
+   * the last point the terminal descent (landing) or the climb's rise
+   * (lift-off) takes over.
+   */
+  private pathStep(t: number): void {
+    const ship = this.ship, c = ship.controls, P = this.path!, aim = this.aim!;
+    const pt = P.pts[P.i];
+    const s = { t: ship.t, r: { ...ship.r }, v: { ...ship.v }, nose: noseOf(ship.q), drag: ship.airNow ? { ...ship.airNow.accel } : undefined };
+    const cmd = guideHoverTo(this.body, aim, vec3(pt.x, pt.y, pt.z), ship.gearNow, ship.accelNow, s, pt.tol);
+    if (cmd.done && !ship.landed) {
+      P.i++;
+      if (P.i >= P.pts.length) {
+        this.path = null;
+        this.phase = P.then;
+      }
+      return;
+    }
+    this.phase = 'slide';
+    this.steer(cmd.dir);
+    c.main = cmd.throttle;
+    c.thrust.x = c.thrust.y = c.thrust.z = 0;
+    // Legs out, once the air's push is low enough not to tear them off (aero.ts AIR_RULES.tearQ).
+    ship.gear = !((ship.airNow?.q ?? 0) > 0.5 * AIR_RULES.tearQ);
+    this.idle = 0;
+    const leg = P.then === 'terminal' ? ['down beside the stack', 'down to the deck\'s height', 'in under the deck above'] : ['up off the deck', 'across the deck', 'out from under the deck above'];
+    this.status = `${this.mode === 'ascend' ? 'Lift-off' : this.name}: ${leg[Math.min(P.i, leg.length - 1)]}, ${cmd.off.toFixed(0)} m to go`;
+    this.tickTo(t, SURFACE_TICK);
+    if (ship.landed && this.mode === 'land') {
+      this.phase = 'down';
+      this.finish(ship.touchdown ? `Down: ${ship.touchdown.reason}` : `Down at ${this.name}`);
+    }
   }
 
   /**
@@ -640,6 +744,10 @@ export class SurfacePilot {
       }
       if (this.hover) {
         this.hoverStep(t);
+        continue;
+      }
+      if (this.path) {
+        this.pathStep(t);
         continue;
       }
       if (this.entry && (this.phase === 'entry-plan' || this.phase === 'entry' || this.phase === 'airbrake')) {
@@ -768,7 +876,7 @@ export class SurfacePilot {
       // Deep air, slow: the glide law every tick (entry.ts glideSteer), in place of the predictor.
       const glide = deep && !!air && V < ENTRY.vLate;
       if (glide) {
-        const stop = gear.foot + brakeHeight(Math.max(0, -air!.vUp), Math.min(len(air!.accel), 3 * (body.def.mu / (rm * rm))), ENTRY.brakeShare * ship.accelNow - body.def.mu / (rm * rm));
+        const stop = gear.foot + brakeHeight(Math.max(0, -air!.vUp), Math.min(len(air!.accel), 3 * (body.def.mu / (rm * rm))), ENTRY.brakeShare * ship.accelNow - body.def.mu / (rm * rm), aim.gate);
         const gl = glideSteer(body, aim, this.entryVehicle().ctx.air, s, air!.accel, Math.min(stop, 2000));
         run.bank.cmd = gl.sigma;
         run.bank.solved = ship.t;
@@ -788,7 +896,7 @@ export class SurfacePilot {
       const aD = air ? len(air.accel) : 0;
       if (air && (aD <= 1.05 * g || hFeet < 3000)) {
         const fall = Math.max(0, -air.vUp);
-        if (hFeet <= brakeHeight(fall, Math.min(aD, 3 * g), ENTRY.brakeShare * ship.accelNow - g)) {
+        if (hFeet <= brakeHeight(fall, Math.min(aD, 3 * g), ENTRY.brakeShare * ship.accelNow - g, aim.gate)) {
           this.phase = 'airbrake';
           ship.setTrim(null);
           ship.setFree(true);
@@ -814,6 +922,14 @@ export class SurfacePilot {
     const drag = ship.airNow ? { ...ship.airNow.accel } : vec3();
     const cmd = guideAirBrake(body, aim, gear, ship.accelNow, s, drag);
     if (cmd.hGate < 2) {
+      // From the side (a floating station's decks): hold over the point beside the stack, down to her deck's height, in under the deck above, then down.
+      const sd = aim.side;
+      if (sd) {
+        const hNow = Math.max(sd.hover, dot(sub(ship.r, pointFrame(body, aim.lat, aim.lon, aim.groundRadius, ship.t).origin), unit(ship.r)) - gear.foot);
+        this.path = { pts: [{ ...sd.via, z: hNow, tol: 40 }, { ...sd.via, z: sd.hover, tol: 8 }, { x: 0, y: 0, z: sd.hover, tol: 3 }], i: 0, then: 'terminal' };
+        this.phase = 'slide';
+        return;
+      }
       this.phase = 'terminal';
       return;
     }

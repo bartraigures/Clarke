@@ -4,7 +4,9 @@
 import { reachOf } from './sim/carrier';
 import * as THREE from 'three/webgpu';
 import { apoapsis, elementsFromState, hyperbolaSpan, periapsis, periapsisTime, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
-import { AU, J2000_UNIX, SOL, type BodyDef, type BodyKind } from './sim/sol';
+import { AU, J2000_UNIX, SOL, SOL_FLOATS, type BodyDef, type BodyKind } from './sim/sol';
+import { deckBody, deckGround, deckOf, deckRefusal, deckToBodyLon, floatLatLon, floatsIn, levelOfSite, sizeOf, type Float } from './sim/aerostat';
+import { buildAerostat } from './render/aerostat';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
 import { NOSE_TIP, Ship, airWarpRate, findEvent, predict, type Patch } from './sim/ship';
@@ -661,6 +663,8 @@ const grounds = new Map<string, Ground>(), smoothGrounds = new Map<string, Groun
  * none (atmospheres, giants, lumpy rocks: the old smooth-ball rule then holds).
  */
 function groundFor(b: Body): Ground | null {
+  const deck = deckOf(b);
+  if (deck) return deckGroundOf(deck, b.def.radius);
   const id = b.def.id;
   if (!TERRAIN_BODIES.has(id)) return generatedGround(b.def);
   const g = grounds.get(id);
@@ -678,6 +682,30 @@ function groundFor(b: Body): Ground | null {
   if (!sg) smoothGrounds.set(id, (sg = smoothGround(b, levelledFor(id))));
   return sg;
 }
+// Floating stations (sim/aerostat.ts; sol.ts SOL_FLOATS): Sol's, with their figures against their worlds.
+// Each world with one has its ground in that station's deck frame (Ship.frameOf): the deck is a pad there.
+// Their decks are sized for the landers that may use them: every class built for thick air on a reaction drive.
+const floats: Float[] = floatsIn(SOL, SOL_FLOATS, Object.values(SHIP_CLASSES).filter((c) => c.airRating === 'thick' && c.fixedThrust).map((c) => sizeOf(c, c.name)));
+const deckGrounds = new Map<string, Ground>();
+function deckGroundOf(f: Float, R: number): Ground {
+  let g = deckGrounds.get(f.def.id);
+  if (!g) deckGrounds.set(f.def.id, (g = deckGround(f, R)));
+  return g;
+}
+/** The floating station of a body (the real body or its deck view), or null. */
+const floatOn = (b: Body): Float | null => deckOf(b) ?? (sys.has(b.def.id) && sys.get(b.def.id) === b ? floats.find((f) => f.body === b.def.id) ?? null : null);
+/** A body as the ground code sees it: the deck frame of its floating station, if it has one (sim/aerostat.ts deckBody). */
+function surfOf(b: Body): Body {
+  if (deckOf(b)) return b;
+  const f = floatOn(b);
+  return f ? deckBody(b, f) : b;
+}
+/** A landing site by id: a base on the ground, or a floating station's deck. */
+const siteFor = (id: string): SurfaceSite | undefined => siteById(id) ?? floats.map((f) => levelOfSite(f, id)).find((l) => l)?.site;
+/** The floating station whose deck (any level) this site is, if it is one. */
+const floatOfSite = (site: SurfaceSite): Float | null => floats.find((f) => f.levels.some((l) => l.site === site)) ?? null;
+/** Every deck of every floating station, as landing sites. */
+const deckSites = (): SurfaceSite[] => floats.flatMap((f) => f.levels.map((l) => l.site));
 /** True while a body's real ground is still on its way. */
 const groundPending = (b: Body) => TERRAIN_BODIES.has(b.def.id) && !grounds.has(b.def.id);
 
@@ -1262,6 +1290,12 @@ const tradeSites: StationSite[][] = [];
   const solSites = systemSites({ defs: SOL });
   registerSites(solSites);
   const markets = solSites.map((s) => siteMarket(s, SOL));
+  tradeSites.push(markets);
+  addSites(econ, markets);
+}
+// Floating stations (sim/aerostat.ts): markets like the stations' (sim/trade.ts SOL_TABLE).
+{
+  const markets: StationSite[] = floats.map((f) => ({ id: f.def.id, name: f.def.name, system: 'sol', distancePc: 0, parent: SOL.find((d) => d.id === f.body), carrier: false }));
   tradeSites.push(markets);
   addSites(econ, markets);
 }
@@ -2314,12 +2348,16 @@ const plan = createPlanPanel(ship, {
 
 /** The parking orbit for a surface site, m over its body's mean radius: 50 km, or higher over tall peaks (sim/landings.ts descentFor). */
 function siteOrbit(site: SurfaceSite): number {
-  return descentFor(sys.get(site.body), site.groundRadius, ship.accel).orbit;
+  return descentFor(surfOf(sys.get(site.body)), site.groundRadius, ship.accel).orbit;
 }
 
 /** Go to a surface site: by the ordinary autopilot to a low orbit round its body, then down on a free pad. */
 function goToSite(site: SurfaceSite, mode: PlanMode) {
   const body = sys.get(site.body);
+  // A floating station's deck: landers only (sim/aerostat.ts deckRefusal: torch drives keep out of its air).
+  const deck = floatOfSite(site);
+  const noDeck = deck ? deckRefusal(ship, deck) : null;
+  if (noDeck) return void say(noDeck, 9000);
   const arrival = { altitude: siteOrbit(site), land: site.id };
   if (away()) {
     if (cross.carrier) return void say('Berthed on a carrier under way: choose a star, Sol, or stop');
@@ -2358,7 +2396,8 @@ function goToSite(site: SurfaceSite, mode: PlanMode) {
   // Already round it in a low, round orbit: straight down. Otherwise the transfer first.
   if (ship.parent === body) {
     try {
-      surface = SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: choosePad(site, ship, body)?.id ?? '' });
+      const sb = deck ? surfOf(body) : body;
+      surface = SurfacePilot.land(ship, sb, { kind: 'pad', site: site.id, pad: choosePad(site, ship, sb)?.id ?? '' });
       return void say(surface.status);
     } catch {
       surface = null;
@@ -2783,6 +2822,7 @@ let attitudeSet = false;
 // Packet's legs, the keys, the HUD lines and landing display, the landing
 // autopilot's place in the frame, and the station services of a pad.
 ship.groundOf = groundFor;
+ship.frameOf = surfOf;
 ship.obstacle = (body, lat, lon) => parkedAt(body, lat, lon) ?? heritageObstacle(body, lat, lon);
 /** The landing (or lift-off) autopilot, while it has the ship. */
 let surface: SurfacePilot | null = null;
@@ -3106,19 +3146,28 @@ const fmtLatLon = (lat: number, lon: number) =>
 function landingSites(): SurfaceSite[] {
   if (cross.ship) return [];
   const H = here();
-  return knownSites().filter((s) => sysOf(sys.get(s.body)) === H);
+  return [...knownSites(), ...deckSites()].filter((s) => sysOf(sys.get(s.body)) === H);
 }
-/** The site and pad she stands on, if she is landed on a pad. */
+/** The site and pad she stands on, if she is landed on a pad (or on a floating station's deck: its nearest pad). */
 function landedPad(): { site: SurfaceSite; pad: Pad } | null {
   const L = ship.landed;
   if (!L) return null;
-  const on = padAt(L.lat, L.lon, L.body, ship.gearNow.span, sitesOn(L.body));
-  return on ? { site: on.site, pad: on.pad } : null;
+  const deck = L.deck ? floats.find((f) => f.def.id === L.deck) : null;
+  // On a floating station: the deck she stands on (by its height), its spot under her, or its first.
+  const lv = deck ? deck.levels.find((l) => Math.abs(l.site.groundRadius - L.groundRadius) < 0.5) ?? deck.levels[0] : null;
+  const on = padAt(L.lat, L.lon, L.body, ship.gearNow.span, lv ? [lv.site] : sitesOn(L.body));
+  if (on) return { site: on.site, pad: on.pad };
+  // Down on the deck between the spots: still aboard, and the station's services are hers.
+  if (lv) return { site: lv.site, pad: lv.site.pads[0] };
+  return null;
 }
 /** Landed on a pad of a base: its market and yard, as tradeUi's dockedAt sees a station. */
 function landedMarket() {
   const lp = landedPad();
   if (!lp || away()) return null;
+  // A floating station's decks share its market (its id).
+  const deck = ship.landed?.deck ? floats.find((f) => f.def.id === ship.landed!.deck) : null;
+  if (deck) return { id: deck.def.id, name: deck.def.name, body: `in ${ship.parent.def.name}'s air, ${lp.site.name.replace(`${deck.def.name} `, '')}, spot ${lp.pad.id}`, system: here().name };
   return { id: lp.site.id, name: lp.site.name, body: `on the ${ship.parent.def.name}, pad ${lp.pad.id}`, system: here().name };
 }
 
@@ -3153,9 +3202,9 @@ function startSurface(make: () => SurfacePilot): string {
 
 /** Down on a free pad: of the site given, or the nearest base on the body she orbits. */
 function landAtPad(siteId?: string, padId?: string): string {
-  const body = ship.parent;
+  const body = surfOf(ship.parent);
   const ll = inertialLatLon();
-  const site = siteId ? siteById(siteId) : [...sitesOn(body.def.id)]
+  const site = siteId ? siteFor(siteId) : [...sitesOn(body.def.id), ...floats.filter((f) => f.body === body.def.id).map((f) => f.site)]
     .sort((a, b) => Math.hypot(a.lat - ll.lat, a.lon - ll.lon) - Math.hypot(b.lat - ll.lat, b.lon - ll.lon))[0];
   if (!site || site.body !== body.def.id) {
     const m = site ? `${site.name} is on ${sys.get(site.body).def.name}: choose it in the autopilot's Go to list` : `No base on ${body.def.name}`;
@@ -3232,8 +3281,9 @@ function landAt(lat: number, lon: number): string {
 }
 function climbToOrbit(heightKm?: number): string {
   if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
-  if (!ship.landed && !groundFor(ship.parent)) return say('Not near any ground'), 'Not near ground';
-  return startSurface(() => SurfacePilot.ascend(ship, ship.parent, heightKm === undefined ? undefined : heightKm * 1e3));
+  const body = surfOf(ship.parent);
+  if (!ship.landed && !groundFor(body)) return say('Not near any ground'), 'Not near ground';
+  return startSurface(() => SurfacePilot.ascend(ship, body, heightKm === undefined ? undefined : heightKm * 1e3));
 }
 /** Lift off by hand: hand control, the drive at half again her weight; the pilot takes it from there. */
 function liftOffByHand(): void {
@@ -3339,11 +3389,11 @@ const surfaceHoldsTime = () => groundPending(ship.parent) && (ship.free || !!sur
 
 /** Each frame, after the ship has moved: the landing figures, touchdown news, the legs. */
 function updateSurface(dt: number): void {
-  const b = ship.parent;
+  const b = surfOf(ship.parent);
   const ground = cross.ship ? null : groundFor(b);
   sread = null;
   if (ground && !ship.crashed && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - b.def.radius < 100e3) {
-    sread = surfaceReadout(b, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accelNow, gear: ship.gearNow, sites: sitesOn(b.def.id) });
+    sread = surfaceReadout(b, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accelNow, gear: ship.gearNow, sites: deckOf(b) ? deckOf(b)!.levels.map((l) => l.site) : sitesOn(b.def.id) });
   }
   const td = ship.touchdown;
   if (td && td.t !== lastTouchdown) {
@@ -3368,10 +3418,36 @@ function updateSurface(dt: number): void {
   setLegDeploy(legs, legDeploy);
 }
 
+/** The floating stations' models (render/aerostat.ts: placeholders), made when first within 400 km. */
+const floatModels = new Map<string, THREE.Group>();
+/** Put each floating station where the wind has carried it (its deck frame: sim/aerostat.ts deckBody), seen within 400 km. */
+function placeFloats(cx: number, cy: number, cz: number): void {
+  for (const f of floats) {
+    if (!sys.has(f.body)) continue;
+    const body = sys.get(f.body), fl = f.def.float!;
+    const fr = pointFrame(surfOf(body), fl.lat, fl.lon, body.def.radius + f.level, state.t);
+    const px = body.pos.x + fr.origin.x - cx, py = body.pos.y + fr.origin.y - cy, pz = body.pos.z + fr.origin.z - cz;
+    let m = floatModels.get(f.def.id);
+    if (cross.ship || sysOf(body) !== here() || Math.hypot(px, py, pz) > 400e3) {
+      if (m) m.visible = false;
+      continue;
+    }
+    if (!m) {
+      m = buildAerostat(f);
+      scene.add(m);
+      floatModels.set(f.def.id, m);
+    }
+    m.visible = true;
+    m.position.set(px, py, pz);
+    m.quaternion.set(fr.q[0], fr.q[1], fr.q[2], fr.q[3]);
+  }
+}
+
 /** Put each base where its site is, for a camera at (cx, cy, cz) (float64 here, small numbers to the GPU); seen within 400 km. */
 function placeSurface(cx: number, cy: number, cz: number): void {
   placePatch(cx, cy, cz); // the close-up ground under a low ship
   placeApollo(cx, cy, cz); // Tranquility Base
+  placeFloats(cx, cy, cz); // floating stations (sim/aerostat.ts)
   for (const site of knownSites()) {
     const body = sys.get(site.body);
     let base = bases.get(site.id);
@@ -3660,8 +3736,9 @@ function drawLanding(showDock: boolean): boolean {
   const show = !showDock && !!h && !starMap.open && (h.altitude < 30e3 || !!ship.landed);
   landDisplay.show(show);
   if (!show || !h) return false;
-  const b = ship.parent;
-  const marks = padMarks(sitesOn(b.def.id), b.def.id, padLatLon, (s, p) => !!PARKED[s]?.[p]);
+  const b = surfOf(ship.parent);
+  const deckHere = deckOf(b);
+  const marks = padMarks(deckHere ? deckHere.levels.map((l) => l.site) : sitesOn(b.def.id), b.def.id, padLatLon, (s, p) => !!PARKED[s]?.[p]);
   if (surface?.aim && surface.mode === 'land') marks.push({ lat: surface.aim.lat, lon: surface.aim.lon, label: 'aim', radius: 20, kind: 'aim' });
   // Tranquility Base and its protected ring.
   if (b.def.id === 'moon' && Math.abs(h.lat - EAGLE.lat) < 2 && Math.abs(h.lon - EAGLE.lon) < 2) {
@@ -3676,7 +3753,7 @@ function drawLanding(showDock: boolean): boolean {
     throttle: ship.controls.main, accel: ship.accelNow, g, gear: ship.gear, hold: ship.controls.hold,
     leanEast: deg(nose.x * l.east.x + nose.y * l.east.y + nose.z * l.east.z),
     leanNorth: deg(nose.x * l.north.x + nose.y * l.north.y + nose.z * l.north.z),
-    landed: L ? (L.clamped ? `clamped nose-first, ${fmtLatLon(L.lat, L.lon)}  u: let go` : lp ? `on ${lp.site.name} pad ${lp.pad.id}  b: services` : `on open ground, ${fmtLatLon(L.lat, L.lon)}`) : null,
+    landed: L ? (L.clamped ? `clamped nose-first, ${fmtLatLon(L.lat, L.lon)}  u: let go` : L.deck && lp ? `on the deck of ${lp.site.name}  b: services` : lp ? `on ${lp.site.name} pad ${lp.pad.id}  b: services` : `on open ground, ${fmtLatLon(L.lat, L.lon)}`) : null,
     auto: surface?.status ?? null,
     note: performance.now() < flight.noteUntil ? flight.note : '',
     bodyRadius: b.def.radius,
@@ -6576,7 +6653,7 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
   const sp = s.surface;
   if (sp && !ship.crashed && !cross.ship && sp.body === ship.parent.def.id) {
     try {
-      surface = SurfacePilot.restore(ship, ship.parent, sp);
+      surface = SurfacePilot.restore(ship, surfOf(ship.parent), sp);
     } catch {
       surface = null;
     }
@@ -7719,6 +7796,39 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
   last: () => lastShipHit,
 };
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
+// Floating stations (sim/aerostat.ts; docs/giants.md G5): figures, and the Lighter down to the deck.
+(window as unknown as { space: Record<string, unknown> }).space.aerostat = {
+  /** A floating station's figures now (default the first: Leeway Float at Venus): level, air, lift margin, where it is, the wind. */
+  info: (id?: string) => {
+    const f = id ? floats.find((x) => x.def.id === id) : floats[0];
+    if (!f) return `No floating station ${id ?? ''}`;
+    const at = floatLatLon(f, state.t);
+    return {
+      id: f.def.id, name: f.def.name, body: f.body, gas: f.gas,
+      levelKm: +(f.level / 1e3).toFixed(3), deckKm: +(f.deckHeight / 1e3).toFixed(3),
+      pressureBar: +(f.pressure / 1e5).toFixed(3), temperatureK: +f.temperature.toFixed(1),
+      massT: f.mass / 1000, envelopes: f.count, envelopeDiameterM: 2 * f.envelope, liftKgM3: +f.lift.toFixed(4),
+      liftMarginT: Math.round(f.margin / 1000), liftMarginPct: +(100 * f.marginShare).toFixed(1),
+      oneEnvelopeLost: { levelKm: +(f.levelOneLost / 1e3).toFixed(3), liftMarginT: Math.round(f.marginOneLost / 1000) },
+      liftMN: +(f.liftN / 1e6).toFixed(0), envelopeVolumeKm3: +(f.volume / 1e9).toFixed(3), swayPeriodIfPendulumS: Math.round(f.swayPeriod),
+      decks: f.levels.map((l) => ({ site: l.site.id, heightKm: +(l.height / 1e3).toFixed(3), pressureBar: +(l.pressure / 1e5).toFixed(3), temperatureK: +l.temperature.toFixed(1) })),
+      stack: { clearM: f.stack.clear, spacingM: f.stack.spacing, deckDiameterM: 2 * f.deckRadius, spotRadiusM: f.stack.padRadius, openingM: +f.stack.opening.toFixed(0), sizedFor: f.stack.tallest.name, fits: f.stack.fit },
+      bobPeriodS: +((2 * Math.PI) / f.omega).toFixed(0),
+      lat: at.lat, lon: +at.lon.toFixed(4), windMs: +f.wind.toFixed(1), driftDays: +(f.period / 86400).toFixed(2),
+      deckFrame: { lat: f.site.lat, lon: f.site.lon, venusLon: +deckToBodyLon(f, f.site.lon, state.t).toFixed(4) },
+      landed: ship.landed?.deck === f.def.id,
+    };
+  },
+  /** From a low orbit round its world: down onto a deck (the entry guidance, as space.air.land), from the side: level 1 (top) to 5; id the station's (default the first). */
+  land: (level = 1, id?: string) => landAtPad((id ? floats.find((x) => x.def.id === id) : floats[0])?.levels[level - 1]?.site.id ?? 'none'),
+  /** Go to it from anywhere (the autopilot to a low orbit round its world, then down to the deck). Landers only. */
+  goto: (id?: string, mode: PlanMode = 'now') => {
+    const f = id ? floats.find((x) => x.def.id === id) : floats[0];
+    if (!f) return `No floating station ${id ?? ''}`;
+    goToSite(f.site, mode);
+    return auto.status || surface?.status || 'Going';
+  },
+};
 /** window.space.memory(): JS heap (Chrome), GPU objects, and the CPU copies let go after upload (render/release.ts), MB. */
 (window as unknown as { space: Record<string, unknown> }).space.memory = () => {
   const mb = (n: number) => Math.round(n / 1048576);

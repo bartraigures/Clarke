@@ -23,7 +23,7 @@ import { surfaceRadius } from './spheroid';
 import type { BodyDef } from './sol';
 import type { Body } from './system';
 import {
-  FACES, MATERIALS, airHere, aeroForce, airTopRadius, coolSkin, faceHeating, heatDamage, loadDamage, newForce, scaleHeight, skinStep, trimAxes,
+  FACES, MATERIALS, addWind, airHere, aeroForce, airTopRadius, coolSkin, faceHeating, heatDamage, loadDamage, newForce, scaleHeight, skinStep, trimAxes,
   G0, SKIN_COLD, AIR_RULES,
   type AeroForce, type AeroShape, type Air, type AirHere, type AirTrim, type Face, type Material,
 } from './aero';
@@ -95,12 +95,18 @@ export function quatOf(nose: Vec3, z: Vec3): Quat {
   return qFromAxes(nose, y, zz);
 }
 
-/** Velocity through the air: v - w x r. */
+const windS = vec3();
+/** Velocity through the air: v - w x r, less the air record's zonal wind if it has one (aero.ts addWind). */
 function airRel(ctx: AirCtx, r: Vec3, v: Vec3, out: Vec3): Vec3 {
   const w = ctx.w;
   out.x = v.x - (w.y * r.z - w.z * r.y);
   out.y = v.y - (w.z * r.x - w.x * r.z);
   out.z = v.z - (w.x * r.y - w.y * r.x);
+  if (ctx.air.wind) {
+    windS.x = windS.y = windS.z = 0;
+    addWind(ctx.air, w, r, windS);
+    out.x -= windS.x; out.y -= windS.y; out.z -= windS.z;
+  }
   return out;
 }
 
