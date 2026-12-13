@@ -1,6 +1,8 @@
 # Oceans under the ice: plan
 
-Status 2026-12-13: **plan and concept art only, nothing built.** Owner's idea: "there are moons with an icy surface and water oceans underneath. Surface base with tunnels through the ice to underwater base with a submarine!! Draw artwork and plan".
+Status 2026-12-13: **O0, O1 and O2 built (sim only, headless, with debug hooks and grey placeholders)**; see section 11 for what was built, the figures that came out and where this plan turned out wrong. Owner's idea: "there are moons with an icy surface and water oceans underneath. Surface base with tunnels through the ice to underwater base with a submarine!! Draw artwork and plan". On the concept art: "Beautiful design. Make sure they are rendered as beautifully in the game" (section 12).
+
+**Agreed (owner, 2026-12-13): the recommendations of section 10 as they stand.** Names smack, bell and well; Europa and Enceladus's south pole first; the bell plus the smack diving the shaft herself (no ramp); no visible life; no dose model, habitats always buried; smacks built, sold and hired only at under-ice stations; player wells later (O8); warp in water capped at x100; oceans over about 1,000 bar wait for a later deep boat.
 
 Figures marked *(game)* come from a throwaway script using the game's own data (`sol.ts` masses, radii and orbits; `worldground.ts` surface temperatures) and the generic rule in section 2. Published figures that are uncertain or that I could not check here are marked CHECK.
 
@@ -309,7 +311,7 @@ Made 2026-12-13 with `tools/concept.mjs` (prompts are in the `.txt` beside each)
 - **`art/concepts/ocean-under.png`**: under the ice. The station's white spheres and cylinders with truss legs into a blue, scalloped ceiling hung with ice, a big downward docking collar, and the smack rising beneath it. She has a white foam fairing with dark pressure hull showing, a bow with conical viewports, manipulator arms with a sample basket, a ducted propeller and a cruciform tail. Marine snow fills the floodlight beams. The best mood reference. Note: the ice is lit as if from above; in the game only floodlights light it.
 - **`art/concepts/ocean-smack.png`**: the smack's design sheet (side elevation and three-quarter view). A white foam fairing cut away to show three dark titanium spheres and a cylinder end to end (the crew sphere with viewports at the bow, machinery, the laboratory, the lock), paired external tanks low down, the docking skirt on top, a short fin with mast, tunnel thrusters, two manipulators with a sample skid, a ducted pump-jet with a cruciform tail. This is the reference for the model (O6).
 
-## 10. Open questions (only where the answer changes the build)
+## 10. Open questions (answered: the owner agreed every recommendation, 2026-12-13)
 
 1. **Names.** *Recommended: **smack** for the submarine (after the well smack), **bell** for the lift, **well** for the shaft.* Placeholders for the bases: *X Well* and *X Under*.
 2. **Which worlds in the first build?** *Recommended: Europa (the classic: a 241 bar ceiling, 1 h down the well) and Enceladus's south pole (a 3 bar ceiling, an 8-minute ride, vents within reach at about 50 bar).* Mimas and Dione next; the deep oceans wait for the deep smack.
@@ -320,3 +322,89 @@ Made 2026-12-13 with `tools/concept.mjs` (prompts are in the `.txt` beside each)
 7. **Where smacks come from:** *Recommended: built and sold only at under-ice station yards (she cannot fly), and hired by the day there.* Carrying one down in parts is just a line in her blurb.
 8. **Player wells (O8):** *Recommended: yes, as a long-term build, with a melt probe item (60 t, 1 GW, about 200,000 cr) and a well kit (lining, bell, hall) costing far more.* This is the owner's "tunnels as a long-term build".
 9. **Warp in water:** *Recommended: ×100 cap as in air, stopping on alarms.*
+
+## 11. Built: O0, O1, O2 (2026-12-13)
+
+Sim files and minimal wiring only; nothing drawn but two grey boxes. Tests: `ocean.test.ts`, `well.test.ts`, `hydro.test.ts` (32 tests).
+
+**O0, `sim/ocean.ts`** (and `OceanRecord` on `BodyDef` in `sol.ts`): records for Europa, Enceladus (thin spot: 3 km within 90 km of the south pole, easing to 25 km), Ganymede, Titan (brine `rho` 1,300), Callisto and Triton (`possible`), Mimas, Dione. Water density with salt and compression; the column's pressure integrated exactly (`columnPressure`, `columnDepth`); `icePressure`; `waterline`; `freezingPoint`; `shellAt`; `pressures`; the generic rule (`oceanRule`, `oceanOf`, with a seeded thin spot at a pole where tides make most of the heat); `wellRefusal` (shell up to 30 km, ceiling up to 500 bar, not `possible`); `wellSpot`; melting (`meltPerKg` with cp = 185 + 7.037 T), `boreCost`, `wellHeatLoss`.
+
+**O1, `sim/well.ts`**: a `Well` under every base of the new kind `'well'` (`SiteKind`, `BaseKind`): dry shaft, the hall (1 bar, 20 m headroom, 60 by 30 m) with a 40 m turning basin under its pool, wet shaft, foot; pressures and zones down it; the bell on a speed-limit profile (15 m/s dry, 2 m/s within 25 m of the hall's water, 5 m/s wet, 1 m/s²), its place a function of time only (`planRide`, `rideAt`, `bellGo`, `bellStop`: stop anywhere by hand). The under-ice station `X Under`: five 8 m titanium spheres in a row 24 m north of the shaft's mouth (so the shaft stays open for a smack), walls for the ceiling's pressure (SF 1.5, at least 20 mm), floats or hangs by the generic rule, two collars facing down, `COLLAR_CAPTURE` 0.3 m, 0.15 m/s, 4°, a smack yard. Markets: `StationSite.affinity` (new, used only by well heads and under-ice stations): the head sells water cheap, the station specimens; both buy food, medicines, machinery. Sol: **Ballast Well** on Europa (0°, 71.9° W, chosen by the generator like any base) and **Barque Well** on Enceladus (80° S, 30° E, put by hand; CHECK the longitude against the tiger stripes); a generated system gets one well head on the first landable world whose ocean a well can reach (over its thin spot).
+
+**O2, `sim/smack.ts` and `sim/hydro.ts`**: her figures from 14 parts plus a lead keel sized and slid along her to make her neutral and level with half-full tanks; RK4 on a 1/32 s grid of home time, whole steps only (the same dive at x1 and x100, bit for bit); Kirchhoff's equations with diagonal added mass and 0.3 of the Munk moment; buoyancy over seven hull points BG above her centre of gravity, each counting only what is under the hall's water; drag along and across, rotational drag; bow planes, stern planes, rudders; pump-jet (thrust line through her centre of gravity), tunnel and vertical thrusters fading with way; ballast pump (out against the sea with 1 MW); drop weights; the crush (`waterCrush`: warning at 90% of 500 bar, damage to 700, lost at 700); collisions against a distance field of the ice (keels, the station's melt dome), the floor, shaft, basin, hall and station spheres; hit damage 0.005 (v - 1)³.
+
+**Hooks `space.ocean`**: `records()`, `info(body, lat, lon)`, `wells()`, `well(id)`, `bell(to, id)` (`'head'`, `'hall'`, `'under'` or metres; shows a 5 x 5 x 8 m grey box), `stopBell()`, `dive(depth, {well, east, north, heading})` (a smack trimmed neutral `depth` m under the ice at the well's foot, default 60 m south of the shaft; a 32 x 6.4 x 6.4 m grey box, camera on her), `drive({throttle, planes, rudder, heave, sway, pump})`, `trim()`, `blow()`, `pose(heading, pitch, roll)`, `state()`, `look('smack'|'bell')`, `clear()`, `figures()`. Warp is held to x100 while a smack is in the water. Not saved (save v11 is O4).
+
+**Figures that came out**
+
+| | Europa (Ballast Well) | Enceladus (Barque Well) |
+|---|---|---|
+| Ice at the well | 20 km | 3.0 km |
+| Hall (water surface) down | 2,315 m | 1,152 m |
+| Wet shaft | 17.7 km | 1.85 km |
+| Pressure at the foot | 241 bar | 3.1 bar |
+| Water at the foot | 1,038 kg/m³, freezes at 269.5 K | 1,012 kg/m³, 272.3 K |
+| Bell, head to station | 62 min (3.0 to the hall) | 8.1 min (1.7 to the hall) |
+| Heating the wet shaft (1 year old) | 20 MW, 0.69 g of caloric a day | 1.6 MW, 0.06 g a day |
+| Boring it, 1 GW probe | 11.8 days, 0.41 kg | 1.8 days, 0.06 kg |
+| Station sphere | 87 mm wall, 181 t with fit-out, displaces 297 t: floats | 20 mm (minimum), floats |
+| Floor | about 1,220 bar, 70 km down | about 58 bar, 48 km down |
+
+The smack: 354 t dry (48 t of it a lead keel), 355 m³ displaced, 13.5 t of ballast for neutral (range 0-27 t covers both worlds and 15 km of depth drift), BG 0.55 m, spheres good for 734 bar; 5.1 m/s at 40% throttle, 8.1 m/s at full; turning circle about 130 m at 4 m/s; a 10° heel rights itself in under 15 s on Europa, several times slower on Enceladus.
+
+The rule (recalibrated, `RULE.tidal` 0.1213): shell / ocean, km: Europa 20 / 46, Enceladus 28 / 58, Ganymede 100 / 50 (ice floor), Callisto 97 / 74 (ice), Titan 98 / 60 (ice), Dione 144 / 74, Mimas 3.4 (misses: a young ocean), Triton and Pluto frozen through. Mimas would take a well by the rule's limits (25 km, 15 bar): the next world.
+
+**Where the plan turned out wrong**
+
+- **Section 4, the station's own heat:** 5 MW melts about 1,400 m³ of ice a day, not 1.4 (a slip of a thousand): about 25 m a year off an 80 m dome if it all went up. The station must dump its heat downwards into water that carries it away; that is now a design rule, not flavour.
+- **Section 5.3, buoyancy:** 1 t out of trim is 1.3 kN on Europa, not 13 kN (Enceladus's 113 N was right). She sinks at about 0.12 m/s on Europa and a third of that on Enceladus.
+- **Section 5.2, her mass:** from parts she is about 355 t, not 420 t. Spheres rated for 700 bar float on their own (32 t of titanium displacing 60 t), so she needs a lead keel, not much foam.
+- **Section 3.3, the smack in the shaft:** at 32 m long in a 12 m bore she must ride it nose up or nose down, and needs a turning basin under the hall's pool (40 m across and deep) to come level; and the station cannot sit under the shaft's mouth (the cutaway's layout), or it blocks her. The bell's rails dogleg to a hub sphere beside the mouth. The bell (5 m) and the smack (6.4 m) cannot pass in the 12 m bore.
+- **Figures:** the waterline is 2.32 km on Europa with a 1 bar hall (2.27 in section 3.1 used fresh-ish water); Enceladus's south polar floor is about 58 bar (not 50); Enceladus's bore takes 1.8 days (not one); Europa's floor about 1,220 bar.
+- Names: the generator drew "Barque" for Enceladus's well, which is also a ship class. Consider reserving class words in `worldground.ts` `RESERVED` (changes no Sol name; may rename some generated bases).
+
+## 12. Looking like the concepts (stages O3 and O6)
+
+The owner: "Beautiful design. Make sure they are rendered as beautifully in the game." Each picture below is listed with what the game must reproduce, how, and at what cost. Budgets: desktop 120 fps (8.3 ms a frame), iPhone 60 fps (16.7 ms, about a third of the desktop's GPU, textures under about 15 MB for the whole underwater set, registered with `render/membudget.ts`). Under the ice the scene is cheap by nature: no sky, no planet, no sun, no sun shadows, and nothing beyond about four attenuation lengths (100-160 m) need be drawn. Every light is a lamp the game knows about (the smack's six floodlights, the station's lamps and portholes), so every lit pixel has a source.
+
+### 12.1 `ocean-under.png` (the mood reference)
+
+| What it shows | How it will be made | Cost (desktop / phone) |
+|---|---|---|
+| **Water: near black, blue-teal where lit; things fade within tens of metres; reds die first** | Beer-Lambert per channel along each view ray (red about 0.35/m, green 0.06, blue 0.02, CHECK) plus scattering set by the record's `clarity`; applied in one full-screen pass from the depth buffer, after lighting and before bloom. A new `render/underwater.ts` pass; fx.ts must give it a slot before bloom (coordinate with whoever holds fx.ts then). The fog colour is not a constant: it is the in-scattered lamp light (next row), so unlit water stays black. | 0.3 ms / 0.4 ms |
+| **Floodlight beams with soft edges, brightest near the lamp, marine snow sparkling in them** | Analytic cone per spot light; a short ray-march (16-24 steps desktop, 8 phone) only over the part of each view ray inside a cone, Henyey-Greenstein phase (g about 0.8: a beam is bright looking along it), attenuated on both legs. The nearest 8 lamps by screen cover; half resolution, depth-aware upsample. Starting point: the existing floodlight beam code and `render/ringfield.ts`'s haze march. | 1-1.5 ms / 1.5 ms at quarter res |
+| **Marine snow: countless motes, bright only in the beams** | GPU sprites from a PCG hash grid fixed in the water (the ring field's sprites), 1-3 px, each lit in the vertex shader from the same lamp list, so they are invisible outside a beam (the picture's motes in unlit water read as stars: do not copy that). Streaks stretched by her speed through the water: the best sense of motion in the dark. | 0.5 ms / 0.3 ms at half count |
+| **The ice ceiling from below: scalloped, cracked, blue-white where a lamp touches it, hanging ice and icicles** | The terrain patch machinery (`worldground.ts patchShape`) with an ice-ceiling evaluator matching `hydro.ts wellWater`'s ceiling (keels, melt dome) plus melt scallops (0.5-2 m, a normal map from a Voronoi-like cell field, triplanar), brine channels as dark lines; brinicles and icicles as instanced cones with noise displacement along the channels and on keels (seeded; a few hundred, LOD by distance). Translucency: a lamp's light enters the ice and glows blue around its hotspot (wrapped diffuse with a blue transmission term falling off over a few metres); fresnel sheen. **Lit only by lamps**: beyond their reach the ceiling is black. | 0.6 ms / 0.8 ms |
+| **The station: white spheres and cylinders with seams, bolted hatches and staining; heavy lattice legs into the ice; walkways with yellow rails and grating; warm round portholes; lamp pools below** | O6 model kit from `structkit.ts`/`hullkit.ts`: sphere generator with weld seam rings and hatch bosses, cylinder modules, instanced lattice trusses (shared with the stations' trusses), grating and rails as alpha-tested strips (yellow is a functional safety colour, allowed), portholes as emissive discs at about 3,000 K with bloom, a few real spot lights plus emissive lamp heads. Wear and staining subtle (no livery). LOD: far, the spheres and the lights only. Layout from `well.ts` (spheres in a row north of the shaft). | 1 ms close / 1.5 ms with LOD 1 |
+| **The big docking collar facing down, with its ring of lamps and lit throat** | A lathe of flanges and bolt rings at each `UnderStation.collars` entry, a ring of 8 emissive lamps, an emissive inner throat; capture marks for the docking camera (functional only). | in the station's figure |
+| **The smack rising under it, lamps on, arms out with a sample basket** | Section 12.2. | |
+
+### 12.2 `ocean-smack.png` (the model reference)
+
+Reproduce, outside only (the cutaway is a drawing device, not her look): the white foam fairing in panels with fasteners and lifting eyes; the conical viewport bosses at the bow (five, matching the crew sphere); bow lamps and lamps along the top; two manipulators folded under the bow with the sample skid (and a basket in use); paired external tanks low along each side; the docking skirt (round, bolted) on top over the lock; a short fin with a mast (antennas and a lamp for the hall); tunnel thruster grilles fore and aft and the vertical thrusters' openings; the ducted pump-jet with stator vanes and a cruciform tail with the planes; bow planes. Built on the shared hull kit (plating, fasteners, functional markings: draught marks, hatch outlines). Proportions from `sim/smack.ts` (32 m by 6.4 m; parts' positions). The dark band of pressure hull that shows in `ocean-under.png` is fine as a darker titanium panel row. Cost: about 0.3 ms with her six lights; the lights themselves count in the beams' budget.
+
+### 12.3 `ocean-cutaway.png` (the layout reference)
+
+| What it shows | How | Cost |
+|---|---|---|
+| **The lit moon-pool hall: lined chamber, rows of overhead lamps, gantry crane, quay walkways with yellow rails, the pool, a boat moored** | An interior model (O6): lining panels, a crane on rails, quays, moorings; lights baked into emissive strips and three or four real lights; the pool's surface a flat plane with fresnel and a cheap reflection of the lamp rows (screen-space or a baked strip), dark below. Sized from `WELL.hall` and `WELL.basin`. | 1 ms |
+| **Inside the well: lining rings, rails, lamps every 25 m, ice from grey to blue with depth** | Instanced rings, rails and lamps (`render/well.ts`), only the 300 m around the eye; the ice wall behind as a cylinder with a triplanar ice texture whose tint deepens downwards (warmer, coarser ice lower in the shell; lit only by the shaft's lamps). The water line crossing as the bell rides. | 0.3 ms |
+| **Station spheres and trusses under the ice, floodlights below** | 12.1 | |
+
+### 12.4 `ocean-wellhead.png` (the surface reference)
+
+Reproduce: the white headframe tower over a round pressure hatch on the shaft collar; foil-wrapped, gold-banded insulated pipelines on stands; low habitats buried in ice-rubble berms with only hatch fronts and small warm windows showing; white pressurised tunnels between them; floodlight masts; pads; the cracked, rust-brown lineae (the photograph's) and Jupiter on the horizon (both already in the game). Made from the base kit (`render/base.ts`, `baseworks.ts` kind `'well'`) with three new pieces: the tower, berms (rubble heaps from the rock kit, ice-white) and habitat fronts. Cost: as any base.
+
+### 12.5 Details NOT to copy
+
+- **The cutaway's submarine:** a conventional finned military boat with a sail. The game's boat is the smack of `ocean-smack.png`.
+- **Orange vent glow:** real vents give off almost no visible light. Vents are shimmer (refraction of warm water) and particle plumes, seen only in lamp light.
+- **Ice lit from above / glowing blue everywhere:** no daylight passes kilometres of ice. The ceiling is black beyond the lamps; the blue is lamp light entering the ice.
+- **Solar panels at the well head:** the base runs on a caloric plant; radiators instead.
+- **An open headframe with a hoist drum:** the bell has no rope (linear motors); the tower is enclosed (it covers the dry shaft's airlock).
+- **The cutaway's proportions:** the hall a fifth of the way down (physics: a ninth on Europa, about two fifths on Enceladus), and the station under the shaft's mouth (it stands beside it).
+- **Motes in unlit water** (they read as stars) and lamps lighting things they cannot reach.
+
+### 12.6 Order and checks
+
+O3 first with placeholders (water, beams, snow, ceiling, floor, the shaft), browser-checked against `ocean-under.png` at the same camera framing (`space.ocean.dive`, then a view hook), fps logged on desktop and phone; then O6's models one at a time, each compared side by side with its picture. Agents cannot see renders: every step needs a browser look and a second pass.
