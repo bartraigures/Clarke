@@ -2709,6 +2709,7 @@ const plan = createPlanPanel(ship, {
     }
     if (auto.target || bgo.target) auto.status = 'Autopilot cancelled';
     if (pairPilot) stopPairPilot(), (auto.status = 'Autopilot cancelled: she stays clamped');
+    pairLast = null; // (Cancel also clears a stopped trip's line)
     if (ringPilot) stopRingPilot(), (auto.status = 'Ring orbit autopilot cancelled');
     if (giantPilot) stopGiantPilot(), (auto.status = 'Free-air autopilot cancelled');
     pairOffer = null;
@@ -4517,6 +4518,10 @@ function ramaHud(lines: string[]): void {
 function surfaceHud(lines: string[]): void {
   const L = ship.landed, h = sread;
   if (pairPilot) pairHud(lines);
+  else if (pairLast?.failed && pairLast.failed !== 'cancelled' && !ship.crashed) {
+    // Stopped for a reason: it stays said (until another trip starts).
+    lines.push(`<b>AUTO STOPPED</b>   ${pairLast.status}`);
+  }
   if (L?.clamped) grappleHud(lines);
   else if (L) {
     const lp = landedBase();
@@ -6419,11 +6424,20 @@ function ringTick(): void {
 // pilot pushes, changes grip and coasts by itself; r (hand control), u (let go)
 // or Cancel stop it, and she stays clamped.
 let pairPilot: PairPilot | null = null;
+/**
+ * The rock's autopilot last stopped (done, failed or cancelled), kept so that
+ * why it stopped stays on the HUD and in grapple.autopilot() (it never just
+ * vanishes); cleared when another trip starts.
+ */
+let pairLast: PairPilot | null = null;
 /** The trip last offered: the same button again within a minute flies it. */
 let pairOffer: { key: string; plan: PairPlan; t: number; at: number } | null = null;
 const dateOf = (t: number) => new Date((t + J2000_UNIX) * 1000).toISOString().slice(0, 10);
 function stopPairPilot(): void {
-  pairPilot?.cancel();
+  if (pairPilot) {
+    pairPilot.cancel();
+    pairLast = pairPilot;
+  }
   pairPilot = null;
 }
 function pairOptions(mode: PairMode, arrival?: ArrivalChoice): PairOptions {
@@ -6478,6 +6492,7 @@ function startPair(target: Body, opts: PairOptions, plan?: PairPlan): string {
     held.clear();
     ship.controls.main = 0;
     pairPilot = new PairPilot(ship, target, opts, plan);
+    pairLast = null;
   } catch (e) {
     pairPilot = null;
     const why = `${target.def.name}: cannot. ${(e as Error).message}`;
@@ -6493,11 +6508,12 @@ function pairTick(): void {
   const p = pairPilot!;
   if (!p.flyTo(state.t)) return;
   pairPilot = null;
+  pairLast = p;
   ship.advance(state.t); // (done before the frame's end: on to it)
   state.warp = 0;
   const st = p.target.def.kind === 'station' && !p.failed ? '. 8 delivers it' : '';
-  auto.status = p.status;
-  say(p.failed ? `Rock autopilot stopped: ${p.status}` : `${p.status}${st}`, 12000);
+  auto.status = p.failed ? `Rock autopilot stopped: ${p.status}` : p.status;
+  say(p.failed ? `Rock autopilot stopped: ${p.status}` : `${p.status}${st}`, 20000);
 }
 /** The HUD's line while the rock's autopilot flies. */
 function pairHud(lines: string[]): void {
@@ -6596,7 +6612,7 @@ const grappleApi = {
     return { ...p, line: p.ok ? pairPlanLine(p) : p.reason, arriveDate: dateOf(p.arrive) };
   },
   /** The rock's autopilot now (null if off). */
-  autopilot: () => (pairPilot ? pairPilot.state() : null),
+  autopilot: () => (pairPilot ? pairPilot.state() : pairLast ? { ...pairLast.state(), stopped: true } : null),
   /** The firing window, ±deg (10 to 60): for the hand throttle and for the next push planned (and the one planned now, if not yet lit). */
   window: (deg: number) => {
     const w = pushWindow(deg * Math.PI / 180);

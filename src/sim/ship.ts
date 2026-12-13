@@ -7,6 +7,7 @@ import {
   type Elements, type Vec3,
 } from './kepler';
 import type { Body } from './system';
+import type { BodyDef } from './sol';
 import { qFromAxes, qrotate, qturn, type Quat } from './quat';
 import {
   PACKET_GEAR, bodyFrame, contactState, fromFixedAxes, groundNormal, latLon, liftOff, landedState, noseOf, settle, settleNose, settleSquare, spinRate, toFixedAxes,
@@ -217,6 +218,19 @@ export function findEvent(parent: Body, el: Elements, t0: number, air = false, s
     if (t !== null && t < best.t) best = { t, kind: 'enter', body: c };
   }
   return best;
+}
+
+/**
+ * Is a clamped pair at r (relative to the world's centre) into the world: below
+ * its surface (a spheroid for an oblate body), or below its air top? A ship and
+ * a rock clamped together have no flight through air (nothing models the pair's
+ * drag and heating), so for them the air top is where they are lost. Null if
+ * clear of both.
+ */
+export function pairDown(def: BodyDef, r: Vec3): 'impact' | 'air' | null {
+  if (belowSurface(def, r)) return 'impact';
+  const top = airTopRadius(def);
+  return top > 0 && Math.hypot(r.x, r.y, r.z) < top ? 'air' : null;
 }
 
 /** Re-express a state relative to `from` as relative to from's parent. */
@@ -794,7 +808,9 @@ export class Ship {
   /** While pushing a rock: the pair's state round the rock's parent (the rock's centre), integrated under the drive. */
   private pair: FlightState | null = null;
   /** While clamped and coasting: when the rock's rails next cross a sphere of influence, for the orbit it was found on. */
-  private pairEvent: { el: Elements; parent: Body; t: number; to: Body | null } | null = null;
+  /** Set when a clamped pair met its world (Ship.losePair): which rock, where, how, when. */
+  pairLost: { rock: string; body: string; how: 'impact' | 'air'; t: number } | null = null;
+  private pairEvent: { el: Elements; parent: Body; t: number; to: Body | null; lost: 'impact' | 'air' | null; until: number } | null = null;
 
   private event: Event;
 
@@ -964,6 +980,7 @@ export class Ship {
     this.armed = false;
     this.crashed = false;
     this.wreckedOn = null;
+    this.pairLost = null;
     this.w.x = this.w.y = this.w.z = 0;
     this.controls.main = 0;
     this.airNow = null;
@@ -2143,6 +2160,18 @@ export class Ship {
       const tBurn = this.armed && this.node ? Math.max(this.burnStart(), this.t) : Infinity;
       // Coasting, the pair rides the rock's rails until they cross a sphere of influence: there it changes parent.
       const soi = this.pairSoi();
+      const now = this.parent.parent && this.parent.def.elements ? this.pairNow() : null;
+      const into = now ? pairDown(now.parent.def, now.r) : null;
+      if (now && into) {
+        // Already into its world (an old save, a state set by hand): lost at once.
+        this.losePair(now, into);
+        break;
+      }
+      if (soi?.lost && soi.t <= Math.min(tBurn, tTarget)) {
+        this.t = Math.max(this.t, soi.t);
+        this.losePair(this.pairNow(), soi.lost);
+        break;
+      }
       if (soi && soi.t <= Math.min(tBurn, tTarget)) {
         this.t = Math.max(this.t, soi.t);
         const s = this.pairNow();
@@ -2158,6 +2187,7 @@ export class Ship {
         this.startBurn();
       } else this.t = tTarget;
     }
+    if (this.crashed && !this.landed) return; // (lost against its world: losePair has set her down as a wreck)
     this.flushPair();
     if (!this.burn && !(this.controls.main > 0)) this.pair = null;
     this.carryLanded();
@@ -2190,6 +2220,8 @@ export class Ship {
         this.t = s.t;
         if (rehome(s, rock)) this.rehomePair();
         this.pushFiring = false;
+        const down = pairDown(s.parent.def, s.r);
+        if (down) this.losePair(s, down);
         return;
       }
       window = burn.window!;
@@ -2218,6 +2250,12 @@ export class Ship {
     if (rehome(s, rock)) this.rehomePair(); // pushed across a sphere of influence: the rock goes round its new parent
     this.pushFiring = f.on > 0;
     this.dvSpent += f.spent;
+    const down = pairDown(s.parent.def, s.r);
+    if (down) {
+      // Pushed into its world (the surface, or the air top: see losePair).
+      this.losePair(s, down);
+      return;
+    }
     if (burn) burn.remaining -= f.along;
     const dry = this.dvLeft <= 1e-9;
     if (burn && (burn.remaining <= 1e-9 || dry)) {
@@ -2242,17 +2280,46 @@ export class Ship {
    * it (found once per orbit): into a planet's or moon's sphere, or out of its
    * parent's. Null if none comes before it has gone once round.
    */
-  private pairSoi(): { t: number; to: Body | null } | null {
+  private pairSoi(): { t: number; to: Body | null; lost: 'impact' | 'air' | null } | null {
     const rock = this.parent, home = rock.parent, el = rock.def.elements;
     if (!home || !el) return null;
     const c = this.pairEvent;
-    if (!c || c.el !== el || c.parent !== home) {
-      const ev = findEvent(home, el, this.t, false, rock);
+    if (!c || c.el !== el || c.parent !== home || this.t >= c.until) {
+      // (With the air top as an event: a clamped pair has no flight through air, so reaching it is the end, as the surface is.)
+      const ev = findEvent(home, el, this.t, true, rock);
       const cross = (ev.kind === 'enter' || ev.kind === 'exit') && ev.body;
-      this.pairEvent = { el, parent: home, t: cross ? ev.t : Infinity, to: cross ? ev.body : null };
+      const lost = ev.kind === 'impact' || ev.kind === 'air' ? ev.kind : null;
+      this.pairEvent = { el, parent: home, t: cross || lost ? ev.t : Infinity, to: cross ? ev.body : null, lost, until: ev.t };
     }
     const e = this.pairEvent!;
-    return e.to ? { t: e.t, to: e.to } : null;
+    return e.to || e.lost ? { t: e.t, to: e.to, lost: e.lost } : null;
+  }
+
+  /**
+   * The pair has met its world (the surface, or the air top: a ship and rock
+   * clamped together have no flight through air) at s: both are lost. The
+   * rock is left on the rails it struck on; she is a wreck where it struck,
+   * no longer clamped (her parent the world). Exactly as a free ship on
+   * rails meets the surface (transition 'impact'), at any frame size.
+   */
+  private losePair(s: FlightState, how: 'impact' | 'air'): void {
+    const rock = this.parent, home = s.parent;
+    this.pair = s;
+    this.flushPair();
+    this.pair = null;
+    this.t = s.t;
+    this.carryLanded(); // her place against the rock
+    this.r.x += s.r.x; this.r.y += s.r.y; this.r.z += s.r.z;
+    this.v.x += s.v.x; this.v.y += s.v.y; this.v.z += s.v.z;
+    this.landed = null;
+    this.parent = home;
+    this.el = elementsFromState(this.r, this.v, home.def.mu, this.t);
+    this.pairEvent = null;
+    this.pairLost = { rock: rock.def.id, body: home.def.id, how, t: this.t };
+    this.wreck(how === 'air'
+      ? `broke up in the air of ${home.def.name}, clamped to ${rock.def.name} (a clamped pair cannot fly in air)`
+      : `broke up striking ${home.def.name}, clamped to ${rock.def.name}`);
+    this.event = { t: Infinity, kind: 'orbit', body: null };
   }
 
   /**
@@ -2646,6 +2713,7 @@ export function predictPair(ship: Ship, maxPatches = 12): Patch[] {
         h = Math.min(h, wait - tt);
         thrustStep(mu, r, v, mean, 0, h);
         tt += h;
+        if (pairDown(home.def, r)) break;
         continue;
       }
       const step = (x: number) => {
@@ -2669,14 +2737,31 @@ export function predictPair(ship: Ship, maxPatches = 12): Patch[] {
       b.remaining -= f.along;
       fuel -= f.spent;
       if (tt - mark >= every || b.remaining <= 1e-9 || fuel <= 1e-9) (pts.push(r.x, r.y, r.z), (mark = tt));
+      if (pairDown(home.def, r)) break;
     }
     el = elementsFromState(r, v, mu, tt);
+    if (pairDown(home.def, r)) {
+      // Pushed into its world: the path ends there.
+      pts.push(r.x, r.y, r.z);
+      patches.push({ parent: home, el, t0, t1: tt, end: 'burn', next: null, planned: true, path: new Float32Array(pts) });
+      patches.push({ parent: home, el, t0: tt, t1: tt, end: 'impact', next: null, planned: true });
+      return patches;
+    }
     patches.push({ parent: home, el, t0, t1: tt, end: 'burn', next: null, planned: true, path: new Float32Array(pts) });
     t = tt;
     planned = true;
   }
-  // After the last push the pair coasts on patched conics, into and out of spheres of influence as the rock would be carried.
-  for (const p of predictFrom({ parent: home, el, t }, [], accel, Math.max(1, maxPatches - patches.length), undefined, rock)) patches.push({ ...p, planned: p.planned || planned });
+  // After the last push the pair coasts on patched conics, into and out of spheres of influence as the rock would be carried;
+  // ending where it meets a world: its surface, or for a pair (no flight through air) its air top (Ship.losePair).
+  for (const p of predictFrom({ parent: home, el, t }, [], accel, Math.max(1, maxPatches - patches.length), undefined, rock)) {
+    const top = airTopRadius(p.parent.def);
+    const tAir = top > 0 && !p.path && periapsis(p.el) < top ? timeAtRadius(p.el, p.parent.def.mu, top, p.t0, true) : null;
+    if (tAir !== null && tAir <= p.t1) {
+      patches.push({ ...p, t1: tAir, end: 'impact', next: null, planned: p.planned || planned });
+      break;
+    }
+    patches.push({ ...p, planned: p.planned || planned });
+  }
   return patches;
 }
 
