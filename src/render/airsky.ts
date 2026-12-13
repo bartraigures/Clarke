@@ -549,3 +549,24 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   };
   return state;
 }
+
+/**
+ * The limb glow of a world's air seen from space (render/fx.ts
+ * dressAtmosphere), from its air record alone so every world with air gets
+ * one: the colour is what the gas and the haze scatter along a ray grazing
+ * the limb (linear RGB, brightest channel 1), the shell's height over the
+ * radius is about fifteen scale heights, and the strength grows with the
+ * pressure at the bottom (a thin air like Mars's glows faintly; Earth's,
+ * Venus's, Titan's and the giants' fully). Null: no air worth drawing.
+ */
+export function limbOf(def: BodyDef): { colour: [number, number, number]; h: number; k: number } | null {
+  const s = skyOf(def);
+  if (!s || !s.air) return null;
+  const c = [0, 1, 2].map((i) => s.rayleigh[i] * s.hR + s.haze[i] * s.hM * s.albedo[i]);
+  const top = Math.max(...c);
+  if (!(top > 0)) return null;
+  const R = def.polar ? def.radius : def.radius;
+  const h = Math.min(0.15, Math.max(0.003, (15 * s.hR) / R));
+  const k = 1.2 * Math.min(1, pressure(s.air, 0) / 1e5) ** 0.25;
+  return { colour: c.map((x) => x / top) as [number, number, number], h, k };
+}

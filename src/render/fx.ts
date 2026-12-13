@@ -76,12 +76,6 @@ const TONE = { aces: THREE.ACESFilmicToneMapping, agx: THREE.AgXToneMapping, neu
 const STORE = 'space.fx';
 
 /** Worlds with air worth a limb glow: colour, shell height (fraction of radius), strength. */
-const AIR: Record<string, { colour: number; h: number; k: number }> = {
-  earth: { colour: 0x5d9bff, h: 0.022, k: 1.4 },
-  venus: { colour: 0xffe7b8, h: 0.03, k: 1.1 },
-  mars: { colour: 0xd9a07a, h: 0.012, k: 0.45 },
-  titan: { colour: 0xd99a4a, h: 0.12, k: 1.0 },
-};
 
 interface Glow {
   sprite: THREE.Sprite;
@@ -276,9 +270,8 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
   // ---------- atmospheres ----------
   const uSun = uniform(new THREE.Vector3());
   const airs: THREE.Mesh[] = [];
-  /** A limb glow for a world with air (by body id; nothing for others). */
-  function dressAtmosphere(object: THREE.Object3D, id: string, radius: number) {
-    const a = AIR[id];
+  /** A limb glow for a world with air (render/airsky.ts limbOf: from the world's air record; null: nothing). */
+  function dressAtmosphere(object: THREE.Object3D, a: { colour: [number, number, number]; h: number; k: number } | null, radius: number) {
     if (!a) return;
     const x0 = Math.sqrt(1 - 1 / (1 + a.h) ** 2); // n.v at the planet's own limb, seen on the shell
     const mat = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false });
@@ -287,7 +280,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     const profile = smoothstep(0, x0, x).mul(exp(max(x.sub(x0), 0).mul(-2.2 / x0)));
     const sunDir = normalize(vec3(uSun).sub(positionWorld));
     const lit = smoothstep(-0.3, 0.4, dot(normalWorld, sunDir));
-    const col = colourUniform(a.colour);
+    const col = colourUniform(new THREE.Color().setRGB(a.colour[0], a.colour[1], a.colour[2], THREE.LinearSRGBColorSpace));
     mat.colorNode = vec4(col.mul(profile).mul(lit).mul(a.k), 1);
     const shell = new THREE.Mesh(new THREE.SphereGeometry(1 + a.h, 96, 48), mat);
     shell.name = 'atmosphere';

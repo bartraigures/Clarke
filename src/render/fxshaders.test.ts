@@ -40,7 +40,7 @@ function check(webgl: boolean) {
   fx.dressStar(star, 7e8);
   const earth = new THREE.Group();
   scene.add(earth);
-  fx.dressAtmosphere(earth, 'earth', 6.4e6);
+  fx.dressAtmosphere(earth, { colour: [0.2, 0.45, 1], h: 0.022, k: 1.2 }, 6.4e6);
   const lampHost = new THREE.Group();
   scene.add(lampHost);
   const lamp = new THREE.SpotLight();

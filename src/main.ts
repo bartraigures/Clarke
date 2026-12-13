@@ -20,7 +20,7 @@ import { buildRcs } from './render/ships/rcs';
 import { modelNozzles } from './render/ships/nozzles';
 import { radiatorHeat } from './render/hullkit';
 import { createFx } from './render/fx';
-import { THICK_AIR, createAirSky, setThickAir, skyOf, skyRadiance, skyTransmission } from './render/airsky';
+import { THICK_AIR, createAirSky, limbOf, setThickAir, skyOf, skyRadiance, skyTransmission } from './render/airsky';
 import { globeHaze, hazeFigures, seaSkyNode, setHaze } from './render/groundcover';
 import { TONE, globeTone, tonedColour, type GlobeTone } from './render/groundtone';
 import { groundCover } from './sim/groundcover';
@@ -1333,7 +1333,7 @@ const plumeUp = new THREE.Vector3(), plumeGround = new THREE.Vector3();
 for (const v of views) {
   const d = v.target.body?.def;
   if (d?.kind === 'star') fx.dressStar(v.object, d.radius);
-  else if (d) fx.dressAtmosphere(v.object, d.id, d.radius);
+  else if (d) fx.dressAtmosphere(v.object, limbOf(d), d.radius);
 }
 const rcs = buildRcs(); // manoeuvring-thruster gas puffs, in the hull's design units
 shipView.object.add(rcs.group);
