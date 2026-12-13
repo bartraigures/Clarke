@@ -1359,6 +1359,15 @@ export interface AscentPlan {
    * steeply until she is above it.
    */
   airFloor?: number;
+  /**
+   * A body with air (entry.ts ASCENT_AIR, in place of airFloor): `floor(V)`
+   * the lowest height over the mean radius she may be at moving at V m/s
+   * through the air (her nose's heating and the air's push both low), and
+   * `speedCap(h)` the fastest she may move through the air at height h over
+   * the mean radius (the push's limit), m/s. The climb goes up first and
+   * gains its speed above the thick of the air, as real launches do.
+   */
+  airKeep?: { floor: (V: number) => number; speedCap: (h: number) => number };
 }
 
 /**
@@ -1400,16 +1409,31 @@ export function guideAscent(p: AscentPlan, phase: AscentPhase, s: GuideState): C
     if (apo >= p.radius) return guideAscent(p, 'coast', s);
     const vc = Math.sqrt(mu / rm);
     let vzWant = 5 + 40 * (1 - clamp(vh / vc, 0, 1));
-    // In air: climb out of the thick of it before building up speed (up at as much as 400 m/s, easing to the floor).
-    const floor = p.airFloor ?? 0;
-    if (floor > 0) vzWant = Math.max(vzWant, 400 * clamp((p.body.def.radius + floor - rm) / floor + 0.25, 0, 1));
     const geff = mu / (rm * rm) - (vh * vh) / rm;
-    const aZ = clamp(geff + (vzWant - vz) / 4, -0.5 * A, 0.9 * A);
-    const aN = clamp(-vn / 4 - dot(s.r, n) / 400, -0.3 * A, 0.3 * A);
-    const aH = Math.sqrt(Math.max(0, A * A - aZ * aZ - aN * aN));
+    let Ause = A;
+    if (p.airKeep) {
+      // In air (entry.ts ASCENT_AIR): over the floor for the speed she is coming to, climbing fast enough to
+      // stay there, and no faster through the air than its push allows (the throttle eased, gravity still held).
+      const hm = rm - p.body.def.radius;
+      const V = len(sub(s.v, cross(bodyFrame(p.body, s.t).w, s.r)));
+      const floor = p.airKeep.floor(V + 400);
+      vzWant = Math.max(vzWant, clamp((floor + 2000 - hm) / 30, 0, 2500));
+      const cap = p.airKeep.speedCap(hm);
+      if (V > 0.8 * cap) Ause = clamp(A * (1 - (V - 0.8 * cap) / (0.2 * cap)), Math.min(A, 1.05 * Math.max(0, geff)), A);
+    } else {
+      // In air: climb out of the thick of it before building up speed (up at as much as 400 m/s, easing to the floor).
+      const floor = p.airFloor ?? 0;
+      if (floor > 0) vzWant = Math.max(vzWant, 400 * clamp((p.body.def.radius + floor - rm) / floor + 0.25, 0, 1));
+    }
+    // In air, climbing faster than she needs is let go gently (entry.ts guideAirAscent's burn, the same).
+    const aZ = p.airKeep
+      ? clamp(geff + (vzWant - vz) / (vzWant >= vz ? 4 : 20), Ause * Math.sin(Math.max(0, Math.atan2(vz, Math.max(1, vh)) - 10 * D)), 0.9 * Ause)
+      : clamp(geff + (vzWant - vz) / 4, -0.5 * Ause, 0.9 * Ause);
+    const aN = clamp(-vn / 4 - dot(s.r, n) / 400, -0.3 * Ause, 0.3 * Ause);
+    const aH = Math.sqrt(Math.max(0, Ause * Ause - aZ * aZ - aN * aN));
     const dir = unit(add(add(mul(up, aZ), mul(pro, aH)), mul(n, aN)));
     // Ease off as the apoapsis nears the target: near orbital speed each m/s raises it by kilometres.
-    const ease = clamp((p.radius - apo) / 20000, 0.02, 1);
+    const ease = Math.min(Ause / A, clamp((p.radius - apo) / 20000, 0.02, 1));
     return { dir, throttle: aligned(ease, dir, s.nose), phase, status: `Climbing, apoapsis ${((apo - p.body.def.radius) / 1e3).toFixed(1)} km`, wait: 0 };
   }
   // Coasting up, then circularising.

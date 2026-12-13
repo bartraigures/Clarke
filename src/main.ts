@@ -20,7 +20,7 @@ import { buildRcs } from './render/ships/rcs';
 import { modelNozzles } from './render/ships/nozzles';
 import { radiatorHeat } from './render/hullkit';
 import { createFx } from './render/fx';
-import { createAirSky } from './render/airsky';
+import { THICK_AIR, createAirSky, setThickAir, skyOf, skyRadiance, skyTransmission } from './render/airsky';
 import { globeHaze, hazeFigures, seaSkyNode, setHaze } from './render/groundcover';
 import { TONE, globeTone, tonedColour, type GlobeTone } from './render/groundtone';
 import { groundCover } from './sim/groundcover';
@@ -64,6 +64,7 @@ import { C, G0 } from './sim/voyage';
 import { Starship, type Goal } from './sim/starflight';
 import { applyCore, defaultSections, placesOf, registerSaveSection, resolveSnapshot, SaveError, SaveStore, takeSnapshot, memoryStore, type BerthSnap, type CrossSnap, type Slot, type Snapshot, type VisitorSnap } from './save';
 import { createSaveUi } from './ui/saves';
+import { idbBackend, kvBackend, NamedSaves } from './savefile';
 import { buildStarSystem, estimateStar, parkingOrbit } from './sim/starsystem';
 import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
@@ -2035,8 +2036,46 @@ function comeInTo(b: Body, mode: typeof auto.mode, arrival: typeof auto.arrival)
   cross.cruise = cruise;
   s2.setGoal(berthGoal(s2, b.def.name, berth, cruise));
   afterArrival = { target: b, mode, arrival };
-  say(`Packet: making for ${b.def.name}`);
+  say(`${fleet.current.name}: making for ${b.def.name}`);
   void ss;
+}
+
+/**
+ * Drop out of star flight inside a system (no carrier): her position and velocity become an ordinary orbit
+ * round whatever body's sphere of influence she is in, so the ordinary autopilot can plan from there.
+ */
+function leaveStarFlight(): boolean {
+  const ss = cross.ship, T = cross.frame;
+  if (!ss || cross.carrier || !T) return false;
+  const o = T.origin, g = ss.gamma;
+  const P = { x: o.x + ss.pos.x, y: o.y + ss.pos.y, z: o.z + ss.pos.z };
+  const V = { x: ss.u.x / g, y: ss.u.y / g, z: ss.u.z / g };
+  let parent = sys.bodies.find((b) => b.def.kind === 'star' && sysOf(b) === T);
+  if (!parent) return false;
+  // Down the tree into the smallest sphere of influence that holds her.
+  for (let deeper = true; deeper; ) {
+    deeper = false;
+    for (const c of sys.bodies) {
+      if (c.parent !== parent || !(c.soi > 0) || c.def.frame || c.def.kind === 'station') continue;
+      if (Math.hypot(P.x - c.pos.x, P.y - c.pos.y, P.z - c.pos.z) < c.soi) { parent = c; deeper = true; break; }
+    }
+  }
+  ship.parent = parent;
+  ship.r.x = P.x - parent.pos.x; ship.r.y = P.y - parent.pos.y; ship.r.z = P.z - parent.pos.z;
+  ship.v.x = V.x - parent.vel.x; ship.v.y = V.y - parent.vel.y; ship.v.z = V.z - parent.vel.z;
+  ship.setOrbitFromState();
+  ship.advance(state.t);
+  placeShip();
+  cross.ship = null;
+  cross.off = { x: 0, y: 0, z: 0 };
+  cross.phase = 0;
+  cross.dest = null;
+  cross.berth = null;
+  afterArrival = null;
+  cross.status = `Out of star flight: on her own orbit round ${parent.def.name}`;
+  setStar(null);
+  listDestinations();
+  return true;
 }
 
 /** The last leg's goal: at rest in her berth's orbit, bow as it was when she left. */
@@ -2545,7 +2584,8 @@ const plan = createPlanPanel(ship, {
       // Aboard a carrier she goes where the carrier goes. Alone, the ship flies in to a parking orbit by the
       // place asked for, under the same guidance as any arrival, and the ordinary autopilot takes over there.
       if (cross.carrier) return void say('Berthed on a carrier under way: choose a star, Sol, or stop');
-      return comeInTo(destinations[index], mode, arrival);
+      // A place in the system she is in: back to ordinary orbits, and the ordinary autopilot plans from there.
+      if (sysOf(destinations[index]) !== cross.frame || !leaveStarFlight()) return comeInTo(destinations[index], mode, arrival);
     }
     if (ship.burn) return;
     if (arrival.ring !== undefined) return void ringCourse(destinations[index], mode, arrival.ring); // into the rings (sim/ringorbit.ts)
@@ -2653,8 +2693,9 @@ function goToSite(site: SurfaceSite, mode: PlanMode) {
       surface = SurfacePilot.land(ship, sb, { kind: 'pad', site: site.id, pad: pad.id });
       nearField.setPadClaim(playerPadClaim(), state.t);
       return void say(surface.status);
-    } catch {
+    } catch (e) {
       surface = null;
+      if (ship.legs && ship.legsLost) return void say((e as Error).message, 9000); // no legs: said, and she stays up
     }
   }
   Object.assign(auto, { target: body, mode, legs: 0, status: 'Plotting…', arrival });
@@ -3692,6 +3733,7 @@ function inertialLatLon(): { lat: number; lon: number } {
 /** The surface keys. Returns true if the key was one of them. */
 function surfaceKey(key: string, shift: boolean): boolean {
   if (key === 'y') {
+    if (ship.legs && ship.legsLost) return say('No landing legs: the air tore them off (a yard\'s full repair fits new ones). She lands on her base', 7000), true;
     if (ship.landed) return say(ship.landed.clamped ? 'Clamped nose-first: the legs are not in use' : 'Standing on her legs: they stay down until she lifts off'), true;
     if (ship.habLanded) return say('Standing on her legs: they stay down until she lifts off'), true;
     ship.gear = !ship.gear;
@@ -3764,6 +3806,9 @@ function surfaceTick(): void {
 function surfaceWarpLimit(): number | null {
   if (ship.burn) return null;
   const low = !!sread && !ship.landed && sread.altitude < 2000;
+  // The landing autopilot near the ground, free or on rails, in air or not: x1 within 2 km, x10 within 20 km
+  // while she is coming down (the owner's Lighter met Mars at 570 m/s with x10,000 asked for above 3 km).
+  if (surface?.mode === 'land' && sread && !ship.landed && sread.altitude < 20e3) return low ? 0 : 1;
   if (surface && ship.free) {
     let max = 4;
     while (max > 2 && WARPS[max] * 0.5 > surface.idle) max--;
@@ -3808,6 +3853,7 @@ function updateSurface(dt: number): void {
   const want = ship.gear ? 1 : 0;
   legDeploy += Math.max(-dt * 0.25, Math.min(dt * 0.25, want - legDeploy));
   setLegDeploy(legs, legDeploy);
+  legs.visible = !ship.legsLost; // torn off in the air: gone from the model too, until a yard fits new ones
 }
 
 /** The floating stations' models (render/aerostat.ts), made when first within 400 km. */
@@ -5223,7 +5269,7 @@ function airHud(lines: string[]): void {
   const g = Math.hypot(a.gAxial, a.gLateral);
   lines.push(`<b>IN AIR</b>   ${ship.parent.def.name} ${fmtDist(a.h)} up   q <b>${a.q < 1e4 ? `${a.q.toFixed(a.q < 10 ? 2 : 0)} Pa` : `${(a.q / 1e3).toFixed(1)} kPa`}</b>   Mach ${a.mach.toFixed(1)}   air ${a.rho.toExponential(2)} kg/m³   ${(a.alpha * 180 / Math.PI).toFixed(0)}° off tail-first: ${trim}`);
   lines.push(`        heat ${warn(heat > lim, `${(heat / 1e3).toFixed(1)} kW/m²`)} on her ${FACE_NAMES[a.hottest]} (${mat.name}, ${(lim / 1e3).toFixed(0)} steady)   skin ${warn(a.near > 0.8, `${T.toFixed(0)} K`)}${Number.isFinite(mat.Tmax) ? ` of ${mat.Tmax}` : ''}   taken ${(ship.skin.Q[a.hottest] / 1e6).toFixed(1)} MJ/m²${ship.shield?.material === 'ablator' || ship.builtAbl > 0 ? `   ablator ${ship.skin.abl.toFixed(1)} kg/m²` : ''}`);
-  lines.push(`        load ${warn(g > AIR_RULES.gWarn || a.gAxial > 0.8 * AIR_RULES.gAxial || a.gLateral > 0.8 * AIR_RULES.gLateral, `${g.toFixed(2)} g`)} (${a.gAxial.toFixed(2)} along, ${a.gLateral.toFixed(2)} across; limits ${AIR_RULES.gAxial}, ${AIR_RULES.gLateral})   peaks ${(ship.airPeak.heat / 1e3).toFixed(1)} kW/m², ${ship.airPeak.g.toFixed(2)} g${ship.legsLost ? '   <b>legs torn off</b>' : ''}`);
+  lines.push(`        load ${warn(g > AIR_RULES.gWarn || a.gAxial > 0.8 * AIR_RULES.gAxial || a.gLateral > 0.8 * AIR_RULES.gLateral, `${g.toFixed(2)} g`)} (${a.gAxial.toFixed(2)} along, ${a.gLateral.toFixed(2)} across; limits ${AIR_RULES.gAxial}, ${AIR_RULES.gLateral})   peaks ${(ship.airPeak.heat / 1e3).toFixed(1)} kW/m², ${ship.airPeak.g.toFixed(2)} g${ship.legsLost ? '   <b>legs torn off</b>' : ''}${ship.gearAtRisk ? `   <b>legs down: raise them (y) before ${AIR_RULES.tearQ} Pa tears them off</b>` : ''}`);
 }
 
 /** HUD lines in a giant's deep air (sim/giant.ts): pressure, temperature, the deck she is in, her crush rating, whether she can climb back out. */
@@ -5421,6 +5467,27 @@ const airApi = {
       on: airSky.enabled, ...airSky.last, sunVeil: airSky.sunVeil, light: airSky.light,
       starsBehind: skyVeil.def ? { body: skyVeil.def.id, heightKm: skyVeil.h / 1e3, zenith: up } : null,
     };
+  },
+  /**
+   * The thick-air correction to the sky's light (render/airsky.ts THICK_AIR: under a deep haze, as Titan's, only
+   * what the column lets down lights the ground): on or off to compare (no argument: as it is), with the figures at
+   * the eye: the sky light on the ground (pi times the zenith, per unit sunlight), the direct sunlight left, and for
+   * 300 m and 5 km of air the transmission and the ground's share of what is seen (albedo 0.15 ground).
+   */
+  thick: (on?: boolean) => {
+    if (on !== undefined) setThickAir(on);
+    const b = airAround(camera.position.x, camera.position.y, camera.position.z) ?? ship.parent;
+    const s = skyOf(b.def);
+    if (!s) return { on: THICK_AIR.on, body: b.def.id, sky: null };
+    const h = Math.max(0, airSky.last.heightKm * 1e3), mu = airSky.last.muSun || 0.9, R = b.def.radius;
+    const z = skyRadiance(s, R, h, 1, mu, mu), sunT = skyTransmission(s, R, h, Math.max(0, mu));
+    const f = hazeFigures(b.def, h, mu, 1);
+    const ground = [0, 1, 2].map((c) => (0.15 * (Math.PI * z[c] + Math.max(0, mu) * sunT[c])) / Math.PI);
+    const at = (d: number) => f ? [0, 1, 2].map((c) => {
+      const T = Math.exp(-f.beta[c] * d), add = 0.5 * (f.toSun[c] + f.away[c]) * (1 - T);
+      return { T: +T.toFixed(3), groundShare: +((ground[c] * T) / (ground[c] * T + add)).toFixed(3) };
+    }) : null;
+    return { on: THICK_AIR.on, body: b.def.id, heightM: h, muSun: mu, skyLight: z.map((x) => +(Math.PI * x).toFixed(3)), sunLeft: sunT.map((x) => +x.toFixed(3)), m300: at(300), km5: at(5000) };
   },
   /** An entry from just above the air, the periapsis lowered to periKm. Default: Earth, 20 km, tail-first (she burns up without a shield). */
   entry: (bodyId = 'earth', periKm = 20, mode: AirTrim['mode'] | null = 'tail') => {
@@ -5795,7 +5862,11 @@ function syncFleet(): void {
     tg.home = s.parent;
     if (tg.name !== fs.name) fv.view.label.textContent = tg.name = fs.name;
     fv.view.object.quaternion.set(s.q[0], s.q[1], s.q[2], s.q[3]);
-    if (fs.cls === 'lighter') setLighterLegs(fv.view.object, s.gear || s.landed ? 1 : 0); // her legs fold and unfold on the model
+    if (fs.cls === 'lighter') {
+      setLighterLegs(fv.view.object, s.gear || s.landed ? 1 : 0); // her legs fold and unfold on the model
+      const lg = fv.view.object.getObjectByName('legs');
+      if (lg) lg.visible = !s.legsLost;
+    }
     if (fs.cls === 'barque') spinBarqueRing(fv.view.object);
     if (hardpointsOf(fs.cls).length) setArms(fv.view.object, fleet.storesOf(fs).arms); // her fitted arms on her model
   }
@@ -5860,6 +5931,8 @@ function dressActive(dt: number): void {
   if (cls === 'lighter') {
     const model = altModels.get(cls)!.model;
     setLighterLegs(model, legDeploy); // her own legs, swung as the Packet's are
+    const lg = model.getObjectByName('legs');
+    if (lg) lg.visible = !ship.legsLost; // torn off in the air: gone from the model
     dressLighterAir(model);
   }
   altModels.get(cls)!.plume.update(dt, ship.burn ? 1 : (ship.free || ship.clampedTo) && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
@@ -7722,6 +7795,23 @@ function loadSlot(slot: Slot): boolean {
   }
 }
 
+/** Load a save from a named slot or a file (src/ui/saves.ts). Nothing is set aside on failure: it is not in a slot. */
+function loadSnapshot(s: Snapshot, what: string): boolean {
+  const mid = { changing: false };
+  try {
+    const problems = restoreGame(s, mid);
+    say(`Loaded ${what}, saved ${new Date(s.savedAt).toLocaleString()}. Time warp x1${problems.length ? `. Not restored: ${problems.join('; ')}` : ''}`, 8000);
+    autosave(); // a reload carries on from here
+    return true;
+  } catch (e) {
+    const why = e instanceof SaveError ? e.message : `restore failed: ${(e as Error).message}`;
+    console.error('Save would not load', e);
+    if (mid.changing) reloadWith(`${what} would not load (${why})`);
+    else say(`${what} would not load (${why})`, 10000);
+    return false;
+  }
+}
+
 function saveTo(slot: Slot): boolean {
   if (leaving) return false;
   const err = saves.write(slot, snapshotGame());
@@ -7768,6 +7858,14 @@ const saveUi = createSaveUi({
   },
   newGame,
   canLoad: () => saves.has('auto') || saves.has('quick'),
+  snapshot: () => (ship.crashed ? 'Wrecked: nothing worth saving. Take command of another ship (6), or load a save' : snapshotGame()),
+  nameOf: (id) => findBody(id)?.def.name ?? id,
+  load: loadSnapshot,
+  loadSlot: (slot) => void loadSlot(slot),
+  slotText: (slot) => saves.raw(slot),
+  say,
+  // Named saves in IndexedDB (room for many; never crowding the autosave out of localStorage), else localStorage.
+  named: new NamedSaves(idbBackend() ?? kvBackend((() => { try { localStorage.getItem(NOTE_KEY); return localStorage; } catch { return memoryStore(); } })())),
   switchTo: (i) => void switchShip(i),
   fleet: () => fleetPanel.toggle(),
 });

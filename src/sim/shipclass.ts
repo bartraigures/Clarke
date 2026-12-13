@@ -698,7 +698,8 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): voi
     s.ablPending = false;
     if (s.shield?.material !== 'ablator') s.skin.abl = s.builtAbl;
   }
-  if (!c.legs) s.gear = false;
+  // No legs on this class: none to be down, nor torn off.
+  if (!c.legs) { s.gear = false; s.legsLost = false; }
   // Her parts' places, her crew, her heat figures (sim/damage.ts, sim/heat.ts).
   s.partLayout = partLayoutOf(c);
   s.crew = c.crew;

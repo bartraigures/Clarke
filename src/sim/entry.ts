@@ -92,6 +92,56 @@ export const ENTRY = {
   climbHeat: 1,
 };
 
+/**
+ * A climb to orbit through air keeps gentle on her (the owner, 2026-12-13:
+ * "would plasma happen taking off?!"). Real launches climb out of the thick
+ * of the air first and gain their speed above it, so on the way up there is
+ * no glowing shock layer:
+ *   heat   the nose's heating (Sutton-Graves) the climb holds under, W/m^2:
+ *          under the shock layer's glow (render/reentrymath.ts SHEATH_ON,
+ *          10 kW/m^2), so an ordinary climb never glows;
+ *   q      the air's push a climb through thin air (guideAscent: Mars,
+ *          Pluto, Triton...) holds under, Pa: half of what tears off
+ *          deployed legs (AIR_RULES.tearQ). Through thick air (Earth, Venus's
+ *          decks, Titan) the bottom of the air alone pushes harder than this
+ *          at any speed worth climbing at, so there the legs come in first
+ *          and the q is what the air gives (guideAirAscent);
+ *   gearUp her legs come in this high over the ground, m, climbing, or
+ *   gearQ  sooner, once the air presses on her with this share of tearQ
+ *          (Titan's 1.5 bar does that a few tens of metres up).
+ */
+export const ASCENT_AIR = { heat: 8e3, q: 500, gearUp: 60, gearQ: 0.1 };
+
+/**
+ * The lowest height (m over the mean radius) a climb through this air may
+ * be at moving at V m/s through it: over the heating floor (heatFloor) and,
+ * when q is given, where the air's push is no more than q, Pa.
+ */
+/**
+ * The fastest a climb may move through this air at height h (m over the
+ * mean radius), m/s: its nose's heating at no more than heat.qMax and, when
+ * q is given, the air's push at no more than q, Pa.
+ */
+export function ascentSpeedCap(heat: { air: Air; k: number; rn: number; qMax: number }, q: number | null, h: number): number {
+  const rho = Math.max(1e-15, density(heat.air, h));
+  const byHeat = Math.cbrt(heat.qMax / (heat.k * Math.sqrt(rho / heat.rn)));
+  return q ? Math.min(byHeat, Math.sqrt((2 * q) / rho)) : byHeat;
+}
+
+/**
+ * Through air, the throttle's share a climb may use moving at V m/s where
+ * it may move at no more than `cap` (ascentSpeedCap): all of it under 85 %
+ * (`from`) of the cap, easing to `hold` (what holds her up against gravity) at it.
+ */
+export function capShare(V: number, cap: number, hold: number, from = 0.85): number {
+  return clamp(1 - (V - from * cap) / ((1 - from) * cap), Math.min(1, hold), 1);
+}
+
+export function ascentFloor(heat: { air: Air; k: number; rn: number; qMax: number }, q: number | null, V: number): number {
+  const f = heatFloor(heat, V);
+  return q && V > 0 ? Math.max(f, heightOfDensity(heat.air, (2 * q) / (V * V))) : f;
+}
+
 const MODEL = new WeakMap<Air, { k: number; air: Air }>();
 const SCALED = new WeakMap<Air, { k: number; air: Air }>();
 /** An air with every density scaled by k (rounded to 0.5 %, so the copy is reused). */
@@ -881,7 +931,8 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
   const lim0 = (thr: number) => Math.min(thr, Math.max(0.05, (p.gMax * G0 + Math.max(0, airAlong)) / accel));
   // Deep air: no faster through it than her terminal speed (climbCap), the drive holding the speed against gravity and drag.
   const relV = sub(s.v, cross(bodyFrame(p.body, s.t).w, s.r));
-  const capV = p.deep ? climbCap(p, rm - p.body.def.radius, mu / (rm * rm)) : Infinity;
+  // Her nose kept under its climb heating (ASCENT_AIR.heat) as the air thins and her terminal speed grows.
+  const capV = p.deep ? Math.min(climbCap(p, rm - p.body.def.radius, mu / (rm * rm)), p.heat ? 0.9 * ascentSpeedCap(p.heat, null, rm - p.body.def.radius) : Infinity) : Infinity;
   const lim = (thr: number, dir?: Vec3) => {
     if (!Number.isFinite(capV)) return lim0(thr);
     const V = len(relV), d = dir ?? (s.nose ?? unit(s.r));
@@ -951,7 +1002,7 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
     // Above the thick of the air: as guideAscent's burn, inertial speed now.
     const vzi = dot(s.v, up), vhi = dot(s.v, pro);
     const vc = Math.sqrt(mu / rm);
-    const A = lim(1) * accel;
+    let A = lim(1) * accel, capped = 1;
     let vzWant = 5 + 60 * (1 - clamp(vhi / vc, 0, 1));
     // Through the air: climbing fast enough to stay over the heating floor for the speed she is coming to.
     if (p.heat) {
@@ -959,7 +1010,19 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
       vzWant = Math.max(vzWant, clamp((floor + 2000 - (rm - p.body.def.radius)) / 30, 0, 2500));
     }
     const geff = mu / (rm * rm) - (vhi * vhi) / rm;
-    const aZ = clamp(geff + (vzWant - vzi) / 4, -0.5 * A, 0.9 * A);
+    // Through air: no faster than her nose's heating allows here (ascentSpeedCap); the throttle eased toward
+    // holding her up against gravity as she nears it, so she climbs into thinner air before gaining more.
+    if (p.heat) {
+      const share = capShare(len(rel), ascentSpeedCap({ ...p.heat, qMax: CAP_SLACK * p.heat.qMax }, null, rm - p.body.def.radius), Math.max(held ? AIR_HOLD_THROTTLE : 0, (1.05 * Math.max(0, geff)) / A), 0.95);
+      A *= share;
+      capped = share;
+    }
+    // Through air, climbing faster than she needs is let go gently (gravity takes it, the drive kept level or
+    // above, and no more than 10 deg under her path through the air): pitching down hard swings her nose, the
+    // throttle waits on it, and she sags back into the air.
+    const aZ = p.heat
+      ? clamp(geff + (vzWant - vzi) / (vzWant >= vzi ? 4 : 20), A * Math.sin(Math.max(0, Math.atan2(dot(rel, up), Math.max(1, dot(rel, pro))) - 10 * D)), 0.9 * A)
+      : clamp(geff + (vzWant - vzi) / 4, -0.5 * A, 0.9 * A);
     const aN = clamp(-vn / 4 - dot(s.r, n) / 400, -0.3 * A, 0.3 * A);
     const aH = Math.sqrt(Math.max(0, A * A - aZ * aZ - aN * aN));
     const dir = unit(add(add(mul(up, aZ), mul(pro, aH)), mul(n, aN)));
@@ -967,7 +1030,7 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
     // Still in air too thick for the thrusters to hold her (the turn hands over at ENTRY.turnTop, maybe in it):
     // the nose kept within what the air allows of her motion through it; drag-bound, leading her path upward.
     const out = held && bound ? keepToPath(dir, rel, up, pro, n, airRoom(q), 90 * D) : dir;
-    return { dir: out, throttle: aligned(lim(ease, out), out), phase, status: `Climbing, apoapsis ${((apo - p.body.def.radius) / 1e3).toFixed(1)} km`, wait: 0 };
+    return { dir: out, throttle: aligned(lim(ease * capped, out), out), phase, status: `Climbing, apoapsis ${((apo - p.body.def.radius) / 1e3).toFixed(1)} km`, wait: 0 };
   }
   const vcHere = Math.sqrt(mu / rm);
   const want = mul(pro, vcHere);
@@ -994,6 +1057,14 @@ export function guideAirAscent(p: AirAscentPlan, phase: AirAscentPhase, s: { t: 
   }
   return { dir: pro, throttle: 0, phase: 'orbit', status: 'In orbit', wait: Infinity };
 }
+
+/**
+ * The burn's speed cap (ascentSpeedCap) at this many times the climb's
+ * heating limit: the heating floor (vzWant) does the work, the cap only
+ * catches what it misses (held tight, she would hang under it on her drive
+ * and lose to gravity what the climb cannot spare).
+ */
+export const CAP_SLACK = 1.25;
 
 /** The share of full thrust the climb keeps lit, at least, in air the thrusters cannot hold her against (AIR_RULES.holdQ). */
 export const AIR_HOLD_THROTTLE = 0.3;

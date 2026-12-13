@@ -37,7 +37,7 @@
 import * as THREE from 'three/webgpu';
 import { Fn, acos, asin, clamp as clampN, dot, exp, float, length, max, min, mix, normalize, output, positionView, positionWorld, sqrt, texture, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import { airOf, density, pressure, type Air, type CloudLayer, type Gas } from '../sim/aero';
-import { columnField, combine, diffuseRadiance, extinctionAt, horizonMu, slantDepth, type Field, type Part, type RGB } from '../sim/clouds';
+import { columnField, combine, diffuseRadiance, escape, extinctionAt, horizonMu, slantDepth, twoStream, type Field, type Part, type RGB } from '../sim/clouds';
 import { worldOf } from '../sim/worldground';
 import { temperatureColour } from '../sim/stars';
 import type { BodyDef } from '../sim/sol';
@@ -113,7 +113,8 @@ export type HazeKind = 'dust' | 'organic' | 'cloud' | 'aerosol';
 /** Per kind of haze: vertical optical depth at full strength, scale height over the gas's, colour of its extinction (g = 1) and albedo, forward lobe. */
 const HAZES: Record<HazeKind, { tau: number; h: number; ext: [number, number, number]; albedo: [number, number, number]; g: number }> = {
   dust: { tau: 0.5, h: 1, ext: [0.9, 1, 1.12], albedo: [0.95, 0.72, 0.48], g: 0.65 },
-  organic: { tau: 4, h: 2.2, ext: [0.67, 1, 1.67], albedo: [0.95, 0.72, 0.4], g: 0.7 },
+  // organic: Titan's haze, single-scattering albedo after the 2005 probe's DISR retrievals (Tomasko et al. 2008: about 0.96 in the red falling to 0.8-0.85 in the blue; CHECK)
+  organic: { tau: 4, h: 2.2, ext: [0.67, 1, 1.67], albedo: [0.97, 0.92, 0.82], g: 0.7 },
   cloud: { tau: 30, h: 1.25, ext: [0.97, 1, 1.07], albedo: [0.99, 0.96, 0.82], g: 0.8 },
   aerosol: { tau: 0.1, h: 0.15, ext: [1, 1, 1], albedo: [0.9, 0.9, 0.9], g: 0.76 },
 };
@@ -250,6 +251,40 @@ function sunlit(s: SkyGas, c: number, R: number, h: number, mu: number, muSun: n
  * cos(zenith) `mu`, with the sun at cos(zenith) `muSun` and `cosTheta` the
  * cosine between the view and the sun. The same sum the shader does.
  */
+/**
+ * THICK CLEAR AIR. The clear-air sum above is single scattering of
+ * unattenuated sunlight, saturating as (1 - e^-tau) along the view: right
+ * for thin air (Earth's, tau about 0.2), but under a haze of vertical depth
+ * several (Titan's, about 4-6) it keeps the sky as bright as the sunlight
+ * itself, when in truth most of the light is scattered back up or absorbed
+ * on the way down. The fix: scale the clear-air light by how much the column
+ * above the eye really lets through as diffuse light (two-stream, Eddington:
+ * sim/clouds.ts twoStream and escape, the same sums the decks use) over what
+ * this sum assumes (its thin-air limit, 1 - e^-tau), for the sun
+ * overhead (the sun's own slant is in the sum already). 1 for thin air; Titan's red light 0.4, its green 0.1, its blue
+ * almost nothing: a dim orange sky and ground lit dimly, as the 2005 probe
+ * found. (Found 2026-12-13: the ground at Marline Hard washed out to cream
+ * by a sky light about twice the unattenuated sunlight.)
+ */
+export const THICK_AIR = { on: true };
+/** Switch the correction (for comparing in the browser: space.air.thick); the skies are made again. */
+export function setThickAir(on: boolean): void {
+  THICK_AIR.on = on;
+  SKY_CACHE.clear();
+}
+export function thickAirFactor(s: SkyGas, c: number, h: number, muSun: number): number {
+  if (!THICK_AIR.on) return 1;
+  const tR = s.rayleigh[c] * s.hR * Math.exp(-Math.max(0, h) / s.hR), tM = s.haze[c] * s.hM * Math.exp(-Math.max(0, h) / s.hM);
+  const tau = tR + tM;
+  if (!(tau > 0.05)) return 1;
+  const p = combine([{ tau: tR, omega: 1, g: 0 }, { tau: tM, omega: s.albedo[c], g: s.g }]);
+  // Taken for the sun overhead: the sun's own slant (its beam dimmed on the way in) is already in the sum (sunlit).
+  void muSun;
+  const mu0 = 1, k = twoStream(p);
+  const diffuse = Math.min(escape(mu0) * k.T, 1 - Math.exp(-tau / mu0), 1 - k.R);
+  return Math.max(0, Math.min(1, (diffuse * mu0) / (1 - Math.exp(-tau))));
+}
+
 export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: number, cosTheta: number, o: RadianceOpts = {}): [number, number, number] {
   const mv = Math.max(mu, -0.999);
   const mR = airMass(mv, h, s.hR, R), mM = airMass(mv, h, s.hM, R);
@@ -265,7 +300,7 @@ export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: 
     // Light scattered more than once: a soft floor in thick air while the sun is up, lasting into twilight (the blue hour).
     const col = s.rayleigh[c] * s.hR * Math.exp(-h / s.hR) + s.haze[c] * s.hM * Math.exp(-h / s.hM);
     const multi = 0.25 * s.sun[c] * s.albedo[c] * Math.sqrt(Math.max(0, muSun + 0.1) / 1.1) * (1 - Math.exp(-col)) * Math.exp(-0.15 * col);
-    out[c] = (sun * single + multi * (1 - Math.exp(-tv))) * (o.below ?? 1);
+    out[c] = (sun * single + multi * (1 - Math.exp(-tv))) * (o.below ?? 1) * thickAirFactor(s, c, h, muSun);
   }
   if (s.clouds.length) {
     // The decks: what lies beyond them along the view is hidden (and the clear air's sunlight dimmed by the cloud toward
