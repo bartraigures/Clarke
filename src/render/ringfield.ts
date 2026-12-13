@@ -79,6 +79,11 @@ const REBUILD_BUDGET = 5;
 const SPECKLE_PERIOD = 4096, SPECKLE_CELL = 0.01;
 /** The speckle's depth: the haze's light varies by up to about this share either way (its noise has a spread of a quarter of that). */
 const SPECKLE_AMP = 0.6;
+/**
+ * Light on a piece from its neighbours (the sheet's glow, render: glow()), as a share of the glow: inside the layer a
+ * piece is surrounded by lit ice on every side, not half.
+ */
+const FILL = 1;
 /** A sprite's lump has this mean radius in its triangle's inscribed circle (its lobes reach to 0.98: inside it). */
 const SPRITE_LUMP = 0.88;
 /** Gone pieces (taken or knocked out) the sprites can leave out at once: the nearest to the eye. */
@@ -404,7 +409,7 @@ export class RingNear {
    * piece is lit from behind (cosPhase < 0).
    */
   private static frost(mu0: N, mu: N, cosPhase: N): N {
-    const wrap = clamp(mu0.add(0.2).div(1.2), 0, 1);
+    const wrap = clamp(mu0.add(0.3).div(1.3), 0, 1);
     const m0 = max(mu0, 0);
     const ls = min(m0.mul(2).div(m0.add(max(mu, 0.05))), 1.6);
     const rim = pow(float(1).sub(clamp(mu, 0, 1)), 3).mul(max(cosPhase.negate(), 0)).mul(0.35);
@@ -581,7 +586,7 @@ export class RingNear {
         v2.assign(alb.mul(sunT).mul(E));
         v3.assign(toCam(U.toPlanet));
         v4.assign(alb.mul(U.shine).mul(E));
-        v5.assign(alb.mul(this.glow(pl.z, sz)).mul(E).mul(0.6).mul(fg.T).add(fg.S));
+        v5.assign(alb.mul(this.glow(pl.z, sz)).mul(E).mul(FILL).mul(fg.T).add(fg.S));
         v6.assign(RingNear.unit(RingNear.pcg(h7.add(uint(17)))));
         const corner = attribute('position', 'vec3');
         // (Grown so the lump, a mean SPRITE_LUMP across the triangle's inscribed circle, is s across: same cross-section.)
@@ -614,7 +619,7 @@ export class RingNear {
     const mesh = new THREE.Mesh(geo, mat);
     mesh.name = 'ring-sprites';
     mesh.frustumCulled = false;
-    mesh.renderOrder = 2.2;
+    mesh.renderOrder = 3.2; // after the haze
     this.stats.spriteSlots = total;
     return mesh;
   }
@@ -655,7 +660,7 @@ export class RingNear {
       const E = U.sunI.div(Math.PI);
       vSun.assign(alb.mul(this.selfShadow(pr.tau, pl.z, sz).mul(lit)).mul(E));
       vShine.assign(alb.mul(U.shine).mul(E));
-      vFill.assign(alb.mul(this.glow(pl.z, sz)).mul(E).mul(0.6).mul(fg.T));
+      vFill.assign(alb.mul(this.glow(pl.z, sz)).mul(E).mul(FILL).mul(fg.T));
       vFog.assign(fg.S);
       vDirt.assign(RingNear.dirt(pr.col, pr.w));
       vT.assign(fg.T);
@@ -693,13 +698,16 @@ export class RingNear {
       // Glints: here and there an ice grain's facet throws the Sun straight at the eye (grains of about a 40th of the
       // lump; only while a grain is bigger than a pixel, so they never fizz).
       const G = 40;
-      const cell = floor(p.mul(G).add(off));
-      const hs = (k: N) => fract(sin(dot(cell, k)).mul(43758.5453));
-      const h1 = hs(vec3(127.1, 311.7, 74.7)), h2 = hs(vec3(269.5, 183.3, 246.1)), h3 = hs(vec3(113.5, 271.9, 124.6));
-      const facet = normalize(nrm.add(vec3(h2, h3, h1).sub(0.5).mul(0.7)));
-      const half = normalize(U.sun.add(view));
-      const glint = pow(max(dot(facet, half), 0), 400).mul(step(0.92, h1)).mul(step(0, dot(nrm, U.sun)))
-        .mul(float(1).sub(smoothstep(0.25, 0.6, fw.mul(G)))).mul(8);
+      const glint = float(0).toVar();
+      If(fw.mul(G).lessThan(0.6), () => {
+        const cell = floor(p.mul(G).add(off));
+        const hs = (k: N) => fract(sin(dot(cell, k)).mul(43758.5453));
+        const h1 = hs(vec3(127.1, 311.7, 74.7)), h2 = hs(vec3(269.5, 183.3, 246.1)), h3 = hs(vec3(113.5, 271.9, 124.6));
+        const facet = normalize(nrm.add(vec3(h2, h3, h1).sub(0.5).mul(0.7)));
+        const half = normalize(U.sun.add(view));
+        glint.assign(pow(max(dot(facet, half), 0), 400).mul(step(0.92, h1)).mul(step(0, dot(nrm, U.sun)))
+          .mul(float(1).sub(smoothstep(0.25, 0.6, fw.mul(G)))).mul(8));
+      });
       const c = lit.mul(albMod).add(vFill.mul(albMod)).mul(attribute('color', 'vec3')).add(vSun.mul(glint).mul(vT)).add(vFog);
       return vec4(c, 1);
     })();
@@ -800,7 +808,7 @@ export class RingNear {
     const mesh = new THREE.Mesh(new THREE.SphereGeometry(HAZE_RADIUS, 48, 24), mat);
     mesh.name = 'ring-haze';
     mesh.frustumCulled = false;
-    mesh.renderOrder = 2.1;
+    mesh.renderOrder = 3.1; // after the planets' air shells (3), so the layer hides them as it hides the planet
     return mesh;
   }
 
@@ -825,30 +833,35 @@ export class RingNear {
     const pr = this.profile(rr.sub(R.inner).div(R.step));
     const lr = this.lawRow(pr.law);
     const cut = clamp(t.div(U.kRes.mul(FADE_MID)), lr.y, lr.z);
-    const foot = t.mul(U.pix).div(sqrt(max(abs(uz), 0.02))).toVar();
+    // (The footprint along the ray's way across the plane, the longer one: no cell is ever finer than a pixel.)
+    const foot = t.mul(U.pix).div(max(abs(uz), 0.02)).toVar();
     // Three octaves of cells from about two pixels up (sizes 1 cm x 2^k, so all divide the period).
     const k0 = clamp(floor(log(max(foot.mul(1.5).div(SPECKLE_CELL), 1)).div(Math.LN2)).add(1), 0, 12);
     const X = x.add(U.xAnch), Y = y.add(U.yAnch);
-    let sum: N = float(0), wsum: N = float(0);
-    for (let o = 0; o < 3; o++) {
-      const c = pow(float(2), k0.add(o)).mul(SPECKLE_CELL);
-      const per = float(SPECKLE_PERIOD).div(c);
-      const P = vec2(X.div(c), Y.div(c));
-      const i = floor(P), f = P.sub(i);
-      const u = f.mul(f).mul(f.mul(-2).add(3));
-      const h = (dx: number, dy: number) => {
-        const ix = uint(i.x.add(dx).mod(per).add(per).mod(per)), iy = uint(i.y.add(dy).mod(per).add(per).mod(per));
-        return RingNear.unit(RingNear.pcg(RingNear.pcg(ix.add(uint(0x9e3779b9 * (o + 1) >>> 0))).bitXor(iy)));
-      };
-      const v = mix(mix(h(0, 0), h(1, 0), u.x), mix(h(0, 1), h(1, 1), u.x), u.y);
-      // Seen only while the cell is over a pixel or two across, and while pieces that size are left to the haze.
-      const w = smoothstep(1.5, 3, c.div(foot)).mul(float(1).sub(smoothstep(2, 4, c.div(cut))));
-      sum = sum.add(v.sub(0.5).mul(w));
-      wsum = wsum.add(w);
-    }
-    // Most where the pieces at the cut are few to a pixel; none past where the reference level is.
-    const amp = select(ok, float(SPECKLE_AMP), float(0)).mul(min(wsum, 1));
-    return float(1).add(sum.div(max(wsum, 1e-3)).mul(amp.mul(2)));
+    // Seen only looking well down into the layer (at a graze the cells smear into streaks) and where the reference level is.
+    const amp = select(ok, float(SPECKLE_AMP), float(0)).mul(smoothstep(0.06, 0.25, abs(uz))).toVar();
+    const out = float(1).toVar();
+    If(amp.greaterThan(0.001), () => {
+      let sum: N = float(0), wsum: N = float(0);
+      for (let o = 0; o < 3; o++) {
+        const c = pow(float(2), k0.add(o)).mul(SPECKLE_CELL);
+        const per = float(SPECKLE_PERIOD).div(c);
+        const P = vec2(X.div(c), Y.div(c));
+        const i = floor(P), f = P.sub(i);
+        const u = f.mul(f).mul(f.mul(-2).add(3));
+        const h = (dx: number, dy: number) => {
+          const ix = uint(i.x.add(dx).mod(per).add(per).mod(per)), iy = uint(i.y.add(dy).mod(per).add(per).mod(per));
+          return RingNear.unit(RingNear.pcg(RingNear.pcg(ix.add(uint(0x9e3779b9 * (o + 1) >>> 0))).bitXor(iy)));
+        };
+        const v = mix(mix(h(0, 0), h(1, 0), u.x), mix(h(0, 1), h(1, 1), u.x), u.y);
+        // Seen only while the cell is over a pixel or two across, and while pieces that size are left to the haze.
+        const w = smoothstep(1.5, 3, c.div(foot)).mul(float(1).sub(smoothstep(2, 4, c.div(cut))));
+        sum = sum.add(v.sub(0.5).mul(w));
+        wsum = wsum.add(w);
+      }
+      out.assign(float(1).add(sum.div(max(wsum, 1e-3)).mul(amp.mul(2).mul(min(wsum, 1)))));
+    });
+    return out;
   }
 
   // ---------- per frame ----------
