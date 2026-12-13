@@ -174,6 +174,7 @@ import { WATER_WARP_MAX, pressureAt as waterPressureAt, advanceSmack, attitude a
 import { SMACK, smackFigures } from './sim/smack';
 import { LAMP_GAIN, PHORCYS_CLASS, Undersea, berthName, bellLines, drawPose, helmControls, helmLines, panelView, propRate, readUnderSave } from './sim/undersea';
 import { createUnderPanel } from './ui/undersea';
+import { underIce } from './sim/underice';
 import { chaseYaw, enuAxes, patchPoint, viewDir, type Axes3 } from './sim/viewground';
 import { createUnderwater, type Underwater } from './render/underwater';
 import { WEAR_MEM } from './render/ocean/paint';
@@ -7744,7 +7745,7 @@ const roverApi = {
 // ---------- oceans under the ice (docs/oceans.md O0-O2: sim/ocean.ts, sim/well.ts, sim/hydro.ts) ----------
 // Wells under the well heads (bases of kind 'well'), their under-ice stations as markets, the bells, and
 // one smack in the water at a time for testing (stepped on a fixed grid of home time; warp held to x100).
-// Drawn as grey placeholders only (the smack a 32 m box, the bell a 5 m by 8 m box) until stages O3 and O6.
+// Their views here carry only a label and a place (no model): the models are drawn in the underwater scene (render/underwater.ts).
 /** Wells under the well heads among these bases; returns their under-ice stations' markets. */
 function registerWells(bases: readonly GeneratedSite[], defs: readonly BodyDef[], star?: { index: number; pc: number | null }): StationSite[] {
   const out: StationSite[] = [];
@@ -7774,7 +7775,9 @@ function wellBy(id?: string): Well | null {
 }
 function oceanView(name: string, size: [number, number, number]): View {
   const target: Target = { name, kind: 'ship', radius: Math.max(...size), pos: vec3(), body: null };
-  const object = new THREE.Mesh(new THREE.BoxGeometry(...size), new THREE.MeshStandardMaterial({ color: 0x8a8a8a, roughness: 0.8 }));
+  // No model in the space scene (the old grey placeholder box is gone): the underwater scene draws the real ones.
+  const object = new THREE.Object3D();
+  object.name = `ocean-marker:${name}`;
   scene.add(object);
   const label = makeLabel(name, 'ship');
   label.addEventListener('click', () => setFocus(target));
@@ -7827,7 +7830,7 @@ function oceanTick(): void {
   } else dropOceanView('smack');
   const bw = oceanRun.bellOf ? wells.get(oceanRun.bellOf) : null;
   if (bw) {
-    if (!oceanRun.views.bell) oceanRun.views.bell = oceanView('Bell (placeholder)', [5, 5, 8]);
+    if (!oceanRun.views.bell) oceanRun.views.bell = oceanView('Bell', [5, 5, 8]);
     const z = bellNow(bw, bellFor(bw), state.t).z;
     placeInWell(oceanRun.views.bell, bw, 0, 0, bw.shell - z, null);
   } else dropOceanView('bell');
@@ -7879,14 +7882,23 @@ function roomAt(w: Well, p: Vec3): number {
   const dry = Math.min(w.bore / 2 - Math.hypot(p.x, p.y), w.shell - p.z, p.z - (e.topZ + 20));
   return Math.max(e.free(p.x, p.y, p.z), dry);
 }
-/** The well whose water (or shaft or hall) a point of the system frame is in, with the point in its frame; null if none. */
+/** The well whose water (or shaft or hall) a point of the system frame is in, with the point in its frame; null if none.
+ *  Anywhere in the ocean under the ice counts, at any distance from the well (sim/underice.ts); so does any eye
+ *  following the phorcys or the bell while that is under the ice. */
 function wellAround(x: number, y: number, z: number): { well: Well; p: Vec3 } | null {
   const cands = [oceanEye?.well, oceanRun.smack?.well, oceanRun.bellOf ? wells.get(oceanRun.bellOf) : undefined].filter((w): w is Well => !!w);
+  const below = (w: Well, px: number, py: number, pz: number): Vec3 | null => {
+    const b = findBody(w.body), p = toWellFrame(w, px, py, pz);
+    return b && p && underIce(w, waterOf(w), p, Math.hypot(px - b.pos.x, py - b.pos.y, pz - b.pos.z)) ? p : null;
+  };
   for (const w of cands) {
-    const p = toWellFrame(w, x, y, z);
-    if (p && p.z < w.shell - 0.5 && Math.hypot(p.x, p.y) < 5000) return { well: w, p };
+    const p = below(w, x, y, z);
+    if (p) return { well: w, p };
   }
-  return null;
+  const f = state.focus;
+  const fw = f === oceanRun.views.smack?.target ? oceanRun.smack?.well : f === oceanRun.views.bell?.target && oceanRun.bellOf ? wells.get(oceanRun.bellOf) : null;
+  const p = fw && below(fw, f.pos.x, f.pos.y, f.pos.z) ? toWellFrame(fw, x, y, z) : null;
+  return fw && p ? { well: fw, p } : null;
 }
 /** Keep an eye following something in the water out of the ice: pulled in towards the focus to the last point with room. */
 function eyeInWater(w: Well, focus: Vec3, eye: Vec3): Vec3 {
@@ -9915,7 +9927,7 @@ renderer.setAnimationLoop(() => {
     stateAt(nodePatch.el, nodePatch.parent.def.mu, ship.node.t, nodePos);
     const pp = nodePatch.parent.pos;
     project(pp.x + nodePos.x - cx, pp.y + nodePos.y - cy, pp.z + nodePos.z - cz, nodeScreen);
-    placeLabel(nodeLabel, nodeScreen, nodeScreen.visible);
+    placeLabel(nodeLabel, nodeScreen, nodeScreen.visible && !inWater);
   } else {
     placeLabel(nodeLabel, nodeScreen, false);
   }

@@ -72,6 +72,10 @@ export const WATER_QUALITY: Record<'high' | 'low', WaterQuality> = {
   low: { lamps: 4, iceLamps: 3, beams: 6, samples: 4, beamScale: 0.4, snowNear: 2000, snowFar: 2500, cells: 80, half: 80, icicles: 0.4, tex: 512 },
 };
 const SNOW = { near: 16, far: 56, sinkMs: 0.0015 };
+/** How far (m) from the station's spheres or the shaft its hardware is drawn; beyond a lamp's range by how much its lamps are still looked at. */
+const STATION_SIGHT = 1500, LAMP_SIGHT = 120;
+/** x wrapped into [0, box). */
+const wrapIn = (x: number, box: number) => x - Math.floor(x / box) * box;
 const BG_RADIUS = 600;
 /** Light carried sideways through the ice's first metres (its scattering): a broad glow over the lit ice, taken once from its radiance where the view looks (uIceL), not per lamp. */
 const ICE_SPREAD_K = 0.6;
@@ -128,6 +132,9 @@ export function createUnderwater(small: boolean) {
   const cam = (c: N) => { const g = c.mul(uGain); return mix(g, vec3(dot(g, vec3(...LUMA))), CROSSTALK); };
   const uShell = uniform(20000), uVents = uniform(0);
   const uEyeF = uniform(new THREE.Vector3()), uTime = uniform(0);
+  /** Where the ceiling's and the floor's patches sit in the frame (m): their vertices are kept relative to it, so they
+   *  stay exact in float32 tens of km from the well; the textures take it back to be anchored in the frame. */
+  const uCeilOff = uniform(new THREE.Vector2()), uFloorOff = uniform(new THREE.Vector2());
   const uCamR = uniform(new THREE.Vector3(1, 0, 0)), uCamU = uniform(new THREE.Vector3(0, 1, 0)), uVelF = uniform(new THREE.Vector3());
   const uPix = uniform(1e-3), uSnow = uniform(1), uBeam = uniform(1);
   const uHall = uniform(new THREE.Vector3(1, 0.72, 0.45));
@@ -232,7 +239,7 @@ export function createUnderwater(small: boolean) {
       const F = positionLocal;
       if (kind === 'ice' || kind === 'wall') {
         // Coordinates over the surface (m): the ceiling's x, y; the shaft's wall unrolled (round, then up).
-        const q0 = (kind === 'ice' ? F.xy : vec2(atan(F.y, F.x).mul(6), F.z)).toVar();
+        const q0 = (kind === 'ice' ? F.xy.add(uCeilOff) : vec2(atan(F.y, F.x).mul(6), F.z)).toVar();
         // A large, blurred sample first (strata, patches), whose figures warp and rescale the finer ones: no cells in rows.
         const s3 = uIce.sample(rot2(q0, 2.3).div(ICE_TILE * 9)).toVar();
         const q = q0.add(s3.zw.sub(0.5).mul(9)).toVar();
@@ -258,7 +265,7 @@ export function createUnderwater(small: boolean) {
         glow = true; wrap = 0.6; specPow = 0;
         extra = vec3(0.14, 0.7, 0.92);
       } else if (kind === 'rock') {
-        const q = F.xy.toVar();
+        const q = F.xy.add(uFloorOff).toVar();
         const t1 = uFloor.sample(q.div(FLOOR_TILE)).toVar();
         const t2 = uFloor.sample(rot2(q, 0.9).div(FLOOR_TILE * 0.23)).toVar();
         const t3 = uFloor.sample(rot2(q, 2.1).div(FLOOR_TILE * 7)).toVar();
@@ -442,7 +449,11 @@ export function createUnderwater(small: boolean) {
   makeBeams(Q.beams);
 
   // ---------- marine snow (pass 1, additive, writing no distance) ----------
+  /** Each snow box's eye, wrapped into the box on the CPU (float64), so the motes stay exact far from the well. */
+  const snowWrap: { u: ReturnType<typeof uniform>; box: number }[] = [];
   function buildSnow(count: number, box: number, size: [number, number], salt: number): THREE.Mesh {
+    const uWrap = uniform(new THREE.Vector3());
+    snowWrap.push({ u: uWrap, box });
     const pcg = (x: N) => {
       const st = x.mul(uint(747796405)).add(uint(2891336453));
       const word = st.shiftRight(st.shiftRight(uint(28)).add(uint(4))).bitXor(st).mul(uint(277803737));
@@ -458,8 +469,9 @@ export function createUnderwater(small: boolean) {
       const base = vec3(unit(h1), unit(h2), unit(h3)).mul(box);
       const tt = uTime;
       const drift = vec3(sin(tt.mul(0.05).add(unit(h4).mul(40))).mul(0.15), cos(tt.mul(0.04).add(unit(h4).mul(31))).mul(0.15), tt.mul(-SNOW.sinkMs).mod(box));
-      const rel = mod(base.add(drift).sub(uEyeF).add(box / 2), float(box)).sub(box / 2).toVar();
-      const pF = uEyeF.add(rel).toVar();
+      // The mesh sits at the eye (set each frame): its local position is the mote's offset from the eye.
+      const rel = mod(base.add(drift).sub(uWrap).add(box / 2), float(box)).sub(box / 2).toVar();
+      const pF = rel;
       const pW = modelWorldMatrix.mul(vec4(pF, 1)).xyz.toVar();
       const d = max(length(pW), 0.05).toVar();
       const s = mix(float(size[0]), float(size[1]), pow(unit(h0), 3)).toVar();
@@ -490,7 +502,7 @@ export function createUnderwater(small: boolean) {
       vCol.assign(Ls.mul(T).add(SNOW_AMB).mul(cover).mul(dim).mul(uSnow).mul(inWater).mul(5));
       vDist.assign(d);
       vUV.assign(corner.xy);
-      return pF.add(ax.mul(corner.x).mul(len).add(ay.mul(corner.y).mul(rDraw)));
+      return rel.add(ax.mul(corner.x).mul(len).add(ay.mul(corner.y).mul(rDraw)));
     })();
     // Drawn in the overlay: hidden behind whatever pass 1 drew nearer (its distance target).
     mat.colorNode = Fn(() => vec4(cam(vCol.mul(exp(dot(vUV, vUV).mul(-3)))).mul(step(vDist, uDist.sample(screenUV).x)), 1))();
@@ -567,7 +579,7 @@ export function createUnderwater(small: boolean) {
       for (let i = 0; i <= n; i++) {
         const x = cx + at(i), y = cy + at(j), k = j * (n + 1) + i;
         const r = relief ? relief(x, y) : 0;
-        pos[k * 3] = x; pos[k * 3 + 1] = y; pos[k * 3 + 2] = z(x, y) + r;
+        pos[k * 3] = x - cx; pos[k * 3 + 1] = y - cy; pos[k * 3 + 2] = z(x, y) + r; // relative to the patch's middle (float32 far out)
         rel[k] = r;
       }
     }
@@ -595,6 +607,7 @@ export function createUnderwater(small: boolean) {
     g.setIndex(new THREE.BufferAttribute(idx, 1));
     g.computeVertexNormals();
     g.computeBoundingSphere();
+    mesh.position.set(cx, cy, 0);
   }
 
   let well: Well | null = null, env: WaterEnv | null = null, optics: Optics = opticsOf({ clarity: 40 }), site: LampSite | null = null;
@@ -605,6 +618,12 @@ export function createUnderwater(small: boolean) {
   const parts = { beams: true, snow: true, ceiling: true, icicles: true, floor: true, shaft: true, station: true, hall: true };
   const on: Record<LampGroup, boolean> = { smack: true, station: true, foot: true, shaft: true, bell: true, hall: true, eye: true };
   const stats = { lamps: 0, surface: [] as string[], ice: [] as string[], beams: 0, ceilingTris: 0, icicles: 0, snow: Q.snowNear + Q.snowFar, patchMs: 0, quality: small ? 'low' : 'high', gain: [1, 1, 1], exposure: 1 };
+
+  /** Within d m (horizontally) of the station's spheres or the shaft's axis. */
+  function nearSite(e: V3, d: number): boolean {
+    if (Math.hypot(e.x, e.y) < d) return true;
+    return !!site?.spheres.some((q) => Math.hypot(e.x - q.east, e.y - q.north) < d + q.r);
+  }
 
   function setWell(w: Well | null, e: WaterEnv | null) {
     if (w === well) return;
@@ -705,14 +724,16 @@ export function createUnderwater(small: boolean) {
       patchAt.ceil.x = cx; patchAt.ceil.y = cy;
       const ca = env.ceilingAt;
       patchGeometry(ceiling, cx, cy, ca, well.bore / 2 + 0.1, (x, y) => iceRelief(x, y, seed));
+      uCeilOff.value.set(cx, cy);
       stats.ceilingTris = (ceiling.geometry.index?.count ?? 0) / 3;
       const ics = icicles(cx, cy, Q.half * 0.8, seed, ca, Q.icicles, icicleRoom).slice(0, MAX_ICICLES);
       const m = new THREE.Matrix4(), s = new THREE.Vector3(), p = new THREE.Vector3(), q = new THREE.Quaternion();
       ics.forEach((c, i) => {
-        p.set(c.x, c.y, c.top);
+        p.set(c.x - cx, c.y - cy, c.top); // relative to the patch (the mesh sits at its middle)
         s.set(c.r, c.r, c.len);
         icicleMesh.setMatrixAt(i, m.compose(p, q, s));
       });
+      icicleMesh.position.set(cx, cy, 0);
       icicleMesh.count = ics.length;
       icicleMesh.instanceMatrix.needsUpdate = true;
       stats.icicles = ics.length;
@@ -725,6 +746,7 @@ export function createUnderwater(small: boolean) {
       patchAt.floor.x = cx; patchAt.floor.y = cy;
       const fa = env.floorAt;
       patchGeometry(floorMesh, cx, cy, (x, y) => fa(x, y) + floorRelief(x, y, seed), 0);
+      uFloorOff.value.set(cx, cy);
     }
     const nearShaft = Math.hypot(e.x, e.y) < 260 && e.z > -260;
     shaftGroup.visible = nearShaft;
@@ -733,7 +755,8 @@ export function createUnderwater(small: boolean) {
       buildShaft(patchAt.shaft);
     }
     hallGroup.visible = e.z > env.topZ - 260 && Math.hypot(e.x, e.y) < 200;
-    stationGroup.visible = e.z < 200;
+    // The station (and the well foot's ring) only within sight: none of it can show through more than a few hundred m of water.
+    stationGroup.visible = e.z < 200 && nearSite(e, STATION_SIGHT);
     const ms = performance.now() - t0;
     if (ms > 0.05) stats.patchMs = ms;
   }
@@ -799,6 +822,8 @@ export function createUnderwater(small: boolean) {
     vB.set(0, 0, env.topZ).applyMatrix4(frame.matrixWorld);
     uTopD.value = vA.dot(vB);
     uEyeF.value.set(f.eye.x, f.eye.y, f.eye.z);
+    for (const sm of [snowNear, snowFar]) sm.position.set(f.eye.x, f.eye.y, f.eye.z);
+    for (const w of snowWrap) (w.u.value as THREE.Vector3).set(wrapIn(f.eye.x, w.box), wrapIn(f.eye.y, w.box), wrapIn(f.eye.z, w.box));
     uTime.value = f.t % 1e5;
     uVelF.value.set(f.vel.x, f.vel.y, f.vel.z);
     uPix.value = f.pixel / Q.beamScale; // the snow is drawn at the overlay's resolution
@@ -823,7 +848,8 @@ export function createUnderwater(small: boolean) {
     if (f.bell !== null) bellModel.position.set(0, 0, f.bell);
     // Every lamp in play, in the frame.
     const all: Lamp[] = [];
-    for (const l of fixedLamps) if (on[l.group]) all.push(l);
+    // The station's and the well foot's lamps only within their reach of what the view looks at (none tens of km out).
+    for (const l of fixedLamps) if (on[l.group] && Math.hypot(l.p.x - f.eye.x, l.p.y - f.eye.y, l.p.z - f.eye.z) < l.range + LAMP_SIGHT) all.push(l);
     if (on.shaft && Math.hypot(f.eye.x, f.eye.y) < 200) {
       all.push(...shaftLamps(site, f.eye.z, 0, env.topZ - 40, 140), ...shaftLamps(site, f.eye.z, env.topZ + 20, well.shell, 140));
     }
@@ -893,6 +919,7 @@ export function createUnderwater(small: boolean) {
     for (const m of built) m.needsUpdate = true;
     makeBeams(Q.beams);
     frameB.remove(snowNear, snowFar);
+    snowWrap.length = 0;
     snowNear = buildSnow(Q.snowNear, SNOW.near, [0.002, 0.012], 1);
     snowFar = buildSnow(Q.snowFar, SNOW.far, [0.004, 0.025], 2);
     frameB.add(snowNear, snowFar);
