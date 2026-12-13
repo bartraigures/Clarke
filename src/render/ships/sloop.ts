@@ -1,4 +1,4 @@
-// Sloop: a small fast trader and tender (sim/npcclass.ts: 64 m, 420 t dry,
+// Sloop: a small fast trader and ferry (sim/npcclass.ts: 64 m, 420 t dry,
 // a 150 t hold, 1.2 g; sets down tail-first on airless worlds up to the
 // Moon). No concept sheet: designed in the family of the brig and transport.
 // A faceted crew module forward (three decks, a docking collar on the nose),

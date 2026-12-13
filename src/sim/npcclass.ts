@@ -31,7 +31,7 @@ export type NpcRole =
   /** Revenue cutter: patrols between ports. */
   | 'cutter'
   /** Short hops: station to the ground below, field to field. */
-  | 'tender';
+  | 'ferry';
 
 // (No NPC barques yet: the player's exploration ship only. No NPC privateers or luggers until stage P5, docs/privateer.md.)
 export type NpcClassId = Exclude<ClassId, 'barque' | 'privateer' | 'lugger'> | 'brig' | 'transport' | 'sloop' | 'cutter';
@@ -85,7 +85,7 @@ function fromShipClass(id: Exclude<ClassId, 'barque' | 'privateer' | 'lugger'>, 
  *    hard. Lands on small airless worlds (Ceres, Callisto: under 0.15 g).
  *  - Transport: the bulk freighter, 280 m, 6,000 t dry and 8,000 t of hold;
  *    0.25 g and modest tanks: she only coasts, station to station.
- *  - Sloop: a small fast trader and tender, 64 m, 150 t hold, 1.2 g; lands
+ *  - Sloop: a small fast trader and ferry, 64 m, 150 t hold, 1.2 g; lands
  *    anywhere airless up to the Moon's 0.17 g.
  *  - Cutter: the revenue service's patrol ship, 58 m, small hold, 2 g on
  *    deep tanks.
@@ -105,9 +105,9 @@ const NPC_ONLY: Record<'brig' | 'transport' | 'sloop' | 'cutter', NpcClass> = {
   },
   sloop: {
     id: 'sloop', name: 'Sloop',
-    blurb: 'Small fast trader and tender: 64 m, 420 t dry, a 150 t hold, 1.2 g. Lands on airless worlds up to the Moon.',
+    blurb: 'Small fast trader and ferry: 64 m, 420 t dry, a 150 t hold, 1.2 g. Lands on airless worlds up to the Moon.',
     length: 64, dryTonnes: 420, holdTonnes: 150, tank: torch(8e6), accel: 1.2 * 9.81, lands: 1.7,
-    roles: ['tramp', 'tender'], model: 'sloop', rcsAccel: 0.5, nose: 32, foot: 32,
+    roles: ['tramp', 'ferry'], model: 'sloop', rcsAccel: 0.5, nose: 32, foot: 32,
   },
   cutter: {
     id: 'cutter', name: 'Cutter',
@@ -120,8 +120,8 @@ const NPC_ONLY: Record<'brig' | 'transport' | 'sloop' | 'cutter', NpcClass> = {
 export const NPC_CLASSES: Record<NpcClassId, NpcClass> = {
   packet: fromShipClass('packet', ['packet', 'tramp', 'miner'], 4),
   hoy: fromShipClass('hoy', ['tow'], 0.5),
-  lander: fromShipClass('lander', ['tender'], 2),
-  lighter: fromShipClass('lighter', ['tender'], 10),
+  lander: fromShipClass('lander', ['ferry'], 2),
+  lighter: fromShipClass('lighter', ['ferry'], 10),
   ...NPC_ONLY,
 };
 

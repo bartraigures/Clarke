@@ -123,6 +123,16 @@ Each stage ends with tests; each visual one also needs a browser look and a seco
 
 ## 6. Open questions (only those that change the build)
 
+**Owner's answers (2026-12-13):**
+1. **Name:** tender, yes. The NPC role formerly called 'tender' (`traffic.ts`, `npcclass.ts`) is renamed **ferry**.
+2. **Station level:** **1.2 bar** (the best views).
+3. **Torch near stations / default way down:** **torch descent by default**; aero entry an option that eats ablator: yes. Wet mode within 30 km.
+4. *(see 3)*
+5. **Tender base:** a **new low orbital port**.
+6. **Size:** **1,000,000 t, about 11 km, six nodes, six habitat spans:** yes.
+
+The questions as asked:
+
 1. **Name:** keep **tender** (your choice) and rename the NPC role to *ferry*? Or call the class *keel*? *Recommended: tender; rename the role.*
 2. **Station level:** 1.2 bar (cold, 177 K, bright, the clearest view between two cloud decks) or 5-6 bar (room temperature but dim, inside the storm deck; the tender's hull and everything else get heavier)? *Recommended: 1.2 bar.*
 3. **Torch near stations:** wet mode within **30 km**, torch only beyond that and aimed away. A smaller radius means smaller hydrogen tanks; a larger one, bigger tanks. *Recommended: 30 km.*

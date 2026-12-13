@@ -4,7 +4,7 @@
 //    most MAX_LABELS; ships in port are on the station's Traffic board;
 //  - the drive glint, as render/plume.ts draws it far off, on every ship whose
 //    drive is burning anywhere in the system (torch packets on fast legs,
-//    tenders on their hops, any ship at the start and end of a coast): a
+//    ferries on their hops, any ship at the start and end of a coast): a
 //    point of light of fixed size on screen, hidden behind worlds by the
 //    depth test.
 //  - models (render/ships/npcmodels.ts: her class, and a variant from her
