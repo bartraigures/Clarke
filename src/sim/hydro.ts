@@ -103,7 +103,8 @@ export function wellWater(w: Well, def: BodyDef): WaterEnv {
   const free = (x: number, y: number, z: number): number => {
     const r = Math.hypot(x, y);
     const ocean = Math.min(ceilingAt(x, y) - z, z - floorAt(x, y));
-    const shaft = Math.min(rb - r, basinBottom + 1 - z);
+    // (The shaft runs on up inside the basin: capped at the basin's floor, max() would put a false lid where they meet.)
+    const shaft = Math.min(rb - r, roof - z);
     const basin = Math.min(rBasin - r, roof - z, z - basinBottom);
     const hall = Math.min(WELL.hall.length / 2 - Math.abs(x), WELL.hall.width / 2 - Math.abs(y), roof - z, z - quayZ);
     let f = Math.max(ocean, shaft, basin, hall);

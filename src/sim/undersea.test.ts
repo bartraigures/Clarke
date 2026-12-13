@@ -297,7 +297,15 @@ describe('the smack in play (O4): land, bell down, hire, launch, dive, dock, bel
     expect(st2.buttons.map((b) => b.act)).toEqual(expect.arrayContaining(['launch', 'sell', 'buy', 'hire', 'bell']));
     u.launch(undefined, 1e4);
     const helm = panelView(u, o(1e4))!;
-    expect(helm.buttons.map((b) => b.act)).toEqual(['dock', 'lamps', 'trim', 'allstop']);
+    expect(helm.buttons.filter((b) => b.act !== 'pilot').map((b) => b.act)).toEqual(['dock', 'lamps', 'trim', 'allstop']);
+    // The autopilot (O5): return and dock, the moon pool, hold, follow, the shaft.
+    expect(helm.buttons.filter((b) => b.act === 'pilot').map((b) => b.arg)).toEqual(['home', 'pool', 'hold', 'ceiling', 'floor', 'up']);
+    expect(helm.buttons.find((b) => b.arg === 'home')!.label).toMatch(/Return and dock/);
+    expect(u.autopilot({ kind: 'home', to: 'auto' }, 1e4)).toMatch(/home to/);
+    const on = panelView(u, o(1e4))!;
+    expect(on.buttons.find((b) => b.arg === 'off')).toBeTruthy();
+    expect(on.lines.join(' ')).toMatch(/Autopilot: home/);
+    expect(on.lines.join(' ')).not.toMatch(/smack/i);
   });
 });
 

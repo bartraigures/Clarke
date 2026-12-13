@@ -172,7 +172,8 @@ import { lifeField, lifeNear, lifeOf, lifeSummary, newLifeSeed, readLifeSave, si
 import { bellGo, bellNow, bellStop, newBell, underMarket, wellOf, type Bell, type Well } from './sim/well';
 import { WATER_WARP_MAX, pressureAt as waterPressureAt, advanceSmack, attitude as smackAttitude, blow as blowSmack, neutralBallast, newSmack, noControls as noSmackControls, poseAt as smackPoseAt, smackReadout, wellWater, type SmackControls, type SmackState, type WaterEnv } from './sim/hydro';
 import { SMACK, smackFigures } from './sim/smack';
-import { LAMP_GAIN, PHORCYS_CLASS, Undersea, berthName, bellLines, drawPose, helmControls, helmLines, panelView, propRate, readUnderSave } from './sim/undersea';
+import { LAMP_GAIN, PHORCYS_CLASS, Undersea, berthName, bellLines, drawPose, helmControls, helmLines, panelView, pilotName, propRate, readUnderSave } from './sim/undersea';
+import type { PilotGoal } from './sim/phorcyspilot';
 import { createUnderPanel } from './ui/undersea';
 import { chaseYaw, enuAxes, patchPoint, viewDir, type Axes3 } from './sim/viewground';
 import { createUnderwater, type Underwater } from './render/underwater';
@@ -7816,7 +7817,13 @@ function oceanTick(): void {
     // Home time ran backwards (a load) or far ahead (a long warp elsewhere): carry her on from now.
     if (m.s.t > state.t + 1 || state.t - m.s.t > 600) m.s.t = Math.floor(state.t * 32) / 32;
     const t0 = m.s.t;
-    if (!m.held) advanceSmack(m.env, m.s, m.c, state.t, 40000);
+    const hm = under.helm();
+    if (!m.held && m.play && hm && hm.s === m.s) {
+      // At the helm: her autopilot (if engaged) sets her controls before every grid step (sim/phorcyspilot.ts).
+      const was = !!hm.pilot;
+      for (const n of under.advance(hm, state.t, 40000)) say(n, 7000);
+      if (was && !hm.pilot) state.warp = 0; // the trip done (docking, or handed back): back to real time
+    } else if (!m.held) advanceSmack(m.env, m.s, m.c, state.t, 40000);
     m.spin = ((m.spin ?? 0) + propRate(m.c.throttle * (m.held ? 0 : 1)) * Math.min(0.25, Math.max(0, m.s.t - t0))) % (2 * Math.PI);
     if (!oceanRun.views.smack) oceanRun.views.smack = oceanView(m.name ?? 'Phorcys', [SMACK.length, SMACK.beam, SMACK.beam]);
     if (m.name && !m.s.lost) oceanRun.views.smack.target.name = m.name;
@@ -7884,7 +7891,10 @@ function wellAround(x: number, y: number, z: number): { well: Well; p: Vec3 } | 
   const cands = [oceanEye?.well, oceanRun.smack?.well, oceanRun.bellOf ? wells.get(oceanRun.bellOf) : undefined].filter((w): w is Well => !!w);
   for (const w of cands) {
     const p = toWellFrame(w, x, y, z);
-    if (p && p.z < w.shell - 0.5 && Math.hypot(p.x, p.y) < 5000) return { well: w, p };
+    // Out to 5 km of the shaft; and wherever the smack is (at x100 she runs 5 km in seven seconds: the eye following her
+    // left the water's drawing behind and saw the main scene).
+    const reach = oceanRun.smack?.well === w ? Math.max(5000, Math.hypot(oceanRun.smack.s.p.x, oceanRun.smack.s.p.y) + 2000) : 5000;
+    if (p && p.z < w.shell - 0.5 && Math.hypot(p.x, p.y) < reach) return { well: w, p };
   }
   return null;
 }
@@ -8127,7 +8137,7 @@ function wellAtHead(): Well | null {
 /** The helm's keys into her controls; which smack and bell are drawn (before the step). */
 function underBefore(): void {
   const h = under.helm();
-  if (h) helmControls(h, held);
+  if (h && !h.pilot) helmControls(h, held); // (on autopilot she flies herself: sim/phorcyspilot.ts)
   const w = under.well();
   const shown = w ? under.shown(w.id) : null;
   if (shown) {
@@ -8194,8 +8204,8 @@ function wellAxesFocused(): Axes3 | null {
   const fr = w ? wellFrameNow(w)?.fr : null;
   return fr ? { e: fr.east, n: fr.north, u: fr.up } : null;
 }
-/** At the helm with the camera on her: the eye eases round behind her. */
-function smackChase(dt: number): void {
+/** At the helm with the camera on her: the eye eases round behind her (as fast in her time at any warp: at x100 it was left facing her side or bow as she turned). */
+function smackChase(dt: number, rate = 1): void {
   const h = under.helm();
   if (!h || !underCam.chase || state.focus !== oceanRun.views.smack?.target) return;
   const fw = qrotate(h.s.q, vec3(1, 0, 0), vec3());
@@ -8203,7 +8213,7 @@ function smackChase(dt: number): void {
   const want = chaseYaw((Math.atan2(fw.x, fw.y) * 180) / Math.PI);
   let d = want - state.yaw;
   d = Math.atan2(Math.sin(d), Math.cos(d));
-  state.yaw += d * Math.min(1, dt * 2);
+  state.yaw += d * Math.min(1, dt * 2 * Math.max(1, Math.sqrt(rate)));
 }
 /** The station's market while the player is in it (trade panel; ship services are hidden below). */
 function underMarketHere() {
@@ -8259,8 +8269,37 @@ function underAct(act: string, arg?: string): string {
     case 'trim': { const r = under.trim(); return out(r === null ? 'Not at a phorcys\'s helm' : `Trimming to neutral: ${(r / 1000).toFixed(1)} t of ballast`); }
     case 'allstop': under.throttle(null); return out('All stop');
     case 'services': return void (tradeUi.open || tradeUi.toggle()), 'services';
+    case 'pilot': return out(underPilot(arg ?? 'home'));
   }
   return 'No such action';
+}
+/** The autopilot from a key or the panel (sim/phorcyspilot.ts): the same choice again turns it off. */
+function underPilot(what: string, goal?: PilotGoal): string {
+  const h = under.helm();
+  if (!h) return 'Not at a phorcys\'s helm';
+  const s = h.s, f = qrotate(s.q, vec3(1, 0, 0), vec3());
+  const heading = ((Math.atan2(f.x, f.y) * 180) / Math.PI + 360) % 360;
+  if (!goal) {
+    switch (what) {
+      case 'off': return under.manual(h) ? 'Autopilot off: you have her' : 'The autopilot is off';
+      case 'home': goal = { kind: 'home', to: 'auto' }; break;
+      case 'pool': goal = { kind: 'home', to: 'pool' }; break;
+      case 'hold': goal = { kind: 'hold', depth: Math.round(-s.p.z), heading: Math.round(heading), speed: Math.max(0, Math.round(s.v.x * 2) / 2) }; break;
+      case 'ceiling': goal = { kind: 'follow', surface: 'ceiling', height: 40, heading: Math.round(heading), speed: 4 }; break;
+      case 'floor': goal = { kind: 'follow', surface: 'floor', height: 20, heading: Math.round(heading), speed: 3 }; break;
+      case 'up': goal = { kind: 'shaft', dir: 'up' }; break;
+      case 'down': goal = { kind: 'shaft', dir: 'down' }; break;
+      default: return `Autopilot: home, pool, hold, ceiling, floor, up, down or off`;
+    }
+    // The same again: off.
+    const p = h.pilot?.goal;
+    if (p && p.kind === goal.kind && JSON.stringify({ ...p, depth: 0, heading: 0, speed: 0 }) === JSON.stringify({ ...goal, depth: 0, heading: 0, speed: 0 })) {
+      under.manual(h);
+      return 'Autopilot off: you have her';
+    }
+  }
+  held.clear();
+  return under.autopilot(goal, state.t);
 }
 /** Keys while the player is under the ice (from pressKey): true if taken. At the helm, the smack's own (controlsdata.ts group 'phorcys'). */
 function underKey(key: string, rawKey: string, shiftKey: boolean): boolean {
@@ -8269,18 +8308,25 @@ function underKey(key: string, rawKey: string, shiftKey: boolean): boolean {
   if (key === 'f' && shiftKey) return false; // full screen
   const h = under.helm();
   if (h) {
-    if (key === 'shift' || (key.length === 1 && 'wasdijklqe'.includes(key))) {
+    // Any helm key takes her back from the autopilot.
+    const takeOver = () => { if (under.manual(h)) say('Autopilot off: you have her', 4000); };
+    if (key === 'shift') return held.add(key), true;
+    if (key.length === 1 && 'wasdijklqe'.includes(key)) {
+      takeOver();
       held.add(key);
       return true;
     }
-    if (key === '=' || key === '+') return under.throttle(key === '+' || shiftKey ? 0.02 : 0.1), true;
-    if (key === '-' || key === '_') return under.throttle(key === '_' || shiftKey ? -0.02 : -0.1), true;
+    if (key === 'h') return underAct('pilot', shiftKey || rawKey === 'H' ? 'pool' : 'home'), true;
+    if (key === 't') return underAct('pilot', 'hold'), true;
+    if (key === '=' || key === '+') return takeOver(), under.throttle(key === '+' || shiftKey ? 0.02 : 0.1), true;
+    if (key === '-' || key === '_') return takeOver(), under.throttle(key === '_' || shiftKey ? -0.02 : -0.1), true;
     if (key === 'x' && (shiftKey || rawKey === 'X')) {
+      takeOver();
       if (!h.s.dropped) { blowSmack(h.s); say('Drop weights gone: she rises (new ones at a yard)', 7000); }
       return true;
     }
-    if (key === 'x') return underAct('allstop'), true;
-    if (key === 'y') return underAct('trim'), true;
+    if (key === 'x') return takeOver(), underAct('allstop'), true;
+    if (key === 'y') return takeOver(), underAct('trim'), true;
     if (key === 'f') return underAct('lamps'), true;
     if (key === 'g') return underAct('dock'), true;
     if (key === 'c') {
@@ -8341,6 +8387,25 @@ const underApi = {
   /** At the helm: dock (g), or why not; check: the berth in reach, or why not. */
   dock: () => underAct('dock'),
   check: () => { const h = under.helm(); return h ? under.dockCheck(h) : 'Not at the helm'; },
+  /**
+   * Her autopilot (sim/phorcyspilot.ts): 'home' (return and dock), 'pool', 'hold', 'ceiling', 'floor', 'up', 'down', 'off';
+   * or a goal: { kind: 'goto', x, y, depth, speed } (m east and north of the shaft's axis; depth m under the ice, null: hers),
+   * { kind: 'hold', depth, heading, speed }, { kind: 'follow', surface, height, heading, speed }.
+   */
+  pilot: (what: string | PilotGoal = 'home') => (typeof what === 'string' ? underPilot(what) : underPilot('', what)),
+  /** Go to a point: m east and north of the shaft's axis (or 'foot': the well's foot), at a depth (m under the ice; null: hers). */
+  goto: (east: number | 'foot', north = 0, depth: number | null = null, speed = 5) => underPilot('', east === 'foot' ? { kind: 'goto', x: 0, y: 0, depth: depth ?? 45, speed } : { kind: 'goto', x: east, y: north, depth, speed }),
+  /** Go to a point a range (m) off on a bearing (deg) from where she is now, at a depth (m under the ice; null: hers). */
+  bearing: (deg: number, range: number, depth: number | null = null, speed = 5) => {
+    const h = under.helm();
+    if (!h) return 'Not at a phorcys\'s helm';
+    const a = (deg * Math.PI) / 180;
+    return underPilot('', { kind: 'goto', x: h.s.p.x + range * Math.sin(a), y: h.s.p.y + range * Math.cos(a), depth, speed });
+  },
+  /** The chase camera: how far the eye is from her drawn place now (m; should be the set distance, whatever the warp). */
+  eye: () => { const m = oceanRun.smack; if (!m) return null; const e = toWellFrame(m.well, camPos.x, camPos.y, camPos.z), p = smackPoseAt(m.s, state.t).p; return e ? { dist: fix(Math.hypot(e.x - p.x, e.y - p.y, e.z - p.z), 2), set: state.dist, warp: WARPS[Math.min(state.warp, warpLimit())] } : null; },
+  /** What the autopilot is doing. */
+  autopilot: () => { const h = under.helm(); return h?.pilot ? { ...h.pilot, name: pilotName(h.pilot) } : null; },
 };
 
 // ---------- life under the ice (docs/oceanlife.md L0): an easter egg, sim only. Owner, 2026-12-13: nothing in the
@@ -9565,7 +9630,7 @@ renderer.setAnimationLoop(() => {
   // level with the horizon); elsewhere in the system's. Changed over without a jump.
   const fRover = roverFocused();
   roverCamera(dt); // driving: the eye eases round behind her
-  smackChase(dt); // at a smack's helm: the eye eases round behind her
+  smackChase(dt, WARPS[Math.min(state.warp, warpLimit())]); // at a smack's helm: the eye eases round behind her
   // (In a giant's deep air too: no ground, but a horizon to keep level.)
   // A craft in the air that is not the flown ship (the test gig, src/wingtest.ts): her own ground's axes.
   const fCraft = !fRover && !cross.ship ? craftFocused() : null;
