@@ -5,7 +5,7 @@ import { reachOf } from './sim/carrier';
 import * as THREE from 'three/webgpu';
 import { apoapsis, elementsFromState, hyperbolaSpan, periapsis, periapsisTime, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
 import { AU, J2000_UNIX, SOL, SOL_FLOATS, type BodyDef, type BodyKind } from './sim/sol';
-import { deckBody, deckGround, deckOf, deckRefusal, deckToBodyLon, floatLatLon, floatsIn, levelOfSite, sizeOf, type Float } from './sim/aerostat';
+import { deckBody, deckGround, deckOf, eyeFloor, deckRefusal, deckToBodyLon, floatLatLon, floatsIn, levelOfSite, sizeOf, type Float } from './sim/aerostat';
 import { buildAerostat } from './render/aerostat';
 import { DECK_SHEETS } from './render/clouddecks';
 import { cometData, nextPerihelion } from './sim/comets';
@@ -927,6 +927,9 @@ function moveFromOldSites(): void {
 function groundFor(b: Body): Ground | null {
   const deck = deckOf(b);
   if (deck) return deckGroundOf(deck, b.def.radius);
+  // A giant's air has no floor (its 1 bar level is no ground): nothing to stand on but a station's deck, and nothing
+  // to keep the eye over (the camera was pushed up to the 1 bar sphere from 1.2 bar, inside the drawn globe).
+  if (airOf(b.def)?.bottomless) return null;
   const id = b.def.id;
   if (!TERRAIN_BODIES.has(id)) return generatedGround(b.def);
   const g = grounds.get(id);
@@ -4005,6 +4008,10 @@ function updateSurface(dt: number): void {
   sread = null;
   if (ground && !ship.crashed && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - b.def.radius < 100e3) {
     sread = surfaceReadout(b, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accelNow, gear: ship.gearNow, sites: deckOf(b) ? deckOf(b)!.levels.map((l) => l.site) : sitesOn(b.def.id) });
+    // In a giant's air the deck is the only ground: off it, no surface figures (they would read from the centre).
+    if (deckOf(b)?.air.bottomless && !(ground(sread.lat, sread.lon) > 0)) sread = null;
+  }
+  if (sread) {
     // What is below (sea or land) under 20 km, where the ground model knows it.
     const info = !deckOf(b) && sread.altitude < 20e3 ? surfaceInfo(b.def) : null;
     if (info) sread.material = info(sread.lat, sread.lon).material;
@@ -8724,7 +8731,7 @@ renderer.setAnimationLoop(() => {
       if (rc < b.def.radius + 50e3) {
         const q = latLon(inertialToFixed(b, state.t, vec3(rx, ry, rz)).r);
         const drawn = closeUp.patch && closeUp.body === b ? closeUp.patch.shape.radiusAt(q.lat, q.lon) : NaN;
-        const gr = Number.isFinite(drawn) ? drawn : groundFor(b)?.(q.lat, q.lon) ?? b.def.radius;
+        const gr = Number.isFinite(drawn) ? drawn : eyeFloor(groundFor(surfOf(b)), b.def, q.lat, q.lon);
         if (rc < gr + 2) {
           const k = (gr + 2) / rc;
           cx = b.pos.x + rx * k; cy = b.pos.y + ry * k; cz = b.pos.z + rz * k;
@@ -8776,6 +8783,12 @@ renderer.setAnimationLoop(() => {
     const a = airSky.last;
     setHaze(layerOn.haze && airBody && a.drawn && hazedGround(airBody.def) ? hazeFigures(airBody.def, a.heightKm * 1e3, a.muSun, a.gain, starK) : null, sunLight.position);
     veilSky(cx, cy, cz, cross.ship ? null : airBody, starK);
+    // Among a world's cloud decks (render/clouddecks.ts) its globe is not drawn: its picture is the cloud tops seen from
+    // space, a shell at the 1 bar level that would stand between the eye and the decks below (restored by veilSky).
+    if (airBody && airSky.sheets.last.drawn > 0) {
+      const o = viewOfBody.get(airBody)?.object;
+      if (o?.visible) { o.visible = false; veiled.push(o); }
+    }
   }
   {
     const [r, g, bl] = airSky.skylight, m = Math.max(r, g, bl);
