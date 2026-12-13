@@ -67,13 +67,13 @@ export interface WaterQuality {
   tex: number;
 }
 export const WATER_QUALITY: Record<'high' | 'low', WaterQuality> = {
-  high: { lamps: 6, iceLamps: 6, beams: 12, samples: 6, beamScale: 0.4, snowNear: 5000, snowFar: 6000, cells: 150, half: 110, icicles: 1, tex: 512 },
-  low: { lamps: 4, iceLamps: 4, beams: 6, samples: 4, beamScale: 0.4, snowNear: 2000, snowFar: 2500, cells: 90, half: 90, icicles: 0.4, tex: 512 },
+  high: { lamps: 6, iceLamps: 4, beams: 12, samples: 6, beamScale: 0.4, snowNear: 5000, snowFar: 6000, cells: 130, half: 95, icicles: 1, tex: 512 },
+  low: { lamps: 4, iceLamps: 3, beams: 6, samples: 4, beamScale: 0.4, snowNear: 2000, snowFar: 2500, cells: 80, half: 80, icicles: 0.4, tex: 512 },
 };
 const SNOW = { near: 16, far: 56, sinkMs: 0.0015 };
 const BG_RADIUS = 600;
-/** Light carried sideways through the ice's first metres (its scattering): a broad glow tens of metres round each lamp that reaches it. */
-const ICE_SPREAD = 0.25;
+/** Light carried sideways through the ice's first metres (its scattering): a broad glow over the lit ice, taken once from its radiance where the view looks (uIceL), not per lamp. */
+const ICE_SPREAD_K = 0.6;
 /** The lit ice as a light from above on hardware: its radiance from its lamps (times its albedo), times this for the glow from inside it. */
 const ICE_FILL = 3;
 const MAX_SET = 8;
@@ -191,8 +191,9 @@ export function createUnderwater(small: boolean) {
         }
         if (glow) {
           // Light entering the ice spreads a few metres round where it lands: wider than the beam, softer.
+          // (Its broad spread tens of metres round comes once, from uIceL, not per lamp.)
           const wide = smoothstep(B.w.sub(0.3), C.w, cs);
-          sss.addAssign(Iv.mul(wide.mul(max(nl.add(0.8), 0)).div(r2.add(6)).add(float(ICE_SPREAD).div(r2.add(400)))));
+          sss.addAssign(Iv.mul(wide.mul(max(nl.add(0.8), 0)).div(r2.add(6))));
         }
       });
     });
@@ -246,15 +247,15 @@ export function createUnderwater(small: boolean) {
         const band = smoothstep(0.35, 0.65, sin(rel.mul(3.1).add(s3.y.mul(5))).mul(0.5).add(0.5));
         const white = vec3(0.82, 0.9, 0.94), glass = vec3(0.42, 0.68, 0.82), grey = vec3(0.62, 0.64, 0.66);
         alb = mix(mix(grey, white, depthTint), glass, band.mul(0.35).add(float(1).sub(s1.x).mul(0.2))).mul(float(1).sub(chan.mul(0.35)));
-        glow = true; wrap = 0.6; specPow = 60;
-        specK = float(0.25).add(s1.w.mul(3));
+        glow = true; wrap = 0.6; specPow = 0; // no per-lamp highlight on the ice (the frozen bubbles glint through the glow instead)
+        specK = float(0);
         // Light inside the ice: turquoise, strongest in thin hanging lobes (little relief) and along brine channels.
         const thin = float(1).sub(smoothstep(0.5, 4, rel));
-        extra = vec3(0.16, 0.78, 0.9).mul(float(0.8).add(thin.mul(0.9)).add(chan.mul(0.7)).add(band.mul(0.25)));
+        extra = vec3(0.16, 0.78, 0.9).mul(float(0.8).add(thin.mul(0.9)).add(chan.mul(0.7)).add(band.mul(0.25)).add(s1.w.mul(1.5)));
       } else if (kind === 'icicle') {
         alb = vec3(0.66, 0.8, 0.9);
-        glow = true; wrap = 0.6; specPow = 50; specK = float(0.4);
-        extra = vec3(0.12, 0.5, 0.95);
+        glow = true; wrap = 0.6; specPow = 0;
+        extra = vec3(0.14, 0.7, 0.92);
       } else if (kind === 'rock') {
         const q = F.xy.toVar();
         const t1 = uFloor.sample(q.div(FLOOR_TILE)).toVar();
@@ -273,19 +274,26 @@ export function createUnderwater(small: boolean) {
       } else {
         specPow = o.spec ? 40 : 0; specK = float(o.spec ?? 0);
       }
-      const L = lightAt(iceLike ? setI : setS, iceLike ? Q.iceLamps : Q.lamps, P, N_, V, wrap, specPow, glow);
-      let c: N = alb.mul(1 / Math.PI).mul(L.diff).add(L.spec.mul(specK));
-      if (glow) c = c.add(L.sss.mul(extra).mul(0.8));
+      const eyeWater = d.mul(share(uTopD.negate(), hOf(P)));
+      const T = exp(uView.mul(eyeWater).negate()).toVar();
+      const out = vec3(0).toVar();
+      const albV = alb.toVar(), NV = N_.toVar(), extraV = extra.toVar();
+      // Beyond what the water lets through (green under 0.4%), the lamps are not looked at: only the navy.
+      If(T.y.greaterThan(0.004), () => {
+      const L = lightAt(iceLike ? setI : setS, iceLike ? Q.iceLamps : Q.lamps, P, NV, V, wrap, specPow, glow);
+      let c: N = albV.mul(1 / Math.PI).mul(L.diff);
+      if (specPow > 0) c = c.add(L.spec.mul(specK));
+      if (glow) c = c.add(L.sss.add(uIceL.mul(ICE_SPREAD_K)).mul(extraV).mul(0.8));
       if (!iceLike) {
         // The lit ice overhead as a broad light from above (a disc of radius uIceR at the ceiling's height): white paint near the ice reads pale.
         const h = max(uCeil.sub(dot(uUp, P)), 0.5);
         const E = uIceL.mul(Math.PI).mul(uIceR.mul(uIceR).div(h.mul(h).add(uIceR.mul(uIceR)))).mul(exp(uLit.mul(h).negate()));
-        c = c.add(alb.mul(1 / Math.PI).mul(E).mul(dot(N_, uUp).mul(0.5).add(0.5)));
+        c = c.add(albV.mul(1 / Math.PI).mul(E).mul(dot(NV, uUp).mul(0.5).add(0.5)));
       }
       if (o.emissive) c = c.add(vec3(...o.emissive));
-      const eyeWater = d.mul(share(uTopD.negate(), hOf(P)));
-      const T = exp(uView.mul(eyeWater).negate());
-      return vec4(cam(c.mul(T)).add(uNavy.mul(float(1).sub(T.y))), 1);
+      out.assign(cam(c.mul(T)));
+      });
+      return vec4(out.add(uNavy.mul(float(1).sub(T.y))), 1);
     })();
     built.push(mat);
     return mat;
@@ -307,7 +315,7 @@ export function createUnderwater(small: boolean) {
   }
 
   const mats: WaterMats = {
-    ice: waterMaterial('ice'),
+    ice: waterMaterial('ice', { side: THREE.FrontSide }), // seen from below only (the patch's triangles face down)
     wall: waterMaterial('wall'),
     icicle: waterMaterial('icicle'),
     rock: waterMaterial('rock'),
@@ -559,20 +567,28 @@ export function createUnderwater(small: boolean) {
         rel[k] = r;
       }
     }
-    const idx: number[] = [];
+    // Cells nearest the middle (where the eye is) first, so the GPU's depth test throws away most of what the
+    // lobes hide behind them before it is shaded (the relief folds the ice over itself at a low angle).
+    const cellsIn: [number, number][] = [];
     for (let j = 0; j < n; j++) {
       for (let i = 0; i < n; i++) {
-        const a = j * (n + 1) + i, b = a + 1, c = a + n + 1, d = c + 1;
         const mx = cx + (at(i) + at(i + 1)) / 2, my = cy + (at(j) + at(j + 1)) / 2;
         if (hole > 0 && Math.hypot(mx, my) < hole) continue;
-        idx.push(a, c, b, b, c, d);
+        cellsIn.push([j * n + i, Math.max(Math.abs(2 * i + 1 - n), Math.abs(2 * j + 1 - n))]);
       }
     }
+    cellsIn.sort((p, q) => p[1] - q[1]);
+    const idx = new Uint32Array(cellsIn.length * 6);
+    cellsIn.forEach(([k], m) => {
+      const i = k % n, j = (k - i) / n;
+      const a = j * (n + 1) + i, b = a + 1, c = a + n + 1, d = c + 1;
+      idx.set([a, c, b, b, c, d], m * 6);
+    });
     mesh.geometry.dispose();
     const g = (mesh.geometry = new THREE.BufferGeometry());
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     g.setAttribute('relief', new THREE.BufferAttribute(rel, 1));
-    g.setIndex(idx);
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
     g.computeVertexNormals();
     g.computeBoundingSphere();
   }
@@ -680,7 +696,7 @@ export function createUnderwater(small: boolean) {
     ceiling.visible = ceilVisible;
     icicleMesh.visible = ceilVisible;
     const snap = 16;
-    if (ceilVisible && (Math.abs(e.x - patchAt.ceil.x) > 28 || Math.abs(e.y - patchAt.ceil.y) > 28 || !(patchAt.ceil.x === patchAt.ceil.x))) {
+    if (ceilVisible && (Math.abs(e.x - patchAt.ceil.x) > 20 || Math.abs(e.y - patchAt.ceil.y) > 20 || !(patchAt.ceil.x === patchAt.ceil.x))) {
       const cx = Math.round(e.x / snap) * snap, cy = Math.round(e.y / snap) * snap;
       patchAt.ceil.x = cx; patchAt.ceil.y = cy;
       const ca = env.ceilingAt;

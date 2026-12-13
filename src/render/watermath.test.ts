@@ -217,7 +217,7 @@ function trace(name: string, id: string, W: number, H: number): Uint8Array {
   }
   if (smackP) pts.push(smackP);
   const S = chooseFor(lamps, pts, o, 6);
-  const I = chooseFor(lamps, icePts, o, 6, (l) => l.d.z > -0.5 || l.group === 'shaft');
+  const I = chooseFor(lamps, icePts, o, 4, (l) => l.d.z > -0.5 || l.group === 'shaft');
   const reach = (l: Lamp) => {
     let t = 1.5;
     while (t < l.range) {
@@ -320,8 +320,7 @@ function trace(name: string, id: string, W: number, H: number): Uint8Array {
           const F = fillAt(l, p, nl, o);
           const diffuse = Math.max(0, (nl + wrap) / (1 + wrap));
           // The ice's glow (underwater.ts lightAt): near the spot, and the broad spread through the ice.
-          const Iw = lampAt({ ...l, inner: 179, outer: 180 }, p, o).map((x) => x * lm * lm);
-          const glow = (c: number) => (extra ? extra[c] * 0.8 * (L[c] * Math.max(0, nl + 0.8) * (lm * lm) / (lm * lm + 6) + (Iw[c] * 0.25) / (lm * lm + 400)) : 0);
+          const glow = (c: number) => (extra ? extra[c] * 0.8 * (L[c] * Math.max(0, nl + 0.8) * (lm * lm) / (lm * lm + 6) + (iceL[c] * 0.6) / I.length) : 0);
           for (let c = 0; c < 3; c++) col[c] += ((alb[c] / Math.PI) * (L[c] * diffuse + F[c]) + glow(c)) * T[c];
         }
       }
