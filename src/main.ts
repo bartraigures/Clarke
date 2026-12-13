@@ -3475,7 +3475,7 @@ function updateSurface(dt: number): void {
   setLegDeploy(legs, legDeploy);
 }
 
-/** The floating stations' models (render/aerostat.ts: placeholders), made when first within 400 km. */
+/** The floating stations' models (render/aerostat.ts), made when first within 400 km. */
 const floatModels = new Map<string, THREE.Group>();
 /** Put each floating station where the wind has carried it (its deck frame: sim/aerostat.ts deckBody), seen within 400 km. */
 function placeFloats(cx: number, cy: number, cz: number): void {
