@@ -361,6 +361,12 @@ const SOL_TABLE: Record<string, { env: Environment; dev: number; a: Affinities }
     machinery: 0.2, instruments: -0.6, medicines: -0.7, seedstock: -0.7, finegoods: -0.7, art: -0.6, specimens: -0.3 } },
   // Jupiter's low port (docs/jupiter.md 3): the giant's own trade (hydrogen, for now as Water & Volatiles; caloric
   // dear), a yard that builds and hires tenders. Developed enough for a yard (dev 0.5 and more: mining.ts gearSoldAt).
+  // Jupiter's cloud station (docs/jupiter.md 3): hydrogen from the air (the tenders' fuel; Water & Volatiles stands in
+  // for it until there is a hydrogen good), cloud samples; it burns caloric to keep 42 envelopes hot (about 4 GW), and
+  // everything else comes down from Jove Roads.
+  weatherfloat: { env: 'gasgiant', dev: 0.45, a: {
+    water: 0.9, caloric: -0.95, structural: -0.6, food: -0.85, alloys: -0.5, fissiles: -0.3, machinery: -0.7, medicines: -0.7,
+    instruments: -0.4, rareearths: -0.2, seedstock: -0.6, finegoods: -0.3, art: -0.2, specimens: 0.7 } },
   joveroads: { env: 'gasgiant', dev: 0.55, a: {
     water: 0.8, caloric: -0.8, structural: -0.5, food: -0.8, alloys: -0.4, fissiles: -0.2, machinery: -0.5, medicines: -0.6,
     instruments: -0.3, rareearths: 0, seedstock: -0.5, finegoods: -0.4, art: -0.3, specimens: 0.4 } },

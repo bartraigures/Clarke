@@ -7,6 +7,7 @@ import { apoapsis, elementsFromState, hyperbolaSpan, periapsis, periapsisTime, p
 import { AU, J2000_UNIX, SOL, SOL_FLOATS, type BodyDef, type BodyKind } from './sim/sol';
 import { deckBody, deckGround, deckOf, deckRefusal, deckToBodyLon, floatLatLon, floatsIn, levelOfSite, sizeOf, type Float } from './sim/aerostat';
 import { buildAerostat } from './render/aerostat';
+import { DECK_SHEETS } from './render/clouddecks';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
 import { NOSE_TIP, Ship, airWarpRate, findEvent, predict, type Patch } from './sim/ship';
@@ -947,7 +948,8 @@ function groundFor(b: Body): Ground | null {
 // Floating stations (sim/aerostat.ts; sol.ts SOL_FLOATS): Sol's, with their figures against their worlds.
 // Each world with one has its ground in that station's deck frame (Ship.frameOf): the deck is a pad there.
 // Their decks are sized for the landers that may use them: every class built for thick air on a reaction drive.
-const floats: Float[] = floatsIn(SOL, SOL_FLOATS, Object.values(SHIP_CLASSES).filter((c) => c.airRating === 'thick' && c.fixedThrust).map((c) => sizeOf(c, c.name)));
+// A giant's cloud station is sized for the classes built for its deep air (tenders).
+const floats: Float[] = floatsIn(SOL, SOL_FLOATS, (rating) => Object.values(SHIP_CLASSES).filter((c) => c.airRating === rating && c.fixedThrust).map((c) => sizeOf(c, c.name)));
 // A tender's torch is held within 30 km of any of them (sim/tender.ts): she flies on hydrogen there.
 ship.torchGuard = (r, b) => torchKeepOut(floats, b, r, ship.t);
 const deckGrounds = new Map<string, Ground>();
@@ -2699,11 +2701,20 @@ const plan = createPlanPanel(ship, {
   boulders: () => boulderRows,
   boulderGo: (id) => void boulderGo(id),
   giant: () => {
-    if (cross.ship || ship.docked || ship.landed || ship.crashed || ship.airRating !== 'deep' || !airOf(ship.parent.def)?.bottomless) return null;
-    const air = inDeepAir() || (!!giantPilot && giantPilot.phase !== 'clear' && giantPilot.phase !== 'deorbit');
-    return { down: !air || giantPilot?.phase === 'hover', up: air };
+    if (cross.ship || ship.docked || ship.crashed || ship.airRating !== 'deep' || !airOf(ship.parent.def)?.bottomless) return null;
+    const f = floats.find((x) => x.body === ship.parent.def.id && x.air.bottomless) ?? null;
+    if (ship.landed) return { down: false, up: true, station: null };
+    const air = inDeepAir() || (!!giantPilot && !['clear', 'wait', 'deorbit'].includes(giantPilot.phase));
+    return { down: !air || giantPilot?.phase === 'hover', up: air, station: f && (!air || giantPilot?.phase === 'hover') ? f.def.name : null };
   },
-  giantAct: (what, bar, way) => void (what === 'down' ? giantDescend(bar, way) : giantClimb()),
+  giantAct: (what, bar, way) => {
+    if (what === 'station') {
+      const f = floats.find((x) => x.body === ship.parent.def.id && x.air.bottomless);
+      if (f) giantLand(f);
+      return;
+    }
+    void (what === 'down' ? giantDescend(bar, way) : giantClimb());
+  },
   grappleAct: (what) => void (what === 'clamp' ? clampAtPole() : what === 'clampeq' ? clampAtEquator() : releaseRock()),
 });
 
@@ -3792,6 +3803,9 @@ function landAtPad(siteId?: string, padId?: string): string {
   // A pad asked for by name but taken (a shuttle, one of her own fleet, an NPC ship on it or due): the next free one instead.
   const pick = padFor(site, ship, body, padId);
   if ('refusal' in pick) return say(pick.refusal, 8000), pick.refusal;
+  // A giant's cloud station: the free-air autopilot (sim/giantpilot.ts GiantPilot.land), not the landing autopilot.
+  const deckF = floatOfSite(site);
+  if (deckF && deckF.air.bottomless) return giantLand(deckF, levelOfSite(deckF, site.id)?.n ?? 1, pick.pad.id);
   const m = startSurface(() => SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: pick.pad.id }, linedUpOver(body)));
   nearField.setPadClaim(playerPadClaim(), state.t); // held at once, before any warp
   if (pick.note) say(pick.note, 7000);
@@ -3864,7 +3878,7 @@ function landAt(lat: number, lon: number): string {
 function climbToOrbit(heightKm?: number): string {
   if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
   // In a giant's deep air (no ground): the free-air autopilot climbs her out (sim/giantpilot.ts).
-  if (inDeepAir()) return giantClimb(heightKm);
+  if (inDeepAir() || (ship.landed && airOf(ship.parent.def)?.bottomless)) return giantClimb(heightKm);
   const body = surfOf(ship.parent);
   if (!ship.landed && !groundFor(body)) return say('Not near any ground'), 'Not near ground';
   return startSurface(() => SurfacePilot.ascend(ship, body, heightKm === undefined ? undefined : heightKm * 1e3));
@@ -5833,6 +5847,16 @@ const airApi = {
     };
   },
   /**
+   * The cloud decks round her as sheets with depth (render/clouddecks.ts), inside an air with decks (Jupiter's at 1.2
+   * bar): on or off, lightning on or off, or (no argument) what is drawn (sheets, the decks below and above, the flash
+   * now, CPU ms). figures: render/clouddecks.ts DECK_SHEETS (reach, flash rate and gain act at once; shades, cell and cover on reload).
+   */
+  decks: (on?: boolean, lightning?: boolean) => {
+    if (on !== undefined) airSky.sheets.enabled = on;
+    if (lightning !== undefined) airSky.sheets.lightning = lightning;
+    return { on: airSky.sheets.enabled, lightning: airSky.sheets.lightning, ...airSky.sheets.last, figures: DECK_SHEETS };
+  },
+  /**
    * The thick-air correction to the sky's light (render/airsky.ts THICK_AIR: under a deep haze, as Titan's, only
    * what the column lets down lights the ground): on or off to compare (no argument: as it is), with the figures at
    * the eye: the sky light on the ground (pi times the zenith, per unit sunlight), the direct sunlight left, and for
@@ -5885,9 +5909,9 @@ registerSaveSection('giantPilot', {
   load: (d) => {
     giantPilot = null;
     const x = d as GiantPilotSnap | null;
-    if (!x || ship.crashed || cross.ship || ship.docked || ship.landed || x.body !== ship.parent.def.id) return;
+    if (!x || ship.crashed || cross.ship || ship.docked || (ship.landed && x.phase !== 'boost') || x.body !== ship.parent.def.id) return;
     try {
-      giantPilot = GiantPilot.restore(ship, ship.parent, x);
+      giantPilot = GiantPilot.restore(ship, ship.parent, x, (id) => floats.find((f) => f.def.id === id) ?? null);
     } catch {
       giantPilot = null;
     }
@@ -5940,6 +5964,24 @@ const giantApi = {
     const m = giantClimb(km);
     return giantPilot ? giantApi.pilot() : m;
   },
+  /** Down onto the giant's cloud station's deck (level, landing spot id): waits on her orbit for it, then down (key 1 at a giant). */
+  land: (level = 1, pad?: string) => {
+    const f = floats.find((x) => x.body === ship.parent.def.id && x.air.bottomless);
+    if (!f) return `No cloud station in ${ship.parent.def.name}'s air`;
+    const m = giantLand(f, level, pad);
+    return giantPilot ? giantApi.pilot() : m;
+  },
+  /** A giant's cloud station's figures (default: the one round the body she is at, else Jupiter's). */
+  station: (id?: string) => {
+    const f = floats.find((x) => (id ? x.def.id === id : x.body === ship.parent.def.id && x.air.bottomless)) ?? floats.find((x) => x.def.id === 'weatherfloat');
+    if (!f) return null;
+    const ll = floatLatLon(f, state.t);
+    return {
+      id: f.def.id, name: f.def.name, body: f.body, levelKm: f.level / 1e3, bar: f.pressure / 1e5, K: f.temperature, windMs: f.wind, roundDays: f.period / 86400,
+      envelopes: f.count, envelopeRadius: f.envelope, nodes: f.nodes?.centres.length ?? 0, deckKm: f.deckHeight / 1e3, deckRadius: f.deckRadius,
+      spots: f.site.pads.map((p) => p.id), lat: ll.lat, lon: ll.lon, oneLostKm: (f.level - f.levelOneLost) / 1e3, refusal: deckRefusal(ship, f),
+    };
+  },
   /** Stop it (the drive cut: in the deep air she then falls). */
   stop: () => (stopGiantPilot(), 'Stopped'),
   /** The free-air autopilot: phase, why it failed, a status line, figures (delta-v, water, hydrogen, peak g, heating, ablator, time), and its aim. */
@@ -5983,7 +6025,8 @@ function stopGiantPilot() {
 function giantLine(p: GiantPilot): string {
   const f = p.fig;
   const what = { clear: 'backing away from the station', descent: 'down on the drive', deorbit: 'deorbit burn', entry: 'entry on her lift', hover: 'holding station in the air', lift: 'climbing out of the thick air',
-    ascent: 'climbing to orbit', circularize: 'rounding out the orbit', orbit: 'in orbit', failed: 'failed' }[p.phase];
+    ascent: 'climbing to orbit', circularize: 'rounding out the orbit', orbit: 'in orbit', failed: 'failed',
+    wait: 'waiting on her orbit for the station to come round', fall: 'falling to the station (drive off)', final: 'landing burn (wet)', settle: 'setting down', landed: 'down on the deck', boost: 'lifting off (wet)', coast: 'coasting up out of the torch keep-out' }[p.phase];
   return `Free-air autopilot: ${what}${p.why ? ` (${p.why})` : ''}; ${(f.waterKg / 1e3).toFixed(2)} t water, ${(f.hydrogenKg / 1e3).toFixed(2)} t hydrogen, peak ${f.peakG.toFixed(1)} g`;
 }
 
@@ -6010,6 +6053,22 @@ function giantDescend(bar = 1.2, way: 'torch' | 'aero' = 'torch', lat?: number, 
   return say(line, 6000), line;
 }
 
+/** Down onto a giant's cloud station's deck (key 1, the panel, the hook): waits on her orbit for it to come round, then down. */
+function giantLand(f: Float, level = 1, padId?: string): string {
+  if (ship.docked || ship.landed) return say('Undock first (u)'), 'Docked';
+  if (ship.burn) return say('Burning: wait for the burn to finish'), 'Burning';
+  if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
+  if (ship.parent.def.id !== f.body) return say(`${f.def.name} is in ${sys.get(f.body).def.name}'s air: go there first`), 'Elsewhere';
+  const why = deckRefusal(ship, f);
+  if (why) return say(why, 8000), why;
+  setFlight(false);
+  ship.nodes = [];
+  ship.armed = false;
+  giantPilot = GiantPilot.land(ship, ship.parent, f, level, padId);
+  const line = giantLine(giantPilot);
+  return say(line, 6000), line;
+}
+
 /** Up from a giant's air to an orbit (key 3 there, the panel, the hook): heightKm over 1 bar, default the phasing orbit under the low port. */
 function giantClimb(heightKm?: number): string {
   if (!airOf(ship.parent.def)?.bottomless) return say(`${ship.parent.def.name} has no deep air`), 'No deep air';
@@ -6032,7 +6091,15 @@ let autoWet = false;
  * switched her. The free-air autopilot does its own.
  */
 function keepOutTick(): void {
-  if (!ship.dual || ship.burn || giantPilot || !ship.torchGuard || ship.crashed) return;
+  // On a giant's cloud station's deck, its gas works fill her hydrogen (docs/jupiter.md 2: the station tops her up).
+  if (ship.dual && ship.landed?.deck) {
+    const f = floats.find((x) => x.def.id === ship.landed!.deck);
+    if (f?.air.bottomless && ship.tanks && ship.tanks.wet.kg < ship.tanks.wet.fullKg - 1) {
+      const kg = ship.fillTank('wet');
+      say(`${f.def.name}'s gas works fill her hydrogen: ${(kg / 1000).toFixed(1)} t`, 5000);
+    }
+  }
+  if (!ship.dual || ship.burn || giantPilot || !ship.torchGuard || ship.crashed || ship.docked || ship.landed) return; // (berthed: her choice, nothing is lit)
   const held = ship.torchGuard(ship.r, ship.parent);
   if (held && ship.dual.mode === 'torch') {
     if (!ship.setDriveMode('wet')) autoWet = true;
@@ -8700,7 +8767,7 @@ renderer.setAnimationLoop(() => {
   placeWorld(cx, cy, cz);
   {
     const airBody = cross.ship ? null : airAround(cx, cy, cz), starK = here().star ? starTemperature(here().star!) ?? 5772 : 5772;
-    airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunRaw / 3.2, starK, airBody ? bandAt(airBody, cx, cy, cz) : null);
+    airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunRaw / 3.2, starK, airBody ? bandAt(airBody, cx, cy, cz) : null, state.t);
     // The direct sunlight left at the eye (the cloud toward the sun; the ground once the sun has set).
     sunVeil = airSky.sunVeil;
     sunLight.intensity = sunRaw * sunVeil;

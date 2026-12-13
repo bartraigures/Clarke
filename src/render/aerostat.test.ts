@@ -38,7 +38,7 @@ function stats(root: THREE.Object3D): Stats {
       if (p.name === 'near-detail') inNear = true;
       if (p.name === 'envelopes-far') farLevel = true;
     }
-    if (farLevel) return; // the envelopes' coarse level replaces the fine one, not drawn with it
+    if (farLevel || mesh.userData.notWorst) return; // the envelopes' coarse level replaces the fine one, not drawn with it (a station in nodes: the worst case is beside one node)
     const g = mesh.geometry, pos = g.attributes.position, nrm = g.attributes.normal, ix = g.index;
     const count = (ix ? ix.count : pos.count) / 3, inst = (mesh as THREE.InstancedMesh).isInstancedMesh ? (mesh as THREE.InstancedMesh).count : 1;
     if (inNear) { s.nearTris += count * inst; s.nearMeshes++; } else { s.tris += count * inst; s.meshes++; }
@@ -76,16 +76,17 @@ function check(f: Float, label: string) {
   expect(s.nan).toBe(0);
   expect(s.degenerate).toBe(0);
   expect(s.inverted, s.where).toBe(0);
-  expect(s.tris).toBeLessThan(450_000);
+  expect(s.tris).toBeLessThan(f.nodes ? 750_000 : 450_000);
   expect(s.nearTris).toBeLessThan(250_000);
 
   // The envelopes' skin stays inside the sim's sphere (the plume and keep-out rules use it).
-  const env = root.getObjectByName('envelopes-near') as THREE.InstancedMesh;
-  const pos = env.geometry.attributes.position;
+  const envs: THREE.InstancedMesh[] = [];
+  root.traverse((o) => { if (o.name === 'envelopes-near') envs.push(o as THREE.InstancedMesh); });
+  const pos = envs[0].geometry.attributes.position;
   let worst = 0;
   for (let k = 0; k < pos.count; k++) worst = Math.max(worst, Math.hypot(pos.getX(k), pos.getY(k), pos.getZ(k)));
   expect(worst).toBeLessThanOrEqual(f.envelope + 1e-6);
-  expect(env.count).toBe(f.shape.envelopes.length);
+  expect(envs.reduce((a, e) => a + e.count, 0)).toBe(f.shape.envelopes.length);
 
   // The spots' markers where the sim's spots are, on every deck's top.
   f.levels.forEach((l, i) => {
@@ -132,6 +133,10 @@ function check(f: Float, label: string) {
 describe('floating station model', () => {
   test('Leeway Float, from the sim figures', () => {
     check(leeway(), 'Leeway Float');
+  });
+  test("a station in nodes (Jupiter's Weather Float): clusters, spans, habitat streets", () => {
+    const wf = floatsIn(SOL, SOL_FLOATS, (rating) => Object.values(SHIP_CLASSES).filter((c) => c.airRating === rating && c.fixedThrust).map((c) => sizeOf(c, c.name))).find((f) => f.def.id === 'weatherfloat')!;
+    check(wf, 'Weather Float');
   });
   test('another float: other counts and sizes, same code', () => {
     check(other(), 'Test Float');

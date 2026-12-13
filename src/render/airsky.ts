@@ -42,6 +42,8 @@ import { worldOf } from '../sim/worldground';
 import { temperatureColour } from '../sim/stars';
 import type { BodyDef } from '../sim/sol';
 import { surfaceRadius } from '../sim/spheroid';
+import type { Body } from '../sim/system';
+import { createDeckSheets } from './clouddecks';
 
 /**
  * A world's sky: Rayleigh and haze extinction at the ground, /m (r, g, b),
@@ -396,6 +398,8 @@ export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: 
       out[c] = out[c] * cs.sunVeil[c] * t + cs.gain * s.sun[c] * diffuseRadiance(cs.field[c], mv) * (1 - t);
     }
   }
+  // (Deep in a giant's air at night some of the sums meet 0 x infinity: no light, not NaN in the table.)
+  for (let c = 0; c < 3; c++) if (!Number.isFinite(out[c])) out[c] = 0;
   return out;
 }
 const TMP: RGB = [0, 0, 0];
@@ -548,18 +552,22 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   // Opaque, first in the opaque list, no depth test or write: everything drawn after it covers it (a transparent one
   // would be drawn after the opaque scene and over it).
   const mat = new THREE.MeshBasicNodeMaterial({ side: THREE.BackSide, depthTest: false, depthWrite: false, transparent: false, fog: false });
-  const dir = normalize(positionWorld);
-  const up = normalize(vec3(uUp)), sunDir = normalize(vec3(uSun));
-  const mu = clampN(dot(dir, up), -1, 1);
-  const muS = dot(sunDir, up);
-  const dirH = dir.sub(up.mul(mu)), sunH = sunDir.sub(up.mul(muS));
-  const cphi = clampN(dot(dirH, sunH).div(max(length(dirH).mul(length(sunH)), 1e-6)), -1, 1);
-  const u = acos(cphi).div(Math.PI);
-  const elev = asin(mu);
-  const v = float(0.5).add(sqrt(elev.abs().div(Math.PI / 2)).mul(elev.sign()).mul(0.5)); // lutRow
-  // Half-texel insets: the table's first and last samples sit on its edges.
-  const uv = vec2(u.mul((LUT_W - 1) / LUT_W).add(0.5 / LUT_W), v.mul((LUT_H - 1) / LUT_H).add(0.5 / LUT_H));
-  mat.colorNode = vec4(min(texture(lut, uv).rgb.mul(uGain), vec3(20)), 1);
+  // The table's light looking along a world direction, in drawn units (the sky, and the cloud sheets: render/clouddecks.ts).
+  const skyAt = (d: THREE.Node<'vec3'>): THREE.Node<'vec3'> => {
+    const dir = normalize(d);
+    const up = normalize(vec3(uUp)), sunDir = normalize(vec3(uSun));
+    const mu = clampN(dot(dir, up), -1, 1);
+    const muS = dot(sunDir, up);
+    const dirH = dir.sub(up.mul(mu)), sunH = sunDir.sub(up.mul(muS));
+    const cphi = clampN(dot(dirH, sunH).div(max(length(dirH).mul(length(sunH)), 1e-6)), -1, 1);
+    const u = acos(cphi).div(Math.PI);
+    const elev = asin(mu);
+    const v = float(0.5).add(sqrt(elev.abs().div(Math.PI / 2)).mul(elev.sign()).mul(0.5)); // lutRow
+    // Half-texel insets: the table's first and last samples sit on its edges.
+    const uv = vec2(u.mul((LUT_W - 1) / LUT_W).add(0.5 / LUT_W), v.mul((LUT_H - 1) / LUT_H).add(0.5 / LUT_H));
+    return min(texture(lut, uv).rgb.mul(uGain), vec3(20));
+  };
+  mat.colorNode = vec4(skyAt(positionWorld), 1);
   const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), mat);
   mesh.name = 'air-sky';
   mesh.scale.setScalar(1e13);
@@ -567,6 +575,8 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   mesh.renderOrder = -20;
   mesh.visible = false;
   scene.add(mesh);
+  const sheets = createDeckSheets(scene, skyAt);
+  let dayRef = 0;
 
   // Fog inside a cloud deck, on everything drawn with fog on (the scene's fog node, there for good so that no shader
   // changes on entering a cloud; sigma 0 everywhere else, which leaves every colour as it was). Beer-Lambert over the
@@ -587,6 +597,8 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   let job: { s: SkyGas; R: number; h: number; muS: number; row: number } | null = null;
   const state = {
     enabled: true,
+    /** The cloud decks' sheets (render/clouddecks.ts): enabled, lightning, last. */
+    sheets,
     /** Brightness of the sky against the sunlight (CHECK in a browser against the auto exposure). */
     gain: 1.2,
     /** The light the sky sheds on level ground (skyIrradiance; per unit sunlight), for the scene's sky light. */
@@ -611,7 +623,7 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
      * world nearest it with air, `sunDir` (unit, from the eye), `sunLevel`
      * the sunlight's strength (0 at night or in star flight), the star's temperature.
      */
-    update(eye: { x: number; y: number; z: number }, body: { def: BodyDef; pos: { x: number; y: number; z: number } } | null, sunDir: THREE.Vector3, sunLevel: number, starK = 5772, band: BandColour = null) {
+    update(eye: { x: number; y: number; z: number }, body: { def: BodyDef; pos: { x: number; y: number; z: number } } | null, sunDir: THREE.Vector3, sunLevel: number, starK = 5772, band: BandColour = null, t?: number) {
       const s = body && state.enabled ? skyOf(body.def, starK, band) : null;
       const air = body ? airOf(body.def) : null;
       let drawn = false;
@@ -695,9 +707,14 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
           const starsLeft = Math.max(0, Math.min(1, 1 - lum * sunLevel * 40));
           stars.opacity = starOpacity * starsLeft;
           state.last = { body: body.def.id, heightKm: h / 1e3, zenith: z, stars: starsLeft, drawn, lutMs: state.last.lutMs, muSun: muS, gain: uGain.value, cloud };
+          // The decks round her as sheets with depth (a sim Body and the time given: main.ts).
+          if (sunLevel > 0) dayRef = state.gain * sunLevel;
+          if (t !== undefined && 'parent' in body && s.clouds.length) sheets.update(s, R, hh, body as unknown as Body, t, { x: dx, y: dy, z: dz }, 0.5 * dayRef);
+          else sheets.off();
         }
       }
       if (!drawn) {
+        sheets.off();
         stars.opacity = starOpacity;
         state.skylight = [0, 0, 0];
         state.sunVeil = 1;

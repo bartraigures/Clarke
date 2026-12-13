@@ -817,6 +817,25 @@ export class Ship {
     }
   }
 
+  /** Fill one tank of a two-mode drive (a cloud station's gas works fills the hydrogen), the other kept to the gram. Returns the kg put in. */
+  fillTank(mode: DriveMode): number {
+    const tw = this.dual;
+    if (!tw) return 0;
+    const full = tw.drives[mode].fullKg;
+    if (tw.mode === mode) {
+      const had = this.activeKg;
+      if (full - had < 1e-6) return 0;
+      this.retank(full);
+      this.version++;
+      return full - had;
+    }
+    const had = tw.idleKg;
+    tw.idleKg = full;
+    this.retank(this.activeKg);
+    this.version++;
+    return full - had;
+  }
+
   /** The active tank's propellant aboard, kg. */
   get activeKg(): number {
     return this.propKg * this.propellant;
@@ -875,7 +894,8 @@ export class Ship {
     if (!tw) return 'She has one drive';
     if (tw.mode === mode) return null;
     if (this.burn) return 'Not during a planned burn';
-    if (mode === 'torch' && this.torchGuard) {
+    if (mode === 'torch' && this.torchGuard && !this.docked && !this.landed) {
+      // (Berthed or standing on a deck nothing is lit: she may switch, to fill her water, say; a lit torch is still held.)
       const why = this.torchGuard(this.r, this.parent);
       if (why) return why;
     }
@@ -1828,7 +1848,8 @@ export class Ship {
     else if (this.armed && this.node) tMax = Math.min(tMax, Math.max(this.t + 1e-6, this.burnStart()));
     const ground = this.ground;
     const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
-    const clearance = rm - this.parent.def.radius > groundCeiling(this.surf, GROUND_CEILING) || ctx.air.bottomless ? null : ground ? this.groundClearance(ground) : heightOver(this.parent.def, this.r);
+    // A giant: no ground but a floating station's decks (sim/aerostat.ts deckGround: nothing off them).
+    const clearance = rm - this.parent.def.radius > groundCeiling(this.surf, GROUND_CEILING) || (ctx.air.bottomless && !ground) ? null : ground ? this.groundClearance(ground) : heightOver(this.parent.def, this.r);
     const t0 = this.t;
     const dt = airGridStep(ctx, c.att, c.push, this.r, this.v, this.t, tMax, s0, { clearance, powered: this.free && (c.main > 0 || c.rcs > 0) });
     this.t = t0 + dt;
@@ -1865,7 +1886,8 @@ export class Ship {
     if (ground) {
       this.checkGround(ground);
       if (this.crashed || this.landed) { this.airNow = null; return; }
-    } else if (ctx.air.bottomless) {
+    }
+    if (ctx.air.bottomless) {
       // A giant: no surface, only the crush (sim/giant.ts).
       const cr = crushOf(ctx.air, s1.h, this.crushBar);
       this.crushNow = cr;
@@ -1875,7 +1897,7 @@ export class Ship {
         this.airNow = null;
         return;
       }
-    } else if (belowSurface(this.parent.def, this.r)) {
+    } else if (!ground && belowSurface(this.parent.def, this.r)) {
       this.burn = null;
       this.nodes = [];
       this.armed = false;

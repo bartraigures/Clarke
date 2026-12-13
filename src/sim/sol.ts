@@ -89,6 +89,21 @@ export interface BodyDef {
     approach: { out: number; hover: number; above: number };
     keepOut: { envelope: number; tether: number };
     blurb: string;
+    /**
+     * Who may land (sim/aerostat.ts deckRefusal): ships built for 'thick' air
+     * (the default: Venus, Titan) or for a giant's 'deep' air (tenders).
+     */
+    rating?: 'thick' | 'deep';
+    /**
+     * Envelopes in clusters (nodes) on a ring instead of one ring of them
+     * (docs/jupiter.md 3): `count` nodes, their centres `ring` m from the
+     * middle, the envelopes shared out among them (one in the middle of each
+     * and the rest round it). Between neighbours a span (a truss boom at
+     * `spanDrop` m under the envelopes' centres) with the habitat street hung
+     * `streetDrop` m under it. The landing deck stack hangs in the open middle,
+     * bridled out to the nodes.
+     */
+    nodes?: { count: number; ring: number; spanDrop: number; streetDrop: number };
   };
   /** Tilt of the spin axis from the ecliptic pole, degrees. */
   tilt?: number;
@@ -283,5 +298,19 @@ export const SOL_FLOATS: BodyDef[] = [
       approach: { out: 250, hover: 30, above: 150 },
       keepOut: { envelope: 100, tether: 30 },
       blurb: 'Floating station in Venus\'s cloud deck, 54 km up, drifting west with the wind: five decks hung under sixteen envelopes. Nitrogen and oxygen cracked from the air, carbon and sulphur; water is dear.',
+    } },
+  // Jupiter's cloud station (docs/jupiter.md 3; name a placeholder for the owner): 1,000,000 t on 42 envelopes of hot
+  // hydrogen (384 m in radius: aerostat.ts floats it at 1.2 bar, 177 K) in six nodes of seven on a ring 9 km across,
+  // over the equator, drifting east at about 110 m/s (once round in about 49 days). The landing deck hangs in the open
+  // middle of the ring with its landing rings over open air; tenders only (her plume goes down through the ring).
+  { id: 'weatherfloat', name: 'Weather Float', kind: 'station', parent: 'jupiter', mu: 0, radius: 5800, design: 'aerostat', color: 0xe4dccb,
+    float: {
+      lat: 2, lon: 0, tonnes: 1_000_000, rating: 'deep',
+      envelopes: { count: 42, radius: 384, ring: 4500 },
+      nodes: { count: 6, ring: 4500, spanDrop: 430, streetDrop: 60 },
+      stack: { drop: 700, levels: 1, thick: 8, lines: 8, headroom: 3, minRadius: 180, margins: { vertical: 15, lateral: 12, sway: 5, top: 30 } },
+      approach: { out: 400, hover: 40, above: 400 },
+      keepOut: { envelope: 150, tether: 40 },
+      blurb: 'Cloud station in Jupiter\'s equatorial zone, 1.2 bar and 177 K, between the white ammonia ceiling and the tan floor: six nodes of hot-hydrogen envelopes on a ring 9 km across, habitat streets slung under the spans, and the landing deck in the open middle. Sells hydrogen; buys caloric to keep its envelopes hot.',
     } },
 ];

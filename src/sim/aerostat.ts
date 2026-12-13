@@ -213,6 +213,10 @@ export interface Float {
    * top centre (z), its thickness and radius.
    */
   shape: { envelopes: Vec3[]; tethers: [Vec3, Vec3][]; decks: number[]; thick: number };
+  /** A station in nodes (BodyDef.float.nodes): the nodes' centres (at the envelopes' level), the spans (truss booms) and the habitat streets under them, local axes. Null: one ring of envelopes. */
+  nodes: { centres: Vec3[]; spans: [Vec3, Vec3][]; streets: [Vec3, Vec3][]; street: number } | null;
+  /** Who may land: 'thick' (Lighters) or 'deep' (tenders). */
+  rating: 'thick' | 'deep';
   /** Keep-out margins round envelopes and lines, m (data). */
   keepOut: { envelope: number; tether: number };
   /** The stack's sizes from the landers (stackFit): clear height between decks, spacing, spot radius, the opening between lines, and the biggest lander that fits. */
@@ -368,9 +372,40 @@ export function floatOf(def: BodyDef, base: BodyDef, parentMu = 0, landers: read
   const marginOneLost = count > 1 ? liftDensity(air, floor) * vLost - mass : -mass;
   // Shape, local axes: envelopes on the ring; the stack's decks under its middle; vertical lines round the decks' rims; bridles up to the truss ring.
   const envelopes: Vec3[] = [], tethers: [Vec3, Vec3][] = [], decks: number[] = [];
-  for (let i = 0; i < count; i++) {
-    const a = (i * TAU) / count;
-    envelopes.push(vec3(env.ring * Math.cos(a), env.ring * Math.sin(a), 0));
+  const nd = fl.nodes;
+  let nodes: Float['nodes'] = null;
+  if (nd) {
+    // Clusters: one envelope in the middle of each node, the rest on a ring round it, just clear of each other (10 m).
+    const centres: Vec3[] = [];
+    for (let k = 0; k < nd.count; k++) {
+      const a = (k * TAU) / nd.count;
+      centres.push(vec3(nd.ring * Math.cos(a), nd.ring * Math.sin(a), 0));
+    }
+    const per = count / nd.count, around = Math.max(0, Math.round(per) - 1), step = 2 * envelope + 10;
+    for (let k = 0; k < nd.count; k++) {
+      const c = centres[k], n = k === nd.count - 1 ? count - envelopes.length - 1 : around;
+      envelopes.push(vec3(c.x, c.y, 0));
+      const rr = n > 1 ? Math.max(step, step / (2 * Math.sin(Math.PI / n))) : step;
+      for (let i = 0; i < n; i++) {
+        const a = (i * TAU) / n + (k * TAU) / nd.count;
+        envelopes.push(vec3(c.x + rr * Math.cos(a), c.y + rr * Math.sin(a), 0));
+      }
+    }
+    const spans: [Vec3, Vec3][] = [], streets: [Vec3, Vec3][] = [];
+    for (let k = 0; k < nd.count; k++) {
+      const a = centres[k], b = centres[(k + 1) % nd.count];
+      spans.push([vec3(a.x, a.y, -nd.spanDrop), vec3(b.x, b.y, -nd.spanDrop)]);
+      // The street hangs between the two nodes' clusters, not under the envelopes themselves.
+      const L = Math.hypot(b.x - a.x, b.y - a.y), cut = Math.min(0.4, (step + envelope) / L);
+      const z = -nd.spanDrop - nd.streetDrop;
+      streets.push([vec3(a.x + (b.x - a.x) * cut, a.y + (b.y - a.y) * cut, z), vec3(b.x - (b.x - a.x) * cut, b.y - (b.y - a.y) * cut, z)]);
+    }
+    nodes = { centres, spans, streets, street: 18 };
+  } else {
+    for (let i = 0; i < count; i++) {
+      const a = (i * TAU) / count;
+      envelopes.push(vec3(env.ring * Math.cos(a), env.ring * Math.sin(a), 0));
+    }
   }
   for (let k = 0; k < st.levels; k++) decks.push(-st.drop - k * sf.spacing);
   const zBottom = decks[decks.length - 1] - st.thick;
@@ -380,9 +415,17 @@ export function floatOf(def: BodyDef, base: BodyDef, parentMu = 0, landers: read
     const a = ((i + 0.5) * TAU) / st.lines;
     const rim = vec3(sf.radius * Math.cos(a), sf.radius * Math.sin(a), 0);
     tethers.push([vec3(rim.x, rim.y, decks[0]), vec3(rim.x, rim.y, zBottom)]);
+    if (nodes) {
+      // Bridled out to the nearest node's span joint.
+      const k = Math.round(a / (TAU / nodes.centres.length)) % nodes.centres.length, c = nodes.centres[k];
+      tethers.push([vec3(rim.x, rim.y, decks[0]), vec3(c.x, c.y, -fl.nodes!.spanDrop)]);
+      continue;
+    }
     const an = Math.round(a / (TAU / count) - 0.5) * (TAU / count) + Math.PI / count;
     tethers.push([vec3(rim.x, rim.y, decks[0]), vec3(node * Math.cos(an), node * Math.sin(an), 0)]);
   }
+  // The spans and the streets are structure to keep clear of, as the lines are.
+  if (nodes) for (const sp of [...nodes.spans, ...nodes.streets]) tethers.push(sp);
   const wind = zonalWind(air, level);
   const dh = 10;
   const stiffness = -(restoring(air, volume, mass, level + dh) - restoring(air, volume, mass, level - dh)) / (2 * dh);
@@ -406,7 +449,7 @@ export function floatOf(def: BodyDef, base: BodyDef, parentMu = 0, landers: read
     pressure: pressure(air, level), temperature: temperature(air, level), lift: liftDensity(air, level),
     margin, marginShare: margin / mass, stiffness, omega: Math.sqrt(Math.max(0, stiffness)),
     wind, drift, rate, period: Math.abs(TAU / drift), deckHeight: levels[0].height, deckRadius: sf.radius, levels, site: levels[0].site,
-    shape: { envelopes, tethers, decks, thick: st.thick }, keepOut: { ...fl.keepOut }, stack: sf, approach: { ...fl.approach },
+    shape: { envelopes, tethers, decks, thick: st.thick }, nodes, rating: fl.rating ?? 'thick', keepOut: { ...fl.keepOut }, stack: sf, approach: { ...fl.approach },
     climb: decks.map((z) => clearTop - z),
     swayPeriod: TAU * Math.sqrt(-zBottom / g),
   };
@@ -493,12 +536,14 @@ export const baseOf = (b: Body): Body => (b as unknown as Record<symbol, Body | 
  */
 export function deckGround(f: Float, R: number): Ground {
   const s = f.site, reach = f.deckRadius, tops = f.levels.map((l) => l.site.groundRadius);
+  // A giant's air has no floor: off the decks there is nothing to stand on at all (radius 0; the crush is the floor: giant.ts).
+  const none = f.air.bottomless ? 0 : R;
   return (lat, lon, r) => {
-    if (Math.abs(lat - s.lat) * D * tops[0] > reach * 1.5) return R;
-    if (rangeBearing(s.lat, s.lon, lat, lon, tops[0]).range > reach) return R;
+    if (Math.abs(lat - s.lat) * D * tops[0] > reach * 1.5) return none;
+    if (rangeBearing(s.lat, s.lon, lat, lon, tops[0]).range > reach) return none;
     if (r === undefined) return tops[0];
     for (const top of tops) if (top <= r + 4) return top;
-    return R;
+    return none;
   };
 }
 
@@ -540,7 +585,9 @@ export function judgeDeck(c: Contact & { ground?: number }, body: Body, gear: Ge
 export function deckRefusal(ship: { airRating: string; fixedThrust: boolean; noLanding?: string | null; legs?: { foot: number; span: number } | null; belly: { foot: number; span: number }; noseTip: number }, f: Float): string | null {
   const name = f.def.name;
   if (ship.noLanding) return `${name}: ${ship.noLanding}`;
-  if (ship.airRating !== 'thick') return `${name} floats in thick air: she is not built for it. Take a lander (the Lighter)`;
+  if (f.rating === 'deep') {
+    if (ship.airRating !== 'deep') return `${name} floats in a giant's deep air: only a tender is built to come down to it`;
+  } else if (ship.airRating !== 'thick') return `${name} floats in thick air: she is not built for it. Take a lander (the Lighter)`;
   if (!ship.fixedThrust) return `${name} takes reaction-drive landers only: a torch drive's plume would burn the station's air and envelope. Take a lander (the Lighter)`;
   const z = sizeOf(ship), fit = f.stack.fit;
   if (z.height > fit.height) return `${name}'s decks are ${f.stack.clear} m apart, clear: room for a lander ${fit.height.toFixed(0)} m tall with the margins for sliding in under the deck above; she stands ${z.height.toFixed(0)} m`;
@@ -554,11 +601,12 @@ export const TORCH_ON_DECK = 'brought a torch drive down onto the deck: its plum
 // ---------------------------------------------------------------- the list
 
 /** The floating stations of a list of body definitions, with their figures against their worlds there. */
-export function floatsIn(defs: readonly BodyDef[], floats: readonly BodyDef[], landers: readonly LanderSize[] = []): Float[] {
+export function floatsIn(defs: readonly BodyDef[], floats: readonly BodyDef[], landers: readonly LanderSize[] | ((rating: 'thick' | 'deep') => readonly LanderSize[]) = []): Float[] {
   const out: Float[] = [];
   for (const d of floats) {
     const base = defs.find((b) => b.id === d.parent);
-    if (base) out.push(floatOf(d, base, defs.find((b) => b.id === base.parent)?.mu ?? 0, landers));
+    const ls = typeof landers === 'function' ? landers(d.float?.rating ?? 'thick') : landers;
+    if (base) out.push(floatOf(d, base, defs.find((b) => b.id === base.parent)?.mu ?? 0, ls));
   }
   return out;
 }
