@@ -6256,6 +6256,9 @@ function roverControls(): RoverInput {
 
 /** Each frame: every rover out on the ground on to now; the driven one by her controls. Returns true if any is moving. */
 function roverTick(): void {
+  // Rovers aboard take their room in her hold: the market's capacity is what is left (sim/rovers.ts carryRefusal counts the same).
+  const room = Math.max(0, flownClass().holdTonnes - pool.tonnesAboard(fleet.current.id));
+  if (econ.account.holdCapacity !== room) econ.account.holdCapacity = room;
   for (const u of pool.rovers) {
     const s = u.st, b = u.st ? roverBody(u) : null;
     if (!s || !b || sysOf(b) !== here()) continue;
