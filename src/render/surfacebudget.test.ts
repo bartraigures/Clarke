@@ -69,8 +69,8 @@ describe('tiers', () => {
 });
 
 describe('rock instances (expected, by the size law) fit the levels of detail', () => {
-  // Reference grounds: lunar regolith (plain x0.4, open x1, rim x3.5), a Mars-like dust, an icy plain.
-  const grounds = { 'regolith plain': 0.02 * 0.4, regolith: 0.02, 'regolith rim': 0.02 * 3.5, dust: 0.002, ice: 0.003 };
+  // Reference grounds: lunar regolith (plain x0.4, open x1, rim x3.5), a stony thin-air desert (Mars) open and at a rim, an icy plain.
+  const grounds = { 'regolith plain': 0.02 * 0.4, regolith: 0.02, 'regolith rim': 0.02 * 3.5, 'stony desert': 0.02, 'stony rim': 0.02 * 3.5, ice: 0.003 };
   // A level's mesh holds every shape (render/rockfield.ts: one draw a level).
   const capacity = LODS.map((l) => l.max * ROCK_SHAPES);
   for (const [name, density] of Object.entries(grounds)) {

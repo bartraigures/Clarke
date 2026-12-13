@@ -217,6 +217,27 @@ describe('the detail frame and the ground families', () => {
     expect(got.mars).toBe('dust');
   });
 
+  it('becomes ready on a frame budget with its style set every frame (as main.ts does), and switches worlds', () => {
+    // Until 2026-12-13 each call restarted the mix: never ready (Mars: 45 s of making in the browser, no detail).
+    const m = groundMaterial();
+    const run = (id: string) => {
+      let f = 0;
+      for (; f < 3000 && !m.info().ready; f++) {
+        m.style(groundStyle(def(id)));
+        m.step(3);
+      }
+      return f;
+    };
+    expect(run('moon')).toBeLessThan(3000);
+    m.style(groundStyle(def('mars')));
+    m.step(0.01);
+    expect(m.info().ready).toBe(false);
+    expect(run('mars')).toBeLessThan(400);
+    // Back to Mars's style while it is made: nothing to do.
+    m.style(groundStyle(def('mars')));
+    expect(m.info().ready).toBe(true);
+  }, 120000);
+
   it('builds the material\'s node graph without a GPU', () => {
     const m = groundMaterial();
     m.style(groundStyle(def('europa')));

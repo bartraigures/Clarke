@@ -1134,7 +1134,7 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     return m;
   };
   let quality: DetailQuality = initial, wanted = true, ready = false, makingMs = 0;
-  let want: GroundStyle | null = null, made = '', mixJob: Generator<void, void, void> | null = null;
+  let want: GroundStyle | null = null, made = '', mixJob: Generator<void, void, void> | null = null, mixKey = '';
   const styleKey = (st: GroundStyle) => `${st.primary}|${st.secondaryMaterial ? st.secondary : 'rock'}`;
   function* remix(fields: DetailFields, st: GroundStyle): Generator<void, void, void> {
     const second: GroundFamily = st.secondaryMaterial ? st.secondary : 'rock';
@@ -1199,8 +1199,19 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
         coverSnow = st.secondaryMaterial === 'snow';
         if (c) coverU.set(c, coverR, coverSnow);
       }
-      if (styleKey(st) === made && !mixJob) return;
-      if (want && styleKey(want) === styleKey(st)) return;
+      // Called every frame (main.ts updatePatch): a mix under way for this style carries on. (Until 2026-12-13 a second
+      // call restarted it, so on a frame budget it never finished: no detail on any world, 45 s of making at Mars.)
+      const k = styleKey(st);
+      if (mixJob && mixKey === k) return;
+      if (want && styleKey(want) === k) return;
+      if (k === made) {
+        // Back to the style already in the textures (a mix for another was under way and is dropped; it had written nothing).
+        mixJob = null;
+        want = null;
+        ready = true;
+        on.value = wanted ? 1 : 0;
+        return;
+      }
       want = st;
       mixJob = null;
     },
@@ -1221,8 +1232,10 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
             break;
           }
         }
-        makingMs += performance.now() - t0;
-        if (!sharedFields) return true;
+        if (!sharedFields) {
+          makingMs += performance.now() - t0;
+          return true;
+        }
       }
       if (want && !mixJob) {
         if (styleKey(want) === made) want = null;
@@ -1231,6 +1244,7 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
           on.value = 0;
           ready = false;
           mixJob = remix(sharedFields, want);
+          mixKey = styleKey(want);
           want = null;
         }
       }

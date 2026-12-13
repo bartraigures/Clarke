@@ -453,6 +453,13 @@ export function stepRover(s: RoverState, inp: RoverInput, env: RoverEnv, cache: 
     const wCmd = (s.vf * Math.tan(delta)) / a;
     // The side force that turns her, holds her against a side slope and kills any sideways slip.
     let aS = wCmd * s.vf - agS + dragS - s.vs / dt;
+    // Traction control: the motors give no more than the grip left over from the turn (her controller, as any
+    // electric drive's, stops the wheels spinning up). Full throttle on the Light rover asks 2.4 m/s^2, more than
+    // Mars's regolith holds (0.6 x 3.7): before 2026-12-13 that read SLIDING at 2 km/h on level ground.
+    if (!braking && aF !== 0) {
+      const room = Math.sqrt(Math.max(0, lim * lim - aS * aS));
+      if (Math.abs(aF) > room) aF = Math.sign(aF) * room;
+    }
     // The friction circle.
     const need = Math.hypot(aF, aS);
     let k = 1;
@@ -461,6 +468,7 @@ export function stepRover(s: RoverState, inp: RoverInput, env: RoverEnv, cache: 
       aF *= k;
       aS *= k;
       s.sliding = Math.abs(s.vs) > 0.05 || need > lim * 1.01;
+      if (!braking && Math.abs(aS) <= lim) s.sliding = false; // only the drive's ask clipped: no slip sideways
     }
     omega = wCmd * k;
     const vf0 = s.vf, vs0 = s.vs;

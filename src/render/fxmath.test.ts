@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  METER, NIGHT, acesGrey, adaptExposure, apparentSize, beaconFlash, dayBase, exposureFor, meteredExposure, nightGain, srgb8, floodIntensity, plumeShape, puffStep, spool, starLook,
+  METER, NIGHT, acesGrey, adaptExposure, apparentSize, beaconFlash, dayBase, exposureFor, meteredExposure, nightGain, skyCap, srgb8, floodIntensity, plumeShape, puffStep, spool, starLook,
   PUFF_DECAY, type PuffState,
 } from './fxmath';
 
@@ -186,6 +186,28 @@ describe('metered exposure', () => {
     expect(meteredExposure(base, Math.log(0.001), 0.9)).toBeCloseTo(base * METER.up, 9);
     expect(meteredExposure(base, Math.log(0.6), 0.05)).toBe(base);
     expect(meteredExposure(base, NaN, 0.9)).toBe(base);
+  });
+});
+
+describe('under a sky by day (Mars at a 26 deg sun, from render/airsky.ts figures)', () => {
+  // Mars: sun 0.43 of 1 AU's, 0.36 of it through the dust at 26 deg; the sky's light on the ground 0.24 of the full sun;
+  // the zenith drawn at 0.077, the horizon toward the sun 0.81 (scene-linear, before exposure); ground albedo 0.25.
+  const sunI = 3.2 * 0.43 * 0.36, skyI = 3.2 * 0.43 * 0.24, s = Math.sin((26 * Math.PI) / 180);
+  const groundL = 0.25 * (sunI * s + skyI) / Math.PI;
+  it('the skylight counts in the day base; the zenith is capped; the ground stays a mid-tone, the sky brighter but coloured', () => {
+    const prior = 1.5;
+    const without = dayBase(prior, sunI / Math.PI, s), withSky = dayBase(prior, sunI / Math.PI, s, skyI / Math.PI);
+    expect(withSky).toBeLessThan(without);
+    const e = skyCap(withSky, prior, 0.077);
+    expect(e).toBeCloseTo(METER.skyMax / 0.077, 6);
+    const zenith = srgb8(acesGrey(0.077 * e)), ground = srgb8(acesGrey(groundL * e));
+    expect(zenith).toBeGreaterThan(140);
+    expect(zenith).toBeLessThan(185);
+    expect(ground).toBeGreaterThan(90);
+    expect(ground).toBeLessThan(zenith);
+    // No sky: no cap; never below half the prior.
+    expect(skyCap(5, 1, 0)).toBe(5);
+    expect(skyCap(5, 1, 100)).toBe(METER.lo);
   });
 });
 

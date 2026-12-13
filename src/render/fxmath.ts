@@ -157,11 +157,24 @@ export const srgb8 = (c: number) => Math.round(255 * (c <= 0.0031308 ? 12.92 * c
  *     share of the screen. Toward the key by (key / shown)^METER.k, clamped to
  *     METER.down..METER.up; with under METER.minLit of the screen sunlit, none.
  */
-export const METER = { key: 0.164, albedo: 0.12, minSine: 0.3, lo: 0.5, hi: 6, minLit: 0.1, k: 0.5, down: 0.6, up: 1.4, floor: 0.1 };
-export function dayBase(prior: number, flat: number, sine: number): number {
+export const METER = { key: 0.164, albedo: 0.12, minSine: 0.3, lo: 0.5, hi: 6, minLit: 0.1, k: 0.5, down: 0.6, up: 1.4, floor: 0.1, skyMax: 0.3 };
+/** `sky`: the sky's light on the ground (an air's skylight, as three shades an ambient light: intensity / pi); under a dusty air (Mars) more than the sun's own. */
+export function dayBase(prior: number, flat: number, sine: number, sky = 0): number {
   if (!(flat > 0) || !(sine > 0)) return prior;
-  const ground = METER.albedo * flat * Math.max(sine, METER.minSine);
+  const ground = METER.albedo * (flat * Math.max(sine, METER.minSine) + Math.max(0, sky));
   return Math.min(prior * METER.hi, Math.max(prior * METER.lo, METER.key / ground));
+}
+/**
+ * Under a drawn sky by day: the exposure no higher than puts the zenith at
+ * METER.skyMax (scene-linear after exposure; through ACES about sRGB 165), so
+ * the sky keeps its colour and the horizon and the sun's side can be brighter
+ * than the zenith without all going white (a bright dusty sky over darker
+ * ground: Mars). Never below METER.lo of the prior. `zenith`: the zenith's
+ * luminance as drawn (before exposure); 0 or less: no sky, no cap.
+ */
+export function skyCap(want: number, prior: number, zenith: number): number {
+  if (!(zenith > 0)) return want;
+  return Math.min(want, Math.max(prior * METER.lo, METER.skyMax / zenith));
 }
 export function meteredExposure(base: number, meanLog: number, litShare: number): number {
   if (!(litShare >= METER.minLit) || !Number.isFinite(meanLog)) return base;
