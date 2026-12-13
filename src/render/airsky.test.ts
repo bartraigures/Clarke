@@ -9,7 +9,7 @@ import { buildStarSystem, estimateStar } from '../sim/starsystem';
 import type { Catalogue } from '../sim/stars';
 import { airSeverity, landability, seaAt, seaColour, worldOf } from '../sim/worldground';
 import { airOf } from '../sim/aero';
-import { LUT_H, LUT_W, VEIL_N, cloudSky, fillSkyLut, fillVeil, lutRow, skyOf, skyRadiance, skyTransmission, starTint, clearDownFlux, skyLightOnGround, thickAirScale, LIGHT_UNIT, SKY_GAIN, veilMu, type SkyGas } from './airsky';
+import { LUT_H, LUT_W, VEIL_N, cloudSky, fillSkyLut, fillVeil, limbOf, lutRow, skyOf, skyRadiance, skyTransmission, starTint, clearDownFlux, skyLightOnGround, thickAirScale, LIGHT_UNIT, SKY_GAIN, veilMu, type SkyGas } from './airsky';
 import { hazeFigures } from './groundcover';
 import { horizonMu } from '../sim/clouds';
 import { GROUND_FLOOR, groundStyle, liftGround } from './grounddetail';
@@ -381,5 +381,37 @@ describe('thick clear air: the sky sheds no more light than the air lets down (T
     const noon = skyTransmission(s, R, 0, 1), low = skyTransmission(s, R, 0, 0.05);
     expect(noon[1]).toBeGreaterThan(0.75);
     expect(low[2] / low[0]).toBeLessThan(noon[2] / noon[0]);
+  });
+});
+
+describe('the limb glow from any air (limbOf)', () => {
+  const sum = (l: NonNullable<ReturnType<typeof limbOf>>) => [0, 1, 2].map((i) => l.colour[i] + l.haze[i]);
+  it('Earth: a Rayleigh-blue limb at full strength', () => {
+    const l = limbOf(sol('earth'))!;
+    const c = sum(l);
+    expect(c[2]).toBeGreaterThan(c[1]);
+    expect(c[1]).toBeGreaterThan(1.5 * c[0]);
+    expect(l.colour[2]).toBeGreaterThan(0.9); // the gas's
+    expect(l.k).toBeGreaterThan(1);
+    expect(l.h).toBeGreaterThan(0.01);
+    expect(l.h).toBeLessThan(0.03);
+  });
+  it("Mars: its dust's butterscotch, fainter", () => {
+    const l = limbOf(sol('mars'))!;
+    const c = sum(l);
+    expect(c[0]).toBeGreaterThan(c[1]);
+    expect(c[1]).toBeGreaterThan(c[2]);
+    expect(l.haze[0]).toBeGreaterThan(10 * l.colour[0]);
+    expect(l.k).toBeLessThan(1);
+  });
+  it('the giants: a pale haze limb (no blue gas rim), thrown forward, in a thin shell', () => {
+    for (const id of ['jupiter', 'saturn', 'uranus', 'neptune']) {
+      const l = limbOf(sol(id))!;
+      const c = sum(l);
+      expect(Math.min(...c) / Math.max(...c)).toBeGreaterThan(0.85);
+      expect(Math.max(...l.colour)).toBeLessThan(0.05);
+      expect(l.g).toBeGreaterThan(0.5);
+      expect(l.h).toBeLessThan(0.035);
+    }
   });
 });

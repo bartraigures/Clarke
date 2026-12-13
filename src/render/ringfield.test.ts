@@ -68,3 +68,15 @@ it('packs the profile and the size laws into float textures the shaders read tex
   const j = F.lawIndex[i];
   for (let k = 0; k < CLASSES; k++) expect((law.image.data as Float32Array)[4 * (Math.floor(k / 4) * F.laws.length + j) + (k % 4)]).toBeCloseTo(F.perTau[j][k], 3);
 });
+
+it('a broken eye (NaN) hides the near field instead of throwing every frame', () => {
+  const sun = new THREE.PointLight();
+  const near = new RingNear(saturn, R, sun, 'low');
+  const camera = new THREE.PerspectiveCamera();
+  for (let i = 0; i < 3; i++) {
+    expect(near.update({ x: NaN, y: NaN, z: NaN }, 1000, camera, 800)).toBe(false);
+    expect(near.update({ x: 125000e3, y: 0, z: 0 }, NaN, camera, 800)).toBe(false);
+  }
+  expect(near.group.visible).toBe(false);
+  expect(near.field.lawAt(NaN).law).toBeDefined();
+});

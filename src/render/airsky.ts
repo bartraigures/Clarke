@@ -739,23 +739,136 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   return state;
 }
 
+/** A world's limb glow seen from space (render/fx.ts dressAtmosphere; airsky.ts limbOf). */
+export interface Limb {
+  /** The gas's (Rayleigh) part of the glow's colour, linear RGB (gas + particles: brightest channel 1). */
+  colour: [number, number, number];
+  /** The particles' part (haze, dust, cloud tops), drawn with their phase function (Henyey-Greenstein, g). */
+  haze: [number, number, number];
+  g: number;
+  /** The glow's shell over the radius, a fraction of the radius. */
+  h: number;
+  /** Its strength in full sunlight at 1 AU (the shader scales it by the sunlight where it is). */
+  k: number;
+}
+
+/** Tangent heights the limb is sampled at, and samples along each tangent path. */
+const LIMB_HEIGHTS = 96, LIMB_PATH = 32;
+
 /**
  * The limb glow of a world's air seen from space (render/fx.ts
  * dressAtmosphere), from its air record alone so every world with air gets
- * one: the colour is what the gas and the haze scatter along a ray grazing
- * the limb (linear RGB, brightest channel 1), the shell's height over the
- * radius is about fifteen scale heights, and the strength grows with the
- * pressure at the bottom (a thin air like Mars's glows faintly; Earth's,
- * Venus's, Titan's and the giants' fully). Null: no air worth drawing.
+ * one. Rays grazing the limb at each height over the drawn radius are
+ * followed through the gas (Rayleigh, by the air table's density), the haze
+ * (skyOf's) and the cloud decks (each with a tail above its top thinning as
+ * the gas does: particles stay mixed in the air), giving each ray's optical
+ * depth and single-scattering albedo per channel. Below the height where the
+ * grazing ray turns opaque (green optical depth 1) the limb is the disc's own
+ * edge (the globe's map carries it); above it, the glow: each ray scatters
+ * w (1 - exp(-tau)). Its colour is that summed over the glow's heights, split
+ * into the gas's share and the particles' (the shader gives the particles
+ * their forward-throwing phase function, so a hazy limb, a giant's or
+ * Titan's, is faint lit from the front and bright lit from behind); its
+ * height fifteen local scale heights over the opaque level; its strength the
+ * brightest ray's scattering there. Earth: Rayleigh blue; Mars: dust
+ * butterscotch; the giants: a faint pale haze limb (their gas is all under
+ * the haze). Null: no air worth drawing.
  */
-export function limbOf(def: BodyDef): { colour: [number, number, number]; h: number; k: number } | null {
+export function limbOf(def: BodyDef): Limb | null {
   const s = skyOf(def);
   if (!s || !s.air) return null;
-  const c = [0, 1, 2].map((i) => s.rayleigh[i] * s.hR + s.haze[i] * s.hM * s.albedo[i]);
-  const top = Math.max(...c);
-  if (!(top > 0)) return null;
-  const R = def.polar ? def.radius : def.radius;
-  const h = Math.min(0.15, Math.max(0.003, (15 * s.hR) / R));
-  const k = 1.2 * Math.min(1, pressure(s.air, 0) / 1e5) ** 0.25;
-  return { colour: c.map((x) => x / top) as [number, number, number], h, k };
+  const air = s.air, R = def.radius;
+  const rho0 = density(air, 0);
+  if (!(rho0 > 0)) return null;
+  // Heights here are over the sky's floor (a giant's is below its 1 bar level); the globe is drawn at -floor.
+  const h0 = -s.floor, top = air.top;
+  if (!(top > h0)) return null;
+  const decks = s.clouds.map((c) => {
+    const w = Math.max(1, c.top - c.base);
+    return { c, beta: [0, 1, 2].map((i) => (c.tau * c.ext[i]) / w), rhoTop: density(air, c.top) };
+  });
+  // Extinction (per m) by gas and by particles at height h, and the particles' scattering and g-weighted scattering.
+  const at = (h: number, out: number[]) => {
+    const r = density(air, h) / rho0;
+    const hz = Math.exp(-Math.max(0, h) / s.hM);
+    out.fill(0);
+    let gSum = 0;
+    for (let i = 0; i < 3; i++) {
+      const gas = s.rayleigh[i] * r, haze = s.haze[i] * hz;
+      out[i] = gas; // gas extinction (= scattering)
+      out[3 + i] = haze; // particle extinction
+      out[6 + i] = haze * s.albedo[i]; // particle scattering
+      if (i === 1) gSum += haze * s.albedo[i] * s.g;
+    }
+    for (const d of decks) {
+      const k = h < d.c.base ? 0 : h <= d.c.top ? 1 : (d.rhoTop > 0 ? density(air, h) / d.rhoTop : 0);
+      if (!(k > 0)) continue;
+      for (let i = 0; i < 3; i++) {
+        out[3 + i] += d.beta[i] * k;
+        out[6 + i] += d.beta[i] * k * d.c.albedo[i];
+      }
+      gSum += d.beta[1] * k * d.c.albedo[1] * d.c.g;
+    }
+    out[9] = gSum;
+  };
+  // Each tangent height: optical depth and scattering along the grazing ray (both halves), per channel.
+  const e = new Array(10).fill(0);
+  const ray = (ht: number) => {
+    const tau = [0, 0, 0], gas = [0, 0, 0], part = [0, 0, 0];
+    let gw = 0;
+    const r0 = R + ht, S = Math.sqrt(Math.max(0, (R + top) ** 2 - r0 * r0));
+    let prev = 0;
+    for (let j = 1; j <= LIMB_PATH; j++) {
+      const u = (j - 0.5) / LIMB_PATH, sMid = S * u * u, sEnd = S * (j / LIMB_PATH) ** 2;
+      const ds = 2 * (sEnd - prev); // both halves of the path
+      prev = sEnd;
+      at(Math.sqrt(r0 * r0 + sMid * sMid) - R, e);
+      for (let i = 0; i < 3; i++) {
+        tau[i] += (e[i] + e[3 + i]) * ds;
+        gas[i] += e[i] * ds;
+        part[i] += e[6 + i] * ds;
+      }
+      gw += e[9] * ds;
+    }
+    return { tau, gas, part, g: part[1] > 0 ? gw / part[1] : 0 };
+  };
+  // Tangent heights from the drawn radius up, spaced geometrically (metres near the bottom, kilometres higher).
+  const span = top - h0, first = Math.min(10, span / LIMB_HEIGHTS);
+  const hs = Array.from({ length: LIMB_HEIGHTS + 1 }, (_, j) => h0 + first * Math.pow(span / first, j / LIMB_HEIGHTS) - first);
+  const rays = hs.map(ray);
+  // The opaque level: the highest ray still opaque in green (the drawn radius if none is).
+  let o = 0;
+  for (let j = 0; j < rays.length; j++) if (rays[j].tau[1] >= 1) o = j;
+  const gas = [0, 0, 0], part = [0, 0, 0];
+  let gNum = 0, gDen = 0, peak = 0;
+  for (let j = o; j < rays.length - 1; j++) {
+    const r = rays[j], dh = hs[j + 1] - hs[j];
+    for (let i = 0; i < 3; i++) {
+      const t = r.tau[i];
+      if (!(t > 0)) continue;
+      const I = 1 - Math.exp(-t); // the ray's scattered share, split between gas and particles by their scattering
+      const sg = (r.gas[i] / t) * I, sp = (r.part[i] / t) * I;
+      gas[i] += sg * dh;
+      part[i] += sp * dh;
+      if (j === o) peak = Math.max(peak, sg + sp);
+      if (i === 1) { gNum += sp * dh * r.g; gDen += sp * dh; }
+    }
+  }
+  const most = Math.max(gas[0] + part[0], gas[1] + part[1], gas[2] + part[2]);
+  if (!(most > 0) || !(peak > 0)) return null;
+  // The shell: fifteen scale heights over the opaque level (the local scale height there).
+  const ho = hs[o], dz = 2000;
+  const ra = density(air, ho), rb = density(air, ho + dz);
+  const H = ra > rb && rb > 0 ? dz / Math.log(ra / rb) : s.hR;
+  const h = Math.min(0.15, Math.max(0.003, (ho - h0 + 15 * H) / R));
+  return {
+    colour: gas.map((x) => x / most) as [number, number, number],
+    haze: part.map((x) => x / most) as [number, number, number],
+    g: gDen > 0 ? Math.min(0.9, Math.max(0, gNum / gDen)) : 0,
+    h,
+    k: LIMB_GAIN * Math.min(1, peak),
+  };
 }
+
+/** The glow's strength per unit of the brightest grazing ray's scattered share (Earth's clear blue limb: about 1.2). */
+const LIMB_GAIN = 1.3;

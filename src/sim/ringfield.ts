@@ -253,6 +253,7 @@ export class RingField {
   /** Index of the profile sample nearest radius r (clamped), as the GPU takes it. */
   sampleAt(r: number): number {
     const x = Math.round((r - this.R.inner) / this.R.step);
+    if (!Number.isFinite(x)) return x > 0 ? this.R.tau.length - 1 : 0; // (NaN or infinite r: an end, never an undefined index)
     return Math.max(0, Math.min(this.R.tau.length - 1, x));
   }
 

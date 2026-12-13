@@ -9,7 +9,7 @@
 // with post-processing off; `space.fx.reset()` puts everything back.
 import * as THREE from 'three/webgpu';
 import {
-  abs, cameraPosition, dot, exp, float, length, log, max, normalize, normalWorld, pass, positionGeometry, positionWorld, pow, select,
+  abs, cameraPosition, dot, exp, float, length, log, max, min, normalize, normalWorld, pass, positionGeometry, positionWorld, pow, select,
   smoothstep, texture, uniform, uv, vec2, vec3, vec4,
 } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
@@ -97,6 +97,8 @@ const DEFAULTS: FxSettings = {
   nightCap: NIGHT.cap,
 };
 
+/** The sun light's intensity in full sunlight at 1 AU (main.ts sunLight: 3.2 there, falling as 1 / d^2). */
+const SUN_AT_1AU = 3.2;
 const TONE = { aces: THREE.ACESFilmicToneMapping, agx: THREE.AgXToneMapping, neutral: THREE.NeutralToneMapping } as const;
 const STORE = 'space.fx';
 
@@ -429,8 +431,14 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
   // ---------- atmospheres ----------
   const uSun = uniform(new THREE.Vector3());
   const airs: THREE.Mesh[] = [];
-  /** A limb glow for a world with air (render/airsky.ts limbOf: from the world's air record; null: nothing). */
-  function dressAtmosphere(object: THREE.Object3D, a: { colour: [number, number, number]; h: number; k: number } | null, radius: number) {
+  /** The sunlight where the eye is, against full sunlight at 1 AU (the limb glows are scattered sunlight: as the globes, lit by it). */
+  const uLimbLight = uniform(1);
+  /**
+   * A limb glow for a world with air (render/airsky.ts limbOf: from the world's air record; null: nothing): the gas's
+   * part as it is, the particles' (haze, dust) with their Henyey-Greenstein phase function against side lighting, so
+   * a hazy limb is faint lit from the front and bright lit from behind; all scaled by the sunlight.
+   */
+  function dressAtmosphere(object: THREE.Object3D, a: { colour: [number, number, number]; h: number; k: number; haze?: [number, number, number]; g?: number } | null, radius: number) {
     if (!a) return;
     const x0 = Math.sqrt(1 - 1 / (1 + a.h) ** 2); // n.v at the planet's own limb, seen on the shell
     const mat = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false });
@@ -439,8 +447,13 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     const profile = smoothstep(0, x0, x).mul(exp(max(x.sub(x0), 0).mul(-2.2 / x0)));
     const sunDir = normalize(vec3(uSun).sub(positionWorld));
     const lit = smoothstep(-0.3, 0.4, dot(normalWorld, sunDir));
-    const col = colourUniform(new THREE.Color().setRGB(a.colour[0], a.colour[1], a.colour[2], THREE.LinearSRGBColorSpace));
-    mat.colorNode = vec4(col.mul(profile).mul(lit).mul(a.k), 1);
+    const lin = (c: [number, number, number]) => colourUniform(new THREE.Color().setRGB(c[0], c[1], c[2], THREE.LinearSRGBColorSpace));
+    const g = Math.min(0.9, Math.max(0, a.g ?? 0));
+    // Scattering angle's cosine: the sunlight's way on (away from the sun) against the way to the eye.
+    const cosScatter = dot(sunDir, view).negate();
+    const hg = float(1 - g * g).div(pow(float(1 + g * g).sub(cosScatter.mul(2 * g)), 1.5)).mul(Math.pow(1 + g * g, 1.5) / (1 - g * g)); // 1 lit from the side
+    const col = a.haze ? lin(a.colour).add(lin(a.haze).mul(min(hg, 10))) : lin(a.colour);
+    mat.colorNode = vec4(col.mul(profile).mul(lit).mul(a.k).mul(uLimbLight), 1);
     const shell = new THREE.Mesh(new THREE.SphereGeometry(1 + a.h, 96, 48), mat);
     shell.name = 'atmosphere';
     shell.scale.setScalar(radius);
@@ -574,6 +587,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
 
     reentryFx.on = settings.reentry;
     uSun.value.copy(sun.position);
+    uLimbLight.value = sun.intensity / SUN_AT_1AU;
     for (const a of airs) a.visible = settings.atmospheres && sun.intensity > 0;
   }
 
