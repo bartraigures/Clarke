@@ -36,20 +36,39 @@ export type RGB = [number, number, number];
  * blue 440-490 about 0.012; CHECK). docs/oceans.md 7 had 0.35, 0.06, 0.02.
  */
 export const ABSORB: RGB = [0.3, 0.055, 0.012];
-/** Exposure under the ice: no sunlight sets it, only lamps (the renderer's tone-mapping exposure; space.ocean.optics({exposure})). */
-export const WATER_EXPOSURE = 3;
 /**
- * The camera's white balance under water: set, as an underwater camera's is,
- * for the light from its subject `d` m off (lamp to subject to lens, about
- * 2d of water), partly (`WB.adapt`): green lifted against blue so lit things
- * read cyan-white near and blue far, never neutral grey; red is lifted no more
- * than green (close up it would go red). Returns the gains, the largest 1.
+ * The camera under water: white balance and exposure set, as an underwater
+ * camera's auto white balance sets them, for its subject `d` m off (lamp light
+ * to the subject, a few metres, and on to the lens: about d + WB.lamp of
+ * water): each channel scaled by what that much water took from it, against
+ * green (blue brought down, red lifted by at most WB.redMax, as far as a
+ * sensor's noise allows); and the exposure opened by part of what green lost.
+ * Lit things at the subject's distance read near their own colour, nearer
+ * ones warm, further ones blue-green and then nothing.
  */
-export const WB = { adapt: 0.35, minBlue: 0.4 };
-export function whiteBalance(o: Optics, d: number): RGB {
-  const kg = o.lit[1] + o.view[1], kb = o.lit[2] + o.view[2];
-  return [1, 1, Math.max(WB.minBlue, Math.exp(-(kg - kb) * Math.max(0, d) * WB.adapt))];
+export const WB = { redMax: 6, blueMin: 0.12, open: 0.6, lamp: 8, pathMin: 4, pathMax: 60 };
+/**
+ * A camera's colour channels overlap (a sensor's filters pass some of their
+ * neighbours' light): after the white balance each channel takes this share
+ * of the luminance, so a scene lit through metres of water reads as pale
+ * blue-green rather than as pure green and blue.
+ */
+export const CROSSTALK = 0.35;
+export const LUMA: RGB = [0.3, 0.55, 0.15];
+/** The camera's colour from what reaches it (already white-balanced). */
+export function crosstalk(c: RGB): RGB {
+  const y = c[0] * LUMA[0] + c[1] * LUMA[1] + c[2] * LUMA[2];
+  return [c[0] + (y - c[0]) * CROSSTALK, c[1] + (y - c[1]) * CROSSTALK, c[2] + (y - c[2]) * CROSSTALK];
 }
+/** Base exposure under the ice (scene units to the tone mapper). */
+export const WATER_EXPOSURE = 1.4;
+export function cameraFor(o: Optics, d: number): { gain: RGB; exposure: number } {
+  const P = Math.min(WB.pathMax, Math.max(WB.pathMin, d + WB.lamp));
+  const k = [0, 1, 2].map((c) => (o.lit[c] + o.view[c]) / 2);
+  const lift = k.map((kc) => Math.exp((kc - k[1]) * P));
+  return { gain: [Math.min(WB.redMax, lift[0]), 1, Math.max(WB.blueMin, lift[2])], exposure: WATER_EXPOSURE * Math.exp(k[1] * P * WB.open) };
+}
+
 /**
  * Fill: light a lamp spreads round itself by scattering more than once in the
  * water and off the ice (single scattering, the beams, leaves it out), on
@@ -251,6 +270,23 @@ export function importance(l: Lamp, e: V3, o: Optics): number {
   return (l.kW / Math.max(4, d * d)) * Math.exp(-Math.min(...o.lit) * d) * (l.group === 'eye' ? 4 : 1);
 }
 
+/**
+ * The `k` lamps that light a set of points most (the points a view looks at:
+ * a few along the view, or on the ice over it), most first: each lamp's light
+ * on them (its spot cone and the water's toll), plus a little of its fill.
+ */
+export function chooseFor(lamps: readonly Lamp[], pts: readonly V3[], o: Optics, k: number, filter?: (l: Lamp) => boolean): Lamp[] {
+  const score = (l: Lamp) => {
+    let s = 0;
+    for (const q of pts) {
+      const L = lampAt(l, q, o), F = fillAt(l, q, 1, o);
+      s += 0.3 * L[0] + L[1] + 0.6 * L[2] + 0.3 * (F[1] + F[2]);
+    }
+    return s;
+  };
+  return lamps.filter((l) => !filter || filter(l)).map((l) => ({ l, w: score(l) })).filter((x) => x.w > 0).sort((a, b) => b.w - a.w).slice(0, k).map((x) => x.l);
+}
+
 /** The `k` lamps that matter most to an eye at e, most first. */
 export function chooseLamps(lamps: readonly Lamp[], e: V3, o: Optics, k: number): Lamp[] {
   return lamps.map((l) => ({ l, w: importance(l, e, o) })).filter((x) => x.w > 0).sort((a, b) => b.w - a.w).slice(0, k).map((x) => x.l);
@@ -280,7 +316,7 @@ export const SMACK_LAMPS: Omit<Lamp, 'group' | 'colour' | 'range'>[] = [
 ];
 
 /** Big floods: the station's arrays under each sphere and at its ends lighting the ice, the well foot's round the shaft's mouth (kW). */
-export const FLOODS = { sphere: 60, anchor: 15, collar: 15, wash: 40, foot: 50, shaft: 3, bell: 8, hall: 12, eye: 4, smack: 20 };
+export const FLOODS = { sphere: 60, anchor: 40, ice: 50, collar: 15, wash: 64, foot: 50, shaft: 3, bell: 8, hall: 12, eye: 4, smack: 20 };
 
 /** A well's figures the lamp layout needs (frame: x east, y north, z up, m from the shaft's axis at the ice's underside). */
 export interface LampSite {
@@ -299,22 +335,26 @@ export function stationLamps(s: LampSite): Lamp[] {
     out.push({ p, d, inner, outer, kW, colour, range, group });
   // A flood array under each sphere, looking down and a little out.
   const mid = s.spheres.reduce((m, q) => m + q.east, 0) / Math.max(1, s.spheres.length);
-  for (const q of s.spheres) add({ x: q.east, y: q.north - 2.2, z: q.z - q.r - 1.4 }, unit((q.east - mid) * 0.006, -0.25, -1), 18, 42, FLOODS.sphere, 'station');
+  for (const q of s.spheres) add({ x: q.east, y: q.north - 2.2, z: q.z - q.r - 1.4 }, unit((q.east - mid) * 0.006, -0.25, -1), 18, 42, FLOODS.sphere, 'station', LED, 110);
   // An anchor lamp on top of each sphere, up and out at the legs frozen into the ice over it (and the ice itself).
-  for (const q of s.spheres) add({ x: q.east, y: q.north - 1.5, z: q.z + q.r + 0.6 }, unit((q.east - mid) * 0.004, -0.45, 1), 25, 58, FLOODS.anchor, 'station');
+  for (const q of s.spheres) add({ x: q.east, y: q.north - q.r * 0.75, z: q.z + q.r * 0.7 }, unit((q.east - mid) * 0.004, -0.7, 1), 30, 66, FLOODS.anchor, 'station', LED, 80);
   // Each collar's approach light: down its axis.
-  for (const c of s.collars) add({ x: c.east, y: c.north, z: c.z - 0.3 }, { x: 0, y: 0, z: -1 }, 10, 26, FLOODS.collar, 'station');
+  // Ice-wash floods on each sphere's legs, splayed east and west and up: the ice over the station lit wide.
+  for (const q of s.spheres) {
+    for (const side of [-1, 1]) add({ x: q.east + side * (q.r + 0.8), y: q.north + 1, z: q.z + q.r * 0.4 }, unit(side * 0.75, 0.25, 1), 34, 72, FLOODS.ice, 'station', LED, 70);
+  }
+  for (const c of s.collars) add({ x: c.east, y: c.north, z: c.z - 0.3 }, { x: 0, y: 0, z: -1 }, 10, 26, FLOODS.collar, 'station', LED, 80);
   // Ice wash at the station's ends: out and up along the ceiling (inspection of the ice it is frozen into).
   if (s.spheres.length) {
     const a = s.spheres[0], b = s.spheres[s.spheres.length - 1];
-    add({ x: a.east - a.r - 1, y: a.north, z: a.z + 1 }, unit(-1, -0.2, 0.55), 20, 48, FLOODS.wash, 'station');
-    add({ x: b.east + b.r + 1, y: b.north, z: b.z + 1 }, unit(1, -0.2, 0.55), 20, 48, FLOODS.wash, 'station');
+    add({ x: a.east - a.r - 1, y: a.north, z: a.z + 1 }, unit(-1, -0.3, 0.5), 24, 55, FLOODS.wash, 'station', LED, 110);
+    add({ x: b.east + b.r + 1, y: b.north, z: b.z + 1 }, unit(1, -0.3, 0.5), 24, 55, FLOODS.wash, 'station', LED, 110);
   }
   // The well foot: four arrays on the mouth's ring, looking down and out.
   const R = s.bore / 2 + 2.5;
   for (let i = 0; i < 4; i++) {
     const a = (i + 0.5) * (Math.PI / 2);
-    add({ x: R * Math.cos(a), y: R * Math.sin(a), z: -1.2 }, unit(Math.cos(a) * 0.55, Math.sin(a) * 0.55, -1), 20, 46, FLOODS.foot, 'foot');
+    add({ x: R * Math.cos(a), y: R * Math.sin(a), z: -1.2 }, unit(Math.cos(a) * 0.55, Math.sin(a) * 0.55, -1), 20, 46, FLOODS.foot, 'foot', LED, 110);
   }
   // The hall's lamps over the pool, looking down into it.
   for (const [x, y] of [[-12, -6], [12, -6], [-12, 6], [12, 6]]) add({ x, y, z: s.roof - 0.6 }, { x: 0, y: 0, z: -1 }, 35, 70, FLOODS.hall, 'hall', WARM, 80);
@@ -411,11 +451,12 @@ export function oceanShot(name: OceanViewName, w: { spheres: { east: number; nor
       // The station from below and to the south-west, its floods on, the smack rising under a collar (ocean-under.png).
       return { eye: { x: c.east - 20, y: c.north - 36, z: c.z - 14 }, look: { x: c.east + 4, y: c.north, z: c.z + 9 }, smack: { p: { x: c.east - 13, y: c.north - 5, z: c.z - 11 }, heading: 90, pitch: 5 }, note: 'the station under the ice, the smack rising under a collar' };
     case 'under':
-      // The concept's own framing, wider: lower, further off, the whole end of the station and the smack in her beams.
-      return { eye: { x: s0.east - 6, y: s0.north - 50, z: s0.z - 24 }, look: { x: c.east + 6, y: c.north, z: c.z + 8 }, smack: { p: { x: c.east - 10, y: c.north - 14, z: c.z - 14 }, heading: 75, pitch: 8 }, note: 'showcase: ocean-under.png framing' };
+      // The concept's own framing (ocean-under.png): level with the smack, looking a little up at the station's
+      // underside and the ice over it; she lower left, nearer, heading across the view, her floods ahead and down.
+      return { eye: { x: c.east + 2, y: c.north - 50, z: c.z - 6 }, look: { x: c.east + 8, y: c.north, z: c.z + 12 }, smack: { p: { x: c.east - 10, y: c.north - 24, z: c.z - 10 }, heading: 80, pitch: 6 }, note: 'showcase: ocean-under.png framing' };
     case 'ceiling':
-      // Under the ice south of the shaft: her top floods on the ceiling's scallops, keels and icicles.
-      return { eye: { x: 7, y: -112, z: -16 }, look: { x: -2, y: -60, z: -2 }, smack: { p: { x: 0, y: -84, z: -11 }, heading: 0, pitch: 0 }, note: 'the ice ceiling in her top floods' };
+      // Under the ice at the station's west end, looking up along it: the ice-wash floods on the scallops, keels and icicles.
+      return { eye: { x: s0.east - 30, y: s0.north - 30, z: s0.z - 4 }, look: { x: s0.east + 10, y: s0.north, z: s0.z + 20 }, smack: { p: { x: s0.east - 22, y: s0.north - 10, z: s0.z - 2 }, heading: 60, pitch: 4 }, note: 'the ice ceiling over the station in its floods' };
     case 'lamps':
       // Beside and behind her, her six floods reaching ahead into the dark.
       return { eye: { x: -15, y: -108, z: -38 }, look: { x: 2, y: -160, z: -46 }, smack: { p: { x: 0, y: -126, z: -42 }, heading: 180, pitch: -3 }, note: 'her floods in the water' };
@@ -432,4 +473,94 @@ export function oceanShot(name: OceanViewName, w: { spheres: { east: number; nor
     case 'hall':
       return { eye: { x: -24, y: -11, z: w.topZ + 10 }, look: { x: 0, y: 0, z: w.topZ - 2 }, note: 'the moon-pool hall over the water' };
   }
+}
+
+// ---------------------------------------------------------------- baked tiling textures (the shaders sample these; cheaper than noise per pixel)
+
+const wrapI = (i: number, n: number) => ((i % n) + n) % n;
+/** Value noise that tiles every `per` lattice cells, 0..1. */
+function tileNoise(x: number, y: number, per: number, s: number): number {
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  const u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
+  const h = (i: number, j: number) => hash01(wrapI(i, per), wrapI(j, per), s);
+  const a = h(ix, iy), b = h(ix + 1, iy), c = h(ix, iy + 1), d = h(ix + 1, iy + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function tileFbm(x: number, y: number, per: number, s: number, oct: number): number {
+  let sum = 0, amp = 0.5, f = 1, norm = 0;
+  for (let o = 0; o < oct; o++) {
+    sum += amp * tileNoise(x * f, y * f, per * f, s + o * 17);
+    norm += amp; amp *= 0.5; f *= 2;
+  }
+  return sum / norm;
+}
+/** Cellular noise that tiles every `per` cells: the nearest and second-nearest feature distances (in cells). */
+function tileWorley(x: number, y: number, per: number, s: number): [number, number] {
+  const ix = Math.floor(x), iy = Math.floor(y);
+  let f1 = 9, f2 = 9;
+  for (let j = -1; j <= 1; j++) {
+    for (let i = -1; i <= 1; i++) {
+      const cx = ix + i, cy = iy + j, wx = wrapI(cx, per), wy = wrapI(cy, per);
+      const px = cx + 0.15 + 0.7 * hash01(wx, wy, s), py = cy + 0.15 + 0.7 * hash01(wx, wy, s + 1);
+      const d = Math.hypot(px - x, py - y);
+      if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) f2 = d;
+    }
+  }
+  return [f1, f2];
+}
+
+/** One tile of the ice texture's figures (RGBA 0..255; n x n). Tile size in the world: ICE_TILE m. */
+export const ICE_TILE = 24, FLOOR_TILE = 32;
+/**
+ * The ice's underside, baked: R the melt scallops' ridges at about 1.6 m (1 at
+ * a ridge, 0 in a dish), G the small scallops at about 0.5 m, B brine
+ * channels (dendrites at two scales), A frozen bubbles.
+ */
+export function bakeIce(n: number, seed = 7): Uint8Array {
+  const out = new Uint8Array(n * n * 4);
+  const C1 = 15, C2 = 48;
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      const u = x / n, v = y / n;
+      const w = tileFbm(u * 4, v * 4, 4, seed + 40, 2) - 0.5;
+      const [a1, b1] = tileWorley(u * C1 + w * 0.9, v * C1 - w * 0.9, C1, seed);
+      const [a2, b2] = tileWorley(u * C2, v * C2, C2, seed + 3);
+      const r1 = 1 - Math.sqrt(Math.min(1, (b1 - a1) * 2.4));
+      const r2 = 1 - Math.sqrt(Math.min(1, (b2 - a2) * 2.6));
+      const wx = (tileFbm(u * 3, v * 3, 3, seed + 50, 2) - 0.5) * 0.25, wy = (tileFbm(u * 3, v * 3, 3, seed + 60, 2) - 0.5) * 0.25;
+      const c1 = Math.abs(tileFbm((u + wx) * 5, (v + wy) * 5, 5, seed + 70, 3) - 0.5);
+      const c2 = Math.abs(tileFbm((u - wy) * 16, (v + wx) * 16, 16, seed + 80, 2) - 0.5);
+      const chan = Math.max(1 - sm(0.006, 0.028, c1), 0.6 * (1 - sm(0.01, 0.035, c2)));
+      const [bf] = tileWorley(u * 140, v * 140, 140, seed + 9);
+      const bubble = hash01(Math.floor(u * 140), Math.floor(v * 140), seed + 11) > 0.82 ? 1 - sm(0.08, 0.2, bf) : 0;
+      const k = (y * n + x) * 4;
+      out[k] = Math.round(255 * r1); out[k + 1] = Math.round(255 * r2); out[k + 2] = Math.round(255 * chan); out[k + 3] = Math.round(255 * bubble);
+    }
+  }
+  return out;
+}
+/** The sea floor, baked: R cobbles' height, G sediment (fBm), B stain patches, A fine grain. Tile FLOOR_TILE m. */
+export function bakeFloor(n: number, seed = 11): Uint8Array {
+  const out = new Uint8Array(n * n * 4);
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      const u = x / n, v = y / n;
+      const [a] = tileWorley(u * 40, v * 40, 40, seed);
+      const [a2] = tileWorley(u * 13, v * 13, 13, seed + 5);
+      const cob = Math.max(1 - a * a * 2.2, 0) * 0.6 + Math.max(1 - a2 * a2 * 2, 0) * 0.4;
+      const k = (y * n + x) * 4;
+      out[k] = Math.round(255 * Math.min(1, cob));
+      out[k + 1] = Math.round(255 * tileFbm(u * 6, v * 6, 6, seed + 20, 4));
+      out[k + 2] = Math.round(255 * tileFbm(u * 2, v * 2, 2, seed + 30, 3));
+      out[k + 3] = Math.round(255 * tileNoise(u * 128, v * 128, 128, seed + 40));
+    }
+  }
+  return out;
+}
+/** Bilinear sample of a baked tile (repeat), channel c, 0..1. */
+export function sampleTile(t: Uint8Array, n: number, u: number, v: number, c: number): number {
+  const x = (u - Math.floor(u)) * n - 0.5, y = (v - Math.floor(v)) * n - 0.5;
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  const g = (i: number, j: number) => t[(wrapI(j, n) * n + wrapI(i, n)) * 4 + c] / 255;
+  return (g(ix, iy) * (1 - fx) + g(ix + 1, iy) * fx) * (1 - fy) + (g(ix, iy + 1) * (1 - fx) + g(ix + 1, iy + 1) * fx) * fy;
 }

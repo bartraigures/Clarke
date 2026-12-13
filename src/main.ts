@@ -8061,15 +8061,16 @@ const oceanApi = {
     return { ...uw.on };
   },
   /**
-   * The water's look (render/watermath.ts): exposure, snow (gain), b (scattering /m; null: from the record's clarity),
-   * g and iso (phase function), fill, wb (white balance on). No argument: the settings and the optics now.
+   * The water's look (render/watermath.ts): exposure (times the camera's own), snow and beams (gains), b (scattering /m;
+   * null: from the record's clarity), g and iso (phase function), fill, wb (the camera's white balance and exposure from
+   * its subject's distance on). No argument: the settings, the optics, and the camera's gain and exposure now.
    */
   optics: (patch: Partial<Underwater['settings']> = {}) => {
     const uw = underwaterScene();
     Object.assign(uw.settings, patch);
-    return { settings: { ...uw.settings }, optics: uw.optics };
+    return { settings: { ...uw.settings }, optics: uw.optics, gain: uw.stats.gain, exposure: uw.stats.exposure };
   },
-  /** 'high' (desktop) or 'low' (phones: fewer lamps a pixel, fewer beam samples, half the snow, coarser ice). */
+  /** 'high' (desktop) or 'low' (phones: fewer lamps a surface, fewer beams and samples, less snow, coarser ice, smaller textures). */
   quality: (level?: 'high' | 'low') => {
     const uw = underwaterScene();
     if (level) uw.quality(level);
@@ -9583,7 +9584,10 @@ renderer.setAnimationLoop(() => {
     ambientLight.intensity = AMBIENT / fx.nightExtra;
     (sky.mesh.material as THREE.Material).opacity /= fx.nightExtra;
     updateShadows(); // the ship's shadow map, while she is low over drawn ground (render/shadows.ts)
-    if (inWater) fx.renderScene(updateUnderwater(inWater, cx, cy, cz).scene); // under the ice: its own scene (render/underwater.ts)
+    if (inWater) {
+      const uw = updateUnderwater(inWater, cx, cy, cz);
+      fx.renderScene(uw.scene, uw.extras); // under the ice: its own scene, then the lamps' beams (render/underwater.ts)
+    }
     else fx.render(); // render/fx.ts: through the HDR pipeline, or plain renderer.render if that is off or failed
     shadows.renderDebug(renderer);
     governFrame(dt); // render scale stepped down (or up) to hold the tier's frame rate near the ground
