@@ -1,6 +1,8 @@
 # Life under the ice: plan (an easter egg)
 
-Status 2026-12-13: **plan and three concept renders only; no code.** Owner's brief: "weird underwater life that is extremely weird looking and elusive", then "Subtle, sparse and gelatinous!" Everything below is a proposal by Claude. Settle the open questions (section 9) before building. Part of the easter eggs (`docs/eastereggs.md`); builds on the oceans plan (`docs/oceans.md`, stages O0-O8).
+Status 2026-12-13: **stage L0 built (sim only, headless, console hooks; section 11).** Owner's brief: "weird underwater life that is extremely weird looking and elusive", then "Subtle, sparse and gelatinous!"; on the renders: "Lovely sea creature renders".
+
+**Owner's decision (2026-12-13): "And don't mention the life anywhere in the interface. It's just there. Nothing referencing it".** So nothing surfaces it to the player: no logbook, no sighting messages or log lines, no science buyer or payments, no photograph or sample rules, no naming, no sonar labels or contact names, nothing in the HUD, panels, market, manual or save-game text. The creatures simply exist in the water and behave (light-shy, glow set off by the wake, drifting; on sonar at most unlabelled raw echoes) and can be seen by a patient player. Sections 5.2-5.4 and the gameplay parts of 7-9 are **dropped**; the `space.life` hooks are for the console only. The open questions' other recommendations (section 9) are taken as **provisional defaults pending the owner**: seed per saved game, about 50% of habitable oceans alive, the giant untouchable, never harmful. Part of the easter eggs (`docs/eastereggs.md`); builds on the oceans plan (`docs/oceans.md`, stages O0-O8).
 
 **Note:** the oceans plan's question 4 ("no visible life", agreed 2026-12-13) stands for the oceans as built. This egg is a deliberate, bounded exception: most oceans stay barren, nothing in the game says life exists, and the player finds it only by looking.
 
@@ -10,8 +12,8 @@ Status 2026-12-13: **plan and three concept renders only; no code.** Owner's bri
 - **Why so sparse:** a dark ocean runs on chemistry alone: hydrogen from warm rock, and oxidants made by radiation in the surface ice and carried down. Published estimates for Europa's whole ocean run from about a hundred to about a hundred thousand tonnes of carbon, for Enceladus about a whale's worth. Earth's ocean holds a few milligrams of carbon per cubic metre; Europa's, at best, about a hundred-thousandth of that.
 - **Why elusive:** they live in total darkness and shun light. With the floodlights on you see empty water. Dim the lamps, stop the pump, wait: faint cold blue-green pulses appear at the edge of sight. Swing a lamp at them and the lights go out.
 - **Generic:** every ocean in the game (Sol's moons and every generated icy world) gets its own biosphere or none, from its ocean record and a seed. No hand-made Europa creatures; Europa may turn out barren in a given game.
-- **Gameplay:** a logbook of forms per world; photographs and gentle samples sold to the science buyer at under-ice stations; first finds pay well. A giant's photograph is the egg's trophy.
-- **Stages:** L0 sim (headless) can start now; L1 rendering after O3; L2-L4 after O4 (smack in play) and O7 (sampling).
+- **Gameplay:** none beyond seeing them (owner, 2026-12-13). The earlier proposal (logbook, photographs and samples sold to a science buyer) is dropped.
+- **Stages:** L0 sim built; L1 rendering after O3; L2 and L4 after O4 (smack in play); L3 dropped.
 
 Concept renders (section 10): `art/concepts/oceanlife-edge.png` (a giant at the edge of dimmed lamps), `oceanlife-vent.png` (a vent with filament colonies and drifters), `oceanlife-plates.png` (six body plans, specimen plate).
 
@@ -30,11 +32,11 @@ Under kilometres of ice no light arrives. Any life must run on **chemical disequ
 
 | | Source | What | Figure |
 |---|---|---|---|
-| Enceladus | Waite et al. 2017, *Science* 356:155 (Cassini mass spectrometer) | H₂ in the plume, 0.4-1.4% by volume; H₂ out of the ocean | about 1-5 × 10⁹ mol a year (CHECK); methanogenesis there yields roughly 50-120 kJ per mol CH₄ (CHECK) |
-| Enceladus | Affholder et al. 2022, *Planetary Science Journal* (CHECK year) | A methanogen biosphere at the floor | total biomass about one large whale's worth of carbon, of order a tonne (CHECK) |
-| Europa | Chyba 2000, *Nature* 403:381; Chyba & Phillips 2001, *PNAS* 98:801 | Radiolytic oxidants and organics delivered to the ocean | could sustain a modest microbial biomass; figures span orders of magnitude (CHECK exact values) |
+| Enceladus | Waite et al. 2017, *Science* 356:155 (Cassini mass spectrometer) | H₂ in the plume, 0.4-1.4% by volume; H₂ out of the ocean | about 3 × 10⁹ mol a year (confirmed only via a Cassini habitability summary of the paper; the range CHECK); methanogenesis there yields roughly 50-120 kJ per mol CH₄ (CHECK) |
+| Enceladus | Affholder et al. 2022, *Planetary Science Journal* 3(12) (doi 10.3847/PSJ/aca275) | A methanogen biosphere at the floor | under 10 t of carbon ("the biomass of one single whale") |
+| Europa | Chyba 2000, *Nature* 403:381; Chyba & Phillips 2001, *PNAS* 98:801 | Radiolytic oxidants and organics delivered to the ocean | 10⁷-10¹⁰ g of biomass (10-10,000 t), the upper end later corrected downward by the author (Nature's correction notice) |
 | Europa | Hand, Carlson & Chyba 2007, *Astrobiology* 7:1006 | Oxidant production and delivery | delivery rate the main unknown (CHECK) |
-| Europa | Greenberg 2010, *Astrobiology* 10:275 | Oxidant delivery by resurfacing, upper end | O₂ enough for about 3 million tonnes of macrofauna (CHECK) |
+| Europa | Greenberg 2010, *Astrobiology* 10:275 | Oxidant delivery by resurfacing, upper end | about 3 × 10¹¹ mol O₂ a year, enough for about 3 million tonnes of macrofauna at Earth-like respiration (abstract) |
 | Europa | Vance et al. 2016, *Geophysical Research Letters* 43:4871 | H₂ and oxidant production | within about an order of magnitude of each other, an Earth-like ratio (CHECK) |
 | Earth | Bar-On, Phillips & Milo 2018, *PNAS* 115:6506 | All life on Earth | about 550 Gt of carbon; marine about 6 Gt C |
 
@@ -51,6 +53,8 @@ Under kilometres of ice no light arrives. Any life must run on **chemical disequ
 | Enceladus: 3 × 10⁹ mol H₂/yr → 7.5 × 10⁸ mol CH₄ × 100 kJ | 2.4 MW | **about 24 t C** | about 5,000 t |
 | Europa, low (oxidants 10⁹ mol O₂/yr × 400 kJ) | 13 MW | **about 130 t C** | about 26,000 t |
 | Europa, high (10¹² mol O₂/yr, Greenberg's end) | 13 GW | **about 130,000 t C** | about 26 million t |
+
+The game (section 11) uses this formula with a seeded factor centred at a quarter (0.025-2.5), so the small moon lands under Affholder's 10 t C at the median.
 
 The formula lands on the published spread. That is enough for a game: it is honest physics with honest uncertainty, and the uncertainty becomes the seed.
 
@@ -76,9 +80,9 @@ Europa's ocean holds about 2-3 × 10¹⁸ m³ (twice Earth's). Even at the high 
 
 - **Adapted to total darkness.** In an ocean that has never seen light, the only light is their own. A light-sensitive surface (no eyes: eyeless photoreception, as in some Earth animals' skins) tells them something strange is near. A smack's floodlights are 20 kW each: blinding. Real deep-sea animals are damaged by submersible lights (vent shrimp retinas, Herring et al. 1999, CHECK).
 - **Response to lamp light:** above a threshold irradiance they stop glowing within about a second and drift or pulse away at 0.05-0.2 m/s. With floods on, a drifter in the beam shows only as a faint glassy outline for a moment, then is gone into the dark.
-- **Bioluminescence:** cold blue-green (about 470-490 nm), the colour that carries farthest in water (absorption least at blue-green; matches the oceans plan's per-channel absorption). Most Earth midwater animals glow (about three quarters, Martini & Haddock 2017, *Scientific Reports* 7:45750). Flashes are triggered by disturbance: the smack's bow wave and pump wake set off faint flashes along her track, as on Earth. Brightness of order 10⁹-10¹¹ photons per flash (CHECK): visible to a dark-adapted low-light camera at a few tens of metres in clear water, never at floodlight range when the floods are on.
-- **Acoustically faint.** Jellies are nearly the density of water, so they barely reflect sound. Small ones are invisible to sonar. Only the giants (and colonies with mineral or gas inclusions) show as faint, smeared **soft contacts** at 100-800 m that come and go.
-- **So the player's method:** follow the sonar's soft contact or the vent map; **dim the lamps** (new lamp level: off, dim, full); stop the pump; drift; wait (warp up to ×10 is allowed while dim and still; a sighting stops warp). Watch for pulses. Turn a lamp on them for a photograph, and they go dark.
+- **Bioluminescence:** cold blue-green (about 470-490 nm), the colour that carries farthest in water (absorption least at blue-green; matches the oceans plan's per-channel absorption). Most Earth midwater animals glow (76% of individuals observed, Martini & Haddock 2017, *Scientific Reports* 7:45750). Flashes are triggered by disturbance: the smack's bow wave and pump wake set off faint flashes along her track, as on Earth. Brightness of order 10⁹-10¹¹ photons per flash (CHECK): visible to a dark-adapted low-light camera at a few tens of metres in clear water, never at floodlight range when the floods are on.
+- **Acoustically faint.** Jellies are nearly the density of water, so they barely reflect sound. Small ones are invisible to sonar. Only the giants (and colonies with mineral or gas inclusions) give faint, smeared echoes at 100-800 m that come and go: raw, unlabelled echoes like any other (owner, 2026-12-13: nothing names them).
+- **So the patient player's way (never told):** dim the lamps (dim is a general lamp level, red-filtered), stop the pump, drift, wait, and watch for pulses. Turn a lamp on them and they go dark. No warp rule and no sighting stops warp: that would give them away.
 
 ## 3. Forms: subtle, sparse, gelatinous
 
@@ -139,7 +143,7 @@ As the ring pieces (`sim/ringfield.ts`): a hash grid in the water's body-fixed f
 
 Proposed: **per saved game** (like Rama's orbit), mixed with the body id. Whether Europa lives is then a discovery in each new game, and no world is special. The alternative, a fixed seed per body, makes Sol's answers the same for everyone (easier for players comparing notes, less of a find).
 
-## 5. Gameplay
+## 5. Rarity (and the dropped gameplay)
 
 ### 5.1 Rarity targets (tuning goals; densities are then set within the budget)
 
@@ -154,17 +158,17 @@ Proposed: **per saved game** (like Rama's orbit), mixed with the body id. Whethe
 
 A test checks that these targets fit within each world's budget (section 7).
 
-### 5.2 Logbook
+### 5.2 Logbook (DROPPED, owner 2026-12-13)
 
 A **Life** page in the fleet or contacts panel, per world: each form seen, with plan, size, where and when, sightings, first photograph, first sample. Designations are plain catalogue entries ("Europa form 3, veil"); the player may rename a form (question 3). Shown only once something is found; before that, nothing hints at life.
 
-### 5.3 Photograph and sample
+### 5.3 Photograph and sample (DROPPED, owner 2026-12-13)
 
 - **Photograph:** a camera key in sub mode. A good photograph needs the form within range, in frame, and either glowing (lamps off or dim: a faint image) or lit (lamps on: a sharp image, but it goes dark and leaves within about a second, so aim first, then light). Quality from range, light and motion; the best is kept.
 - **Sample:** mats and tufts with the manipulators into the sample bay (the existing sample skid). Drifters only with a **gentle sampler** (a fitted item, suction sampler on the skid; jellies tear in grabs and nets): match speed within 0.1 m/s and hold 5 s; chance of an intact specimen, else a fragment. **The giant cannot be sampled**, only photographed (or a tissue swab from a shed fragment: question 4).
 - Samples must stay cold and at pressure: the bay keeps them for about 48 h, then they degrade to ordinary Specimens & Cores.
 
-### 5.4 What they sell for, and to whom
+### 5.4 What they sell for, and to whom (DROPPED, owner 2026-12-13)
 
 The **science buyer** at under-ice stations (the station's laboratory), and at stations whose market already favours specimens (`affinity`); not a market good with stock but one-off payments, like a bounty:
 
@@ -188,7 +192,7 @@ For scale: a smack costs about 600,000 cr; Economy to Toliman about 5,900 cr. A 
 - **Budget:** under 0.3 ms desktop, 0.4 ms phone (half the filaments); textures under 1 MB, registered with `membudget.ts`.
 - **Lighting:** the forms are lit only by the smack's lamps and their own glow (the oceans plan's rule: every lit pixel has a source). Lamp light shows the glassy body; darkness shows only the glow.
 
-## 7. Hooks and tests
+## 7. Hooks and tests (as planned; what was built is in section 11)
 
 - **Hooks** `space.life`: `info(body)` (gates, power, budget, spark, species), `species(body)`, `haunts(body)`, `near()` (live individuals and their state), `show(plan, params?)` (a specimen 5 m in front of the camera for art checks, with lamps dim or full), `lamp('off'|'dim'|'full')`, `log()`, `photo()`, `sample()`, `force(on)` (pretend the spark succeeded, for testing; undocumented).
 - **Headless tests:**
@@ -207,12 +211,12 @@ For scale: a smack costs about 600,000 cr; Economy to Toliman about 5,900 cr. A 
 | L0 | `sim/oceanlife.ts`: gates, budget, spark, species, haunts, hash-grid placement; tests; hook `info` | ~500 lines | O0 (done) |
 | L1 | Rendering of the six plans and mats; `show()` specimen viewer; one browser pass against `oceanlife-plates.png` and a second | ~700 | **O3** (underwater pass, lamps) |
 | L2 | Near field, light response, glow-on-disturbance, lamp dim level, soft sonar contacts | ~500 | O4 (smack in play) |
-| L3 | Logbook, photograph, gentle sampler item, science buyer, save section `life` | ~600 | O4, O7 (sampling) |
+| L3 | ~~Logbook, photograph, gentle sampler item, science buyer~~ DROPPED (owner, 2026-12-13: nothing in the interface refers to the life) | — | — |
 | L4 | The giant: haunts, behaviour, its own browser pass against `oceanlife-edge.png` | ~300 | L2 |
 
 L0 can go to a worktree agent now with the tests as the spec. L1 and L4 need browser looks and a second pass.
 
-## 9. Open questions (with recommendations)
+## 9. Open questions (with recommendations; answered or dropped 2026-12-13: 1, 3, 5, 8 and 9 dropped by the owner's no-interface rule; 2, 4, 6, 7 taken as provisional defaults pending the owner)
 
 1. **Confirm the exception to the oceans plan's "no visible life".** *Recommended: yes, as an egg: never announced, most oceans barren, the ocean plan's samples still read as chemistry unless the player has found life.*
 2. **Seed per saved game or per body?** *Recommended: per saved game, so Europa's life is a discovery each time.*
@@ -233,3 +237,40 @@ Made with `tools/concept.mjs`; prompts in the `.txt` beside each.
 - **`art/concepts/oceanlife-plates.png`**: specimen plate on black, numbered 1-6: (1) a radial bell with eight ribbed canals and a fringe; (2) a flat transparent spiral ribbon with blue-green dots along it; (3) a bead chain of clear spheres, each with a cyan core; (4) a folded veil with a branching glowing network; (5) a ribbed spindle with rows of glassy plates and a glowing midline; (6) a sessile filament tuft on a pale base on rock. The reference for L1's body plans and the parameter set. Notes: the glow is denser here than it should be in the water (specimen lighting); in game, glow points are fewer and pulse.
 
 Not to copy: anything that reads as an Earth animal species outright; bright glow; motes outside beams.
+
+## 11. Built: L0 (2026-12-13)
+
+`src/sim/oceanlife.ts` (pure, headless; names no world: a test checks) and `oceanlife.test.ts` (14 tests). Wiring in `main.ts`: save section `life` (only the game's seed; a new game or an old save draws a fresh one) and console hooks `space.life`. Nothing is drawn and nothing in the interface refers to it.
+
+**The budget** (`budgetOf`): H₂ from a rock floor = `vents` × heat out of the ocean (`oceanRule` qRadio + qTide over the surface) × 0.184 mol/yr per W (calibrated: 3 × 10⁹ mol/yr for the small moon's record). Oxidant production = 1.26 × 10⁻³ mol O₂/yr per m² × (Mp / 1.898 × 10²⁷ kg)⁵ × (a / Rp / 9.4)⁻⁴ (a giant's belts; a planet gets a 10⁻⁶ floor from its star), delivered × tidal share × (20 km / shell) (calibrated: 3 × 10¹⁰ mol/yr for a 20 km shell at 9.4 parent radii with 0.78 tidal share). Aerobic-like burns min(O₂, H₂/2) at 400 kJ/mol O₂; methanogens the H₂ left at 100 kJ/mol CH₄. B = 0.1 P / (10 W/kg C) × a seeded factor 0.25 × 10^(±1). Gates: not `possible`; rock floor with vents; salinity ≤ 150 g/kg. Spark: 50%.
+
+**Forms** (`lifeOf`): count 1-6 from log₁₀ B (`speciesCount`); a drifter first, then a tuft, then the rest seeded; distinct plans; the giant (a veil, 5-20 m) only at B ≥ 1,000 t C. Every parameter of section 3.3 seeded. Mats on every living world's haunts.
+
+**Haunts:** 4-11 brine fields seeded under the ice plus one 5-20 km from each well; vent fields seeded (more with `vents`) plus one under a thin spot. Giants: a few tens in one brine field (the one near the last well given).
+
+**Densities:** from the rarity targets (section 5.1): drifters per m³ so a still smack with lamps dim sees about 2 small an hour and 0.25 medium a dive (3 h) in a haunt, the current carrying water past through a disc of glow range plus the form's loop; outside haunts 15% (small) or 0.5% (medium) in the top 300 m, 0.03% / 0.001% deeper. Multicellular carbon summed over the ocean is held to 20% of B: where it would exceed that, every density is scaled down (`scale`), so poor oceans are emptier than the targets. Tufts and mats per m² so one shows within 30 m of a haunt's ice 80% / 60% of the time.
+
+**Placement** (`lifeField`, `lifeNear`): a site's local frame (as the well's water frame); 200 m hash cells in the water, carried by a seeded current of 1.5-4 cm/s; Poisson counts per cell; each drifter on its own slow loop; positions a pure function of time (warp-invariant, tested). Sessile forms on a fixed grid on the ice and floor; giants wander their haunt in two slow loops 15-130 m under the ice.
+
+**Behaviour:** lamps `off | dim | full` (dim = 2% power through red filters, 2 × 10⁻⁴ effective); threshold 0.01-0.3 W/m² (giants 0.3×): over it the glow falls to nothing within the dimming time (0.5-1.5 s) and it flees at 0.05-0.2 m/s; glow recovers slowly after. Glow range from 10⁹-10¹¹ photons a flash, a 0.01 m² dark-adapted camera and the water's clarity: about 14 m (1 cm) to 46 m (1 m) and 70 m (10 m) with lamps dim; under the floods a few cm form is invisible beyond about a metre. Wake flashes within a few metres of her track when she moves over 0.3 m/s or pumps. Giants keep 200 m off a lit, moving or pumping smack. Sonar: no echo under 1 m, chains with inclusions about 100 m, giants 100-800 m, half the pings.
+
+**Monte Carlo** (the rarity test): Europa-like seeds where the budget carries the targets: small 1.5 an hour, medium 0.15-0.25 a dive, giant about 1 in 16-20 dives at its haunt, tufts in view at 80% of haunt ice visits, mats 60%.
+
+**Figures, game seed 2028** (both alive):
+
+| | Europa | Enceladus |
+|---|---|---|
+| H₂ / O₂ delivered, mol/yr | 7.8 × 10¹⁰ / 3.0 × 10¹⁰ | 3.0 × 10⁹ / 6.1 × 10⁷ |
+| Power (aerobic share) | 398 MW (97%) | 3.1 MW (25%) |
+| Budget, raw × factor | 3,980 × 0.062 = **248 t C** | 30.6 × 1.7 = **51 t C** |
+| Forms | spindle 1.4 cm (vents), tuft 2.2 cm, chain 5.3 cm, veil 52 cm | spindle 1.5 cm (vents), tuft 5.9 cm, ribbon 9 cm |
+| Giant | no (needs 1,000 t C) | no |
+| Density scale (budget-bound) | 0.27 | 0.54 |
+| Nearest brine field to the well | 17.6 km | 15.0 km (vent field under the thin spot 40 km) |
+| Patient dive at it | 3 small in 3 h | about 0.6 small an hour (brine field), 1 an hour at the plume top over the vents |
+
+Across 300 game seeds: Europa's budget median about 1,000 t C (100-10,000), Enceladus's about 8 t C (0.8-80); about half of each alive; a giant at Europa in about half the games where it lives (the factor above its centre). Ganymede, Titan (ice floors), Callisto and Triton (`possible`) are always barren; Mimas and Dione can live (tens of t C).
+
+**Hooks `space.life` (console only):** `world(body)` (gates, power, budget, spark, forms, haunts), `all()`, `species(body)`, `haunts(body)`, `near(m, {well, at})` (individuals round the smack or a well's foot), `dive(hours, lamp, {well, at})` (a simulated patient dive at the well's nearest brine field), `seed(n?)`, `force(body, on)` (pretend the spark took; not saved).
+
+**What L1 (rendering, after O3) needs:** the O3 underwater pass (per-channel absorption, lamp list with spot cones, bloom slot) to show glow and lamp-lit glass correctly; a near-field that calls `lifeNear` each frame or two around the eye (about 300 m), keeping per-individual light-response state (`lightResponse`, `litFor`) from the actual lamp cones (`lampIrradiance` along each lamp's axis); the six plan meshes from `Species` parameters (section 6) with one shared translucent material and the glow mask from `glowAt`; mats as decals on the O3 ceiling and floor patches; a specimen viewer hook for art checks against `oceanlife-plates.png`; and a way to dim the smack's lamps (`off | dim | full`) as a plain lamp control that says nothing about life. Wake flashes need her track and speed (`wakeFlash`). Sonar echoes (`sonarRange`, `sonarShows`) only if the sonar display draws raw echoes.
