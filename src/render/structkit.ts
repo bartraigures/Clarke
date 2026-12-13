@@ -119,9 +119,9 @@ function pixels(width: number, height: number): Pixels {
 }
 
 /** Per-pixel painter for a tileable surface: f(x, y) in metres sets colour, height, roughness, metalness and glow. */
-interface Texel { r: number; g: number; b: number; h: number; rough: number; metal: number; er: number; eg: number; eb: number }
+export interface Texel { r: number; g: number; b: number; h: number; rough: number; metal: number; er: number; eg: number; eb: number }
 
-function paintSet(width: number, height: number, size: [number, number], f: (x: number, y: number, t: Texel) => void, glow = false): SurfaceSet {
+export function paintSet(width: number, height: number, size: [number, number], f: (x: number, y: number, t: Texel) => void, glow = false): SurfaceSet {
   const albedo = pixels(width, height), orm = pixels(width, height), emissive = glow ? pixels(width, height) : undefined;
   const hgt = new Float32Array(width * height);
   const t: Texel = { r: 0, g: 0, b: 0, h: 0, rough: 0, metal: 0, er: 0, eg: 0, eb: 0 };
@@ -549,10 +549,10 @@ export function makeTexture(p: Pixels, metres: [number, number] = [1, 1], srgb =
   return releaseTextureAfterUpload(t); // never painted again: the pixels go once on the GPU
 }
 
-interface SetTextures { map: THREE.DataTexture; normalMap: THREE.DataTexture; orm: THREE.DataTexture; emissiveMap?: THREE.DataTexture; bytes: number }
+export interface SetTextures { map: THREE.DataTexture; normalMap: THREE.DataTexture; orm: THREE.DataTexture; emissiveMap?: THREE.DataTexture; bytes: number }
 
 /** GPU textures for a set. `fine` lists which maps keep full size; the rest are halved (roughness and metal, and often relief, need less). */
-function setTextures(s: SurfaceSet, fine: { normal?: boolean; emissive?: boolean } = {}): SetTextures {
+export function setTextures(s: SurfaceSet, fine: { normal?: boolean; emissive?: boolean } = {}): SetTextures {
   const normal = fine.normal ? s.normal : halve(s.normal), orm = halve(s.orm);
   const emissive = s.emissive && (fine.emissive ? s.emissive : halve(s.emissive));
   const bytes = (s.albedo.data.length + normal.data.length + orm.data.length + (emissive?.data.length ?? 0)) * (4 / 3);
