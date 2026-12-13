@@ -4151,7 +4151,7 @@ const damageApi = {
   hit: (part: string, amount = 0.5) => {
     if (!isSubId(part)) return `No part ${part} (${SUBSYSTEMS.join(', ')})`;
     const r = ship.hitPart(part, amount);
-    if (ship.hull <= 1e-12 && !ship.crashed) ship.wreck('damage');
+    if (ship.hull <= 1e-12 && !ship.crashed) ship.wreck('broke up from her damage');
     return `${SUB_NAMES[part]} ${Math.round(ship.parts[part] * 100)}%; hull ${(ship.hull * 100).toFixed(1)}% (lost ${(r.hull * 100).toFixed(1)}%)`;
   },
   /** Repair a part (or everything) at the yard she is docked at, paying for it. */
@@ -7580,7 +7580,7 @@ function hitMe(c: ShipContact): { blow: ShipBlow; worst: string } | null {
     const rep = ship.hitAt(c.atA, blow.damageA);
     const w = Object.entries(rep.lost).filter(([p]) => p !== 'structure').sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))[0];
     if (w && isSubId(w[0])) worst = `${SUB_NAMES[w[0]].toLowerCase()} ${Math.round(ship.parts[w[0]] * 100)}%`;
-    if (ship.hull <= 1e-12) ship.wreck('a collision');
+    if (ship.hull <= 1e-12) ship.wreck('another ship');
   }
   if (ship.crashed) {
     stopDocking();
