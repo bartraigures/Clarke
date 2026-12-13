@@ -16,6 +16,7 @@ import { dot, max, mix, normalize, positionWorld, smoothstep, sqrt, texture, uni
 import { VEIL_N, fillVeil, skyOf, skyTransmission, type SkyGas } from './airsky';
 import { horizonMu, type RGB } from '../sim/clouds';
 import type { BodyDef } from '../sim/sol';
+import { surfaceRadius } from '../sim/spheroid';
 
 type V3 = THREE.Node<'vec3'>;
 
@@ -65,11 +66,16 @@ export function createSkyVeil() {
       const d = Math.hypot(occ.rel.x, occ.rel.y, occ.rel.z);
       // Never cut more than the body hides: the smaller radius of an oblate world (a giant's sky stands on its floor, airsky.ts SkyGas.floor).
       const sky = skyOf(occ.def, starK);
-      const R = Math.min(occ.def.radius, occ.def.polar ?? occ.def.radius) + (sky?.floor ?? 0);
+      let R = Math.min(occ.def.radius, occ.def.polar ?? occ.def.radius) + (sky?.floor ?? 0);
       if (!(d > 0)) {
         uOn.value = 0;
         return;
       }
+      // Inside its air the column over her is the one over the spheroid where she is (as airsky.ts): measured from the
+      // smaller radius of an oblate world, an eye at Jupiter's equator was 4,700 km up, over every deck, and saw the stars.
+      const top = sky?.air ? sky.air.top : 0;
+      const Rs = surfaceRadius(occ.def, { x: -occ.rel.x, y: -occ.rel.y, z: -occ.rel.z }) + (sky?.floor ?? 0);
+      if (sky && d - Rs < top) R = Rs;
       const h = Math.max(0, d - R);
       state.up.set(-occ.rel.x / d, -occ.rel.y / d, -occ.rel.z / d);
       uUp.value.copy(state.up);

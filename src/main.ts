@@ -5694,7 +5694,7 @@ function giantHud(lines: string[]): void {
   if (!g) return;
   const c = g.crush;
   const crush = c.over > 0 ? `<b>CRUSHING: ${Math.round(c.over * 100)}% to collapse at ${(c.collapse / 1e5).toFixed(1)} bar</b>` : `hull rated ${ship.crushBar} bar`;
-  lines.push(`<b>DEEP AIR</b>   ${(g.height / 1e3).toFixed(1)} km ${g.height < 0 ? 'below' : 'above'} 1 bar   <b>${g.bar.toFixed(g.bar < 0.1 ? 3 : 2)} bar</b>   ${g.T.toFixed(0)} K   ${g.deck}   falls at ${fmtSpeed(g.terminal)}   ${crush}`);
+  lines.push(`<b>DEEP AIR</b>   ${(g.height / 1e3).toFixed(1)} km ${g.height < 0 ? 'below' : 'above'} 1 bar   <b>${g.bar.toFixed(g.bar < 0.1 ? 3 : 2)} bar</b>   ${g.T.toFixed(0)} K   ${g.deck}   terminal fall speed ${fmtSpeed(g.terminal)} (drive off)   ${crush}`);
   lines.push(`        ${g.climb.ok ? g.climb.text : `<b>${g.climb.text}</b>`}`);
 }
 
@@ -5886,12 +5886,14 @@ const airApi = {
   /**
    * The cloud decks round her as sheets with depth (render/clouddecks.ts), inside an air with decks (Jupiter's at 1.2
    * bar): on or off, lightning on or off, or (no argument) what is drawn (sheets, the decks below and above, the flash
-   * now, CPU ms). figures: render/clouddecks.ts DECK_SHEETS (reach, flash rate and gain act at once; shades, cell and cover on reload).
+   * now, CPU ms, and per sheet: its height from the eye, reach and share of the screen); 'debug' paints the sheets magenta. figures: render/clouddecks.ts DECK_SHEETS (reach, flash rate and gain act at once; shades, cell and cover on reload).
    */
-  decks: (on?: boolean, lightning?: boolean) => {
-    if (on !== undefined) airSky.sheets.enabled = on;
+  decks: (on?: boolean | 'debug', lightning?: boolean) => {
+    // 'debug': every drawn sheet painted solid magenta (again, or decks(true), to end it).
+    if (on === 'debug') airSky.sheets.debug(!airSky.sheets.debugOn);
+    else if (on !== undefined) { airSky.sheets.enabled = on; airSky.sheets.debug(false); }
     if (lightning !== undefined) airSky.sheets.lightning = lightning;
-    return { on: airSky.sheets.enabled, lightning: airSky.sheets.lightning, ...airSky.sheets.last, figures: DECK_SHEETS };
+    return { on: airSky.sheets.enabled, debug: airSky.sheets.debugOn, lightning: airSky.sheets.lightning, ...airSky.sheets.last, figures: DECK_SHEETS };
   },
   /**
    * The thick-air correction to the sky's light (render/airsky.ts THICK_AIR: under a deep haze, as Titan's, only
@@ -8700,7 +8702,8 @@ renderer.setAnimationLoop(() => {
   // level with the horizon); elsewhere in the system's. Changed over without a jump.
   const fRover = roverFocused();
   roverCamera(dt); // driving: the eye eases round behind her
-  const gAxes = fRover ? roverAxes(fRover) : f === shipTarget && (sread || ship.landed) && !ship.habitat ? groundAxes() : null;
+  // (In a giant's deep air too: no ground, but a horizon to keep level.)
+  const gAxes = fRover ? roverAxes(fRover) : f === shipTarget && (sread || ship.landed || inDeepAir()) && !ship.habitat ? groundAxes() : null;
   if (!!gAxes !== !!viewAxes) {
     const d = viewDir(state.yaw, state.pitch, viewAxes ?? gAxes);
     const a = gAxes ?? null;
@@ -8752,7 +8755,7 @@ renderer.setAnimationLoop(() => {
       // Inside Rama "up" is toward its axis.
       const a = axial(hab.def, { x: ship.r.x - hab.relPos.x, y: ship.r.y - hab.relPos.y, z: ship.r.z - hab.relPos.z });
       camera.up.set(-a.out.x, -a.out.y, -a.out.z);
-    } else if (f === shipTarget && (sread || ship.landed) && rl > 0) camera.up.set(ship.r.x / rl, ship.r.y / rl, ship.r.z / rl);
+    } else if (f === shipTarget && (sread || ship.landed || inDeepAir()) && rl > 0) camera.up.set(ship.r.x / rl, ship.r.y / rl, ship.r.z / rl);
     else if (fRover && gAxes) camera.up.set(gAxes.u.x, gAxes.u.y, gAxes.u.z);
     else camera.up.set(0, 0, 1);
     // Near the ground (landed or low), the eye is kept at least 2 m over it: never under the drawn ground.
@@ -9027,7 +9030,7 @@ renderer.setAnimationLoop(() => {
     else if (flight.on) lines.push(`<b>HAND CONTROL</b>   thrusters ${ship.controls.fine ? 'fine' : 'coarse'}   hold ${ship.controls.hold ? 'on' : 'off'}`);
     if (ship.hull < 1 && !ship.crashed) lines.push(`hull    <b>${(ship.hull * 100).toFixed(0)}%</b>   (repairs at a station's yard: b when docked)`);
     if (ship.crashed) lines.push(ship.wreckedOn ? (isAirWreck(ship.wreckedOn) ? `<b>LOST</b>: ${ship.wreckedOn}` : `<b>WRECKED</b> in collision with ${ship.wreckedOn}`) : `<b>IMPACT</b> on ${ship.parent.def.name}${ship.touchdown?.kind === 'crash' ? `: ${ship.touchdown.reason}` : ''}`);
-    else if (ship.landed || (ship.free && sread)) { /* landing: on the ground, or low in free flight, the rails' events do not apply */ }
+    else if (ship.landed || (ship.free && (sread || inDeepAir()))) { /* landing, or free in a giant's deep air: the rails' events do not apply (a giant has no surface to hit) */ }
     else if (ship.burn) lines.push(`<b>BURNING</b>   ${fmtSpeed(ship.burn.remaining)} to go`);
     else if (ev.kind === 'enter') lines.push(`next    ${ev.body!.def.name} encounter in ${fmtDuration(ev.t - state.t)}`);
     else if (ev.kind === 'exit') lines.push(`next    leaves ${ship.parent.def.name} in ${fmtDuration(ev.t - state.t)}`);
