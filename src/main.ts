@@ -20,7 +20,7 @@ import { buildRcs } from './render/ships/rcs';
 import { modelNozzles } from './render/ships/nozzles';
 import { radiatorHeat } from './render/hullkit';
 import { createFx } from './render/fx';
-import { createAirSky } from './render/airsky';
+import { THICK_AIR, createAirSky, setThickAir, skyOf, skyRadiance, skyTransmission } from './render/airsky';
 import { globeHaze, hazeFigures, seaSkyNode, setHaze } from './render/groundcover';
 import { TONE, globeTone, tonedColour, type GlobeTone } from './render/groundtone';
 import { groundCover } from './sim/groundcover';
@@ -65,6 +65,7 @@ import { C, G0 } from './sim/voyage';
 import { Starship, type Goal } from './sim/starflight';
 import { applyCore, defaultSections, placesOf, registerSaveSection, resolveSnapshot, SaveError, SaveStore, takeSnapshot, memoryStore, type BerthSnap, type CrossSnap, type Slot, type Snapshot, type VisitorSnap } from './save';
 import { createSaveUi } from './ui/saves';
+import { idbBackend, kvBackend, NamedSaves } from './savefile';
 import { buildStarSystem, estimateStar, parkingOrbit } from './sim/starsystem';
 import type { Elements } from './sim/kepler';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
@@ -5503,6 +5504,27 @@ const airApi = {
       starsBehind: skyVeil.def ? { body: skyVeil.def.id, heightKm: skyVeil.h / 1e3, zenith: up } : null,
     };
   },
+  /**
+   * The thick-air correction to the sky's light (render/airsky.ts THICK_AIR: under a deep haze, as Titan's, only
+   * what the column lets down lights the ground): on or off to compare (no argument: as it is), with the figures at
+   * the eye: the sky light on the ground (pi times the zenith, per unit sunlight), the direct sunlight left, and for
+   * 300 m and 5 km of air the transmission and the ground's share of what is seen (albedo 0.15 ground).
+   */
+  thick: (on?: boolean) => {
+    if (on !== undefined) setThickAir(on);
+    const b = airAround(camera.position.x, camera.position.y, camera.position.z) ?? ship.parent;
+    const s = skyOf(b.def);
+    if (!s) return { on: THICK_AIR.on, body: b.def.id, sky: null };
+    const h = Math.max(0, airSky.last.heightKm * 1e3), mu = airSky.last.muSun || 0.9, R = b.def.radius;
+    const z = skyRadiance(s, R, h, 1, mu, mu), sunT = skyTransmission(s, R, h, Math.max(0, mu));
+    const f = hazeFigures(b.def, h, mu, 1);
+    const ground = [0, 1, 2].map((c) => (0.15 * (Math.PI * z[c] + Math.max(0, mu) * sunT[c])) / Math.PI);
+    const at = (d: number) => f ? [0, 1, 2].map((c) => {
+      const T = Math.exp(-f.beta[c] * d), add = 0.5 * (f.toSun[c] + f.away[c]) * (1 - T);
+      return { T: +T.toFixed(3), groundShare: +((ground[c] * T) / (ground[c] * T + add)).toFixed(3) };
+    }) : null;
+    return { on: THICK_AIR.on, body: b.def.id, heightM: h, muSun: mu, skyLight: z.map((x) => +(Math.PI * x).toFixed(3)), sunLeft: sunT.map((x) => +x.toFixed(3)), m300: at(300), km5: at(5000) };
+  },
   /** An entry from just above the air, the periapsis lowered to periKm. Default: Earth, 20 km, tail-first (she burns up without a shield). */
   entry: (bodyId = 'earth', periKm = 20, mode: AirTrim['mode'] | null = 'tail') => {
     const air = airOf(sys.get(bodyId).def);
@@ -7771,6 +7793,23 @@ function loadSlot(slot: Slot): boolean {
   }
 }
 
+/** Load a save from a named slot or a file (src/ui/saves.ts). Nothing is set aside on failure: it is not in a slot. */
+function loadSnapshot(s: Snapshot, what: string): boolean {
+  const mid = { changing: false };
+  try {
+    const problems = restoreGame(s, mid);
+    say(`Loaded ${what}, saved ${new Date(s.savedAt).toLocaleString()}. Time warp x1${problems.length ? `. Not restored: ${problems.join('; ')}` : ''}`, 8000);
+    autosave(); // a reload carries on from here
+    return true;
+  } catch (e) {
+    const why = e instanceof SaveError ? e.message : `restore failed: ${(e as Error).message}`;
+    console.error('Save would not load', e);
+    if (mid.changing) reloadWith(`${what} would not load (${why})`);
+    else say(`${what} would not load (${why})`, 10000);
+    return false;
+  }
+}
+
 function saveTo(slot: Slot): boolean {
   if (leaving) return false;
   const err = saves.write(slot, snapshotGame());
@@ -7817,6 +7856,14 @@ const saveUi = createSaveUi({
   },
   newGame,
   canLoad: () => saves.has('auto') || saves.has('quick'),
+  snapshot: () => (ship.crashed ? 'Wrecked: nothing worth saving. Take command of another ship (6), or load a save' : snapshotGame()),
+  nameOf: (id) => findBody(id)?.def.name ?? id,
+  load: loadSnapshot,
+  loadSlot: (slot) => void loadSlot(slot),
+  slotText: (slot) => saves.raw(slot),
+  say,
+  // Named saves in IndexedDB (room for many; never crowding the autosave out of localStorage), else localStorage.
+  named: new NamedSaves(idbBackend() ?? kvBackend((() => { try { localStorage.getItem(NOTE_KEY); return localStorage; } catch { return memoryStore(); } })())),
   switchTo: (i) => void switchShip(i),
   fleet: () => fleetPanel.toggle(),
 });
