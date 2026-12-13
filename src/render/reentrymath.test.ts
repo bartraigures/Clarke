@@ -2,12 +2,13 @@ import { describe, expect, test } from 'vitest';
 import * as THREE from 'three/webgpu';
 import {
   GLOW_REF, blackbodyLuminance, blackbodyRgb, blackbodyXY, faceWeights, planckianXY, sheathLevel, shockDensityRatio, skinGlow,
-  stagnationTemp, standoff, wakeLength, gasLook,
+  stagnationTemp, standoff, wakeLength, gasLook, bodyField, shockBody, shockShell, stagnationPoint, SHELL_CAP, SHELL_ROWS,
+  type ShockBody, type ShockShell, type Vec3,
 } from './reentrymath';
 import { buildAirLander } from './ships/airlander';
 import { buildPacket } from './ships/packet';
 import { createReentry } from './reentry';
-import { LIGHTER } from '../sim/shipclass';
+import { LIGHTER, LIGHTER_AERO } from '../sim/shipclass';
 
 // The Planckian locus in CIE 1931 (x, y), from the CIE tables (Wyszecki and Stiles).
 const LOCUS: [number, number, number][] = [
@@ -196,5 +197,150 @@ describe('face mask', () => {
     expect(r.shape.x1 - r.shape.x0).toBeLessThan(46);
     expect(r.shape.r).toBeGreaterThan(7);
     expect(r.shape.r).toBeLessThan(10);
+  });
+});
+
+describe('the shock layer\'s shell', () => {
+  const deg = Math.PI / 180;
+  // The lighter as measured from her model (base face at x = -12, 40 m long, 16 m across), and the Packet (a 112 m x 20 m cylinder).
+  const lighter = shockBody({ x0: -12, x1: 28, cy: 0, cz: 0, r: 8 }, LIGHTER_AERO);
+  const packet = shockBody({ x0: -56, x1: 56, cy: 0, cz: 0, r: 10 }, { rn: { tail: 10, nose: 8 } });
+  /** Motion alpha off tail-first, leaning toward the side at angle phi about her axis (her axes). */
+  const tailFirst = (alpha: number, phi = 0): Vec3 => [-Math.cos(alpha), Math.sin(alpha) * Math.cos(phi), Math.sin(alpha) * Math.sin(phi)];
+  const rotX = (p: Vec3, a: number): Vec3 => [p[0], p[1] * Math.cos(a) - p[2] * Math.sin(a), p[1] * Math.sin(a) + p[2] * Math.cos(a)];
+  const at = (sh: ShockShell, row: number, col: number): Vec3 => {
+    const i = 3 * (row * sh.cols + col);
+    return [sh.pos[i], sh.pos[i + 1], sh.pos[i + 2]];
+  };
+  const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  /** Points on her surface, for support checks. */
+  function surface(b: ShockBody): Vec3[] {
+    const out: Vec3[] = [];
+    for (let i = 0; i <= 200; i++) {
+      const x = b.x0 + ((b.x1 - b.x0) * i) / 200;
+      // March in from far out to her surface at x, in 36 directions.
+      for (let k = 0; k < 36; k++) {
+        const t = (2 * Math.PI * k) / 36;
+        let lo = 0, hi = 2 * b.rTail + 1;
+        if (bodyField(b, [x, 0, 0]) > 0) continue;
+        for (let j = 0; j < 40; j++) {
+          const m = (lo + hi) / 2;
+          if (bodyField(b, [x, m * Math.cos(t), m * Math.sin(t)]) > 0) hi = m;
+          else lo = m;
+        }
+        out.push([x, lo * Math.cos(t), lo * Math.sin(t)]);
+      }
+    }
+    return out;
+  }
+
+  test('her outline: the lighter\'s dish meets her cone at the shoulder; she narrows to her cabin', () => {
+    expect(lighter.dishTail).toBeCloseTo(19.2, 6);
+    expect(lighter.xRimT - lighter.x0).toBeGreaterThan(1);
+    expect(lighter.xRimT - lighter.x0).toBeLessThan(2.5);
+    expect(lighter.rNose).toBeLessThan(2);
+    expect(bodyField(lighter, [-12, 0, 0])).toBeCloseTo(0, 6);
+    expect(bodyField(lighter, [0, 0, 0])).toBeLessThan(-5);
+    expect(bodyField(lighter, [0, 0, 20])).toBeGreaterThan(5);
+  });
+
+  test('the stagnation point is her most upstream point, on her surface', () => {
+    for (const [b, u] of [[lighter, tailFirst(0)], [lighter, tailFirst(18 * deg)], [lighter, tailFirst(40 * deg, 1)], [packet, tailFirst(18 * deg)],
+      [packet, tailFirst(90 * deg)], [packet, tailFirst(150 * deg, 2)]] as [ShockBody, Vec3][]) {
+      const S = stagnationPoint(b, u).p;
+      expect(Math.abs(bodyField(b, S))).toBeLessThan(0.02);
+      const sMax = Math.max(...surface(b).map((p) => dot(p, u)));
+      expect(dot(S, u)).toBeGreaterThan(sMax - 0.05);
+    }
+    // 18 deg off base-first, the lighter's stagnation point moves along her dish toward the leading rim: R sin 18 deg off her axis.
+    const S = stagnationPoint(lighter, tailFirst(18 * deg)).p;
+    expect(S[1]).toBeCloseTo(19.2 * Math.sin(18 * deg), 3);
+    // Side-on, the Packet's whole windward generator meets the flow: the middle of it.
+    const side = stagnationPoint(packet, [0, 0, -1]).p;
+    expect(Math.abs(side[0])).toBeLessThan(1);
+    expect(side[2]).toBeCloseTo(-10, 3);
+  });
+
+  test('the apex stands off the stagnation point along the flow; the shell\'s axis is the flow', () => {
+    for (const [b, u] of [[lighter, tailFirst(18 * deg, 146 * deg)], [packet, tailFirst(30 * deg)], [packet, [0, 0.6, -0.8] as Vec3]] as [ShockBody, Vec3][]) {
+      const D = 1.7;
+      const sh = shockShell(b, u, D);
+      for (let k = 0; k < 3; k++) expect(sh.axis[k]).toBeCloseTo(u[k], 9);
+      const S = stagnationPoint(b, u).p;
+      for (let k = 0; k < 3; k++) {
+        expect(sh.apex[k]).toBeCloseTo(S[k] + D * u[k], 4);
+        expect(at(sh, 0, 5)[k]).toBeCloseTo(sh.apex[k], 4);
+      }
+      // Nothing of the shell is further upstream than the apex, and it is ahead of every part of her.
+      for (let i = 0; i < SHELL_ROWS * sh.cols; i++) expect(dot([sh.pos[3 * i], sh.pos[3 * i + 1], sh.pos[3 * i + 2]], u)).toBeLessThan(dot(sh.apex, u) + 1e-3);
+      expect(dot(sh.apex, u)).toBeGreaterThan(Math.max(...surface(b).map((p) => dot(p, u))) + 0.9 * D);
+    }
+  });
+
+  test('the cap hugs her windward face at about the stand-off; nothing of the shell is inside her', () => {
+    // The owner\'s picture: Mach 23.7, 18 deg off base first, banked 146 deg. And end-on, and steeper.
+    for (const [alpha, phi] of [[0, 0], [8, 30], [18, 146], [35, 270]]) {
+      const u = tailFirst(alpha * deg, phi * deg), D = standoff(19.2, 23.7);
+      const sh = shockShell(lighter, u, D);
+      for (let j = 0; j < sh.cols; j++) {
+        for (let k = 1; k <= SHELL_CAP; k++) {
+          const f = bodyField(lighter, at(sh, k, j));
+          expect(f, `alpha ${alpha} row ${k} col ${j}`).toBeGreaterThan(0.9 * D);
+          expect(f, `alpha ${alpha} row ${k} col ${j}`).toBeLessThan(5 * D);
+        }
+        for (let k = SHELL_CAP + 1; k < SHELL_ROWS; k++) expect(bodyField(lighter, at(sh, k, j))).toBeGreaterThan(0.5 * D);
+      }
+    }
+  });
+
+  test('its rim is attached to the rim of the base while the base hides the rest of her', () => {
+    // Within the cone's 10 deg half-angle the silhouette along the flow is the base's rim: the shell's rim ring sits on it.
+    for (const alpha of [0, 5, 9]) {
+      const u = tailFirst(alpha * deg, 0.7), D = standoff(19.2, 23.7);
+      const sh = shockShell(lighter, u, D);
+      for (let j = 0; j < sh.cols; j++) {
+        const p = at(sh, SHELL_CAP, j);
+        expect(Math.abs(p[0] - lighter.xRimT)).toBeLessThan(3 * D);
+        expect(Math.hypot(p[1], p[2])).toBeGreaterThan(lighter.rRimT);
+        expect(Math.hypot(p[1], p[2])).toBeLessThan(lighter.rRimT + 4 * D);
+      }
+    }
+    // 18 deg off, the leading side of the rim ring is still on the base's rim (the flank behind it is in the base's lee).
+    const u = tailFirst(18 * deg), sh = shockShell(lighter, u, 1.7);
+    let nearRim = 0;
+    for (let j = 0; j < sh.cols; j++) {
+      const p = at(sh, SHELL_CAP, j);
+      if (Math.abs(p[0] - lighter.xRimT) < 5 && Math.hypot(p[1], p[2]) < lighter.rRimT + 6) nearRim++;
+    }
+    expect(nearRim).toBeGreaterThan(sh.cols / 3);
+  });
+
+  test('banking about her axis turns the shell with her, exactly', () => {
+    for (const b of [lighter, packet]) {
+      const u0 = tailFirst(18 * deg), base = shockShell(b, u0, 1.7);
+      const copy = { pos: base.pos.slice(), apex: [...base.apex] as Vec3 };
+      for (const bank of [37, 146, 251]) {
+        const a = bank * deg, sh = shockShell(b, rotX(u0, a), 1.7);
+        for (let k = 0; k < 3; k++) expect(sh.apex[k]).toBeCloseTo(rotX(copy.apex, a)[k], 4);
+        for (let i = 0; i < SHELL_ROWS * sh.cols; i++) {
+          const want = rotX([copy.pos[3 * i], copy.pos[3 * i + 1], copy.pos[3 * i + 2]], a);
+          for (let k = 0; k < 3; k++) expect(Math.abs(sh.pos[3 * i + k] - want[k])).toBeLessThan(2e-3);
+        }
+      }
+    }
+  });
+
+  test('side-on and nose-first it hugs the face that leads', () => {
+    const D = standoff(10, 20);
+    for (const u of [[0, 0, -1], [0.98, 0.2, 0], [1, 0, 0]] as Vec3[]) {
+      const sh = shockShell(packet, u, D);
+      for (let j = 0; j < sh.cols; j++) {
+        for (let k = 1; k <= SHELL_CAP; k++) {
+          const f = bodyField(packet, at(sh, k, j));
+          expect(f).toBeGreaterThan(0.9 * D);
+          expect(f).toBeLessThan(5 * D);
+        }
+      }
+    }
   });
 });

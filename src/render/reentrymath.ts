@@ -230,3 +230,335 @@ export function faceWeights(
   const side = flank * (1 - smooth(0.2, 0.7, cB)) * wind;
   return { tail, nose, belly, side };
 }
+
+// ---------------------------------------------------------------- the shock layer's shape
+//
+// The bow shock stands a short way ahead of whatever part of her meets the
+// flow, so its shell is built from her own outline, not from a fixed cap:
+// - her outline is a convex solid of revolution about her axis (+X): a
+//   frustum (radius rTail at her stern, rNose at her bow) whose ends are
+//   shallow spherical dishes (a heat shield's), each the intersection with a
+//   "half-capsule" (a ball, and beyond its centre a cylinder of the same
+//   radius); a signed distance F (negative inside) says where a point is;
+// - the stagnation point S is where her surface faces the flow squarely (her
+//   support point along u): on a dish while the flow is within the dish's
+//   cap, at the leading rim beyond that, along the windward generator when
+//   side-on;
+// - the shell is a lathe about the flow direction u through S: its apex at
+//   S + D u (D the stand-off), its cap rows the windward surface offset along
+//   its normals by the stand-off (growing toward the shoulder), its rim at her
+//   silhouette seen along the flow, then a thin sheath running back
+//   downstream (-u) from that rim. All of it in her own axes, so it turns
+//   with her; bank about her axis turns it with her exactly.
+
+export type Vec3 = [number, number, number];
+
+/** Her outline for the shock layer, in her axes (m). */
+export interface ShockBody {
+  x0: number; x1: number; cy: number; cz: number;
+  /** Frustum radii at her stern (x0) and bow (x1). */
+  rTail: number; rNose: number;
+  /** Sphere radii of her end dishes (at least twice the end's radius: shallow). */
+  dishTail: number; dishNose: number;
+  /** Where each dish meets the frustum, and the radius there (worked out by shockBody). */
+  xRimT: number; rRimT: number; xRimN: number; rRimN: number;
+}
+
+/**
+ * Her outline from the model's measured extent (x0..x1 along her axis, centre
+ * (cy, cz), radius r) and, if known, aero.ts's shape: the face radii set the
+ * dishes, and `shadow` (a body narrowing from a wide tail at that half-angle,
+ * the lighter's cone) the bow radius.
+ */
+export function shockBody(
+  s: { x0: number; x1: number; cy: number; cz: number; r: number },
+  aero?: { rn?: Partial<Record<'tail' | 'nose' | 'belly' | 'side', number>>; shadow?: number },
+): ShockBody {
+  const L = Math.max(1e-3, s.x1 - s.x0);
+  const rTail = Math.max(0.1, s.r);
+  const narrow = aero?.shadow && aero.shadow > 0 ? rTail - L * Math.tan(aero.shadow) : rTail;
+  const rNose = Math.min(rTail, Math.max(0.05 * rTail, narrow, aero?.shadow ? aero.rn?.nose ?? 0 : 0));
+  const dishTail = Math.max(aero?.rn?.tail ?? 0, 2 * rTail);
+  const dishNose = Math.max(aero?.rn?.nose ?? 0, 2 * rNose);
+  const b: ShockBody = { x0: s.x0, x1: s.x1, cy: s.cy, cz: s.cz, rTail, rNose, dishTail, dishNose, xRimT: s.x0, rRimT: rTail, xRimN: s.x1, rRimN: rNose };
+  const cone = (x: number) => rTail + ((rNose - rTail) * (x - s.x0)) / L;
+  // Each dish meets the frustum where the ball's section equals the cone's radius.
+  const rim = (end: number, R: number, dir: number): number => {
+    let a = 0, z = Math.min(R, L); // distance in from the end
+    for (let i = 0; i < 50; i++) {
+      const m = (a + z) / 2, d = R - m;
+      const ball = Math.sqrt(Math.max(0, R * R - d * d));
+      if (ball < cone(end + dir * m)) a = m;
+      else z = m;
+    }
+    return end + dir * z;
+  };
+  b.xRimT = rim(s.x0, dishTail, 1);
+  b.rRimT = cone(b.xRimT);
+  b.xRimN = rim(s.x1, dishNose, -1);
+  b.rRimN = cone(b.xRimN);
+  return b;
+}
+
+/**
+ * A signed distance bound for her outline (negative inside; never more than
+ * the true distance outside, so a ray may step by it), and the outward normal
+ * of the face that sets it. Each end is a half-space beyond the dish's rim
+ * plane joined to the dish's ball on the near side of it.
+ */
+export function bodyField(b: ShockBody, p: Vec3, n?: Vec3): number {
+  const L = Math.max(1e-3, b.x1 - b.x0);
+  const y = p[1] - b.cy, z = p[2] - b.cz, rho = Math.sqrt(y * y + z * z);
+  const ry = rho > 1e-9 ? y / rho : 1, rz = rho > 1e-9 ? z / rho : 0;
+  // The frustum's side: (rho - r(x)) cos(half-angle).
+  const slope = (b.rNose - b.rTail) / L, cs = 1 / Math.sqrt(1 + slope * slope);
+  let best = (rho - (b.rTail + slope * (p[0] - b.x0))) * cs;
+  let nx = -slope * cs, ny = ry * cs, nz = rz * cs;
+  // An end: inside if on her side of the rim plane, or inside the dish's ball beyond it.
+  const end = (cx: number, R: number, xRim: number, dir: number) => {
+    const plane = dir * (p[0] - xRim); // > 0 beyond the rim plane
+    const dx = p[0] - cx, d = Math.sqrt(dx * dx + rho * rho);
+    const ball = d - R;
+    // Beyond the plane: the ball (cut by the plane); on her side: the plane's bound.
+    let f: number, gx: number, gy: number, gz: number;
+    if (ball > -plane) { f = ball; gx = dx / (d || 1); gy = (rho / (d || 1)) * ry; gz = (rho / (d || 1)) * rz; }
+    else { f = -plane; gx = -dir; gy = 0; gz = 0; }
+    // Union with the half-space on her side of the plane.
+    if (plane < f) { f = plane; gx = dir; gy = 0; gz = 0; }
+    if (f > best) { best = f; nx = gx; ny = gy; nz = gz; }
+  };
+  end(b.x0 + b.dishTail, b.dishTail, b.xRimT, -1);
+  end(b.x1 - b.dishNose, b.dishNose, b.xRimN, 1);
+  if (n) { n[0] = nx; n[1] = ny; n[2] = nz; }
+  return best;
+}
+
+const dot3 = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const norm3 = (a: Vec3): Vec3 => {
+  const l = Math.hypot(a[0], a[1], a[2]) || 1;
+  return [a[0] / l, a[1] / l, a[2] / l];
+};
+
+/** Her lateral direction toward u (unit, across her axis); +Y if u is along her axis. */
+function across(u: Vec3): Vec3 {
+  const l = Math.hypot(u[1], u[2]);
+  return l > 1e-9 ? [0, u[1] / l, u[2] / l] : [0, 1, 0];
+}
+
+/**
+ * The stagnation point for motion along u (unit, her axes): her support point
+ * along u (the part of her furthest upstream), with her surface normal there.
+ * Side-on, where her whole windward generator ties, its middle.
+ */
+export function stagnationPoint(b: ShockBody, u: Vec3): { p: Vec3; n: Vec3 } {
+  // On a dish while the flow is within the dish's cap.
+  const cosT = (b.x0 + b.dishTail - b.xRimT) / b.dishTail;
+  if (-u[0] >= cosT) {
+    const R = b.dishTail;
+    return { p: [b.x0 + R + R * u[0], b.cy + R * u[1], b.cz + R * u[2]], n: [u[0], u[1], u[2]] };
+  }
+  const cosN = (b.xRimN - (b.x1 - b.dishNose)) / b.dishNose;
+  if (u[0] >= cosN) {
+    const R = b.dishNose;
+    return { p: [b.x1 - R + R * u[0], b.cy + R * u[1], b.cz + R * u[2]], n: [u[0], u[1], u[2]] };
+  }
+  // Else on a rim, or between the two along her side.
+  const a = across(u);
+  const pT: Vec3 = [b.xRimT, b.cy + b.rRimT * a[1], b.cz + b.rRimT * a[2]];
+  const pN: Vec3 = [b.xRimN, b.cy + b.rRimN * a[1], b.cz + b.rRimN * a[2]];
+  const sT = dot3(pT, u), sN = dot3(pN, u), sMax = Math.max(sT, sN);
+  const eps = 0.25 * Math.max(b.rTail, b.rNose);
+  const wT = Math.exp(-(sMax - sT) / eps), wN = Math.exp(-(sMax - sN) / eps);
+  const k = wN / (wT + wN);
+  const p: Vec3 = [pT[0] + (pN[0] - pT[0]) * k, pT[1] + (pN[1] - pT[1]) * k, pT[2] + (pN[2] - pT[2]) * k];
+  // A point on the chord between the rims lies a little inside a narrowing body: put it back on the support plane.
+  const lift = sMax - dot3(p, u);
+  return { p: [p[0] + lift * u[0], p[1] + lift * u[1], p[2] + lift * u[2]], n: [u[0], u[1], u[2]] };
+}
+
+/** Cap rows (apex to rim), and the sheath's rows downstream of the rim: distance behind the rim in units of W. */
+export const SHELL_CAP = 6;
+export const SHELL_TRAIL = [0.03, 0.08, 0.15, 0.26, 0.4, 0.6, 0.9, 1.3, 1.8, 2.4];
+export const SHELL_ROWS = SHELL_CAP + 1 + SHELL_TRAIL.length;
+
+export interface ShockShell {
+  rows: number; cols: number;
+  /** Vertex positions, her axes, m: row-major (row 0 the apex, row SHELL_CAP the rim). */
+  pos: Float32Array;
+  /** Per vertex: incidence of the flow on the face beneath (cap rows; 0 elsewhere), lateral distance from S / W, distance behind the rim / W. */
+  shade: Float32Array;
+  /** The apex (S + D u), the stagnation point, the shell's axis (u), the silhouette's centre (in the plane through S across the flow). */
+  apex: Vec3; stag: Vec3; axis: Vec3; centre: Vec3;
+  /** Size across the flow: radius of a disc of the silhouette's area, m. */
+  W: number;
+}
+
+/**
+ * First crossing of her outline along q - t u, t in [0, tMax], with the normal there; else the closest
+ * approach. Over-relaxed sphere tracing on bodyField (fast where the ray meets a face at a slant), with a
+ * bisection when a step lands inside.
+ */
+function castDown(b: ShockBody, q: Vec3, u: Vec3, tMax: number, n: Vec3): Vec3 {
+  const p: Vec3 = [q[0], q[1], q[2]];
+  const F = (t: number) => {
+    p[0] = q[0] - t * u[0]; p[1] = q[1] - t * u[1]; p[2] = q[2] - t * u[2];
+    return bodyField(b, p);
+  };
+  let t = 0, f = F(0), tBest = 0, fBest = f, hit = f < 1e-3;
+  for (let i = 0; i < 64 && !hit && t <= tMax; i++) {
+    const tn = t + 1.8 * Math.max(f, 1e-3), fn = F(tn);
+    if (fn < 0) {
+      // Overshot: the crossing is between t and tn.
+      let lo = t, hi = tn;
+      for (let k = 0; k < 11; k++) {
+        const m = (lo + hi) / 2;
+        if (F(m) > 0) lo = m;
+        else hi = m;
+      }
+      t = hi;
+      hit = true;
+      break;
+    }
+    t = tn; f = fn;
+    if (f < fBest) { fBest = f; tBest = t; }
+    if (f < 1e-3) hit = true;
+  }
+  F(hit ? t : tBest);
+  bodyField(b, p, n);
+  return [p[0], p[1], p[2]];
+}
+
+/** Convex hull of 2D points (monotone chain), counter-clockwise; indices into pts. */
+function hull2(pts: [number, number][]): number[] {
+  const idx = pts.map((_, i) => i).sort((i, j) => pts[i][0] - pts[j][0] || pts[i][1] - pts[j][1]);
+  const cross = (o: number, a: number, c: number) =>
+    (pts[a][0] - pts[o][0]) * (pts[c][1] - pts[o][1]) - (pts[a][1] - pts[o][1]) * (pts[c][0] - pts[o][0]);
+  const lower: number[] = [], upper: number[] = [];
+  for (const i of idx) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], i) <= 0) lower.pop();
+    lower.push(i);
+  }
+  for (let k = idx.length - 1; k >= 0; k--) {
+    const i = idx[k];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], i) <= 0) upper.pop();
+    upper.push(i);
+  }
+  return lower.slice(0, -1).concat(upper.slice(0, -1));
+}
+
+/**
+ * The shock layer's shell for motion along u (unit, her axes) with stand-off
+ * D (m), as a grid of `cols` vertices round the flow axis by SHELL_ROWS rows.
+ * Pass `out` to reuse its arrays.
+ */
+export function shockShell(b: ShockBody, uIn: Vec3, D: number, cols = 48, out?: ShockShell): ShockShell {
+  const u = norm3(uIn);
+  const rows = SHELL_ROWS;
+  const shell: ShockShell = out && out.cols === cols ? out : {
+    rows, cols, pos: new Float32Array(rows * cols * 3), shade: new Float32Array(rows * cols * 3),
+    apex: [0, 0, 0], stag: [0, 0, 0], axis: [0, 0, 0], centre: [0, 0, 0], W: 1,
+  };
+  const { pos, shade } = shell;
+  const S = stagnationPoint(b, u).p;
+  // The frame across the flow: e1 toward her bow's side (turns with her about her axis), e2 = u x e1.
+  const a = across(u);
+  let e1: Vec3 = [1 - u[0] * u[0], -u[0] * u[1], -u[0] * u[2]];
+  if (Math.hypot(...e1) < 1e-6) e1 = [a[0] - u[0] * dot3(a, u), a[1] - u[1] * dot3(a, u), a[2] - u[2] * dot3(a, u)];
+  e1 = norm3(e1);
+  const e2: Vec3 = [u[1] * e1[2] - u[2] * e1[1], u[2] * e1[0] - u[0] * e1[2], u[0] * e1[1] - u[1] * e1[0]];
+  // Her silhouette seen along the flow: the hull of her two rims, sampled from the side toward u (so it turns with her).
+  const c2: Vec3 = [0, -a[2], a[1]]; // X x a
+  const NS = 32;
+  const pts3: Vec3[] = [], pts: [number, number][] = [];
+  // (and of the dishes inside them, which bulge past the rims seen nearly side-on)
+  const rings: [number, number][] = [[b.xRimT, b.rRimT], [b.xRimN, b.rRimN]];
+  for (const [x0, R, xr, dir] of [[b.x0, b.dishTail, b.xRimT, 1], [b.x1, b.dishNose, b.xRimN, -1]]) {
+    const th = Math.acos(Math.min(1, (R - Math.abs(xr - x0)) / R));
+    for (const f of [0.3, 0.55, 0.8]) rings.push([x0 + dir * R * (1 - Math.cos(f * th)), R * Math.sin(f * th)]);
+  }
+  for (const [x, r] of rings) {
+    for (let k = 0; k < NS; k++) {
+      const t = (2 * Math.PI * k) / NS, cs = Math.cos(t), sn = Math.sin(t);
+      const p: Vec3 = [x, b.cy + r * (cs * a[1] + sn * c2[1]), b.cz + r * (cs * a[2] + sn * c2[2])];
+      const d: Vec3 = [p[0] - S[0], p[1] - S[1], p[2] - S[2]];
+      pts3.push(p);
+      pts.push([dot3(d, e1), dot3(d, e2)]);
+    }
+  }
+  const H = hull2(pts);
+  // Area and centroid of the silhouette.
+  let area = 0, gx = 0, gy = 0;
+  for (let k = 0; k < H.length; k++) {
+    const p = pts[H[k]], q = pts[H[(k + 1) % H.length]];
+    const cr = p[0] * q[1] - q[0] * p[1];
+    area += cr / 2; gx += ((p[0] + q[0]) * cr) / 6; gy += ((p[1] + q[1]) * cr) / 6;
+  }
+  const W = Math.max(0.5, Math.sqrt(Math.abs(area) / Math.PI));
+  if (Math.abs(area) > 1e-9) { gx /= area; gy /= area; }
+  shell.W = W;
+  shell.stag = S;
+  shell.axis = u;
+  shell.apex = [S[0] + D * u[0], S[1] + D * u[1], S[2] + D * u[2]];
+  shell.centre = [S[0] + gx * e1[0] + gy * e2[0], S[1] + gx * e1[1] + gy * e2[1], S[2] + gx * e1[2] + gy * e2[2]];
+  const tMax = (b.x1 - b.x0) + 2 * Math.max(b.rTail, b.rNose) + 1;
+  const n: Vec3 = [0, 0, 0];
+  const put = (row: number, col: number, p: Vec3, inc: number, q: number, back: number) => {
+    const i = 3 * (row * cols + col);
+    pos[i] = p[0]; pos[i + 1] = p[1]; pos[i + 2] = p[2];
+    shade[i] = inc; shade[i + 1] = q; shade[i + 2] = back;
+  };
+  for (let j = 0; j < cols; j++) {
+    const phi = (2 * Math.PI * j) / cols, dx = Math.cos(phi), dy = Math.sin(phi);
+    // Where a ray from S's foot in direction phi leaves the silhouette: the rim point, in 3D, and the edge's outward normal.
+    let rhoSil = 0, rim: Vec3 = [S[0], S[1], S[2]], ox = dx, oy = dy;
+    for (let k = 0; k < H.length; k++) {
+      const ia = H[k], ib = H[(k + 1) % H.length];
+      const A = pts[ia], B = pts[ib], ex = B[0] - A[0], ey = B[1] - A[1];
+      const den = dx * ey - dy * ex;
+      if (Math.abs(den) < 1e-12) continue;
+      const rr = (A[0] * ey - A[1] * ex) / den, s = (A[0] * dy - A[1] * dx) / den;
+      if (s < -1e-9 || s > 1 + 1e-9 || rr < 0) continue;
+      const el = Math.sqrt(ex * ex + ey * ey) || 1;
+      if (Math.abs(rr - rhoSil) < 1e-7 * (1 + rr)) {
+        // Through a corner of the hull: the two edges' outward normals, averaged.
+        ox += ey / el; oy -= ex / el;
+      } else if (rr > rhoSil) {
+        rhoSil = rr;
+        const P = pts3[ia], Q = pts3[ib], sc = Math.min(1, Math.max(0, s));
+        rim = [P[0] + (Q[0] - P[0]) * sc, P[1] + (Q[1] - P[1]) * sc, P[2] + (Q[2] - P[2]) * sc];
+        ox = ey / el; oy = -ex / el; // outward for a counter-clockwise hull
+      }
+    }
+    { const ol = Math.hypot(ox, oy) || 1; ox /= ol; oy /= ol; }
+    const out3: Vec3 = [ox * e1[0] + oy * e2[0], ox * e1[1] + oy * e2[1], ox * e1[2] + oy * e2[2]];
+    const dir: Vec3 = [dx * e1[0] + dy * e2[0], dx * e1[1] + dy * e2[1], dx * e1[2] + dy * e2[2]];
+    put(0, j, shell.apex, 1, 0, 0);
+    // The cap: her windward surface offset along its normal, the stand-off growing toward the shoulder and on faces met at a slant.
+    let last: Vec3 = [u[0], u[1], u[2]];
+    for (let k = 1; k < SHELL_CAP; k++) {
+      const f = Math.sin((Math.PI / 2) * (k / SHELL_CAP)), rho = f * rhoSil;
+      const q: Vec3 = [S[0] + rho * dir[0], S[1] + rho * dir[1], S[2] + rho * dir[2]];
+      const hit = castDown(b, q, u, tMax, n);
+      const inc = Math.max(0, dot3(n, u));
+      const off = D * (1 + 0.6 * f * f) * (1 + 0.5 * (1 - inc));
+      const p: Vec3 = [hit[0] + off * n[0], hit[1] + off * n[1], hit[2] + off * n[2]];
+      // The apex is the shell's nose: nothing of it further upstream.
+      const over = dot3(p, u) - dot3(shell.apex, u);
+      if (over > 0) { p[0] -= over * u[0]; p[1] -= over * u[1]; p[2] -= over * u[2]; }
+      put(k, j, p, inc, rho / W, 0);
+      last = [n[0], n[1], n[2]];
+    }
+    // The rim: round the shoulder, out across the flow.
+    const dRim = D * 1.6 * (1 + 0.5 * (1 - Math.max(0, dot3(last, u))));
+    const wrap = norm3([last[0] + 2 * out3[0], last[1] + 2 * out3[1], last[2] + 2 * out3[2]]);
+    put(SHELL_CAP, j, [rim[0] + dRim * wrap[0], rim[1] + dRim * wrap[1], rim[2] + dRim * wrap[2]], 0, rhoSil / W, 0);
+    // The sheath: back downstream from the rim, a little further out as it goes.
+    for (let k = 0; k < SHELL_TRAIL.length; k++) {
+      const back = SHELL_TRAIL[k] * W, side = dRim + 0.05 * W * Math.sqrt(SHELL_TRAIL[k] / 2.4);
+      put(SHELL_CAP + 1 + k, j, [
+        rim[0] + side * out3[0] - back * u[0], rim[1] + side * out3[1] - back * u[1], rim[2] + side * out3[2] - back * u[2],
+      ], 0, rhoSil / W, SHELL_TRAIL[k]);
+    }
+  }
+  return shell;
+}

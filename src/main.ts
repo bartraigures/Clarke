@@ -5406,7 +5406,7 @@ shipView.object.add(buildCradle()); // the Packet's lander cradle, under her kee
 // Re-entry glow (render/reentry.ts): hot skin on the flown ship's hull, shock layer, wake.
 const reentry = createReentry(shipView.object);
 reentry.patchModel(shipView.object);
-reentry.setModel(shipView.object, ship.aero.diameter);
+reentry.setModel(shipView.object, ship.aero);
 
 function fleetView(fs: FleetShip): FleetView {
   const k = fleetPool.findIndex((v) => v.cls === fs.cls);
@@ -5499,7 +5499,7 @@ function dressActive(dt: number): void {
       reentry.patchModel(a.model);
     }
     dressedAs = cls;
-    reentry.setModel(cls === 'packet' ? shipView.object : altModels.get(cls)!.model, ship.aero.diameter);
+    reentry.setModel(cls === 'packet' ? shipView.object : altModels.get(cls)!.model, ship.aero);
   }
   // A pinnace on her cradle: placed again after the flown ship's attitude was settled this frame, so she does not lag it.
   for (const fs of fleet.carried(fleet.current)) {

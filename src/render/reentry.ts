@@ -10,12 +10,15 @@
 //   model whose nose is +X and keel-up +Z (Packet, pinnace, hoy, lighter); on
 //   the flanks the glow leans to the windward side. An ablative face darkens
 //   (chars) as it is used.
-// - Shock layer: a thin glowing shell standing off the windward face by the
-//   bow-shock stand-off, a paraboloid about the velocity through the air,
-//   stretched to her outline across the flow; brighter at its limb (a longer
-//   path through the layer) and whiter at the stagnation point. A fainter,
-//   larger halo shell softens it. Brightness from the heat rate, colour from
-//   the gas.
+// - Shock layer: a thin glowing shell standing off whatever part of her meets
+//   the flow by the bow-shock stand-off (reentrymath.ts shockShell): its apex
+//   ahead of the stagnation point along the flow, its cap following her
+//   windward surface (a tilted heat shield, a cone's windward flank), its rim
+//   at her silhouette seen along the flow, then a thin sheath downstream. Built
+//   in her own axes, so it turns with her. Brighter at its limb (a longer path
+//   through the layer), brightest where the flow meets her face squarely and
+//   whiter at the stagnation point. A fainter, larger halo shell softens it.
+//   Brightness from the heat rate, colour from the gas.
 // - Wake: a faint ionised trail behind, an analytic Gaussian column (one
 //   evaluation per pixel, no ray march) fading over a few hundred metres to a
 //   few km at high heat rates.
@@ -26,11 +29,14 @@
 // emissive uniforms are zero (the hull term is a few ALU ops a pixel).
 import * as THREE from 'three/webgpu';
 import {
-  abs, atan, cameraPosition, sin, dot, exp, float, length, materialEmissive, max, min, mix, normalize, normalWorld, positionLocal,
+  abs, atan, attribute, cameraPosition, sin, dot, exp, float, length, materialEmissive, max, min, mix, normalize, normalWorld, positionLocal,
   positionWorld, select, smoothstep, sqrt, uniform, uv, vec2, vec3, vec4, clamp,
 } from 'three/tsl';
 import { apparentSize } from './fxmath';
-import { END_REACH, gasLook, sheathHeat, sheathLevel, skinEmission, stagnationTemp, standoff, wakeLength } from './reentrymath';
+import {
+  END_REACH, SHELL_ROWS, gasLook, sheathHeat, sheathLevel, shockBody, shockShell, skinEmission, stagnationTemp, standoff, wakeLength,
+  type ShockBody, type ShockShell, type Vec3,
+} from './reentrymath';
 
 export type FaceName = 'tail' | 'nose' | 'belly' | 'side';
 const FACE_LIST: FaceName[] = ['tail', 'nose', 'belly', 'side'];
@@ -166,8 +172,20 @@ export function createReentry(host: THREE.Object3D) {
   // ---------------------------------------------------------------- her outline
   /** Her drawn extent in her axes, metres: x from x0 to x1 about (cy, cz), radius r. */
   const shape = { x0: -56, x1: 56, cy: 0, cz: 0, r: 10 };
-  /** Measure her from the model drawn (`diameter`, m, if known, e.g. aero.ts's, in place of the box's width: fittings and cradles stick out). */
-  function setModel(root: THREE.Object3D, diameter?: number) {
+  /** Her outline for the shock layer (reentrymath.ts shockBody). */
+  let body: ShockBody = shockBody(shape);
+  /** Parts that are not her outline in flight: exhaust and puffs, legs (folded or not), flaps, a cradle. */
+  const notHull = /plume|exhaust|spark|rcs|legs|^foot$|flap|cradle/i;
+  const skip = (o: THREE.Object3D, root: THREE.Object3D): boolean => {
+    for (let p: THREE.Object3D | null = o; p && p !== root.parent; p = p.parent) if (notHull.test(p.name)) return true;
+    return false;
+  };
+  /**
+   * Measure her from the model drawn. `aero` (aero.ts's AeroShape, or just a diameter, m): the diameter in place
+   * of the box's width (fittings and cradles stick out), the face radii for her end dishes, a cone's half-angle.
+   */
+  function setModel(root: THREE.Object3D, aero?: number | { diameter: number; rn?: Partial<Record<FaceName, number>>; shadow?: number }) {
+    const diameter = typeof aero === 'number' ? aero : aero?.diameter;
     fitScale();
     root.updateWorldMatrix(true, true);
     group.updateWorldMatrix(true, false);
@@ -175,7 +193,7 @@ export function createReentry(host: THREE.Object3D) {
     const all = new THREE.Box3();
     root.traverseVisible((o) => {
       const mesh = o as THREE.Mesh;
-      if (!mesh.isMesh || isOurs(o) || /plume|exhaust|spark|rcs/i.test(o.name)) return;
+      if (!mesh.isMesh || isOurs(o) || skip(o, root)) return;
       const geo = mesh.geometry;
       if (!geo.boundingBox) geo.computeBoundingBox();
       if (!geo.boundingBox || geo.boundingBox.isEmpty()) return;
@@ -191,41 +209,69 @@ export function createReentry(host: THREE.Object3D) {
       shape.cy = THREE.MathUtils.clamp(shape.cy, -shape.r / 4, shape.r / 4);
       shape.cz = THREE.MathUtils.clamp(shape.cz, -shape.r / 4, shape.r / 4);
     }
+    body = shockBody(shape, typeof aero === 'object' ? aero : undefined);
+    shellKey.D = -1; // build the shell again
   }
 
   // ---------------------------------------------------------------- shock layer shells
   const uLo = uniform(new THREE.Vector3(1, 0.5, 1)), uHi = uniform(new THREE.Vector3(1, 0.9, 0.8));
   const uLevel = uniform(0), uHeatMix = uniform(0);
-  // The shock layer's shell about +Y in units of her half-width W, its nose (the vertex) at the origin and
-  // the flow coming from +Y: nearly flat across her windward face, standing off it by the stand-off (the
-  // vertex is placed there), curling tightly round the face's rim, then running back along her flanks as
-  // a thin sheath a few per cent of W off the hull, fading as it goes.
-  const PROFILE: [number, number][] = [
-    [0, 0], [0.2, -0.003], [0.4, -0.01], [0.6, -0.022], [0.8, -0.04], [0.9, -0.052], [0.97, -0.07], [1.02, -0.11],
-    [1.045, -0.17], [1.06, -0.26], [1.07, -0.4], [1.08, -0.6], [1.09, -0.9], [1.1, -1.3], [1.11, -1.8], [1.12, -2.4],
-  ];
-  const bowGeo = new THREE.LatheGeometry(PROFILE.map(([r, y]) => new THREE.Vector2(r, y)), 64);
+  // The shell (reentrymath.ts shockShell): a grid round the flow axis, rebuilt on the CPU when her attitude to the
+  // flow or the stand-off changes (about 900 vertices), in her axes. 'shade' per vertex: the flow's incidence on the
+  // face beneath, the distance from the stagnation point and the distance behind the rim (both in units of her size W).
+  const COLS = 48;
+  const shellGeo = new THREE.BufferGeometry();
+  const posAttr = new THREE.BufferAttribute(new Float32Array(SHELL_ROWS * COLS * 3), 3);
+  const shadeAttr = new THREE.BufferAttribute(new Float32Array(SHELL_ROWS * COLS * 3), 3);
+  posAttr.setUsage(THREE.DynamicDrawUsage);
+  shadeAttr.setUsage(THREE.DynamicDrawUsage);
+  shellGeo.setAttribute('position', posAttr);
+  shellGeo.setAttribute('shade', shadeAttr);
+  {
+    const idx: number[] = [];
+    for (let i = 0; i + 1 < SHELL_ROWS; i++) {
+      for (let j = 0; j < COLS; j++) {
+        const a = i * COLS + j, b = i * COLS + ((j + 1) % COLS), c = a + COLS, d = b + COLS;
+        idx.push(a, c, b, b, c, d);
+      }
+    }
+    shellGeo.setIndex(idx);
+  }
+  let shell: ShockShell | undefined;
+  const shellKey = { u: [0, 0, 0] as Vec3, D: -1 };
+  function buildShell(u: Vec3, D: number) {
+    const k = shellKey;
+    if (Math.abs(D - k.D) < 0.01 * D && Math.hypot(u[0] - k.u[0], u[1] - k.u[1], u[2] - k.u[2]) < 2e-3) return; // (0.1 deg: about 0.2 ms to build)
+    k.u = [u[0], u[1], u[2]];
+    k.D = D;
+    shell = shockShell(body, u, D, COLS, shell);
+    posAttr.array.set(shell.pos);
+    shadeAttr.array.set(shell.shade);
+    posAttr.needsUpdate = true;
+    shadeAttr.needsUpdate = true;
+    shellGeo.computeVertexNormals();
+  }
   function shellMaterial(gain: number) {
     const m = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false });
-    const p = positionLocal;
-    const rho = length(p.xz), y = p.y;
+    const sh = attribute('shade', 'vec3');
+    const inc = sh.x, q = sh.y, back = sh.z;
     const v = normalize(cameraPosition.sub(positionWorld));
     const cosv = abs(dot(normalize(normalWorld), v));
     // A thin glowing layer seen at a slant: a longer path through it.
     const limb = min(float(1).div(max(cosv, 0.05)), 3.5);
-    // The cap over her face (hottest at the stagnation point), a brighter rim where the flow turns the
-    // corner, and the sheath along her flanks fading over about half her width.
-    const cap = exp(rho.mul(rho).mul(-1 / 0.5)).mul(float(1).sub(smoothstep(0.9, 1.04, rho)).mul(0.6).add(0.4)).mul(smoothstep(-0.25, -0.08, y));
-    const rim = exp(y.add(0.12).div(0.07).pow(2).negate()).mul(0.55);
-    const flank = exp(min(y.add(0.2), 0).div(0.45)).mul(0.3).mul(float(1).sub(smoothstep(-0.25, -0.12, y)));
-    const hot = exp(rho.mul(rho).mul(-3)).mul(uHeatMix);
+    // The cap over the face the flow meets (brightest where it meets it squarely, near the stagnation point), a
+    // brighter rim where the flow turns the corner, and the sheath downstream fading over about half her size.
+    const cap = inc.mul(inc).mul(0.85).add(0.15).mul(exp(q.mul(q).mul(-1 / 0.6)).mul(0.45).add(0.55)).mul(float(1).sub(smoothstep(0, 0.1, back)));
+    const rim = exp(back.sub(0.05).div(0.06).pow(2).negate()).mul(0.55);
+    const flank = exp(back.div(0.45).negate()).mul(0.3).mul(smoothstep(0.03, 0.12, back));
+    const hot = inc.pow(8).mul(exp(q.mul(q).mul(-3))).mul(uHeatMix);
     const c = mix(vec3(uLo), vec3(uHi), clamp(hot.add(uHeatMix.mul(0.35)), 0, 1));
     m.colorNode = vec4(c.mul(cap.add(rim).add(flank)).mul(limb).mul(uLevel).mul(gain), 1);
     return m;
   }
-  const bow = new THREE.Mesh(bowGeo, shellMaterial(1));
+  const bow = new THREE.Mesh(shellGeo, shellMaterial(1));
   bow.name = 'reentry-bow';
-  const halo = new THREE.Mesh(bowGeo, shellMaterial(0.12));
+  const halo = new THREE.Mesh(shellGeo, shellMaterial(0.12));
   halo.name = 'reentry-halo';
   for (const s of [bow, halo]) {
     s.frustumCulled = false;
@@ -301,7 +347,7 @@ export function createReentry(host: THREE.Object3D) {
   group.add(spark);
 
   // ---------------------------------------------------------------- each frame
-  const basis = new THREE.Matrix4(), ax = new THREE.Vector3(), bx = new THREE.Vector3(), cx = new THREE.Vector3(), vtx = new THREE.Vector3();
+  const basis = new THREE.Matrix4(), ax = new THREE.Vector3(), bx = new THREE.Vector3(), vtx = new THREE.Vector3();
   const camW = new THREE.Vector3(), here = new THREE.Vector3();
   /** The last frame's figures, for the console. */
   const last = { skin: 0, sheath: 0, standoff: 0, wake: 0, T0: 0, px: 0 };
@@ -365,21 +411,16 @@ export function createReentry(host: THREE.Object3D) {
     bx.copy(X).addScaledVector(u, -ux);
     if (bx.lengthSq() < 1e-6) bx.copy(Z).addScaledVector(u, -u.z);
     bx.normalize();
-    cx.crossVectors(bx, u).normalize();
-    const Wb = Math.max(r, hx * sinA + r * Math.abs(ux)), Wc = r;
-    const Wm = Math.sqrt(Wb * Wc);
     const D = standoff(Math.max(0.5, input.rn), input.mach, input.gamma);
     last.standoff = D;
-    vtx.copy(C).addScaledVector(u, h + D);
-    basis.makeBasis(bx, u, cx);
-    bow.quaternion.setFromRotationMatrix(basis);
-    bow.position.copy(vtx);
-    bow.scale.set(Wb, Wm, Wc);
-    // The halo: a little further out and wider, faint, to soften the layer's edge.
-    halo.quaternion.copy(bow.quaternion);
-    halo.position.copy(vtx).addScaledVector(u, 0.6 * D);
-    halo.scale.set(1.06 * Wb, 1.1 * Wm, 1.06 * Wc);
-
+    // The shell, in her axes (the bow mesh sits at the group's origin, unrotated).
+    buildShell([u.x, u.y, u.z], D);
+    const sh = shell!;
+    const Wm = sh.W;
+    vtx.set(sh.apex[0], sh.apex[1], sh.apex[2]);
+    // The halo: a little further out and wider (about the silhouette's centre), faint, to soften the layer's edge.
+    halo.scale.setScalar(1.06);
+    halo.position.set(sh.centre[0], sh.centre[1], sh.centre[2]).multiplyScalar(1 - 1.06).addScaledVector(u, 0.6 * D);
     // The wake: from her trailing end (the body shields the flow alongside her), downstream (-u); narrower
     // than her at first, widening slowly, faint and streaky.
     const lam = wakeLength(heat) * Math.min(1, reentryFx.gain);
@@ -391,7 +432,9 @@ export function createReentry(host: THREE.Object3D) {
       const sig0 = 0.3 * Wm, spread = 3 / Math.max(L, 1);
       const HW = 3 * sig0 * (1 + spread * L);
       wake.quaternion.setFromRotationMatrix(basis.makeBasis(bx, _w.copy(u).negate(), _v.crossVectors(bx, _w).normalize()));
-      wake.position.copy(C).addScaledVector(u, -h);
+      // Behind the middle of her silhouette, from her downstream end.
+      _v.set(sh.centre[0], sh.centre[1], sh.centre[2]);
+      wake.position.copy(_v).addScaledVector(u, C.dot(u) - h - _v.dot(u));
       wake.scale.set(HW, L, HW);
       uWS.value.set(HW, L, HW);
       uWSig.value = sig0;
