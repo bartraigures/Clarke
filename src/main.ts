@@ -111,7 +111,7 @@ import { PAD_USE, PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTar
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
 import { HEIGHT_MAP_BODIES, descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, surfaceInfo, usesHeightMap } from './sim/landings';
-import { paintedTypeOf, worldOf, seaAt, seaColour, siteMarket, systemSites, type GeneratedSite, type Material } from './sim/worldground';
+import { paintedTypeOf, worldOf, seaAt, seaColour, siteMarket, systemSites, SITE_MOVES, type GeneratedSite, type Material } from './sim/worldground';
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type TerrainPatch } from './render/worldrelief';
 import { releaseGeometryAfterUpload, releaseTextureAfterUpload, released } from './render/release';
 import { MemBudget, budgetBytes, geometryBytes, memOverride, objectBytes, pixelsSoon, poolCaps, sphereBytes, textureBytes, type PoolCaps } from './render/membudget';
@@ -720,6 +720,32 @@ const grounds = new Map<string, Ground>(), smoothGrounds = new Map<string, Groun
  * ship can land on, its generated ground (sim/landings.ts); null for one with
  * none (atmospheres, giants, lumpy rocks: the old smooth-ball rule then holds).
  */
+/**
+ * After a load: anything standing where a base used to be (worldground.ts SITE_MOVES) is carried to the same
+ * place relative to the base where it stands now, then settled on the ground there once that is in.
+ */
+function moveFromOldSites(): void {
+  for (const m of SITE_MOVES) {
+    const site = siteFor(m.site);
+    const R = sys.has(m.body) ? sys.get(m.body).def.radius : 0;
+    if (!site || !R) continue;
+    const carry = (p: { lat: number; lon: number }): boolean => {
+      const rb = rangeBearing(m.lat, m.lon, p.lat, p.lon, R);
+      if (rb.range > m.reach) return false;
+      const b = (rb.bearing * Math.PI) / 180, to = offsetLatLon(site.lat, site.lon, rb.range * Math.sin(b), rb.range * Math.cos(b), R);
+      p.lat = to.lat; p.lon = to.lon;
+      return true;
+    };
+    for (const s of [ship, ...fleet.ships.map((fs) => fs.ship)]) {
+      const L = s.landed;
+      if (!L || L.body !== m.body || L.deck || !carry(L)) continue;
+      L.groundRadius = site.groundRadius; // levelled ground: the base's level (resettled exactly once the map is in)
+      const g = grounds.get(m.body);
+      if (g) s.resettle(g); else s.resettle(() => site.groundRadius);
+    }
+    for (const u of pool.rovers) if (u.st && u.st.body === m.body && carry(u.st)) u.st.r = site.groundRadius;
+  }
+}
 function groundFor(b: Body): Ground | null {
   const deck = deckOf(b);
   if (deck) return deckGroundOf(deck, b.def.radius);
@@ -734,6 +760,7 @@ function groundFor(b: Body): Ground | null {
       grounds.set(id, g);
       // A ship standing there (a saved game) stands on the ground as it is now.
       if (ship.landed && ship.landed.body === id) ship.resettle(g);
+      for (const fs of fleet.ships) if (fs.ship !== ship && fs.ship.landed?.body === id && !fs.ship.landed.deck) fs.ship.resettle(g); // her other ships there too
     });
   }
   let sg = smoothGrounds.get(id);
@@ -7269,6 +7296,7 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
   fleetChanged();
   lastClamp = ship.clampedTo?.def.id ?? '';
   lastRockVersion = ship.rockVersion;
+  moveFromOldSites(); // a base moved since the save (SITE_MOVES): ships and rovers standing there go with it
   // Standing on generated ground: on the ground as it is made now (it is derived, not saved; a height map may still be loading, and resettles her when in).
   if (ship.landed && !usesHeightMap(ship.parent.def)) {
     const g = groundFor(ship.parent);

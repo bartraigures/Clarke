@@ -1221,6 +1221,15 @@ export interface SystemContext {
  * itself is the mean sphere with fine roughness: Earth's sea is not
  * modelled, so the bases stand well inland of any coast).
  */
+/**
+ * Bases that have been moved (a world given its measured ground): where each stood before. Old saves
+ * with ships or rovers standing within its levelled ground there are carried to the same place
+ * relative to the base where it stands now (main.ts moveFromOldSites). Add one line whenever a base moves.
+ */
+export const SITE_MOVES: { site: string; body: string; lat: number; lon: number; reach: number }[] = [
+  { site: 'mars-b1', body: 'mars', lat: 0, lon: 85.76164362980768, reach: 20e3 }, // Fairlead Strand, 2026-12-13 (MOLA)
+];
+
 const SOL_BASES: { id: string; kind: SiteKind; size: 1 | 2 | 3; n?: number; rating?: AirRating; at?: SiteAt }[] = [
   // Mars (a height-map body: placed by hand on the MOLA map, surface.ts HEIGHT_MAP_TERRAIN). Fairlead Strand
   // stands on the plain south-west of Isidis, at 1.5 N 77.75 E, 840 m up: the ground within 17 km of
