@@ -160,6 +160,8 @@ import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, arrivalWhy, isNpcBody, npc
 import { C_LIGHT, DRONE, Fight, LASER, SLUG, TICK, presentedSize, type CombatTarget, type HeatPort, type StateFn } from './sim/combat';
 import { LooseShips, lookAlong, npcLayout, type LooseShip } from './sim/npcloose';
 import { HULK_MASS, HULK_PREFIX, hulkState, knockHulk, makeHulk, placeHulk, type Hulk } from './sim/hulk';
+// Winged flight (docs/wings.md W0-W2): a test craft for the console, space.wings, before the gig is a class.
+import { createWingTest } from './wingtest';
 import { aimAt, resolveShips, sweepShips, type HullBody, type Lying, type RelMotion, type ShipBlow, type ShipContact } from './sim/shiphit';
 import { hullReach } from './sim/hulls';
 import { playerAtPort } from './sim/harbour';
@@ -1422,6 +1424,32 @@ function makeView(target: Target): View {
   return { target, object, orbit, label, spin, screen: { x: 0, y: 0, visible: false } };
 }
 const views: View[] = targets.map(makeView);
+// Winged flight test craft (src/wingtest.ts; docs/wings.md W0-W2): space.wings. Not saved; caps the warp while she flies.
+const wingTest = createWingTest({
+  sys,
+  now: () => state.t,
+  here: () => (cross.ship ? null : { body: ship.parent, r: ship.r }),
+  ground: (b) => groundFor(b),
+  attach: (name, object, pos) => {
+    const target: Target = { name, kind: 'ship', radius: 15, pos, body: null };
+    scene.add(object);
+    const label = makeLabel(name, 'ship');
+    label.addEventListener('click', () => setFocus(target));
+    const view: View = { target, object, orbit: null, label, spin: null, screen: { x: 0, y: 0, visible: false } };
+    views.push(view);
+    targets.push(target);
+    return {
+      focus: () => setFocus(target),
+      remove: () => {
+        if (state.focus === target) setFocus(shipTarget);
+        views.splice(views.indexOf(view), 1);
+        targets.splice(targets.indexOf(target), 1);
+        scene.remove(object);
+        label.remove();
+      },
+    };
+  },
+});
 const viewOfBody = new Map(views.filter((v) => v.target.body).map((v) => [v.target.body!, v]));
 const shipView = views[views.length - 1];
 // The main drive's exhaust (render/plume.ts), in place of the model's 'plume' cone; and fx dressing:
@@ -3257,7 +3285,9 @@ const burnDir = vec3(), nodePos = vec3();
 
 /** Highest warp that will not rush the ship into an armed burn, nor a rover out on the ground while she moves (x100: sim/rover.ts steps 50 a second). */
 function warpLimit(): number {
-  const w = shipWarpLimit();
+  let w = shipWarpLimit();
+  const wr = wingTest.warpRate(); // a winged test craft in the air (src/wingtest.ts): x100 free, x10,000 in cruise
+  if (wr < Infinity) while (w > 0 && WARPS[w] > wr) w--;
   return roverMoving() ? Math.min(w, 2) : w;
 }
 function shipWarpLimit(): number {
@@ -8575,6 +8605,7 @@ renderer.setAnimationLoop(() => {
   grappleTick(); // a rock clamped or let go, or pushed: drive, tanks and the rock's orbit
   fleetTick(); // the other ships move on; a pinnace may meet a cradle
   roverTick(); // rovers out on the ground: the driven one by her controls, the rest by their own drive-to or parked
+  wingTest.tick(); // a winged test craft (space.wings), on her own grid
   damageTick(); // cargo spilled by hits; heat news
   shipHullTick(); // her hull as stations and ships meet it: her class's, with any ships on her cradles
   // Structure is solid: check the ship against any station it shares an orbit with.
@@ -9631,6 +9662,7 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
     watch: () => overflyWatch && { body: overflyWatch.body.def.id, ...overflyWatch.site, landing: overflyWatch.landing },
   };
 })();
+(window as unknown as { space: Record<string, unknown> }).space.wings = wingTest.api; // winged flight test craft (src/wingtest.ts)
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 // Floating stations (sim/aerostat.ts; docs/giants.md G5): figures, and the Lighter down to the deck.
 (window as unknown as { space: Record<string, unknown> }).space.aerostat = {
