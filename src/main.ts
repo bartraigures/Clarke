@@ -171,6 +171,7 @@ import { BAR, oceanOf, oceanRule, pressures as oceanPressures, wellRefusal } fro
 import { bellGo, bellNow, bellStop, newBell, underMarket, wellOf, type Bell, type Well } from './sim/well';
 import { WATER_WARP_MAX, advanceSmack, attitude as smackAttitude, blow as blowSmack, neutralBallast, newSmack, noControls as noSmackControls, poseAt as smackPoseAt, smackReadout, wellWater, type SmackControls, type SmackState, type WaterEnv } from './sim/hydro';
 import { SMACK, smackFigures } from './sim/smack';
+import { chaseYaw, enuAxes, patchPoint, viewDir, type Axes3 } from './sim/viewground';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
 const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
@@ -424,33 +425,13 @@ function updatePlanetshine(cx: number, cy: number, cz: number): void {
 const skyLight = new THREE.AmbientLight(0xffffff, 0);
 scene.add(skyLight);
 
-type Axes3 = { e: { x: number; y: number; z: number }; n: { x: number; y: number; z: number }; u: { x: number; y: number; z: number } };
 /** The axes the orbit camera's yaw and pitch were last taken in: the ground's (east, north, up) near a surface, else null. */
 let viewAxes: Axes3 | null = null;
 const dot3 = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) => a.x * b.x + a.y * b.y + a.z * b.z;
+/** East, north and up on the ground under a place r from a body's centre (system axes; sim/viewground.ts). */
+const groundAxesAt = (b: Body, r: Vec3): Axes3 | null => enuAxes(r, bodyFrame(b, state.t).z);
 /** East, north and up on the ground under the flown ship (system axes). */
-function groundAxes(): Axes3 | null {
-  const r = ship.r, rl = Math.hypot(r.x, r.y, r.z);
-  if (!(rl > 0)) return null;
-  const u = { x: r.x / rl, y: r.y / rl, z: r.z / rl };
-  const p = bodyFrame(ship.parent, state.t).z;
-  let e = { x: p.y * u.z - p.z * u.y, y: p.z * u.x - p.x * u.z, z: p.x * u.y - p.y * u.x };
-  let el = Math.hypot(e.x, e.y, e.z);
-  if (el < 1e-6) {
-    // At a pole: any level direction will do.
-    e = Math.abs(u.x) < 0.9 ? { x: 0, y: u.z, z: -u.y } : { x: -u.z, y: 0, z: u.x };
-    el = Math.hypot(e.x, e.y, e.z);
-  }
-  e = { x: e.x / el, y: e.y / el, z: e.z / el };
-  const n = { x: u.y * e.z - u.z * e.y, y: u.z * e.x - u.x * e.z, z: u.x * e.y - u.y * e.x };
-  return { e, n, u };
-}
-/** The unit direction from the focus to the eye for a yaw and pitch, in the given axes (null: the system's). */
-function viewDir(yaw: number, pitch: number, a: Axes3 | null): { x: number; y: number; z: number } {
-  const cp = Math.cos(pitch), x = cp * Math.cos(yaw), y = cp * Math.sin(yaw), z = Math.sin(pitch);
-  if (!a) return { x, y, z };
-  return { x: a.e.x * x + a.n.x * y + a.u.x * z, y: a.e.y * x + a.n.y * y + a.u.y * z, z: a.e.z * x + a.n.z * y + a.u.z * z };
-}
+const groundAxes = (): Axes3 | null => groundAxesAt(ship.parent, ship.r);
 // The flown ship's shadow on the ground while she is low (render/shadows.ts): the Sun's light takes it as its custom shadow
 // node (set before anything is compiled). Only meshes with receiveShadow sample it, and updateShadows gives the ground,
 // rocks, bases and Tranquility Base's hardware receiveShadow only while the map is drawn: off, their shaders are as before.
@@ -1429,6 +1410,10 @@ function makeView(target: Target): View {
 }
 const views: View[] = targets.map(makeView);
 // Winged flight test craft (src/wingtest.ts; docs/wings.md W0-W2): space.wings. Not saved; caps the warp while she flies.
+/** The test craft's target, while she exists (the view looks at her in her ground's axes, with the close ground under her). */
+let wingTarget: Target | null = null;
+/** Put the eye behind and a little above her, horizon level, on the next frame (set when the view is put on her). */
+let wingLook = false;
 const wingTest = createWingTest({
   sys,
   now: () => state.t,
@@ -1436,6 +1421,7 @@ const wingTest = createWingTest({
   ground: (b) => groundFor(b),
   attach: (name, object, pos) => {
     const target: Target = { name, kind: 'ship', radius: 15, pos, body: null };
+    wingTarget = target;
     scene.add(object);
     const label = makeLabel(name, 'ship');
     label.addEventListener('click', () => setFocus(target));
@@ -1443,9 +1429,10 @@ const wingTest = createWingTest({
     views.push(view);
     targets.push(target);
     return {
-      focus: () => setFocus(target),
+      focus: () => { setFocus(target); wingLook = true; },
       remove: () => {
         if (state.focus === target) setFocus(shipTarget);
+        if (wingTarget === target) wingTarget = null;
         views.splice(views.indexOf(view), 1);
         targets.splice(targets.indexOf(target), 1);
         scene.remove(object);
@@ -3501,13 +3488,26 @@ function patchReady(b: Body, k: Relief): boolean {
   const sk = skins.find((x) => x.body === b && x.terrain);
   return !!sk?.relief && sk.mesh.geometry === sk.relief;
 }
+/** The craft in the air the view is on, when it is not the flown ship (the test gig, src/wingtest.ts): where she is; else null. */
+function craftFocused(): ReturnType<typeof wingTest.where> {
+  return wingTarget && state.focus === wingTarget ? wingTest.where() : null;
+}
 /** Each frame, after the landing figures: begin, carry on or drop the patch. */
 function updatePatch(): void {
   // Driving a rover (or looking at one): the ground under her.
   const rvu = drivenUnit() ?? roverFocused(), rvb = rvu?.st ? roverBody(rvu) : null;
-  const b = rvb ?? ship.parent, k = reliefs.get(b);
-  const where = rvb ? { lat: rvu!.st!.lat, lon: rvu!.st!.lon } : eyeOnGround() ?? (ship.landed ? { lat: ship.landed.lat, lon: ship.landed.lon } : sread);
-  const low = !cross.ship && !!k && !!where && (rvb ? true : !ship.crashed && (!!ship.landed || (!!sread && sread.altitude < PATCH_ALT))) && patchReady(b, k!);
+  // Looking at a craft in the air that is not the flown ship (the test gig): the ground under her (sim/viewground.ts patchPoint).
+  const cf = !rvb ? craftFocused() : null;
+  const sw = ship.landed ? { lat: ship.landed.lat, lon: ship.landed.lon } : sread;
+  const pick = patchPoint({
+    rover: rvb ? { body: rvb, lat: rvu!.st!.lat, lon: rvu!.st!.lon, height: 0 } : null,
+    craft: cf && { body: cf.body, lat: cf.lat, lon: cf.lon, height: cf.height },
+    ship: sw && !ship.crashed ? { body: ship.parent, ...(eyeOnGround() ?? sw), height: ship.landed ? 0 : sread!.altitude } : null,
+    landed: !!ship.landed,
+  }, PATCH_ALT);
+  const b = pick?.body ?? ship.parent, k = reliefs.get(b);
+  const where = pick;
+  const low = !cross.ship && !!k && !!where && patchReady(b, k!);
   if (!low || !where || !k) {
     if (closeUp.patch) dropPatch();
     closeUp.job = null;
@@ -9081,7 +9081,10 @@ renderer.setAnimationLoop(() => {
   const fRover = roverFocused();
   roverCamera(dt); // driving: the eye eases round behind her
   // (In a giant's deep air too: no ground, but a horizon to keep level.)
-  const gAxes = fRover ? roverAxes(fRover) : f === shipTarget && (sread || ship.landed || inDeepAir()) && !ship.habitat ? groundAxes() : null;
+  // A craft in the air that is not the flown ship (the test gig, src/wingtest.ts): her own ground's axes.
+  const fCraft = !fRover && !cross.ship ? craftFocused() : null;
+  const gAxes = fRover ? roverAxes(fRover) : fCraft ? groundAxesAt(fCraft.body, fCraft.r)
+    : f === shipTarget && (sread || ship.landed || inDeepAir()) && !ship.habitat ? groundAxes() : null;
   if (!!gAxes !== !!viewAxes) {
     const d = viewDir(state.yaw, state.pitch, viewAxes ?? gAxes);
     const a = gAxes ?? null;
@@ -9090,6 +9093,12 @@ renderer.setAnimationLoop(() => {
     state.pitch = Math.asin(Math.max(-1, Math.min(1, z)));
   }
   viewAxes = gAxes;
+  if (wingLook && fCraft && gAxes) {
+    // Behind her (yaw in her ground's east-north plane, from her heading) and 12 deg above her: sim/viewground.ts chaseYaw.
+    state.yaw = chaseYaw(fCraft.heading);
+    state.pitch = (12 * Math.PI) / 180;
+    wingLook = false;
+  }
   const od = viewDir(state.yaw, state.pitch, gAxes);
   const ox = state.dist * od.x, oy = state.dist * od.y, oz = state.dist * od.z;
   const ox0 = f.pos.x + ox, oy0 = f.pos.y + oy, oz0 = f.pos.z + oz;
@@ -9159,11 +9168,11 @@ renderer.setAnimationLoop(() => {
       const a = axial(hab.def, { x: ship.r.x - hab.relPos.x, y: ship.r.y - hab.relPos.y, z: ship.r.z - hab.relPos.z });
       camera.up.set(-a.out.x, -a.out.y, -a.out.z);
     } else if (f === shipTarget && (sread || ship.landed || inDeepAir()) && rl > 0) camera.up.set(ship.r.x / rl, ship.r.y / rl, ship.r.z / rl);
-    else if (fRover && gAxes) camera.up.set(gAxes.u.x, gAxes.u.y, gAxes.u.z);
+    else if ((fRover || fCraft) && gAxes) camera.up.set(gAxes.u.x, gAxes.u.y, gAxes.u.z);
     else camera.up.set(0, 0, 1);
     // Near the ground (landed or low), the eye is kept at least 2 m over it: never under the drawn ground.
-    if ((f === shipTarget && (sread || ship.landed) && !hab) || (fRover && roverBody(fRover))) {
-      const b = fRover ? roverBody(fRover)! : ship.parent;
+    if ((f === shipTarget && (sread || ship.landed) && !hab) || (fRover && roverBody(fRover)) || (fCraft && !airOf(fCraft.body.def)?.bottomless)) {
+      const b = fRover ? roverBody(fRover)! : fCraft ? fCraft.body : ship.parent;
       const rx = cx - b.pos.x, ry = cy - b.pos.y, rz = cz - b.pos.z, rc = Math.hypot(rx, ry, rz);
       if (rc < b.def.radius + 50e3) {
         const q = latLon(inertialToFixed(b, state.t, vec3(rx, ry, rz)).r);
