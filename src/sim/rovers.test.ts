@@ -97,7 +97,7 @@ describe('deploying and stowing', () => {
     const pool = new Motorpool();
     pool.add('rover', 's1');
     pool.add('rover', 's2');
-    expect(pool.dropOrphans(new Set(['s1']))).toEqual(['Rover 2']);
+    expect(pool.dropOrphans(new Set(['s1']))).toEqual(['Light rover 2']);
     expect(pool.rovers.map((r) => r.aboard)).toEqual(['s1']);
   });
 });

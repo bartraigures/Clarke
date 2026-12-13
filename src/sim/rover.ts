@@ -49,7 +49,8 @@ export const DT = 1 / 50;
 /** Most steps one advance may take (a minute and a half of driving); past that she is moved on without them. */
 export const MAX_STEPS = 4500;
 
-export type RoverClassId = 'rover';
+/** 'rover' is the light rover (its id kept for saves); 'heavy' the heavy one. */
+export type RoverClassId = 'rover' | 'heavy';
 
 /**
  * A kind of rover (data like sim/shipclass.ts; one kind for now). Lengths m,
@@ -106,6 +107,8 @@ export interface RoverClass {
   cdA: number;
   /** Price new, credits. */
   price: number;
+  /** Her model drawn at this scale of the light rover's (render/ships/rover.ts is built to the light rover's figures). */
+  modelScale: number;
 }
 
 /**
@@ -138,7 +141,7 @@ export interface RoverClass {
  */
 export const ROVER_CLASSES: Record<RoverClassId, RoverClass> = {
   rover: {
-    id: 'rover', name: 'Rover',
+    id: 'rover', name: 'Light rover',
     blurb: 'Pressurised six-wheeled rover for two: 8.6 m, 6.8 t, mesh wheels on independent arms, 90 kW hub motors, 500 kWh of batteries and fuel cells, ' +
       'a suitport hatch, a manipulator arm and a mast. Rides in a lander\'s hold (7.4 t with her crew) and drives off beside her once landed.',
     length: 8.6, width: 4.4, height: 3.6,
@@ -150,6 +153,33 @@ export const ROVER_CLASSES: Record<RoverClassId, RoverClass> = {
     energyKWh: 500, hotelW: 2500, standbyW: 400, solarM2: 9, solarEff: 0.3,
     cdA: 12,
     price: 18_000,
+    modelScale: 1,
+  },
+  /**
+   * The HEAVY ROVER (owner, 2026-12-13: "heavy rover and light rover"): the same design half as big again, for
+   * worlds near 1 g, where the light rover's motors give out on a 9 degree slope.
+   * - 12.9 m x 6.6 m x 5.4 m; wheels 2.25 m across; wheelbase 9.3 m, track 5.85 m; 1.1 m of clearance.
+   * - 22 t dry (scaled up by area and stiffened), four crew with stores 1.2 t, 6 t payload: 23.2 t with crew.
+   *   Too heavy for a pinnace's or the Lighter's 20 t hold: she rides in a Packet's or a barque's.
+   * - Drive: six 70 kW hub motors, 420 kW, 115 kN at stall: at 1 g on dry rock she climbs about 25 degrees
+   *   (115 kN against 23.2 t x 9.81 x sin 25 = 96 kN plus rolling), at Mars's 0.38 g grip limits her first.
+   * - 2,000 kWh of batteries and fuel cells; driving at 6 m/s at 1 g on regolith (crr about 0.1) takes about
+   *   140 kW, so some 80 km at 1 g; on the Moon several hundred.
+   */
+  heavy: {
+    id: 'heavy', name: 'Heavy rover',
+    blurb: 'Pressurised six-wheeled rover for four, built for worlds near 1 g: 12.9 m, 22 t, 420 kW hub motors that climb 25 degrees at 1 g, ' +
+      '2,000 kWh of batteries and fuel cells. 23 t with her crew: she rides in a Packet\'s or a barque\'s hold, not a pinnace\'s or the Lighter\'s.',
+    length: 12.9, width: 6.6, height: 5.4,
+    wheelbase: 9.3, track: 5.85, wheelRadius: 1.125, wheelWidth: 0.83,
+    clearance: 1.1, cgHeight: 2.2, travel: 0.5, climb: 1.05,
+    dryTonnes: 22, crew: 4, crewTonnes: 1.2, payloadTonnes: 6,
+    motorForce: 115e3, motorPower: 420e3, vmax: 9, cruise: 6, driveEff: 0.85, brakeForce: 200e3,
+    steerMax: 30 * D, steerRate: 1,
+    energyKWh: 2000, hotelW: 5000, standbyW: 800, solarM2: 20, solarEff: 0.3,
+    cdA: 30,
+    price: 60_000,
+    modelScale: 1.5,
   },
 };
 

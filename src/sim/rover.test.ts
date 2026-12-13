@@ -244,3 +244,18 @@ describe('warp invariance', () => {
     expect(speedOf(a)).toBeLessThan(0.2);
   });
 });
+
+describe('heavy and light rovers (owner 2026-12-13)', () => {
+  it('the heavy rover climbs at 1 g what the light one cannot, and is too big for a 20 t hold', async () => {
+    const R = await import('./rover');
+    const rock = R.GRIP.rock!, H = R.ROVER_CLASSES.heavy, L = R.ROVER_CLASSES.rover;
+    const deg = (a: number) => (a * 180) / Math.PI;
+    expect(deg(R.climbLimit(L, 9.81, rock))).toBeLessThan(13);
+    expect(deg(R.climbLimit(H, 9.81, rock))).toBeGreaterThan(22);
+    expect(R.roverTonnes(H)).toBeGreaterThan(20);
+    expect(L.name).toBe('Light rover');
+    expect(H.name).toBe('Heavy rover');
+    expect(deg(R.tipSlope(H))).toBeGreaterThan(45);
+    expect(R.levelRange(H, 6, 9.81, 0.1) / 1000).toBeGreaterThan(40);
+  });
+});
