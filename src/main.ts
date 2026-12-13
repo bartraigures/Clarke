@@ -20,7 +20,7 @@ import { buildRcs } from './render/ships/rcs';
 import { modelNozzles } from './render/ships/nozzles';
 import { radiatorHeat } from './render/hullkit';
 import { createFx } from './render/fx';
-import { THICK_AIR, createAirSky, limbOf, setThickAir, skyOf, skyRadiance, skyTransmission } from './render/airsky';
+import { LIGHT_UNIT, SKY_GAIN, THICK_AIR, clearDownFlux, createAirSky, limbOf, setThickAir, skyLightOnGround, skyOf, skyTransmission } from './render/airsky';
 import { globeHaze, hazeFigures, seaSkyNode, setHaze } from './render/groundcover';
 import { TONE, globeTone, tonedColour, type GlobeTone } from './render/groundtone';
 import { groundCover } from './sim/groundcover';
@@ -5516,15 +5516,28 @@ const airApi = {
     const s = skyOf(b.def);
     if (!s) return { on: THICK_AIR.on, body: b.def.id, sky: null };
     const h = Math.max(0, airSky.last.heightKm * 1e3), mu = airSky.last.muSun || 0.9, R = b.def.radius;
-    const z = skyRadiance(s, R, h, 1, mu, mu), sunT = skyTransmission(s, R, h, Math.max(0, mu));
-    const f = hazeFigures(b.def, h, mu, 1);
-    const ground = [0, 1, 2].map((c) => (0.15 * (Math.PI * z[c] + Math.max(0, mu) * sunT[c])) / Math.PI);
+    const r3 = (v: number[]) => v.map((x) => +x.toFixed(4));
+    // Per unit sunlight on a surface facing the sun; top of the air gives level ground mu (the sun's cos zenith).
+    const E = skyLightOnGround(s, R, h, mu), sunT = skyTransmission(s, R, h, Math.max(0, mu));
+    const raw = skyLightOnGround(s, R, h, mu, { raw: true }), want = clearDownFlux(s, h, mu);
+    const direct = sunT.map((t) => t * Math.max(0, mu));
+    const total = [0, 1, 2].map((c) => E[c] + direct[c]);
+    const lum = (v: number[]) => 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+    const f = hazeFigures(b.def, h, mu, SKY_GAIN);
+    // In drawn units, as the haze's light (sky units times the sky's gain): ground of albedo 0.15 lit by sun and sky.
+    const ground = [0, 1, 2].map((c) => (0.15 * LIGHT_UNIT * total[c]) / Math.PI);
     const at = (d: number) => f ? [0, 1, 2].map((c) => {
       const T = Math.exp(-f.beta[c] * d), add = 0.5 * (f.toSun[c] + f.away[c]) * (1 - T);
       return { T: +T.toFixed(3), groundShare: +((ground[c] * T) / (ground[c] * T + add)).toFixed(3) };
     }) : null;
-    return { on: THICK_AIR.on, body: b.def.id, heightM: h, muSun: mu, skyLight: z.map((x) => +(Math.PI * x).toFixed(3)), sunLeft: sunT.map((x) => +x.toFixed(3)), m300: at(300), km5: at(5000) };
+    return {
+      on: THICK_AIR.on, body: b.def.id, heightM: h, muSun: mu,
+      skyOnGround: r3(E), skyUnscaled: r3(raw), twoStreamDown: r3(want), sunLeft: r3(sunT), direct: r3(direct),
+      groundOverTop: +(lum(total) / Math.max(1e-6, Math.max(0, mu))).toFixed(3), sunTint: airSky.sunTint, light: airSky.light,
+      m300: at(300), km5: at(5000),
+    };
   },
+
   /** An entry from just above the air, the periapsis lowered to periKm. Default: Earth, 20 km, tail-first (she burns up without a shield). */
   entry: (bodyId = 'earth', periKm = 20, mode: AirTrim['mode'] | null = 'tail') => {
     const air = airOf(sys.get(bodyId).def);
@@ -8175,6 +8188,7 @@ renderer.setAnimationLoop(() => {
     // The direct sunlight left at the eye (the cloud toward the sun; the ground once the sun has set).
     sunVeil = airSky.sunVeil;
     sunLight.intensity = sunRaw * sunVeil;
+    sunLight.color.setRGB(airSky.sunTint[0], airSky.sunTint[1], airSky.sunTint[2], THREE.LinearSRGBColorSpace); // reddened by the air it crosses
     // The air's haze on the ground under a thick air (render/groundcover.ts): from the sky's own figures.
     const a = airSky.last;
     setHaze(airBody && a.drawn && groundCover(airBody.def) ? hazeFigures(airBody.def, a.heightKm * 1e3, a.muSun, a.gain, starK) : null, sunLight.position);

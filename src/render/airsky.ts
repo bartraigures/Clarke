@@ -37,7 +37,7 @@
 import * as THREE from 'three/webgpu';
 import { Fn, acos, asin, clamp as clampN, dot, exp, float, length, max, min, mix, normalize, output, positionView, positionWorld, sqrt, texture, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import { airOf, density, pressure, type Air, type CloudLayer, type Gas } from '../sim/aero';
-import { columnField, combine, diffuseRadiance, escape, extinctionAt, horizonMu, slantDepth, twoStream, type Field, type Part, type RGB } from '../sim/clouds';
+import { columnField, combine, diffuseRadiance, extinctionAt, horizonMu, slantDepth, type Field, type Part, type RGB } from '../sim/clouds';
 import { worldOf } from '../sim/worldground';
 import { temperatureColour } from '../sim/stars';
 import type { BodyDef } from '../sim/sol';
@@ -91,8 +91,10 @@ export type HazeKind = 'dust' | 'organic' | 'cloud' | 'aerosol';
 /** Per kind of haze: vertical optical depth at full strength, scale height over the gas's, colour of its extinction (g = 1) and albedo, forward lobe. */
 const HAZES: Record<HazeKind, { tau: number; h: number; ext: [number, number, number]; albedo: [number, number, number]; g: number }> = {
   dust: { tau: 0.5, h: 1, ext: [0.9, 1, 1.12], albedo: [0.95, 0.72, 0.48], g: 0.65 },
-  // organic: Titan's haze, single-scattering albedo after the 2005 probe's DISR retrievals (Tomasko et al. 2008: about 0.96 in the red falling to 0.8-0.85 in the blue; CHECK)
-  organic: { tau: 4, h: 2.2, ext: [0.67, 1, 1.67], albedo: [0.97, 0.92, 0.82], g: 0.7 },
+  // organic: Titan's haze. Single-scattering albedo set so the ground gets about a tenth of the light on the top of the air in the
+  // visible (the 2005 probe's finding: about 10 %, mostly diffuse), red getting through best; within the range of the probe's
+  // retrievals (about 0.9 in the visible, lower in the blue; CHECK against Tomasko et al. 2008).
+  organic: { tau: 4, h: 2.2, ext: [0.67, 1, 1.67], albedo: [0.9, 0.84, 0.7], g: 0.7 },
   cloud: { tau: 30, h: 1.25, ext: [0.97, 1, 1.07], albedo: [0.99, 0.96, 0.82], g: 0.8 },
   aerosol: { tau: 0.1, h: 0.15, ext: [1, 1, 1], albedo: [0.9, 0.9, 0.9], g: 0.76 },
 };
@@ -195,37 +197,115 @@ function sunlit(s: SkyGas, c: number, R: number, h: number, mu: number, muSun: n
  * cosine between the view and the sun. The same sum the shader does.
  */
 /**
- * THICK CLEAR AIR. The clear-air sum above is single scattering of
- * unattenuated sunlight, saturating as (1 - e^-tau) along the view: right
- * for thin air (Earth's, tau about 0.2), but under a haze of vertical depth
- * several (Titan's, about 4-6) it keeps the sky as bright as the sunlight
- * itself, when in truth most of the light is scattered back up or absorbed
- * on the way down. The fix: scale the clear-air light by how much the column
- * above the eye really lets through as diffuse light (two-stream, Eddington:
- * sim/clouds.ts twoStream and escape, the same sums the decks use) over what
- * this sum assumes (its thin-air limit, 1 - e^-tau), for the sun
- * overhead (the sun's own slant is in the sum already). 1 for thin air; Titan's red light 0.4, its green 0.1, its blue
- * almost nothing: a dim orange sky and ground lit dimly, as the 2005 probe
- * found. (Found 2026-12-13: the ground at Marline Hard washed out to cream
- * by a sky light about twice the unattenuated sunlight.)
+ * THE SKY'S LIGHT, KEPT TO WHAT THE AIR LETS DOWN. The clear-air sum below
+ * is single scattering of unattenuated sunlight, saturating as (1 - e^-tau)
+ * along every view, in sky units (DIFFUSE_GAIN times radiance per unit
+ * sunlight, the decks' own units). Integrated over the sky it shed more
+ * light on level ground than falls on the top of the air: under Titan's haze
+ * (vertical depth 4-6) four times the sunlight with the sun high, looking
+ * into the haze's forward peak; on Earth about a third more at noon and
+ * three times at sunset. (Found 2026-12-13: the ground at Marline Hard on
+ * Titan washed out to cream.) Now a flux budget: the sky's light on level
+ * ground (skyIrradiance over DIFFUSE_GAIN: skyLightOnGround) may not exceed
+ * the diffuse flux the column above really lets down (two-stream,
+ * sim/clouds.ts columnField, the decks' own sums, over ground of albedo
+ * GROUND_ALBEDO: clearDownFlux), in luminance, and no channel over its own by
+ * more than a tenth of the whole. Where it would, the whole clear-air sky is
+ * scaled (so it keeps its shape): one factor where the air is thin (it keeps
+ * its colour), per channel under deep haze (the two-stream's colour). Never
+ * brightened. The same light lights the scene (main.ts
+ * skyLight), which before was pi times the zenith in sky units (2.7 times
+ * too much even for an even sky).
  */
 export const THICK_AIR = { on: true };
-/** Switch the correction (for comparing in the browser: space.air.thick); the skies are made again. */
+/** Switch the budget, the sun's reddening by clear air and the exposure from them (off: as before 2026-12-13, to compare: space.air.thick); the skies are made again. */
 export function setThickAir(on: boolean): void {
   THICK_AIR.on = on;
   SKY_CACHE.clear();
+  FACTORS = new WeakMap();
 }
-export function thickAirFactor(s: SkyGas, c: number, h: number, muSun: number): number {
-  if (!THICK_AIR.on) return 1;
-  const tR = s.rayleigh[c] * s.hR * Math.exp(-Math.max(0, h) / s.hR), tM = s.haze[c] * s.hM * Math.exp(-Math.max(0, h) / s.hM);
-  const tau = tR + tM;
-  if (!(tau > 0.05)) return 1;
-  const p = combine([{ tau: tR, omega: 1, g: 0 }, { tau: tM, omega: s.albedo[c], g: s.g }]);
-  // Taken for the sun overhead: the sun's own slant (its beam dimmed on the way in) is already in the sum (sunlit).
-  void muSun;
-  const mu0 = 1, k = twoStream(p);
-  const diffuse = Math.min(escape(mu0) * k.T, 1 - Math.exp(-tau / mu0), 1 - k.R);
-  return Math.max(0, Math.min(1, (diffuse * mu0) / (1 - Math.exp(-tau))));
+
+/** The clear air's slabs above and below height h, one channel (Rayleigh gas conservative, the haze with its albedo). */
+function clearParts(s: SkyGas, c: number, h: number): { above: Part[]; below: Part[] } {
+  const hh = Math.max(0, h);
+  const r0 = s.rayleigh[c] * s.hR, m0 = s.haze[c] * s.hM;
+  const ra = r0 * Math.exp(-hh / s.hR), ma = m0 * Math.exp(-hh / s.hM);
+  const slab = (r: number, m: number): Part[] => [combine([{ tau: r, omega: 1, g: 0 }, { tau: m, omega: s.albedo[c], g: s.g }])];
+  return { above: slab(ra, ma), below: slab(r0 - ra, m0 - ma) };
+}
+
+/** The clear air's diffuse flux down on level ground at height h (per unit sunlight on a surface facing the sun), per channel: two-stream. */
+export function clearDownFlux(s: SkyGas, h: number, muSun: number): RGB {
+  const out: RGB = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    const p = clearParts(s, c, h);
+    out[c] = s.sun[c] * columnField(p.above, p.below, muSun, s.groundAlbedo).down;
+  }
+  return out;
+}
+
+/** cos-weighted quadrature over the upper hemisphere: [mu, cos(azimuth from the sun), weight] (weights sum to pi). */
+const HEMI: readonly [number, number, number][] = (() => {
+  const out: [number, number, number][] = [];
+  const NM = 10, NA = 12;
+  for (let i = 0; i < NM; i++) {
+    // Equal steps in mu^2 (equal shares of the cos-weighted sky).
+    const mu = Math.sqrt((i + 0.5) / NM);
+    for (let j = 0; j < NA; j++) out.push([mu, Math.cos(((j + 0.5) * Math.PI) / NA), Math.PI / (NM * NA)]);
+  }
+  return out;
+})();
+
+/** The sky's radiance sum over the sky, cos-weighted, at height h, per channel, in sky units (skyLightOnGround: in light). */
+export function skyIrradiance(s: SkyGas, R: number, h: number, muSun: number, o: RadianceOpts = {}): RGB {
+  const out: RGB = [0, 0, 0];
+  const st = Math.sqrt(Math.max(0, 1 - muSun * muSun));
+  for (const [mu, ca, w] of HEMI) {
+    const L = skyRadiance(s, R, h, mu, muSun, mu * muSun + Math.sqrt(1 - mu * mu) * st * ca, o);
+    for (let c = 0; c < 3; c++) out[c] += w * mu * L[c];
+  }
+  return out;
+}
+
+/** The sky's light on level ground at height h, per channel, per unit sunlight on a surface facing the sun (what lights the scene). */
+export function skyLightOnGround(s: SkyGas, R: number, h: number, muSun: number, o: RadianceOpts = {}): RGB {
+  const E = skyIrradiance(s, R, h, muSun, o);
+  return [E[0] / DIFFUSE_GAIN, E[1] / DIFFUSE_GAIN, E[2] / DIFFUSE_GAIN];
+}
+
+let FACTORS = new WeakMap<SkyGas, Map<string, RGB>>();
+/** The clear-air sky's scale per channel at height h with the sun at muSun (1: as the single-scattering sum has it). */
+export function thickAirScale(s: SkyGas, R: number, h: number, muSun: number): RGB {
+  if (!THICK_AIR.on) return [1, 1, 1];
+  const hh = Math.max(0, h);
+  let m = FACTORS.get(s);
+  if (!m) FACTORS.set(s, (m = new Map()));
+  // Height to 0.5 % (or 10 m), the sun to 0.002 in cos(zenith).
+  const key = `${Math.round(Math.log(hh + 2000) / 0.005)}|${Math.round(muSun / 0.002)}`;
+  const hit = m.get(key);
+  if (hit) return hit;
+  const raw = skyIrradiance(s, R, hh, muSun, { raw: true });
+  const want = clearDownFlux(s, hh, muSun);
+  // The scale from the light's luminance. Its colour: where single scattering rules (vertical depth under 1: Earth,
+  // Mars) the sum's own colour is kept (Mars's butterscotch); where light is scattered many times (Titan, depth 5)
+  // the two-stream's colour is taken (what the column really lets down, blue lost on the way), easing between.
+  const L = (v: RGB) => 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+  const E: RGB = [raw[0] / DIFFUSE_GAIN, raw[1] / DIFFUSE_GAIN, raw[2] / DIFFUSE_GAIN];
+  if (!(L(E) > 0)) return [1, 1, 1];
+  const kL = L(want) / L(E);
+  const tau = s.rayleigh[1] * s.hR * Math.exp(-hh / s.hR) + s.haze[1] * s.hM * Math.exp(-hh / s.hM);
+  const p = Math.max(0, Math.min(1, (tau - 1) / 2));
+  // (Under deep haze no channel may pass its own budget by more than a tenth of the whole; thin air's sunsets keep their red.)
+  const room = (c: number) => want[c] + (0.1 + 0.3 * (1 - p)) * L(want);
+  const k = [0, 1, 2].map((c) => {
+    if (!(E[c] > 0)) return 1;
+    let kc = kL * Math.pow(Math.max(1e-6, want[c] / E[c] / kL), p);
+    kc = Math.min(kc, room(c) / E[c]);
+    return Math.min(1, kc);
+  }) as RGB;
+  if (m.size > 512) m.clear();
+  m.set(key, k);
+  return k;
 }
 
 export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: number, cosTheta: number, o: RadianceOpts = {}): [number, number, number] {
@@ -243,9 +323,13 @@ export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: 
     // Light scattered more than once: a soft floor in thick air while the sun is up, lasting into twilight (the blue hour).
     const col = s.rayleigh[c] * s.hR * Math.exp(-h / s.hR) + s.haze[c] * s.hM * Math.exp(-h / s.hM);
     const multi = 0.25 * s.sun[c] * s.albedo[c] * Math.sqrt(Math.max(0, muSun + 0.1) / 1.1) * (1 - Math.exp(-col)) * Math.exp(-0.15 * col);
-    out[c] = (sun * single + multi * (1 - Math.exp(-tv))) * (o.below ?? 1) * thickAirFactor(s, c, h, muSun);
+    out[c] = (sun * single + multi * (1 - Math.exp(-tv))) * (o.below ?? 1);
   }
-  if (s.clouds.length) {
+  if (!o.raw) {
+    const k = thickAirScale(s, R, h, muSun);
+    out[0] *= k[0]; out[1] *= k[1]; out[2] *= k[2];
+  }
+  if (s.clouds.length && !o.raw) {
     // The decks: what lies beyond them along the view is hidden (and the clear air's sunlight dimmed by the cloud toward
     // the sun); their own diffuse light shows in its place.
     const cs = o.cloud ?? cloudSky(s, R, h, muSun);
@@ -260,7 +344,7 @@ export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: 
 const TMP: RGB = [0, 0, 0];
 
 /** skyRadiance's options: `below` dims the clear air's light (the LUT's rows under the horizon, drawn over by the ground); `cloud` the decks' figures (cloudSky) if already made. */
-export interface RadianceOpts { below?: number; cloud?: CloudSky }
+export interface RadianceOpts { below?: number; cloud?: CloudSky; /** the clear-air sum as it is, without the thick-air scale (thickAirScale's own integral) */ raw?: boolean }
 
 /** The decks' light round an eye: the diffuse field per channel, the direct sunlight's transmission through the cloud, the gain it is drawn at. */
 export interface CloudSky { field: [Field, Field, Field]; sunVeil: RGB; gain: number }
@@ -440,6 +524,7 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   (scene as unknown as { fogNode: unknown }).fogNode = fogNode;
 
   const starOpacity = stars.opacity;
+  let lit = { sky: null as SkyGas | null, muS: NaN, h: NaN, E: [0, 0, 0] as RGB };
   let made = { sky: null as SkyGas | null, h: NaN, muS: NaN };
   const spare = new Float32Array(data.length);
   let job: { s: SkyGas; R: number; h: number; muS: number; row: number } | null = null;
@@ -447,7 +532,7 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
     enabled: true,
     /** Brightness of the sky against the sunlight (CHECK in a browser against the auto exposure). */
     gain: 1.2,
-    /** The light the sky sheds on the ground (zenith radiance times pi, per unit sunlight), for the scene's sky light. */
+    /** The light the sky sheds on level ground (skyIrradiance; per unit sunlight), for the scene's sky light. */
     skylight: [0, 0, 0] as [number, number, number],
     /**
      * The direct sunlight's share at the eye (0..1): the cloud on the way to
@@ -455,6 +540,8 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
      * dims the sun's light by it. 1 out of any air.
      */
     sunVeil: 1,
+    /** The direct sunlight's colour after the air (largest channel 1; sunVeil carries that channel's share). */
+    sunTint: [1, 1, 1] as [number, number, number],
     /** The light at the eye against full sunlight, for the auto exposure (1 where the air has no decks: as before). */
     light: 1,
     last: {
@@ -517,6 +604,7 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
             state.skylight = [0, 1, 2].map((c) => (s.sun[c] * (cs.field[c].down + cs.field[c].up)) / 2) as [number, number, number];
             const veil = 0.2126 * cs.sunVeil[0] + 0.7152 * cs.sunVeil[1] + 0.0722 * cs.sunVeil[2];
             state.sunVeil = veil * shade;
+            state.sunTint = [1, 1, 1];
             const f = cs.field[1];
             state.light = Math.min(1, state.sunVeil * Math.max(0, muS) + (f.down + f.up) / 2);
             const sg = extinctionAt(s.clouds, hh);
@@ -526,9 +614,24 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
             uFogColour.value.set(L[0] * uGain.value, L[1] * uGain.value, L[2] * uGain.value);
             cloud = { down: f.down, up: f.up, sunVeil: state.sunVeil, fogSigma: sg[1], visibility: sg[1] > 0 ? 3.912 / sg[1] : Infinity };
           } else {
-            state.skylight = [Math.PI * z[0], Math.PI * z[1], Math.PI * z[2]];
-            state.sunVeil = shade;
-            state.light = 1;
+            // Clear air: the sky's light on level ground (its radiance over the whole sky, cos-weighted; was pi times the
+            // zenith, which with the sun high in a forward-scattering haze is its brightest patch), and the sunlight
+            // what the air's slant column toward the sun leaves (Titan's: a few % red, nothing blue; Earth's at noon about 0.8).
+            // (Made again when the sun or her height has moved enough to matter: it is a sum over the sky, ~0.2 ms.)
+            if (lit.sky !== s || Math.abs(muS - lit.muS) > 0.002 || Math.abs(hh - lit.h) > 0.005 * (hh + 2000)) {
+              lit = { sky: s, muS, h: hh, E: skyLightOnGround(s, R, hh, muS) };
+            }
+            const E = THICK_AIR.on ? lit.E : z.map((x) => Math.PI * x);
+            state.skylight = [E[0], E[1], E[2]];
+            const T = THICK_AIR.on ? skyTransmission(s, R, hh, Math.max(0, muS)) : [1, 1, 1];
+            const tm = Math.max(T[0], T[1], T[2]);
+            state.sunTint = tm > 0 ? [T[0] / tm, T[1] / tm, T[2] / tm] : [1, 1, 1];
+            state.sunVeil = shade * tm;
+            // The light at the eye against full sunlight, for the exposure: by day the sun left (level ground) and the
+            // sky's light, over what the bare sun would give; at night as before (1: the exposure is left alone).
+            const lumT = 0.2126 * T[0] + 0.7152 * T[1] + 0.0722 * T[2], lumE = 0.2126 * E[0] + 0.7152 * E[1] + 0.0722 * E[2];
+            const day = Math.min(1, lumT + lumE / Math.max(muS, 0.1));
+            state.light = THICK_AIR.on ? shade * day + (1 - shade) : 1;
             uFogSigma.value.set(0, 0, 0);
           }
           const starsLeft = Math.max(0, Math.min(1, 1 - lum * sunLevel * 40));
@@ -540,6 +643,7 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
         stars.opacity = starOpacity;
         state.skylight = [0, 0, 0];
         state.sunVeil = 1;
+        state.sunTint = [1, 1, 1];
         state.light = 1;
         uFogSigma.value.set(0, 0, 0);
         state.last = { body: body?.def.id ?? null, heightKm: 0, zenith: [0, 0, 0], stars: 1, drawn, lutMs: state.last.lutMs, muSun: 0, gain: 0, cloud: null };

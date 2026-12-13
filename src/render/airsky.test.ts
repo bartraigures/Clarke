@@ -9,7 +9,7 @@ import { buildStarSystem, estimateStar } from '../sim/starsystem';
 import type { Catalogue } from '../sim/stars';
 import { airSeverity, landability, seaAt, seaColour, worldOf } from '../sim/worldground';
 import { airOf } from '../sim/aero';
-import { LUT_H, LUT_W, VEIL_N, cloudSky, fillSkyLut, fillVeil, lutRow, skyOf, skyRadiance, skyTransmission, starTint, thickAirFactor, veilMu, type SkyGas } from './airsky';
+import { LUT_H, LUT_W, VEIL_N, cloudSky, fillSkyLut, fillVeil, lutRow, skyOf, skyRadiance, skyTransmission, starTint, clearDownFlux, skyLightOnGround, thickAirScale, LIGHT_UNIT, SKY_GAIN, veilMu, type SkyGas } from './airsky';
 import { hazeFigures } from './groundcover';
 import { horizonMu } from '../sim/clouds';
 import { GROUND_FLOOR, groundStyle, liftGround } from './grounddetail';
@@ -292,31 +292,94 @@ describe('under and in a cloud deck', () => {
   });
 });
 
-describe('thick clear air (Titan): the sky light is what the haze lets down, the ground crisp nearby', () => {
-  it('the sky lights the ground with a fraction of the sunlight, orange; 300 m of air nearly clear, 5 km a veil the ground still shows through', () => {
-    const d = sol('titan'), s = skyOf(d)!, R = d.radius;
-    const z = skyRadiance(s, R, 0, 1, 0.9, 0.9);
-    // Under 4-6 optical depths of haze and gas: the sky light on the ground (pi times the zenith) well under the
-    // sunlight (it was about twice it, a white-out), red over green over blue.
-    expect(Math.PI * z[0]).toBeLessThan(1.2);
-    expect(Math.PI * z[1]).toBeLessThan(0.3);
-    expect(z[0]).toBeGreaterThan(z[1]);
-    expect(z[1]).toBeGreaterThan(z[2]);
-    for (const [h, dist, minT] of [[120, 300, 0.95], [5000, 5000, 0.45]] as const) {
-      const f = hazeFigures(d, h, 0.9, 1)!;
-      const T = Math.exp(-f.beta[1] * dist);
-      expect(T, `T at ${dist} m`).toBeGreaterThan(minT);
-      // The light the air adds over that path against the light from ground of albedo 0.15 lit by the sky and the sun.
-      const ground = (0.15 * (Math.PI * z[1] + 0.9 * skyTransmission(s, R, 0, 0.9)[1])) / Math.PI;
-      const add = f.toSun[1] * (1 - T);
-      // Nearby the veil is a faint tint; 5 km off the ground still shows through it (a quarter or more of what is seen).
-      const share = (ground * T) / (ground * T + add);
-      expect(share, `ground's share of the light at ${dist} m`).toBeGreaterThan(dist < 1000 ? 0.85 : 0.25);
+describe('thick clear air: the sky sheds no more light than the air lets down (Titan white-out, 2026-12-13)', () => {
+  const lum = (v: readonly number[]) => 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+  const MUS = [0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 0.9, 1];
+  const generated = () => {
+    // Generated worlds with thick air (hazy, decked, plain), the first few of each sky kind among the nearest stars.
+    const cat = JSON.parse(readFileSync('public/data/stars.json', 'utf8')) as Catalogue;
+    const near = cat.stars.filter((st) => st.pc !== null).sort((x, y) => x.pc! - y.pc!);
+    const out: BodyDef[] = [], kinds = new Map<string, number>();
+    for (const star of near.slice(0, 300)) {
+      for (const def of buildStarSystem(cat, star)) {
+        if (def.kind === 'star' || !airOf(def) || (airOf(def) as { bottomless?: boolean }).bottomless || airSeverity(def) !== 'thick') continue;
+        const sk = skyOf(def);
+        if (!sk) continue;
+        const k = sk.kind + (sk.clouds.length ? '+decks' : '');
+        if ((kinds.get(k) ?? 0) >= 2) continue;
+        kinds.set(k, (kinds.get(k) ?? 0) + 1);
+        out.push(def);
+      }
+      if (out.length >= 8) break;
+    }
+    expect(out.length).toBeGreaterThanOrEqual(3);
+    return out;
+  };
+
+  it('over every sun height, on Titan, Earth, Mars, Venus and generated thick airs: the sky sheds no more light than the air lets down', () => {
+    const worlds: BodyDef[] = [sol('titan'), sol('earth'), sol('venus'), sol('mars'), ...generated()];
+    for (const d of worlds) {
+      const s = skyOf(d)!, R = d.radius;
+      for (const h of [0, 300, 5000]) for (const mu of MUS) {
+        const E = skyLightOnGround(s, R, h, mu), T = skyTransmission(s, R, h, mu), want = clearDownFlux(s, h, mu);
+        // The sky's light: at most the two-stream's diffuse flux down (luminance), each channel under the light on the top of the air.
+        expect(lum(E), `${d.id} h ${h} muSun ${mu}`).toBeLessThanOrEqual(lum(want) * 1.001 + 1e-9);
+        for (let c = 0; c < 3; c++) {
+          const at = `${d.id} h ${h} muSun ${mu} channel ${c}`;
+          expect(E[c], at).toBeLessThan(mu * s.sun[c]);
+          // Sky and sun together: the top of the air's light, give or take the light the ground throws back down and the
+          // two-stream's own error (within 15 %), and the colour room thin air's sky keeps (a tenth of the whole).
+          expect(E[c] + T[c] * mu, at).toBeLessThanOrEqual(mu * (1.15 * s.sun[c] + 0.1 * lum(s.sun)) + 1e-6);
+        }
+      }
     }
   });
 
-  it('thin air (Earth) is left as it was', () => {
-    const d = sol('earth'), s = skyOf(d)!;
-    for (let c = 0; c < 3; c++) expect(thickAirFactor(s, c, 0, 0.9)).toBeGreaterThan(0.97);
+  it('Titan: the ground gets 5-18 % of the light on the top of the air at any sun height, mostly from the sky, orange', () => {
+    const d = sol('titan'), s = skyOf(d)!, R = d.radius;
+    for (const mu of MUS) {
+      const E = skyLightOnGround(s, R, 0, mu), T = skyTransmission(s, R, 0, mu);
+      const total = [0, 1, 2].map((c) => E[c] + T[c] * mu);
+      const share = lum(total) / (mu * lum(s.sun));
+      expect(share, `muSun ${mu}`).toBeGreaterThan(0.05);
+      expect(share, `muSun ${mu}`).toBeLessThan(0.18);
+      expect(lum(E), 'mostly diffuse').toBeGreaterThan(lum(T.map((t) => t * mu)));
+      expect(total[0]).toBeGreaterThan(total[1]);
+      expect(total[1]).toBeGreaterThan(total[2]);
+    }
+  });
+
+  it('Titan: ground of albedo 0.15 draws darker than the sky over it; 300 m of air a light veil (Rayleigh alone gives about 4 % extinction there), 5 km one the ground still shows through', () => {
+    const d = sol('titan'), s = skyOf(d)!, R = d.radius;
+    for (const mu of [0.2, 0.5, 0.9, 1]) {
+      const E = skyLightOnGround(s, R, 0, mu), T = skyTransmission(s, R, 0, mu);
+      // Drawn units: lit ground LIGHT_UNIT * albedo * light / pi; the sky its sum times its gain.
+      const ground = [0, 1, 2].map((c) => (LIGHT_UNIT * 0.15 * (E[c] + T[c] * mu)) / Math.PI);
+      const sky = skyRadiance(s, R, 0, 0.5, mu, 0.5 * mu).map((x) => x * SKY_GAIN);
+      expect(lum(ground), `muSun ${mu}`).toBeLessThan(lum(sky));
+      // 5 km off: with the sun up a fair way (the probe's descent was at about 50 deg); a low sun leaves the ground too dim under the veil.
+      for (const [h, dist, minT, minShare] of [[120, 300, 0.95, 0.65], ...(mu >= 0.5 ? [[5000, 5000, 0.45, 0.1] as const] : [])] as const) {
+        const f = hazeFigures(d, h, mu, SKY_GAIN)!;
+        const Tv = [0, 1, 2].map((c) => Math.exp(-f.beta[c] * dist));
+        expect(Tv[1], `T at ${dist} m`).toBeGreaterThan(minT);
+        // What reaches the eye from the ground and from the air between, in luminance.
+        const seen = lum([0, 1, 2].map((c) => ground[c] * Tv[c]));
+        const add = lum([0, 1, 2].map((c) => 0.5 * (f.toSun[c] + f.away[c]) * (1 - Tv[c])));
+        const share = seen / (seen + add);
+        expect(share, `ground's share of the light at ${dist} m, muSun ${mu}`).toBeGreaterThan(minShare);
+      }
+    }
+  });
+
+  it('Earth by day keeps its blue sky (dimmed at most to half) and its sunlight; the sun reddens near the horizon', () => {
+    const d = sol('earth'), s = skyOf(d)!, R = d.radius;
+    for (const mu of [0.4, 0.7, 1]) {
+      const k = thickAirScale(s, R, 0, mu);
+      for (const x of k) expect(x).toBeGreaterThan(0.45);
+      expect(k[2]).toBeGreaterThanOrEqual(k[0]);
+    }
+    const noon = skyTransmission(s, R, 0, 1), low = skyTransmission(s, R, 0, 0.05);
+    expect(noon[1]).toBeGreaterThan(0.75);
+    expect(low[2] / low[0]).toBeLessThan(noon[2] / noon[0]);
   });
 });
