@@ -70,8 +70,11 @@ export function worksFor(kind?: BaseKind, size: 1 | 2 | 3 = 3): BaseWorks {
     w.cylinders = Math.min(4, w.cylinders + 2);
     if (size === 3) w.parts.add('cargo');
   } else if (kind === 'well') {
-    // A well head (docs/oceans.md 3.4; its own pieces, headframe and berms, come in stage O6): an ice works' tanks for the water pumped up.
+    // A well head (docs/oceans.md 3.4; its headframe, mains and tunnels: render/ocean/wellhead.ts): an ice works' tanks for the
+    // water pumped up; a caloric plant and radiators, no solar arrays (docs/oceans.md 12.5).
     w.spheres = Math.min(6, w.spheres + 2);
+    w.parts.delete('solar');
+    w.solar = 0;
   }
   return w;
 }
