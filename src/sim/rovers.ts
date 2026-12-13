@@ -77,7 +77,13 @@ export class Motorpool {
     if (c.landRefusal) return `${fs.name} never lands: a rover rides in a lander`;
     if (fs.ship.crashed) return `${fs.name} is a wreck`;
     const room = c.holdTonnes - cargo - this.tonnesAboard(fs.id);
-    if (room < roverTonnes(rc) - 1e-9) return `${fs.name}'s hold has ${Math.max(0, room).toFixed(1)} t free; a ${rc.name.toLowerCase()} takes ${roverTonnes(rc).toFixed(1)} t`;
+    if (room < roverTonnes(rc) - 1e-9) {
+      const other = this.tonnesAboard(fs.id);
+      const what = [cargo > 0.05 ? `${cargo.toFixed(1)} t of cargo` : '', other > 0.05 ? `${other.toFixed(1)} t of rovers` : ''].filter(Boolean).join(' and ');
+      const need = roverTonnes(rc) - Math.max(0, room);
+      return `${fs.name}'s hold has ${Math.max(0, room).toFixed(1)} t free of ${c.holdTonnes} t${what ? ` (${what} aboard)` : ''}; a ${rc.name.toLowerCase()} takes ${roverTonnes(rc).toFixed(1)} t.` +
+        (cargo > 0.05 ? ` Sell or unload ${need.toFixed(1)} t of cargo first (b: services)` : '');
+    }
     return null;
   }
 
