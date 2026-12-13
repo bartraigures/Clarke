@@ -88,6 +88,16 @@ export interface Air {
   R: number;
   mu: number;
   source: string;
+  /**
+   * Zonal wind (docs/atmospheres.md 1.6), as data: the air's speed along the
+   * parallels over and above the body's own turning, m/s at the equator,
+   * positive WITH the body's spin (a super-rotation, as Venus's, is
+   * positive), against height over the mean radius (km rows). Away from the
+   * equator it falls as cos(latitude) (the air turns as a solid shell at
+   * each height: Venus's cloud deck nearly does, to about 50 deg). Absent:
+   * still air turning with the ground (every world but Venus so far).
+   */
+  wind?: { h: number[]; u: number[]; source: string };
 }
 
 /**
@@ -186,6 +196,26 @@ const US76: [number, number, number][] = [
 ];
 
 type SolAir = (def: BodyDef) => Air;
+
+/**
+ * Venus's zonal wind, m/s at the equator by height (km): the super-rotation,
+ * westward with the planet's own slow retrograde turn (so positive here).
+ * Below the clouds from the Pioneer Venus probes and the VIRA composite
+ * (Schubert 1983): about 1 m/s at the ground, 30 at 20 km, 50 by 30 km;
+ * 66 to 69 m/s at 53 to 54 km, the mean drift of the two Vega balloons
+ * (1985) floating there; about 100 m/s at the cloud tops (65 to 70 km,
+ * cloud tracking); falling off above 80 km, where the day-to-night flow
+ * takes over (taken as 0 by 110 km). CHECK: the levels above 70 km are a
+ * rough mean of varying measurements.
+ */
+const VENUS_WIND = {
+  h: [0, 10, 20, 30, 40, 45, 50, 54, 60, 65, 70, 80, 90, 100, 110],
+  u: [1, 8, 30, 47, 56, 60, 64, 68, 86, 96, 100, 75, 35, 10, 0],
+  source: 'Pioneer Venus probes and VIRA (Schubert 1983); Vega balloons (Sagdeev et al. 1986); cloud tracking',
+};
+
+/** An air with a zonal wind table (VENUS_WIND's form: km rows) attached. */
+const withWind = (a: Air, w: { h: number[]; u: number[]; source: string }): Air => ({ ...a, wind: { h: w.h.map((x) => x * 1e3), u: [...w.u], source: w.source } });
 const SOL_AIRS: Record<string, SolAir> = {
   earth: (d) => tabulated({ id: 'earth', gas: 'air', M: 0.0289644, gamma: 1.4, R: d.radius, mu: d.mu, rows: US76, dh: 250, source: 'US Standard Atmosphere 1976' }),
   mars: (d) => hydrostatic({
@@ -193,11 +223,11 @@ const SOL_AIRS: Record<string, SolAir> = {
     T: profile([[-10, 222], [0, 214], [10, 205], [20, 196], [30, 186], [40, 176], [50, 166], [60, 157], [70, 149], [80, 142], [90, 136], [100, 132], [110, 135], [120, 150], [130, 170], [140, 185], [160, 200], [200, 210], [2000, 210]]),
     source: 'NASA Mars fact sheet; Mars-GRAM-like mean profile',
   }),
-  venus: (d) => hydrostatic({
+  venus: (d) => withWind(hydrostatic({
     id: 'venus', gas: 'co2', M: 0.04345, gamma: 1.25, R: d.radius, mu: d.mu, p0: 9.21e6, hBase: 0, hLo: -3e3, dh: 250,
     T: profile([[-3, 760], [0, 737], [10, 658], [20, 580], [30, 496], [40, 417], [50, 350], [55, 302], [60, 263], [65, 243], [70, 230], [80, 197], [90, 172], [100, 170], [120, 170], [140, 200], [160, 230], [200, 250], [3000, 250]]),
     source: 'NASA Venus fact sheet; VIRA',
-  }),
+  }), VENUS_WIND),
   titan: (d) => hydrostatic({
     id: 'titan', gas: 'n2', M: 0.0278, gamma: 1.4, R: d.radius, mu: d.mu, p0: 146700, hBase: 0, hLo: -2e3, dh: 500,
     T: profile([[-2, 95], [0, 93.6], [10, 86], [20, 79], [30, 74], [44, 70.4], [60, 76], [80, 100], [100, 125], [150, 155], [200, 172], [250, 186], [300, 180], [400, 170], [500, 160], [600, 150], [5000, 150]]),
@@ -332,12 +362,38 @@ export function expAir(o: { rho0: number; H: number; T?: number; M?: number; gas
   return finish({ id: 'exp', gas: o.gas ?? 'air', M: o.M ?? 0.029, gamma: 1.4, h0: 0, dh, lnRho, T, top: 0, R: o.R ?? 6.371e6, mu: o.mu ?? 3.986e14, source: 'exponential' });
 }
 
-/** The air's own velocity at r (relative to the body's centre, system axes): co-rotating with the body (w its angular velocity). No winds yet. */
-export function airVelocity(w: Vec3, r: Vec3, out: Vec3 = vec3()): Vec3 {
+/** The zonal wind at height h over the mean radius, m/s at the equator, positive with the body's spin (0: no wind table). */
+export function zonalWind(a: Air, h: number): number {
+  return a.wind ? interp(a.wind.h, a.wind.u, h) : 0;
+}
+
+/**
+ * The air's own velocity at r (relative to the body's centre, system axes):
+ * co-rotating with the body (w its angular velocity), plus the zonal wind
+ * of its air record (if any) along the parallels, u(h) cos(lat), in the
+ * sense of the body's spin.
+ */
+export function airVelocity(w: Vec3, r: Vec3, out: Vec3 = vec3(), air?: Air | null): Vec3 {
   out.x = w.y * r.z - w.z * r.y;
   out.y = w.z * r.x - w.x * r.z;
   out.z = w.x * r.y - w.y * r.x;
+  if (air?.wind) addWind(air, w, r, out);
   return out;
+}
+
+/**
+ * Add the zonal wind at r to `out` (an air velocity, system axes). The wind
+ * blows along w x r (the ground's own motion), at u(h) cos(lat) = u(h) |w x r| / (|w| |r|).
+ */
+export function addWind(air: Air, w: Vec3, r: Vec3, out: Vec3): void {
+  const ex = w.y * r.z - w.z * r.y, ey = w.z * r.x - w.x * r.z, ez = w.x * r.y - w.y * r.x;
+  const wm = Math.hypot(w.x, w.y, w.z), rm = Math.hypot(r.x, r.y, r.z);
+  if (!(wm > 0) || !(rm > 0)) return;
+  const u = zonalWind(air, rm - air.R);
+  if (u === 0) return;
+  // |w x r| / (|w| |r|) is cos(lat); dividing the vector by |w| |r| gives the direction times cos(lat).
+  const k = u / (wm * rm);
+  out.x += ex * k; out.y += ey * k; out.z += ez * k;
 }
 
 // =====================================================================

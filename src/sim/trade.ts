@@ -346,6 +346,15 @@ const SOL_TABLE: Record<string, { env: Environment; dev: number; a: Affinities }
   midbay: { env: 'luna', dev: 0.45, a: {
     water: 0.7, caloric: 0.6, structural: 0.7, alloys: 0.1, rareearths: 0, fissiles: -0.3, food: -0.7,
     machinery: -0.6, instruments: -0.6, medicines: -0.6, seedstock: -0.3, finegoods: -0.5, art: -0.3, specimens: 0.5 } },
+  // Leeway Float, the floating station in Venus's clouds (sim/aerostat.ts; sol.ts SOL_FLOATS). Its works
+  // crack the air: carbon (fibre, block and graphite) and sulphur for building stock, oxygen and nitrogen
+  // for its own envelope; its laboratories sell cloud and sky samples. Venus is bone dry: water, the
+  // landers' reaction mass, is dearer here than anywhere in Sol, and food and machinery come up from below
+  // the sky's edge. (Breathable gas would be its best export, but the market has no good for gases apart
+  // from water: Water & Volatiles is both, and this station must buy water.)
+  leeway: { env: 'hot', dev: 0.4, a: {
+    water: -0.95, caloric: -0.3, structural: 0.75, alloys: -0.2, rareearths: -0.3, fissiles: -0.4, food: -0.8,
+    machinery: -0.7, instruments: -0.4, medicines: -0.5, seedstock: -0.5, finegoods: -0.2, art: -0.3, specimens: 0.6 } },
   // Mars: mines, ice and reactors; a frontier town short of comforts.
   marsroads: { env: 'mars', dev: 0.6, a: {
     water: 0.6, caloric: -0.4, structural: 0.2, alloys: 0.7, rareearths: 0.8, fissiles: 0.6, food: -0.7,

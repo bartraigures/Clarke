@@ -13,6 +13,7 @@ import {
   type Contact, type Gear, type Ground, type Landed, type Touchdown,
 } from './surface';
 import { judgeLanding } from './landings';
+import { TORCH_ON_DECK, deckOf, groundCeiling } from './aerostat';
 import {
   PUSH_WINDOW, clampRefusal, gatedThrust, judgeClamp, pushPhase, moveRock, pushDirection, pushGate, pushRule, pushWindow, rockMass,
   pushBudget, rehomeRock, type Grapple, type PushBudget, type PushDirName, type PushGate, type PushReport,
@@ -773,9 +774,21 @@ export class Ship {
     this.dvSpent = 0;
   }
 
-  /** The ground of the body she is near, if it is known. */
+  /**
+   * The frame her parent's ground is in: the parent itself, or a view of it
+   * turning with a floating station's deck (sim/aerostat.ts deckBody), so the
+   * surface code lands her on the deck as on a pad. main.ts sets it.
+   */
+  frameOf: (body: Body) => Body = (b) => b;
+
+  /** Her parent as the ground code sees it (frameOf). */
+  get surf(): Body {
+    return this.frameOf(this.parent);
+  }
+
+  /** The ground of the body she is near, if it is known (in its surface frame, surf). */
   get ground(): Ground | null {
-    return this.groundOf(this.parent);
+    return this.groundOf(this.surf);
   }
 
   /** What she would stand on: her legs, or with them stowed her drive bell. */
@@ -1102,9 +1115,9 @@ export class Ship {
 
   /** Height of her lowest end (tail or nose tip) over the ground, m; Infinity when well clear of any relief. */
   groundClearance(ground: Ground): number {
-    const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
-    if (rm - this.parent.def.radius > GROUND_CEILING) return Infinity;
-    const f = bodyFrame(this.parent, this.t);
+    const rm = Math.hypot(this.r.x, this.r.y, this.r.z), surf = this.surf;
+    if (rm - this.parent.def.radius > groundCeiling(surf, GROUND_CEILING)) return Infinity;
+    const f = bodyFrame(surf, this.t);
     const nose = noseOf(this.q);
     let lo = Infinity;
     for (const k of [-this.gearNow.foot, this.noseReach]) {
@@ -1122,12 +1135,12 @@ export class Ship {
 
   /** In free flight or under a planned burn over known ground: has she met it? If so, judge the touchdown. */
   private checkGround(ground: Ground): void {
-    const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
-    if (rm - this.parent.def.radius > GROUND_CEILING) return;
+    const rm = Math.hypot(this.r.x, this.r.y, this.r.z), surf = this.surf;
+    if (rm - this.parent.def.radius > groundCeiling(surf, GROUND_CEILING)) return;
     const gear = this.gearNow;
-    const cs = contactState(this.parent, this.t, this.r, this.v, this.q, this.w, ground, gear);
+    const cs = contactState(surf, this.t, this.r, this.v, this.q, this.w, ground, gear);
     const nose = noseOf(this.q);
-    const f = bodyFrame(this.parent, this.t);
+    const f = bodyFrame(surf, this.t);
     const reach = this.noseReach;
     const P = vec3(this.r.x + nose.x * reach, this.r.y + nose.y * reach, this.r.z + nose.z * reach);
     const tip = latLon(toFixedAxes(f, P));
@@ -1144,7 +1157,9 @@ export class Ship {
     if (tipH < cs.height) {
       td = { kind: 'crash', site: null, pad: null, damage: 1, impact: Math.hypot(Math.max(0, cs.down), 0.5 * cs.side), reason: 'came down nose first' };
     } else {
-      td = this.judge(cs, this.parent, gear);
+      td = this.judge(cs, surf, gear);
+      // A floating station's deck takes reaction-drive landers only (sim/aerostat.ts deckRefusal).
+      if (deckOf(surf) && !this.fixedThrust && td.kind !== 'crash') td = { ...td, kind: 'crash', damage: 1, reason: TORCH_ON_DECK };
       if (this.noLanding && td.kind !== 'crash') td = { ...td, kind: 'crash', damage: 1, reason: 'came down on a hull never built to stand on a world, and broke her spine' };
       if (!this.gear && td.kind !== 'crash') {
         const damage = Math.min(1, td.damage + 0.5);
@@ -1174,7 +1189,9 @@ export class Ship {
       return;
     }
     this.hull = Math.max(0, this.hull - td.damage);
-    this.land((td.anchored ? settleSquare : settle)(this.parent, this.t, this.r, this.q, ground, gear));
+    const at = (td.anchored ? settleSquare : settle)(surf, this.t, this.r, this.q, ground, gear);
+    const deck = deckOf(surf);
+    this.land(deck ? { ...at, deck: deck.def.id } : at);
   }
 
   /**
@@ -1225,7 +1242,7 @@ export class Ship {
       this.version++;
       return;
     }
-    this.land(settleNose(this.parent, this.t, this.r, this.q, ground, this.noseReach));
+    this.land(settleNose(this.surf, this.t, this.r, this.q, ground, this.noseReach));
   }
 
   /**
@@ -1236,7 +1253,7 @@ export class Ship {
    * speed is a few cm/s a hard arrival can send her off it altogether.
    */
   private rebound(ground: Ground, lat: number, lon: number, td: Touchdown): void {
-    const f = bodyFrame(this.parent, this.t);
+    const f = bodyFrame(this.surf, this.t);
     const n = fromFixedAxes(f, groundNormal(ground, lat, lon));
     const wr = { x: f.w.y * this.r.z - f.w.z * this.r.y, y: f.w.z * this.r.x - f.w.x * this.r.z, z: f.w.x * this.r.y - f.w.y * this.r.x };
     const rel = { x: this.v.x - wr.x, y: this.v.y - wr.y, z: this.v.z - wr.z };
@@ -1270,7 +1287,7 @@ export class Ship {
   /** Leave the ground: free flight from where she stands, with the ground's motion plus `rise` m/s straight up. */
   liftOffNow(rise = 0): void {
     if (!this.landed || this.crashed) return;
-    const s = liftOff(this.parent, this.landed, this.t, rise);
+    const s = liftOff(this.surf, this.landed, this.t, rise);
     Object.assign(this.r, s.r);
     Object.assign(this.v, s.v);
     this.q = s.q;
@@ -1306,7 +1323,7 @@ export class Ship {
 
   /** While landed the ground carries the ship. */
   private carryLanded(): void {
-    const s = landedState(this.parent, this.landed!, this.t);
+    const s = landedState(this.surf, this.landed!, this.t);
     Object.assign(this.r, s.r);
     Object.assign(this.v, s.v);
     this.q = s.q;
@@ -1685,7 +1702,7 @@ export class Ship {
     else if (this.armed && this.node) tMax = Math.min(tMax, Math.max(this.t + 1e-6, this.burnStart()));
     const ground = this.ground;
     const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
-    const clearance = rm - this.parent.def.radius > GROUND_CEILING ? null : ground ? this.groundClearance(ground) : heightOver(this.parent.def, this.r);
+    const clearance = rm - this.parent.def.radius > groundCeiling(this.surf, GROUND_CEILING) ? null : ground ? this.groundClearance(ground) : heightOver(this.parent.def, this.r);
     const t0 = this.t;
     const dt = airGridStep(ctx, c.att, c.push, this.r, this.v, this.t, tMax, s0, { clearance, powered: this.free && (c.main > 0 || c.rcs > 0) });
     this.t = t0 + dt;

@@ -23,6 +23,7 @@ import {
 import type { Body } from './system';
 import { rockGround, rockRange } from './rockground';
 import { withSite } from './apollo11';
+import { deckOf, judgeDeck } from './aerostat';
 import { SUTTON_GRAVES, airOf, density, steadyLimit, suttonGraves } from './aero';
 import { attachHeightMap, descentOptions, groundFor, isLumpy, judgeTouchdown, landability, surfaceAt, terrainRangeOf, type AirRating, type Landability, type SurfaceInfo } from './worldground';
 
@@ -120,6 +121,7 @@ export function surfaceInfo(def: BodyDef): ((lat: number, lon: number) => Surfac
  * the ground's nature (the sea and molten rock are lost, steep slopes topple).
  */
 export function judgeLanding(c: Contact, body: Body, gear: Gear = PACKET_GEAR): Touchdown {
+  if (deckOf(body)) return judgeDeck(c, body, gear); // a floating station's deck frame (sim/aerostat.ts)
   const def = body.def;
   if (isLumpy(def)) return judgeRock(c, body, gear);
   const info = surfaceInfo(def);

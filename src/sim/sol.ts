@@ -55,8 +55,32 @@ export interface BodyDef {
   frame?: number;
   /** Ring system: its extent, m. The profile is public/data/rings_<id>.json; photometry and shadows in src/sim/rings.ts. */
   rings?: { inner: number; outer: number };
-  /** For a station: which of the station designs it is built to. Default 'drum'. */
-  design?: 'drum' | 'spine' | 'truss' | 'needle';
+  /** For a station: which of the station designs it is built to. Default 'drum'. 'aerostat': a floating station (src/sim/aerostat.ts; `float` holds its figures). */
+  design?: 'drum' | 'spine' | 'truss' | 'needle' | 'aerostat';
+  /**
+   * A floating station (design 'aerostat', src/sim/aerostat.ts): it rides
+   * its parent's air, not Kepler rails, so it has no `elements` and is not a
+   * System body. lat, lon: where it floats (body-fixed degrees; lon at J2000,
+   * advancing with the wind); tonnes: everything it weighs (structure,
+   * envelope skins, frame, gondola, tethers, deck, stores), not the lifting
+   * gas; envelopes: `count` spheres of `radius` m, their centres on a ring
+   * of radius `ring` m round the station's axis, tied by a truss ring at
+   * their centres. Where it floats follows from those and the air. deck: the
+   * landing deck hung on tethers from the truss ring's nodes (between the
+   * envelopes), under the open middle of the ring, `drop` m below the
+   * envelopes' centres; its radius and pads (centres from the deck's
+   * centre). keepOut: margins round the envelopes and the tethers, m, that
+   * the landing and climbing autopilots keep out of (sim/aerostat.ts).
+   */
+  float?: {
+    lat: number;
+    lon: number;
+    tonnes: number;
+    envelopes: { count: number; radius: number; ring: number };
+    deck: { drop: number; radius: number; pads: { id: string; east: number; north: number; radius: number }[] };
+    keepOut: { envelope: number; tether: number };
+    blurb: string;
+  };
   /** Tilt of the spin axis from the ecliptic pole, degrees. */
   tilt?: number;
   /**
@@ -209,4 +233,29 @@ export const SOL: BodyDef[] = [
     elements: moon(60000, 0.001, 5.145, 150, 0, 125.08) },
   { id: 'halcyon', name: 'Indiaman Halcyon', kind: 'station', parent: 'earth', mu: 0, radius: 150, design: 'needle', color: 0xc8ccd0,
     elements: moon(90000, 0.001, 5.145, 260, 0, 125.08) },
+];
+
+/**
+ * Floating stations (src/sim/aerostat.ts): they ride the air, not Kepler
+ * rails, so they are kept out of SOL (the System's bodies). Venus first
+ * (docs/giants.md G5, the owner's order: "Venus first, then the gas giants").
+ *
+ * Leeway Float. Leeway is the drift a vessel makes sideways before the wind,
+ * and a float is a moored landing stage that boats come alongside: this one
+ * is a landing stage that makes leeway all the way round Venus. 120,000 t
+ * under six 500 m envelopes of breathable air (which lifts in Venus's carbon
+ * dioxide), any five of which keep her up; it floats near 55 km, about half
+ * a bar and 300 K, on the equator. Its deck hangs on tethers 400 m below the
+ * envelopes, under the open middle of their ring: landers come straight
+ * down onto it and go straight up, their exhaust touching nothing.
+ */
+export const SOL_FLOATS: BodyDef[] = [
+  { id: 'leeway', name: 'Leeway Float', kind: 'station', parent: 'venus', mu: 0, radius: 790, design: 'aerostat', color: 0xe8e4da,
+    float: {
+      lat: 0, lon: 0, tonnes: 120_000,
+      envelopes: { count: 6, radius: 250, ring: 540 },
+      deck: { drop: 650, radius: 120, pads: [{ id: '1', east: -45, north: 0, radius: 32 }, { id: '2', east: 45, north: 0, radius: 32 }] },
+      keepOut: { envelope: 100, tether: 30 },
+      blurb: 'Floating station in Venus\'s cloud deck, 54 km up, drifting west with the wind. Nitrogen and oxygen cracked from the air, carbon and sulphur; water is dear.',
+    } },
 ];

@@ -44,6 +44,7 @@ import { heritageRefusal } from './apollo11';
 import { clampRefusal } from './grapple';
 import { AIR_RULES, G0, MATERIALS, SUTTON_GRAVES, airOf, density } from './aero';
 import { gridEnd } from './airflight';
+import { baseOf, deckOf, deckRefusal } from './aerostat';
 
 const STEFAN = 5.670374e-8;
 import { airSeverity, type AirRating } from './worldground';
@@ -173,6 +174,13 @@ const EQUATORIAL = 0.2 * Math.PI / 180;
 export const TRACK_MISS = 2000;
 /** The largest plane change the autopilot will plan to bring a ground track over a point (not a base: any for those), rad. */
 const MAX_PLANE_CHANGE = 10 * Math.PI / 180;
+/**
+ * From a floating station's deck (sim/aerostat.ts) the climb's pitch schedule
+ * runs this far over the deck before the burn takes over, m (from the ground,
+ * ENTRY.turnTop's 10 km): she starts in air as thick as a low Earth sky but
+ * slow, and must be well up and over before the burn's steering can take her.
+ */
+export const DECK_TURN_TOP = 35e3;
 /** Default height of the orbit the ascent makes for, m above the mean radius (at least 10 km above the safe height). */
 export const ASCENT_HEIGHT = 50e3;
 
@@ -190,11 +198,15 @@ const mul = (a: Vec3, k: number) => vec3(a.x * k, a.y * k, a.z * k);
 /** Where a target is, and what to call it. */
 export function resolveTarget(target: SurfaceTarget, body: Body, ship: Ship): { aim: Aim; name: string } {
   if (target.kind === 'pad') {
-    const s0 = siteById(target.site);
+    // A floating station's deck (sim/aerostat.ts): its site, in the deck frame `body` turns with.
+    const deck = deckOf(body);
+    const s0 = deck && deck.site.id === target.site ? deck.site : siteById(target.site);
     const site = s0 && s0.body === body.def.id ? s0 : undefined;
     const pad = site?.pads.find((p) => p.id === target.pad);
     if (!site || !pad) throw new Error(`No pad ${target.pad} at ${target.site} on ${body.def.name}`);
-    return { aim: aimAtPad(site, pad), name: `${site.name} pad ${pad.id}` };
+    // A deck: the airbrake's gate above the station's keep-out volume, then straight down the open column.
+    const aim = aimAtPad(site, pad);
+    return { aim: deck && site === deck.site ? { ...aim, gate: deck.gate, column: deck.column } : aim, name: `${site.name} pad ${pad.id}` };
   }
   const ground = ship.groundOf(body);
   const aim = ground ? aimAt(target.lat, target.lon, ground) : { lat: target.lat, lon: target.lon, groundRadius: body.def.radius };
@@ -303,12 +315,13 @@ export class SurfacePilot {
    */
   static land(ship: Ship, body: Body, target: SurfaceTarget): SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
-    if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
+    if (ship.parent !== baseOf(body)) throw new Error(`Not near ${body.def.name}`);
     if (ship.landed) throw new Error('Already down: lift off first');
     if (ship.docked) throw new Error('Undock first');
     if (ship.noLanding) throw new Error(ship.noLanding);
     if (ship.carrying) throw new Error(cradleRefusal(ship.carrying, 'a landing'));
-    const refused = autopilotRefusal(body, ship.accel, ship.airRating);
+    const deck = deckOf(body);
+    const refused = deck ? deckRefusal(ship, deck) : autopilotRefusal(body, ship.accel, ship.airRating);
     if (refused) throw new Error(refused);
     const ground = ship.groundOf(body);
     if (!ground) throw new Error(`No ground model for ${body.def.name}`);
@@ -435,7 +448,7 @@ export class SurfacePilot {
    */
   static clamp(ship: Ship, body: Body, target: { lat: number; lon: number }, line: 'radial' | 'axis' = 'radial'): SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
-    if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
+    if (ship.parent !== baseOf(body)) throw new Error(`Not near ${body.def.name}`);
     if (ship.landed?.clamped) throw new Error('Already clamped on: let go first (u)');
     if (ship.landed) throw new Error('Standing on her legs: lift off first, then come down nose first');
     if (ship.docked) throw new Error('Undock first');
@@ -457,10 +470,11 @@ export class SurfacePilot {
   /** Climb to a round orbit `height` above the mean radius (from the ground, or as an abort from low flight). */
   static ascend(ship: Ship, body: Body, height = ASCENT_HEIGHT): SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
-    if (ship.parent !== body) throw new Error(`Not near ${body.def.name}`);
+    if (ship.parent !== baseOf(body)) throw new Error(`Not near ${body.def.name}`);
     if (ship.docked) throw new Error('Undock first');
     if (ship.carrying) throw new Error(cradleRefusal(ship.carrying, 'a lift-off'));
-    const refused = autopilotRefusal(body, ship.accel, ship.airRating);
+    const deck = deckOf(body);
+    const refused = deck ? deckRefusal(ship, deck) : autopilotRefusal(body, ship.accel, ship.airRating);
     if (refused) throw new Error(refused.replace('fly her down by hand', 'fly her up by hand'));
     if (anchorsHold(body.def)) {
       // A small rock: up her own axis clear of its long ends, then round into an orbit (rockpilot.ts).
@@ -511,9 +525,11 @@ export class SurfacePilot {
       const air = airOf(body.def)!;
       const mat = MATERIALS[ship.skinOf('nose')];
       const heat = { air, k: SUTTON_GRAVES[air.gas], rn: ship.aero.rn.nose, qMax: ENTRY.climbHeat * mat.eps * STEFAN * Math.pow(Math.min(mat.Tmax, 1800), 4) };
-      p.airAscent = { body, normal: pa.normal, radius: pa.radius, groundRadius, rise: 400, kick: AIR_KICK, gMax: ENTRY.gLimit, heat };
+      // From a floating station's deck: straight up the open column, clear of its keep-out volume, before pitching over.
+      p.airAscent = { body, normal: pa.normal, radius: pa.radius, groundRadius, rise: deck ? Math.max(400, deck.gate) : 400, kick: AIR_KICK, gMax: ENTRY.gLimit, heat };
       // Deep air (Titan): up through the thick of it no faster than her terminal speed, nose first.
       if (deepAir(body)) p.airAscent.deep = { k: ship.aero.noseSub / (2 * ship.airMass), cap: DEEP.climbCap, top: heightOfDensity(air, DEEP.climbRho) };
+      if (deck) p.airAscent.turnTop = DECK_TURN_TOP;
       p.name = `orbit ${(h / 1e3).toFixed(0)} km`;
       if (ship.landed) {
         ship.controls.main = 1;
@@ -768,7 +784,7 @@ export class SurfacePilot {
       // Deep air, slow: the glide law every tick (entry.ts glideSteer), in place of the predictor.
       const glide = deep && !!air && V < ENTRY.vLate;
       if (glide) {
-        const stop = gear.foot + brakeHeight(Math.max(0, -air!.vUp), Math.min(len(air!.accel), 3 * (body.def.mu / (rm * rm))), ENTRY.brakeShare * ship.accelNow - body.def.mu / (rm * rm));
+        const stop = gear.foot + brakeHeight(Math.max(0, -air!.vUp), Math.min(len(air!.accel), 3 * (body.def.mu / (rm * rm))), ENTRY.brakeShare * ship.accelNow - body.def.mu / (rm * rm), aim.gate);
         const gl = glideSteer(body, aim, this.entryVehicle().ctx.air, s, air!.accel, Math.min(stop, 2000));
         run.bank.cmd = gl.sigma;
         run.bank.solved = ship.t;
@@ -788,7 +804,7 @@ export class SurfacePilot {
       const aD = air ? len(air.accel) : 0;
       if (air && (aD <= 1.05 * g || hFeet < 3000)) {
         const fall = Math.max(0, -air.vUp);
-        if (hFeet <= brakeHeight(fall, Math.min(aD, 3 * g), ENTRY.brakeShare * ship.accelNow - g)) {
+        if (hFeet <= brakeHeight(fall, Math.min(aD, 3 * g), ENTRY.brakeShare * ship.accelNow - g, aim.gate)) {
           this.phase = 'airbrake';
           ship.setTrim(null);
           ship.setFree(true);

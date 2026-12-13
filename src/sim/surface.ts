@@ -657,6 +657,12 @@ export interface Landed {
    * to her origin) and `height` the distance from the pads to her origin.
    */
   clamped?: boolean;
+  /**
+   * On a floating station's deck (sim/aerostat.ts): its id. lat and lon are
+   * then in the deck frame (aerostat.ts deckBody), which carries her round
+   * with the station.
+   */
+  deck?: string;
 }
 
 /** Ship axes for standing upright: nose (x) up, port (y) east, roof (z) north. */
@@ -888,6 +894,18 @@ export interface Aim {
   lat: number;
   lon: number;
   groundRadius: number;
+  /**
+   * Through air (entry.ts): the airbrake's gate over the aim, m (default
+   * ENTRY.gate). A floating station's deck sets it above its keep-out
+   * volume (sim/aerostat.ts), so the last of the way down is straight down.
+   */
+  gate?: number;
+  /**
+   * With `gate`: the radius, m, of the open column over the aim. The
+   * terminal descent goes no lower than the gate while she is further off
+   * the aim than this (she crosses over to it first, then comes down).
+   */
+  column?: number;
 }
 
 export const aimAt = (lat: number, lon: number, ground: Ground): Aim => ({ lat, lon, groundRadius: ground(lat, lon) });
@@ -1109,7 +1127,10 @@ export function guideDescent(p: DescentPlan, phase: DescentPhase, s: GuideState,
     // Across: fly to the aim no faster than can be stopped, at half the side
     // push available, in the distance left; then hold over it.
     const off = Math.hypot(x.x, x.y);
-    const vAcross = Math.min(0.15 * off, Math.sqrt(2 * 0.5 * aSide * off), 30);
+    // Down an open column (Aim.column) she starts high, a long way above the aim: the across
+    // loop is softened there (gain and time constant), so her slow-turning nose cannot set it swinging.
+    const col = p.aim.column !== undefined;
+    const vAcross = Math.min((col ? 0.06 : 0.15) * off, Math.sqrt(2 * 0.5 * aSide * off), col ? 12 : 30);
     const wantE = off > 1e-6 ? (-x.x / off) * vAcross : 0, wantN = off > 1e-6 ? (-x.y / off) * vAcross : 0;
     const herr = Math.hypot(wantE - u.x, wantN - u.y);
     // Down: quick high up, gentle low down, never slower than 0.8 m/s; low
@@ -1117,9 +1138,12 @@ export function guideDescent(p: DescentPlan, phase: DescentPhase, s: GuideState,
     // so she arrives over the spot before she arrives on the ground.
     const law = Math.max(0.8, Math.min(hgt / 6, Math.sqrt(2 * 1.2 * hgt), 40));
     const slack = Math.max(0, off - (3 + 0.3 * hgt)) / 10 + Math.max(0, herr - (0.3 + 0.05 * hgt)) / 1;
-    const vz = -law * (hgt > 150 ? 1 : 1 / (1 + 3 * slack));
+    let vz = -law * (hgt > 150 ? 1 : 1 / (1 + 3 * slack));
+    // An open column over the aim (a floating station's deck, Aim.column): over to it at the gate's height before coming down it.
+    if (p.aim.column !== undefined && p.aim.gate !== undefined && off > p.aim.column) vz = clamp((p.aim.gate - hgt) / 4, -law, 5);
     const aZ = g0 + (vz - u.z) / 1.5;
-    let aE = (wantE - u.x) / 3, aN = (wantN - u.y) / 3;
+    const tau = col ? 6 : 3;
+    let aE = (wantE - u.x) / tau, aN = (wantN - u.y) / tau;
     const aH = Math.hypot(aE, aN);
     if (aH > aSide) { aE *= aSide / aH; aN *= aSide / aH; }
     // In air: what the air already pushes is taken off what the drive must give.

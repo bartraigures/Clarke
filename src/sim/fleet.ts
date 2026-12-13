@@ -393,6 +393,7 @@ export class Fleet {
     this.put(cockpit, b, to.cls);
     this.put(other, a, from.cls);
     other.groundOf = cockpit.groundOf;
+    other.frameOf = cockpit.frameOf;
     other.obstacle = cockpit.obstacle;
     other.judge = cockpit.judge;
     from.ship = other;
@@ -497,6 +498,7 @@ export class Fleet {
     Fleet.dockAt(s, station, port);
     const cockpit = this.cockpit;
     s.groundOf = cockpit.groundOf;
+    s.frameOf = cockpit.frameOf;
     s.obstacle = cockpit.obstacle;
     s.judge = cockpit.judge;
     fitClass(s, c);
@@ -1100,6 +1102,7 @@ export class Fleet {
         ship = new Ship(this.body(s.parent), { ...s.el }, s.t);
         ship.restore(s, this.body);
         ship.groundOf = cockpit.groundOf;
+        ship.frameOf = cockpit.frameOf;
         ship.obstacle = cockpit.obstacle;
         ship.judge = cockpit.judge;
       }
