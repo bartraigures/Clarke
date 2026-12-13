@@ -31,3 +31,13 @@ domain:
 The particle albedos and colours per ring region in the same file are the
 game's choice, guided by published ring photometry; they are not measurements
 from these datasets.
+
+`titan_units.bin` and `titan_units.json` (Titan's geomorphological units and
+its seas and lakes, 16 pixels per degree) are derived by `tools/titan/build.mjs`
+from the global geomorphologic map of **Lopes et al. (2020)**, "A global
+geomorphologic map of Saturn's moon Titan", Nature Astronomy 4, 228-233;
+dataset on Mendeley Data, DOI 10.17632/f6jrtyfp66.2. Licensed
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Which of the mapped
+lake basins hold liquid, and at what level, was decided by the game from the
+latitude and the measured topography of Corlies et al. (2017), DOI
+10.7298/m4dv-gv95 (CC0); see the script.

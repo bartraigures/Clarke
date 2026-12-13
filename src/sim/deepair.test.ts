@@ -10,7 +10,9 @@ import { SOL, type BodyDef } from './sol';
 import { System, type Body } from './system';
 import { SHIP_CLASSES, applyClassLoad, fitClass, type ShipClass } from './shipclass';
 import { SurfacePilot, autopilotRefusal, choosePad } from './surfacepilot';
-import { airLimits, generatedGround, registerSites, sitesOn } from './landings';
+import { HEIGHT_MAP_BODIES, airLimits, generatedGround, heightMapGround, registerSites, sitesOn } from './landings';
+import { installedHeightMap, installedUnitMap } from './testmaps';
+import { UNIT_MAP_BODIES } from './liquid';
 import { airSeverity, systemSites } from './worldground';
 import { DEEP, captureHeight, deepAir, deepClimbNeed, entryCheck, trimAlpha } from './entry';
 import { AIR_RULES, airOf, density } from './aero';
@@ -36,7 +38,10 @@ function shipOver(body: Body, lat: number, lon: number, height: number, ahead: n
   fitClass(ship, cls);
   const n = vec3(v.x / vc, v.y / vc, v.z / vc), ru = vec3(r.x / ro, r.y / ro, r.z / ro), side = cross(ru, n);
   ship.q = qFromAxes(n, side, cross(n, side));
-  const ground = generatedGround(body.def);
+  // A height-map body (Titan) on its measured ground and seas, as main.ts builds it; others their generated ground.
+  const ground = HEIGHT_MAP_BODIES.has(body.def.id)
+    ? heightMapGround(body.def, installedHeightMap(body.def.id), UNIT_MAP_BODIES.has(body.def.id) ? installedUnitMap(body.def.id) : undefined)
+    : generatedGround(body.def);
   ship.groundOf = (b) => (b === body ? ground : null);
   return ship;
 }
@@ -60,10 +65,10 @@ function sol() {
 }
 
 /** From Titan's parking orbit (the site a radian ahead) to Marline Hard's first free pad. */
-function landOnTitan(frame = 1, cls: ShipClass = SHIP_CLASSES.lighter, tonnes = 0) {
+function landOnTitan(frame = 1, cls: ShipClass = SHIP_CLASSES.lighter, tonnes = 0, which = 0) {
   const sys = sol();
   const titan = sys.get('titan');
-  const site = sitesOn('titan')[0];
+  const site = sitesOn('titan')[which];
   const ship = shipOver(titan, site.lat, site.lon, airLimits(titan.def)!.orbit + 20e3, -1.0, T0, cls);
   if (cls === SHIP_CLASSES.lighter) applyClassLoad(ship, cls, tonnes);
   const pad = choosePad(site, ship, titan)!;
@@ -147,6 +152,21 @@ describe('the Lighter through Titan\'s deep, slow air', () => {
     ship.dvSpent = ship.dvCapacity - 3000;
     expect(() => SurfacePilot.ascend(ship, titan)).toThrow(/Not enough propellant to reach orbit.*deep air/);
     expect(ship.landed).toBeTruthy();
+  }, 120000);
+
+  it('the Packet comes down at Foreshore Staithe by Ligeia Mare (74 N) from an orbit that passes over it, and climbs back out', () => {
+    const { ship, titan, site, off, pilot } = landOnTitan(16, SHIP_CLASSES.packet, 0, 1);
+    report(`Packet at ${site.name}: ${off.toFixed(1)} m off the pad, ${pilot.failed || 'ok'}`);
+    expect(site.name).toBe('Foreshore Staithe');
+    expect(pilot.failed).toBe('');
+    expect(ship.touchdown?.kind).toBe('pad');
+    expect(off).toBeLessThan(50);
+    expect(ship.hull).toBe(1);
+    const up = SurfacePilot.ascend(ship, titan);
+    const f = fly(ship, up, 6 * 3600, 4);
+    expect(f.finite).toBe(true);
+    expect(up.failed).toBe('');
+    expect(periapsis(ship.el) - titan.def.radius).toBeGreaterThan(airOf(titan.def)!.top);
   }, 120000);
 
   it('the Packet comes down on her drive and climbs back out through the air, unhurt', () => {

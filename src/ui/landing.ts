@@ -140,6 +140,7 @@ export function createLandingDisplay() {
           `across ${ok(!low || h.vHoriz <= TOUCHDOWN.side, `${h.vHoriz.toFixed(1)} m/s`)} to ${h.track.toFixed(0).padStart(3, '0')}°   tilt ${ok(h.tilt <= TOUCHDOWN.tilt * 180 / Math.PI, `${h.tilt.toFixed(1)}°`)}`,
           `impact ${fmtS(h.timeToImpact)}   burn ${h.burnIn <= 0 ? '<b>NOW</b>' : `in ${fmtS(h.burnIn)}`} (${fmtM(h.burnHeight)})`,
           near ? `${near.site.name}${near.pad ? ` pad ${near.pad.id}` : ''}  ${fmtM(near.range)}  brg ${near.bearing.toFixed(0).padStart(3, '0')}°` : 'no landing field near: open ground',
+          ...(h.material ? [`below: ${h.material === 'sea' || h.material === 'water' ? ok(false, '<b>SEA</b>: no landing on liquid') : h.material}`] : []),
           `drive <b>${(f.throttle * 100).toFixed(0)}%</b> (${driveVsWeight(f.accel, f.g)})   gear ${f.gear ? 'down' : '<b>UP</b>'}   hold ${f.hold ? 'on' : '<b>OFF</b>'}`,
           `takes ${TOUCHDOWN.down} m/s down, ${TOUCHDOWN.side} across, ${(TOUCHDOWN.tilt * 180 / Math.PI).toFixed(0)}°`,
         ];

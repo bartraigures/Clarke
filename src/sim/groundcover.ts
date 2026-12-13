@@ -30,6 +30,7 @@
 // Units: metres, kelvin; colours linear rgb.
 import type { BodyDef } from './sol';
 import { airClassOf, worldOf } from './worldground';
+import { liquidFor } from './liquid';
 
 export type CoverKind = 'vegetated' | 'tundra' | 'arid' | 'frozen' | 'barren';
 
@@ -126,6 +127,13 @@ function makeCover(def: BodyDef): GroundCover | null {
         tints: { lush: [1.08, 1.0, 0.9], dry: [1.22, 1.08, 0.88], soil: [0.85, 0.8, 0.76], rock: [0.78, 0.76, 0.75] },
       };
     case 'ice':
+      // Cold enough for methane and ethane to rain and pool (sim/liquid.ts liquidFor: Titan's 94 K): no water snow
+      // falls; the air's organic haze settles as dark sediment, worked by wind into sand sheets and dunes, over icy
+      // bedrock (the rock tint) that shows pale where it stands out.
+      if (liquidFor(T) === 'hydrocarbon') return {
+        ...base, kind: 'arid', cover: 0.6, dry: 0.45, contrast: 1.3, vary: 0.8,
+        tints: { lush: [1.02, 0.96, 0.88], dry: [1.1, 1.0, 0.86], soil: [0.82, 0.78, 0.74], rock: [1.08, 1.08, 1.1] },
+      };
       // Snow fields, older glazed or dirty snow, wind-scoured ice, dark rock showing through.
       return {
         ...base, kind: 'frozen', cover: 0.65, dry: 0.4, contrast: 1.3, vary: 0.7,

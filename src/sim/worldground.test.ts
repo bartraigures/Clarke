@@ -9,14 +9,15 @@ import { AU, SOL, type BodyDef } from './sol';
 import { buildStarSystem } from './starsystem';
 import type { Catalogue } from './stars';
 import { System, type Body } from './system';
-import { installedHeightMap } from './testmaps';
+import { installedHeightMap, installedUnitMap } from './testmaps';
+import { UNIT_MAP_BODIES } from './liquid';
 import {
   PACKET_GEAR, TOUCHDOWN, aimAtPad, contactState, fixedDir, guideAscent, guideDescent, inertialToFixed, latLon,
   HEIGHT_MAP_TERRAIN, minSafeOrbitHeight, noseOf, padLatLon, planAscent, pointFrame, settle, liftOff, toLocal, levelledFor, meshGroundRadius,
   type AscentPhase, type Aim, type DescentPhase, type Ground,
 } from './surface';
 import {
-  BASE_KEEPOUT, LATTICE_SPACING, attachHeightMap, descentOptions, SITE_MAX_LAT, globeFactors, globeVertexRadius, groundFor, judgeTouchdown, landability, latticePatch,
+  BASE_KEEPOUT, LATTICE_SPACING, attachHeightMap, attachUnitMap, descentOptions, SITE_MAX_LAT, globeFactors, globeVertexRadius, groundFor, judgeTouchdown, landability, latticePatch,
   paintShapeOf, paintedTypeOf, padLayout, padsClear, reliefBudget, seedOf, siteMarket, siteOn, sitesFor, surfaceAt, systemSites,
   terrainRangeOf, worldOf, type GeneratedSite, type GroundType,
 } from './worldground';
@@ -460,8 +461,8 @@ describe('generated surface bases', () => {
     ...SYSTEMS.map((s) => ({ system: s.star.name || s.star.des, defs: s.defs, sites: s.sites, star: { index: s.star.index, pc: s.star.pc } })),
   ];
 
-  it('Sol gets Mars, Ceres, Callisto, two Earth bases (for air landers) and Titan; two generated systems get one or two each', () => {
-    expect(all[0].sites.map((s) => s.body)).toEqual(['mars', 'ceres', 'callisto', 'earth', 'earth', 'titan']);
+  it('Sol gets Mars, Ceres, Callisto, two Earth bases (for air landers) and two on Titan; two generated systems get one or two each', () => {
+    expect(all[0].sites.map((s) => s.body)).toEqual(['mars', 'ceres', 'callisto', 'earth', 'earth', 'titan', 'titan']);
     expect(SYSTEMS.length).toBe(2);
     for (const s of SYSTEMS) expect(s.sites.length).toBeGreaterThanOrEqual(1);
     expect(SYSTEMS.some((s) => s.sites.length === 2)).toBe(true);
@@ -473,12 +474,13 @@ describe('generated surface bases', () => {
     say(rows.join('\n'));
   });
 
-  it('stand on flat, dry ground near the equator, the same every time, with unique names', () => {
+  it('stand on flat, dry ground near the equator (or where put by hand), the same every time, with unique names', () => {
     for (const sys of all) {
       const names = new Set(sys.defs.map((d) => d.name));
       for (const s of sys.sites) {
         const def = sys.defs.find((d) => d.id === s.body)!;
-        expect(Math.abs(s.lat)).toBeLessThanOrEqual(SITE_MAX_LAT);
+        // Chosen bases near the equator; one put by hand may be anywhere (Foreshore Staithe, by Ligeia Mare at 74 N).
+        if (s.id !== 'titan-b2') expect(Math.abs(s.lat)).toBeLessThanOrEqual(SITE_MAX_LAT);
         expect(names.has(s.name)).toBe(false);
         names.add(s.name);
         for (const bad of ['High Dock', 'Port Tranquil', 'Mars Roads', 'Midbay Hard']) expect(s.name).not.toBe(bad);
@@ -487,6 +489,7 @@ describe('generated surface bases', () => {
         expect(s.pads.length).toBeLessThanOrEqual(8);
         // Unlevelled ground over the apron and around: no more than a few tens of metres off the site's level.
         // (A height-map body's base is placed on its measured ground: that ground, as main.ts attaches it.)
+        if (UNIT_MAP_BODIES.has(def.id)) attachUnitMap(def.id, installedUnitMap(def.id));
         if (HEIGHT_MAP_TERRAIN.has(def.id)) attachHeightMap(def.id, installedHeightMap(def.id));
         const raw = groundFor(def), at = surfaceAt(def);
         let worst = 0;
@@ -494,7 +497,7 @@ describe('generated surface bases', () => {
           const p = padLatLon(s, { id: '', east: rr * Math.sin(k * Math.PI / 6), north: rr * Math.cos(k * Math.PI / 6), radius: 1 });
           worst = Math.max(worst, Math.abs(raw(p.lat, p.lon) - s.groundRadius));
           const m = at(p.lat, p.lon).material;
-          expect(m === 'water' || m === 'lava').toBe(false);
+          expect(m === 'water' || m === 'sea' || m === 'lava').toBe(false);
         }
         say(`${s.name}: unlevelled ground within 3 km of the centre is within ${worst.toFixed(0)} m of the site's level`);
         expect(worst).toBeLessThan(Math.max(150, 0.012 * worldOf(def)!.H));

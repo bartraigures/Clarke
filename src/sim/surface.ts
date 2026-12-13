@@ -849,6 +849,8 @@ export interface SurfaceReadout {
   stopDistance: number;
   /** The nearest pad (or site) within `reach`, if any. */
   nearest: { site: SurfaceSite; pad: Pad | null; range: number; bearing: number } | null;
+  /** What the ground below is (worldground.ts Material: 'sea' over open liquid), where the game knows it. */
+  material?: string;
 }
 
 /**

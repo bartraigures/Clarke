@@ -69,6 +69,14 @@ These are US Government works in the public domain.
   NASA/GSFC MOLA Science Team). Reduced to 2880 x 1440 for the height grid and
   turned into a normal map by `tools/mola/build.mjs`. US Government work, public
   domain.
+- `titan_height.bin`, `titan_height.json`, `titan_normal.jpg` — derived from
+  P. Corlies et al. (2017), "Titan's topography and shape at the end of the
+  Cassini mission", Geophysical Research Letters 44; dataset: P. Corlies (2017),
+  SAR-Topo Derived Digital Topographic Models of Saturn's Moon Titan, Cornell
+  University eCommons, DOI 10.7298/m4dv-gv95 (`topo_4PPD_interp.cub`,
+  `topo_4PPD.cub`). CC0 1.0 (public domain dedication). Cassini measured about
+  14% of the surface; the rest is the authors' interpolation. Resampled to
+  2880 x 1440, seas held flat at their measured levels, by `tools/titan/build.mjs`.
 
 ## Hull textures
 

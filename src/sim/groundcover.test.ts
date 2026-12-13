@@ -36,8 +36,8 @@ describe('which worlds have a ground cover', () => {
     expect(groundCover(twin!)!.kind).toBe('vegetated');
   });
 
-  it('Titan frozen, Venus arid (its ground is not landable, but the chooser is general)', () => {
-    expect(groundCover(def('titan'))!.kind).toBe('frozen');
+  it('Titan arid (organic sands over ice: cold enough for liquid methane), Venus arid (its ground is not landable, but the chooser is general)', () => {
+    expect(groundCover(def('titan'))!.kind).toBe('arid');
     expect(groundCover(def('venus'))!.kind).toBe('arid');
   });
 
@@ -60,7 +60,7 @@ describe('which worlds have a ground cover', () => {
       expect(c).not.toBeNull();
       if ((w.type === 'temperate' || w.type === 'ocean') && w.temp >= 255 && w.temp <= 330) expect(c!.kind).toBe('vegetated');
       if (w.type === 'desert') expect(c!.kind).toBe('arid');
-      if (w.type === 'ice') expect(c!.kind).toBe('frozen');
+      if (w.type === 'ice') expect(c!.kind).toBe(w.temp >= 85 && w.temp <= 190 ? 'arid' : 'frozen'); // organic sands where methane is liquid
       if (w.type === 'airless') throw new Error('airless with thick air');
       expect(c!.sat).toBeLessThanOrEqual(SAT_VEGETATED);
     }

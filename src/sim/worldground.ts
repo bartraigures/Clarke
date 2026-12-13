@@ -397,7 +397,7 @@ export function attachUnitMap(id: string, map: UnitMap): void {
 }
 
 /** A body's unit map, once attached. */
-export const unitMapOf = (id: string): UnitMap | undefined => UNIT_MAPS.get(id);
+export const attachedUnitMap = (id: string): UnitMap | undefined => UNIT_MAPS.get(id);
 
 /** Give a body its measured height map: from now on worldOf(def) is the smooth map plus fine detail (see above). */
 export function attachHeightMap(id: string, map: HeightMap): void {
@@ -430,6 +430,19 @@ export function heightMapSmooth(map: HeightMap): (lat: number, lon: number) => n
     }
     return map.base + map.scale * cr(row[0], row[1], row[2], row[3], ty);
   };
+}
+
+/**
+ * The drawn relief of a height-map body (main.ts loadTerrain, World.globe):
+ * the map's samples levelled under its sites, except where its unit map says
+ * open liquid, which keeps its own flat level (as keepLiquid for the physics).
+ */
+export function reliefRadius(id: string, map: HeightMap, patches: readonly Levelled[], R: number): VertexRadius {
+  const raw: VertexRadius = (u, y) => heightMapRadius(map, u, y);
+  const lev = levelled(raw, patches, R);
+  const units = UNIT_MAPS.get(id);
+  if (!units) return lev;
+  return (u, y) => (unitAt(units, 90 - (1 - y) * 180, u * 360 - 180).wet >= 0.5 ? raw(u, y) : lev(u, y));
 }
 
 /** A VertexRadius with a cache (the globe's vertices are asked for again and again near the patch's rim). */
@@ -504,7 +517,7 @@ function heightMapWorld(def: BodyDef, map: HeightMap, type: GroundType, seed: nu
     lattice: makeLattice(R),
     heightMap: map,
     globe: (patches) => {
-      const vr = cachedVertexRadius(levelled((u, y) => heightMapRadius(map, u, y), patches, R));
+      const vr = cachedVertexRadius(reliefRadius(def.id, map, patches, R));
       return (lat, lon) => meshGroundRadius(lat, lon, vr, RELIEF_SEGMENTS.w, RELIEF_SEGMENTS.h);
     },
   };
@@ -842,7 +855,19 @@ export function worldVertexRadius(w: World, patches: readonly Levelled[], fine: 
     const lat = 90 - (1 - uvY) * 180, lon = u * 360 - 180;
     return w.R + (fine ? w.height(lat, lon) : w.coarse(lat, lon));
   };
-  return aproned(levelled(base, patches, w.R), patches, w.R);
+  return keepLiquid(w, aproned(levelled(base, patches, w.R), patches, w.R), base);
+}
+
+/**
+ * Open liquid is never levelled: a base's levelled ground (surface.ts
+ * levelled) may reach over a shore, but the sea or lake there keeps its own
+ * flat level (`raw`: the vertex radius before levelling). For worlds with a
+ * unit map (World.unitsAt); others unchanged.
+ */
+export function keepLiquid(w: World, vr: VertexRadius, raw: VertexRadius): VertexRadius {
+  const at = w.unitsAt;
+  if (!at || !w.liquid) return vr;
+  return (u, uvY) => (at(90 - (1 - uvY) * 180, u * 360 - 180).wet >= 0.5 ? raw(u, uvY) : vr(u, uvY));
 }
 
 /** How far outside a site's apron its plane eases back into the levelled ground, m. */
@@ -1294,6 +1319,7 @@ export interface SystemContext {
  */
 export const SITE_MOVES: { site: string; body: string; lat: number; lon: number; reach: number }[] = [
   { site: 'mars-b1', body: 'mars', lat: 0, lon: 85.76164362980768, reach: 20e3 }, // Fairlead Strand, 2026-12-13 (MOLA)
+  { site: 'titan-b1', body: 'titan', lat: 0, lon: -151.36100672468353, reach: 20e3 }, // Marline Hard, 2026-12-13 (Cassini topography)
 ];
 
 const SOL_BASES: { id: string; kind: SiteKind; size: 1 | 2 | 3; n?: number; rating?: AirRating; at?: SiteAt }[] = [
@@ -1314,6 +1340,15 @@ const SOL_BASES: { id: string; kind: SiteKind; size: 1 | 2 | 3; n?: number; rati
   // ground within 42 km spans 10 m (the generated spot, 0 N 151.4 W, sat on dunes where the real ground
   // spans 300 m). Heights there are interpolated between Cassini's measured tracks, as over most of Titan.
   { id: 'titan', kind: 'iceworks', size: 2, rating: 'mild', at: { lat: 1.25, lon: -162.25, setting: 'plain', groundRadius: 2574700 + 70 } },
+  // Titan's sea port (owner, 2026-12-13: "a surface base next to a lake"): Foreshore Staithe on the low southern
+  // shore of Ligeia Mare, at 74.4 N 90.4 E, 4 m above the sea (-1090 m). The open liquid is 4.2 km west of the
+  // middle of the base (every pad stands on dry ground, 3 km or more from it); the dry ground within 12.6 km
+  // (the levelled disc) spans 16 m, and the sea inside the disc keeps its own level (worldground.ts keepLiquid),
+  // so the base stands on a 4 m bank over it. Methane and ethane by the shore: volatiles and fuel are cheap.
+  {
+    id: 'titan', n: 2, kind: 'port', size: 2, rating: 'mild',
+    at: { lat: 74.4, lon: 90.4, setting: 'coast', groundRadius: 2574700 - 1086, name: 'Foreshore Staithe', bias: { water: 0.8, caloric: 0.6, food: -0.3, machinery: -0.2, medicines: -0.1 } },
+  },
 ];
 
 /**
@@ -1326,6 +1361,10 @@ interface SiteAt {
   lon: number;
   setting: string;
   groundRadius?: number;
+  /** A name chosen for it (else one is drawn as for any base). */
+  name?: string;
+  /** Its market's leanings (else its kind's). */
+  bias?: MarketHint['bias'];
 }
 
 const siteCache = new Map<string, GeneratedSite[]>();
@@ -1557,7 +1596,8 @@ function makeSite(
   const groundRadius = at?.groundRadius ?? worldVertexRadius(w, [], true)(i / Lt.N, j / Lt.M);
   const seed = (w.seed ^ Math.imul(n, 0x9e3779b1)) >>> 0;
   const { layout, pads } = padLayout(seed, size, kind);
-  const name = siteName(seed, taken);
+  const name = at?.name ?? siteName(seed, taken);
+  taken.add(name);
   // Level far enough that the globe's own vertices under the base are levelled too.
   const globeStep = (TAU * R) / 1536;
   const reach = Math.min(30e3, Math.max(4000, 1.2 * globeStep)), fade = 2.5 * reach;
@@ -1582,9 +1622,9 @@ function makeSite(
     lat, lon, groundRadius,
     pads,
     level: { reach, fade, apron: 1500 },
-    blurb: `${kindWords[kind]} ${where[best.setting] ?? 'on level ground'}, near the equator of ${def.name}.`,
+    blurb: `${kindWords[kind]} ${where[best.setting] ?? 'on level ground'}, ${Math.abs(lat) <= SITE_MAX_LAT ? 'near the equator' : `in the far ${lat > 0 ? 'north' : 'south'}`} of ${def.name}.`,
     kind, size, seed, layout, setting: best.setting,
-    market: { bias: bias[kind], devScale: kind === 'outpost' ? 0.4 : kind === 'port' ? 0.9 : 0.7 },
+    market: { bias: at?.bias ?? bias[kind], devScale: kind === 'outpost' ? 0.4 : kind === 'port' ? 0.9 : 0.7 },
     gravity: w.g, thinAir: L.thinAir,
   };
 }
@@ -1952,7 +1992,9 @@ export function* latticePatchJob(def: BodyDef, lat: number, lon: number, opts: P
       const d = rangeBearing(q.lat, q.lon, la, lo, R).range;
       apron = Math.max(apron, 1 - smooth(q.apron!, q.apron! + 300, d));
     }
-    gnd.push(grid(gSec, i - ci, jj - cj), smooth(0, 1, (cos18 - cs) / (cos18 - cos38)), apron, grid(gPlain, i - ci, jj - cj));
+    // w: how level the broad ground is, or -1 on open liquid (render/grounddetail.ts draws it as liquid; worlds with a unit map).
+    const onLiquid = !!w.liquid && !!w.unitsAt && w.unitsAt(la, lo).wet >= 0.5;
+    gnd.push(grid(gSec, i - ci, jj - cj), onLiquid ? 0 : smooth(0, 1, (cos18 - cs) / (cos18 - cos38)), apron, onLiquid ? -1 : grid(gPlain, i - ci, jj - cj));
     if (df) {
       // From the place alone (on the mean sphere), not the vertex's height: a vertex morphed or lowered differently by another patch keeps its detail.
       const cl = Math.cos(la * D);

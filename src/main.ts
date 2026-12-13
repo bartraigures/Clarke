@@ -102,7 +102,7 @@ import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
 // Surface landing (see the "surface" groups below).
 import {
-  RELIEF_SEGMENTS, bodyFrame, enu, heightMapRadius, levelled, levelledFor, noseOf, offsetLatLon, padAt, padLatLon, pointFrame, rangeBearing, siteFrame,
+  RELIEF_SEGMENTS, bodyFrame, enu, levelledFor, noseOf, offsetLatLon, padAt, padLatLon, pointFrame, rangeBearing, siteFrame,
   UPRIGHT, smoothGround, surfaceReadout, toFixedAxes,
   type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
   inertialToFixed, latLon,
@@ -111,7 +111,8 @@ import { PAD_USE, PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTar
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
 import { HEIGHT_MAP_BODIES, descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, surfaceInfo, usesHeightMap } from './sim/landings';
-import { paintedTypeOf, worldOf, seaAt, seaColour, siteMarket, systemSites, SITE_MOVES, type GeneratedSite, type Material } from './sim/worldground';
+import { attachUnitMap, attachedUnitMap, paintedTypeOf, reliefRadius, worldOf, seaAt, seaColour, siteMarket, systemSites, SITE_MOVES, type GeneratedSite, type Material } from './sim/worldground';
+import { LIQUIDS, UNIT_MAP_BODIES, liquidFor, unitAt, unitMapOf, type UnitMap } from './sim/liquid';
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type TerrainPatch } from './render/worldrelief';
 import { releaseGeometryAfterUpload, releaseTextureAfterUpload, released } from './render/release';
 import { MemBudget, budgetBytes, geometryBytes, memOverride, objectBytes, pixelsSoon, poolCaps, sphereBytes, textureBytes, type PoolCaps } from './render/membudget';
@@ -705,6 +706,11 @@ function heightMap(name: string): Promise<HeightMap | null> {
         const info = await (await fetch(`${TEXTURES}${name}_height.json`)).json();
         const data = new Uint16Array(await (await fetch(`${TEXTURES}${name}_height.bin`)).arrayBuffer());
         if (data.length !== info.width * info.height) return null;
+        // Its seas and lakes, before anything is built from the map (sim/liquid.ts; the drawn relief and the ground keep them flat).
+        if (UNIT_MAP_BODIES.has(name)) {
+          const units = await unitMap(name);
+          if (units) attachUnitMap(name, units);
+        }
         return { width: info.width, height: info.height, base: info.base, scale: info.scale, data };
       } catch {
         return null; // no terrain data installed
@@ -713,6 +719,54 @@ function heightMap(name: string): Promise<HeightMap | null> {
     heightMaps.set(name, p);
   }
   return p;
+}
+/** A body's unit map (sim/liquid.ts: its land units and its seas and lakes), public/data/<name>_units.json + .bin (zlib-deflated); null if not installed. */
+async function unitMap(name: string): Promise<UnitMap | null> {
+  try {
+    const info = await (await fetch(`${import.meta.env.BASE_URL}data/${name}_units.json`)).json();
+    const res = await fetch(`${import.meta.env.BASE_URL}data/${name}_units.bin`);
+    if (!res.ok || !res.body) return null;
+    const cells = new Uint8Array(await new Response(res.body.pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
+    const map = unitMapOf(info, cells);
+    seaGloss(name, map);
+    return map;
+  } catch {
+    return null;
+  }
+}
+/**
+ * The globe of a body with seas glints off them: a roughness and specular-intensity map from its unit map
+ * (green: roughness, 1 on land; alpha: specular intensity, 0 on land, as the matte globe was). 1440 x 720, 4 MB.
+ */
+function seaGloss(id: string, map: UnitMap): void {
+  const b = sys.has(id) ? sys.get(id) : null;
+  const w = b ? worldOf(b.def) : null;
+  const liquid = w?.liquid ?? LIQUIDS[liquidFor(w?.temp ?? 0) ?? 'water'];
+  const v = b ? viewOfBody.get(b) : undefined;
+  const sphere = v?.object.children[0] as THREE.Mesh | undefined;
+  const m = sphere?.material as THREE.MeshPhysicalMaterial | undefined;
+  if (!m || !(m as { isMeshPhysicalMaterial?: boolean }).isMeshPhysicalMaterial) return;
+  const W = 1440, H = 720, px = new Uint8Array(W * H * 4);
+  // Seen whole from orbit a glassy sea still glints broadly (the sun's disc, the haze): no smoother than 0.25.
+  const rough = Math.round(255 * Math.max(0.25, liquid.roughness));
+  for (let y = 0; y < H; y++) {
+    const lat = -90 + ((y + 0.5) * 180) / H; // row 0 at the south pole (DataTexture, flipY off: v = 0 there)
+    for (let x = 0; x < W; x++) {
+      const wet = unitAt(map, lat, -180 + ((x + 0.5) * 360) / W).wet;
+      const k = 4 * (y * W + x);
+      px[k] = 255; px[k + 1] = Math.round(255 + (rough - 255) * wet); px[k + 2] = 255; px[k + 3] = Math.round(255 * wet);
+    }
+  }
+  const tex = new THREE.DataTexture(px, W, H, THREE.RGBAFormat);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  m.roughnessMap = tex;
+  m.specularIntensityMap = tex;
+  m.specularIntensity = 1;
+  m.needsUpdate = true;
 }
 const grounds = new Map<string, Ground>(), smoothGrounds = new Map<string, Ground>();
 /**
@@ -756,7 +810,7 @@ function groundFor(b: Body): Ground | null {
   if (!heightMaps.has(id)) {
     // The map made smooth, with fine detail, on the 20 m lattice (sim/landings.ts heightMapGround), levelled as the drawn globe is.
     void heightMap(id).then((map) => {
-      const g = map ? heightMapGround(b.def, map) : smoothGround(b, levelledFor(id, sitesOn(id)));
+      const g = map ? heightMapGround(b.def, map, attachedUnitMap(id)) : smoothGround(b, levelledFor(id, sitesOn(id)));
       grounds.set(id, g);
       // A ship standing there (a saved game) stands on the ground as it is now.
       if (ship.landed && ship.landed.body === id) ship.resettle(g);
@@ -807,7 +861,7 @@ async function loadTerrain(k: Skin) {
       if (!mem.entry(`relief:${k.name}`)?.resident) return; // the budget took it back meanwhile
       const R = k.body.def.radius;
       // Levelled under surface sites exactly as the physics' ground is (groundFor).
-      const vr = levelled((u, y) => heightMapRadius(map, u, y), levelledFor(k.body.def.id, sitesOn(k.body.def.id)), R);
+      const vr = reliefRadius(k.body.def.id, map, levelledFor(k.body.def.id, sitesOn(k.body.def.id)), R); // open liquid keeps its level (sim/worldground.ts)
       // The sphere straight into typed arrays (render/worldrelief.ts reliefSphere: the same vertices as SphereGeometry scaled, without its 100+ MB of plain arrays).
       const geo = reliefSphere(RELIEF_SEGMENTS.w, RELIEF_SEGMENTS.h, (u, y) => vr(u, y) / R);
       geo.computeBoundingSphere();
@@ -3570,6 +3624,9 @@ function updateSurface(dt: number): void {
   sread = null;
   if (ground && !ship.crashed && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - b.def.radius < 100e3) {
     sread = surfaceReadout(b, ship.t, ship.r, ship.v, ship.q, ground, { accel: ship.accelNow, gear: ship.gearNow, sites: deckOf(b) ? deckOf(b)!.levels.map((l) => l.site) : sitesOn(b.def.id) });
+    // What is below (sea or land) under 20 km, where the ground model knows it.
+    const info = !deckOf(b) && sread.altitude < 20e3 ? surfaceInfo(b.def) : null;
+    if (info) sread.material = info(sread.lat, sread.lon).material;
   }
   const td = ship.touchdown;
   if (td && td.t !== lastTouchdown) {
@@ -4041,6 +4098,29 @@ function toOrbit(bodyId: string, heightKm?: number, shortDeg = 120, siteId?: str
   setFocus(shipTarget);
   return `In a ${(h / 1e3).toFixed(0)} km orbit round ${body.def.name}${site ? `, ${shortDeg}° short of ${site.name}` : ''}`;
 }
+/**
+ * For looking at the ground (test scripts): put her `heightM` over the ground at (lat, lon) of a body, at rest
+ * against the turning ground, nose up, under hand control, and pause (unpause and she falls: hold her up on the drive).
+ * E.g. Titan's Kraken Mare from 3 km: space.surface.over(68, 50, 3000, 'titan').
+ */
+function overGround(lat: number, lon: number, heightM = 2000, bodyId = ship.parent.def.id): string {
+  const msg = toOrbit(bodyId, undefined, 0);
+  if (!msg.startsWith('In a')) return msg;
+  const b = sys.get(bodyId);
+  const g = groundFor(b);
+  const gr = g ? g(lat, lon) : b.def.radius;
+  const fr = pointFrame(b, lat, lon, gr + heightM, state.t), w = bodyFrame(b, state.t).w, r = fr.origin;
+  ship.place(b, r, vec3(w.y * r.z - w.z * r.y, w.z * r.x - w.x * r.z, w.x * r.y - w.y * r.x), state.t);
+  const n = fr.north, u = fr.up;
+  ship.q = qFromAxes(u, n, vec3(u.y * n.z - u.z * n.y, u.z * n.x - u.x * n.z, u.x * n.y - u.y * n.x));
+  ship.gear = true;
+  trajectoryKey = '';
+  placeShip();
+  setFlight(true);
+  state.paused = true;
+  const sea = seaAt(b.def, lat, lon);
+  return `${heightM} m over ${b.def.name} at ${fmtLatLon(lat, lon)}${sea ? ' (open liquid below)' : ''}; paused`;
+}
 /** For test scripts: put her in a circular orbit over the Moon's equator, `shortDeg` of longitude short of Midbay Hard, nose prograde. */
 const toLunarOrbit = (heightKm = 50, shortDeg = 120): string => toOrbit('moon', heightKm, shortDeg, 'midbay');
 
@@ -4071,6 +4151,7 @@ function siteList(S: Sys = here()) {
 const surfaceApi = {
   toLunarOrbit,
   toOrbit,
+  over: overGround,
   system: systemInfo,
   sites: () => siteList(),
   landability: (bodyId?: string) => {
