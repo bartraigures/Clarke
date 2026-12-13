@@ -231,3 +231,94 @@ describe('by hand: legs down in air that would tear them off', () => {
     expect(ship.gearAtRisk).toBe(false);
   }, 60000);
 });
+
+/**
+ * The Lighter from a parking orbit to the first pad at a site, flown in the
+ * game's frames with the time warp the game allows (x1 within 2 km of the
+ * ground: 1/60 s frames; x10 within 20 km; x1,000 above), watching her
+ * turning rate; `abortAt`: the owner pressing climb this high on the way down.
+ */
+function landInFrames(bodyId: string, siteName: string, abortAt = 0) {
+  const sys = sol();
+  const body = sys.get(bodyId);
+  const site = sitesOn(bodyId).find((s) => s.name.startsWith(siteName))!;
+  const ground = groundFor(body);
+  const h0 = airOf(body.def)!.top + 80e3;
+  const up = pointFrame(body, site.lat, site.lon, 0, T0).up, z = bodyFrame(body, T0).z;
+  const e = cross(z, up), em = len(e);
+  e.x /= em; e.y /= em; e.z /= em;
+  const ro = body.def.radius + h0, vc = Math.sqrt(body.def.mu / ro);
+  const c = Math.cos(-1), sn = Math.sin(-1);
+  const r = vec3((up.x * c + e.x * sn) * ro, (up.y * c + e.y * sn) * ro, (up.z * c + e.z * sn) * ro);
+  const v = vec3((-up.x * sn + e.x * c) * vc, (-up.y * sn + e.y * c) * vc, (-up.z * sn + e.z * c) * vc);
+  const ship = new Ship(body, elementsFromState(r, v, body.def.mu, T0), T0);
+  fitClass(ship, SHIP_CLASSES.lighter);
+  const n = vec3(v.x / vc, v.y / vc, v.z / vc), ru = vec3(r.x / ro, r.y / ro, r.z / ro), side = cross(ru, n);
+  ship.q = qFromAxes(n, side, cross(n, side));
+  ship.groundOf = (b) => (b === body ? ground : null);
+  const pad = choosePad(site, ship, body)!;
+  const p = SurfacePilot.land(ship, body, { kind: 'pad', site: site.id, pad: pad.id });
+  const frame = (h: number) => (h < 2000 ? 1 / 60 : h < 20e3 ? 1 / 6 : 16.7);
+  const t0 = ship.t;
+  let maxW = 0;
+  while (!p.done && !ship.crashed && ship.t - t0 < 12 * 3600) {
+    const h = ship.groundClearance(ground);
+    if (abortAt && h < abortAt) {
+      p.letGo();
+      const a = SurfacePilot.ascend(ship, body);
+      let w = 0, low = Infinity, minMain = 1;
+      const ta = ship.t;
+      while (!a.done && !ship.crashed && ship.t - ta < 4 * 3600) {
+        const h2 = ship.groundClearance(ground);
+        a.flyTo(ship.t + (h2 < 2000 ? 1 / 60 : h2 < 20e3 ? 1 / 6 : 1.67));
+        w = Math.max(w, len(ship.w));
+        low = Math.min(low, h2);
+        if (h2 < 1000 && ship.t - ta > 5) minMain = Math.min(minMain, ship.controls.main);
+      }
+      report(`${site.name}, climb pressed ${abortAt} m up on the way down: ${a.failed || a.status}; turning at most ${w.toFixed(3)} rad/s, lowest ${low.toFixed(0)} m, drive under 1 km at least ${(100 * minMain).toFixed(0)}%, ${((ship.t - ta) / 60).toFixed(0)} min`);
+      return { ship, body, p, a, maxW: w, low, minMain };
+    }
+    p.flyTo(ship.t + frame(h));
+    if (h < 3000) maxW = Math.max(maxW, len(ship.w));
+  }
+  const td = ship.touchdown;
+  report(`${site.name}, landing in the game's frames: ${p.failed || p.status}; ${td ? `${td.down.toFixed(2)} m/s down, ${td.side.toFixed(2)} across` : ''}; turning at most ${maxW.toFixed(3)} rad/s low down; pull-ups ${p.pullUps}`);
+  return { ship, body, p, a: null, maxW, low: 0, minMain: 1 };
+}
+
+describe('down and up through deep air at x1 (the owner at Foreshore Staithe, Titan, 2026-12-13)', () => {
+  // At x1 (1/60 s frames, the warp the landing autopilot now holds within 2 km), the deep-air entry's own
+  // time grid was skipped at every point: its guidance never acted again, the airbrake never lit, and she
+  // fell onto the ground from her entry at her terminal speed (24 m/s).
+  for (const site of ['Foreshore', 'Marline']) {
+    it(`lands on the pad at ${site}, turning gently`, () => {
+      const { ship, p, maxW } = landInFrames('titan', site);
+      expect(ship.crashed).toBe(false);
+      expect(p.failed).toBe('');
+      expect(ship.touchdown?.kind).toBe('pad');
+      expect(maxW).toBeLessThan(0.2);
+      expect(p.pullUps).toBe(0);
+    }, 600000);
+  }
+
+  // Pressing climb part way down: the entry's trim was kept, the air held her to it, the drive waited for
+  // her nose to come round and she hung 200-250 m up, bobbing.
+  it('climb pressed 250 m up on the way down to Foreshore Staithe: she climbs away and on to orbit', () => {
+    const { ship, body, a, maxW, low, minMain } = landInFrames('titan', 'Foreshore', 250);
+    expect(ship.crashed).toBe(false);
+    expect(a!.failed).toBe('');
+    expect(a!.done).toBe(true);
+    expect(periapsis(ship.el) - body.def.radius).toBeGreaterThan(airOf(body.def)!.top);
+    expect(maxW).toBeLessThan(0.2);
+    expect(low).toBeGreaterThan(150);
+    expect(minMain).toBeGreaterThan(0);
+  }, 600000);
+
+  it('lands at Holdfast Landing (Earth) in the game\'s frames too', () => {
+    const { ship, p, maxW } = landInFrames('earth', 'Holdfast');
+    expect(ship.crashed).toBe(false);
+    expect(p.failed).toBe('');
+    expect(ship.touchdown?.kind).toBe('pad');
+    expect(maxW).toBeLessThan(0.2);
+  }, 600000);
+});

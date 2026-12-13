@@ -43,7 +43,6 @@ import { guideHover, type HoverPhase, type HoverPlan } from './rockpilot';
 import { heritageRefusal } from './apollo11';
 import { clampRefusal } from './grapple';
 import { AIR_RULES, G0, MATERIALS, SUTTON_GRAVES, airOf, density } from './aero';
-import { gridEnd } from './airflight';
 import { baseOf, deckOf, deckRefusal, levelOfSite, sideApproach, type DeckLevel, type Float } from './aerostat';
 
 const STEFAN = 5.670374e-8;
@@ -750,6 +749,9 @@ export class SurfacePilot {
       if (read && read.vHoriz > 20) azimuth = read.track;
       if (!read || read.altitude > 150) phase = 'burn';
       ship.setFree(true);
+      // Out of an entry (the owner, at Foreshore Staithe, pressed climb part way down): the entry's trim let go,
+      // or the air goes on holding her to it, the drive waits for a nose that never comes round, and she hangs.
+      ship.setTrim(null);
     }
     if (climbsThroughAir(body, ship)) {
       // Up through thick air (entry.ts guideAirAscent): a gravity turn, throttled to her load limit.
@@ -1110,7 +1112,10 @@ export class SurfacePilot {
         const tick = !inAir || quiet ? 8 : V < ENTRY.vLate ? 0.5 : 1;
         const k = ship.t / tick;
         if (Math.abs(k - Math.round(k)) > 1e-6) {
-          ship.advance(Math.min(t, gridEnd(ship.t, tick)));
+          // On to the next grid point itself (not gridEnd, which skips a point closer than a 64th of a tick:
+          // in frames shorter than that, x1 at 60 a second, every point was skipped and the guidance never
+          // acted again; the owner's Lighter fell onto Titan from her entry, the airbrake never lit).
+          ship.advance(Math.min(t, Math.ceil(k) * tick));
           return;
         }
       }
