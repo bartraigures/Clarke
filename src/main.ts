@@ -5397,9 +5397,9 @@ function dressLighterAir(model: THREE.Object3D): void {
 
 /** Each frame, after the flown ship has moved: the others move on, and a flown pinnace may meet a cradle. */
 function fleetTick(): void {
-  const torn = fleet.advance(state.t); // a host down by hand with a ship on her cradle tears it off (sim/fleet.ts tearOff)
+  const torn = fleet.advance(state.t); // a host down by hand with a ship on her cradle tears it off; a host wrecked in ground or air takes it with her (sim/fleet.ts)
   if (torn.length) {
-    if (ship.touchdown) lastTouchdown = ship.touchdown.t; // this news instead of the touchdown's
+    if (ship.touchdown && !ship.crashed) lastTouchdown = ship.touchdown.t; // this news instead of the touchdown's (a crash keeps its own)
     state.warp = 0;
     say(torn.join('. '), 15000);
   }
@@ -5415,6 +5415,7 @@ function fleetTick(): void {
 
 /** Why the flown ship cannot be left now (main.ts's part: the autopilots, star flight), or null. */
 function leaveRefusal(): string | null {
+  if (ship.crashed) return null; // a wreck can always be left: nothing of hers flies on
   if (cross.ship) return 'Under way between the stars: wait until she is in orbit';
   if (docking) return 'The docking autopilot has her: g cancels it';
   if (surface) return 'The landing autopilot has her: let it finish, or take her by hand (r)';
@@ -5424,11 +5425,19 @@ function leaveRefusal(): string | null {
 function switchShip(i: number): string {
   if (!fleet.ships[i]) return 'No such ship';
   if (i === fleet.active) return `Already aboard ${fleet.current.name}`;
+  const fromWreck = ship.crashed;
   const no = leaveRefusal() ?? fleet.switchTo(i);
   if (no) return say(no, 6000), no;
+  if (fromWreck) { // whatever had the wreck (autopilots) is done with her
+    surface = null;
+    docking = null;
+    afterClimb = null;
+  }
   afterSwitch();
   const m = `Aboard ${fleet.current.name}: ${fleet.where(fleet.current)}`;
   say(m);
+  // Away from a wreck: saving resumes, and the wreck is recorded where she lies (sim/fleet.ts rescue).
+  if (fromWreck) autosave();
   return m;
 }
 /** A different ship is flown: everything that followed the last one starts again from this one. */
@@ -6734,7 +6743,7 @@ function autosave() {
   if (goodToSave()) saveTo('auto');
 }
 function quickSave() {
-  if (ship.crashed) return say('Wrecked: nothing worth saving. Load a save or start a new game');
+  if (ship.crashed) return say(fleet.anySound() ? 'Wrecked: take command of another ship first (6), then save' : 'Wrecked: nothing worth saving. Load a save or start a new game');
   if (saveTo('quick')) say('Quick-saved');
 }
 function newGame() {
@@ -6752,7 +6761,11 @@ function saveTick() {
   wasDocked = docked;
   wasLanded = landed;
   wasAway = isAway;
-  saveUi.update(ship.crashed, ship.wreckedOn ? (isAirWreck(ship.wreckedOn) ? ship.wreckedOn[0].toUpperCase() + ship.wreckedOn.slice(1) : `Wrecked in collision with ${ship.wreckedOn}`) : `Crashed into ${ship.parent.def.name}${ship.touchdown?.kind === 'crash' ? `: ${ship.touchdown.reason}` : ''}`);
+  saveUi.update(ship.crashed, wreckWhat(), ship.crashed ? fleet.rescue() : []);
+}
+/** How the flown ship was wrecked, in words. */
+function wreckWhat(): string {
+  return ship.wreckedOn ? (isAirWreck(ship.wreckedOn) ? ship.wreckedOn[0].toUpperCase() + ship.wreckedOn.slice(1) : `Wrecked in collision with ${ship.wreckedOn}`) : `Crashed into ${ship.parent.def.name}${ship.touchdown?.kind === 'crash' ? `: ${ship.touchdown.reason}` : ''}`;
 }
 const saveUi = createSaveUi({
   quickSave,
@@ -6762,6 +6775,8 @@ const saveUi = createSaveUi({
   },
   newGame,
   canLoad: () => saves.has('auto') || saves.has('quick'),
+  switchTo: (i) => void switchShip(i),
+  fleet: () => fleetPanel.toggle(),
 });
 addEventListener('pagehide', () => leaving || autosave());
 document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && !leaving && autosave());

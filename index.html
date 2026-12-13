@@ -88,6 +88,10 @@
       #wreck .title { color: #ff7d6a; font-weight: 600; letter-spacing: 0.12em; font-size: 15px; }
       #wreck .text { color: #b9d7c8; margin: 8px 0 12px; }
       #wreck .row { display: flex; gap: 8px; justify-content: center; }
+      #wreck .ships { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; }
+      #wreck .ships:empty { display: none; }
+      #wreck .ships button { padding: 6px 8px; color: #fff; border-color: #4f8a7f; }
+      #wreck .ships .where { display: block; color: #8fb3a6; font-size: 11px; }
       /* Star map */
       body.mapopen #labels, body.mapopen #inset, body.mapopen #reticle, body.mapopen #dock, body.mapopen #land, body.mapopen #mine { display: none !important; }
       #map { position: fixed; inset: 0; cursor: grab; touch-action: none; }

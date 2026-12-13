@@ -1351,6 +1351,7 @@ export class Ship {
     this.nodes = [];
     this.armed = false;
     this.free = false;
+    this.controls.main = 0;
     this.w.x = this.w.y = this.w.z = 0;
     this.version++;
   }

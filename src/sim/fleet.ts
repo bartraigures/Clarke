@@ -34,6 +34,7 @@ import { SHIP_CLASSES, applyClassLoad, fitClass, isClassId, massNow, propellantO
 import { CRADLE, slotOrigin, slotsOf, type CradleSlot } from './cradles';
 import { hullFor, hullWithRiders, type HullSphere } from './hulls';
 import { portClear, type Lying } from './shiphit';
+import { isAirWreck } from './aero';
 
 export { CRADLE, type CradleSlot } from './cradles';
 
@@ -316,7 +317,10 @@ export class Fleet {
       if (!fs.carriedBy) continue;
       const host = this.byId(fs.carriedBy);
       if (host && Fleet.standing(host.ship)) news.push(this.tearOff(fs, host));
-      else this.ride(fs);
+      else if (host && Fleet.ridersLost(host.ship)) {
+        const m = this.lostWith(fs, host);
+        if (m) news.push(m);
+      } else this.ride(fs);
     }
     this.markCradles();
     return news;
@@ -356,8 +360,9 @@ export class Fleet {
 
   // ------------------------------------------------------------ switching
 
-  /** Why this ship cannot be left to herself now, or null. */
+  /** Why this ship cannot be left to herself now, or null. A wreck can always be left. */
   static leaveRefusal(s: Ship): string | null {
+    if (s.crashed) return null;
     if (s.burn) return 'Her drive is firing: wait for the burn to end';
     if (s.controls.main > 0) return 'Her throttle is open: cut it first (x)';
     if (s.free && s.habitat) return `She is flying in ${s.habitat.def.name}'s air: land or fly out first`;
@@ -373,12 +378,18 @@ export class Fleet {
     const to = this.ships[i];
     if (!to) return 'No such ship';
     if (i === this.active) return null;
-    if (to.carriedBy) return `${to.name} is on ${this.byId(to.carriedBy)?.name ?? 'her host'}'s cradle: launch her first`;
+    if (to.carriedBy) {
+      // Riding a sound host: launch her first. Riding a wreck: she is taken off it (launched, or stowed at the wreck's station) and flown.
+      const host = this.byId(to.carriedBy);
+      if (!host?.ship.crashed) return `${to.name} is on ${host?.name ?? 'her host'}'s cradle: launch her first`;
+      const off = this.offWreck(i);
+      if (off) return off;
+    }
     const from = this.current, cockpit = from.ship, other = to.ship;
     if (!from.carriedBy) {
       const no = Fleet.leaveRefusal(cockpit);
       if (no) return no;
-      if (cockpit.free) {
+      if (cockpit.free && !cockpit.crashed) {
         cockpit.setFree(false);
         if (cockpit.free) return 'She is on a path into the ground: she cannot be left in free flight';
       }
@@ -674,7 +685,7 @@ export class Fleet {
     const h = host.ship;
     if (h.docked) return `${host.name} is docked: undock first, then launch in open space`;
     if (h.landed || h.habLanded) return `${host.name} is on the ground: launch in orbit`;
-    if (h.burn || h.controls.main > 0) return `${host.name}'s drive is firing`;
+    if (!h.crashed && (h.burn || h.controls.main > 0)) return `${host.name}'s drive is firing`;
     this.ride(fs);
     const out = qrotate(h.q, this.slotOf(fs)!.axis, vec3());
     const v = vec3(fs.ship.v.x + out.x * push, fs.ship.v.y + out.y * push, fs.ship.v.z + out.z * push);
@@ -825,6 +836,71 @@ export class Fleet {
       `${fs.name} fell ${fall.toFixed(0)} m to the ground beside her, wrecked. ${host.name}'s hull ${(host.ship.hull * 100).toFixed(0)}%`;
   }
 
+  // ------------------------------------------------------------ a wrecked host's cradles
+
+  /**
+   * Whether a wreck takes the ships on her cradles with her (owner,
+   * 2026-12-13): struck into a world's ground, burnt up or broken up in air,
+   * or wrecked standing on a world or a habitat's floor. A wreck in open space
+   * (her hull shot through, a collision with a station, a ship or ring ice)
+   * leaves them sound: they can be launched off her and flown.
+   */
+  static ridersLost(host: Ship): boolean {
+    if (!host.crashed) return false;
+    if (host.landed || host.habLanded || host.habitat) return true;
+    return host.wreckedOn === null || isAirWreck(host.wreckedOn);
+  }
+
+  /** A ship on a wrecked host's cradle is lost with her: a wreck of her own, lying where the cradle had her, off it. Returns the news. */
+  private lostWith(fs: FleetShip, host: FleetShip): string {
+    this.ride(fs);
+    fs.carriedBy = null;
+    fs.slot = null;
+    const was = fs.ship.crashed;
+    fs.ship.wreck(host.ship.wreckedOn ?? '');
+    fs.ship.wreckedOn = host.ship.wreckedOn;
+    this.reload(host);
+    return was ? '' : `${fs.name} was on ${host.name}'s cradle: lost with her`;
+  }
+
+  /**
+   * Take a sound ship off a wrecked host's cradle so she can be flown: in
+   * open space she is launched (drifting off at 0.3 m/s); at a station she is
+   * stowed at a free port. Returns why not, or null.
+   */
+  private offWreck(i: number): string | null {
+    const fs = this.ships[i], host = fs?.carriedBy ? this.byId(fs.carriedBy) : undefined;
+    if (!fs || !host) return null;
+    if (host.ship.docked) return this.stow(i);
+    const r = this.launch(i);
+    return typeof r === 'string' ? r : null;
+  }
+
+  /**
+   * The flown ship is a wreck: the ships that could be flown instead,
+   * nearest first. Every sound ship but those riding a sound host (she is
+   * reached through her host, listed in her place); ships on a wreck's cradle
+   * are offered (switching takes them off it). Empty: nothing left to fly.
+   */
+  rescue(): { i: number; name: string; where: string; distance: number }[] {
+    const me = this.current.ship, p = me.parent.pos;
+    const out: { i: number; name: string; where: string; distance: number }[] = [];
+    this.ships.forEach((fs, i) => {
+      if (i === this.active || fs.ship.crashed) return;
+      const host = fs.carriedBy ? this.byId(fs.carriedBy) : undefined;
+      if (host && !host.ship.crashed) return;
+      const s = fs.ship, q = s.parent.pos;
+      const distance = Math.hypot(q.x + s.r.x - p.x - me.r.x, q.y + s.r.y - p.y - me.r.y, q.z + s.r.z - p.z - me.r.z);
+      out.push({ i, name: fs.name, where: this.where(fs), distance });
+    });
+    return out.sort((a, b) => a.distance - b.distance);
+  }
+
+  /** Whether any ship but the flown one is sound (not wrecked): if not, a wreck of the flown one ends the game. */
+  anySound(): boolean {
+    return this.ships.some((fs, i) => i !== this.active && !fs.ship.crashed);
+  }
+
   // ------------------------------------------------------------ lander water
 
   /** Her lander water tanks' capacity, tonnes (0: none). */
@@ -965,6 +1041,8 @@ export class Fleet {
     if (!fs) return 'No such ship';
     if (!fs.ship.crashed) return `${fs.name} is not a wreck`;
     if (i === this.active) return 'Switch to another ship first: you are aboard her';
+    const rider = this.carried(fs)[0];
+    if (rider) return `${rider.name} is on ${fs.name}'s cradle: fly her off it first (6: switch to her)`;
     if (fs.hire) return `${fs.name} was hired: settle the hire (${cr(Fleet.wreckCharge(fs.cls))}) at a yard`;
     return null;
   }

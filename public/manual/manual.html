@@ -442,6 +442,9 @@ A yard pays half the price back for a fitting it takes off. How to use them: <a 
 <p>A wrecked ship stays in the fleet list. A yard will <b>scrap</b> her: it pays 7% of her new price, less a salvage fee for fetching her that grows with the distance
 (a few credits at the yard's door, about 2,000 cr from the Moon, tens of thousands from Mars). A wrecked hired ship costs half her class's price to <b>settle</b>;
 it is taken automatically at your next dock if you do not pay at a yard first.</p>
+<p>Losing the ship you fly does not end the game while you own (or have hired) another sound ship: the wreck screen offers to fly one of them instead, nearest first.
+A ship on a wrecked ship's cradle shares her fate if she struck the ground or burnt up in air. If she was wrecked in open space, the lander is unharmed:
+choosing her launches her off the wreck (or berths her at the station, if the wreck was docked).</p>
 <h3 id="damage">Damage and heat</h3>
 <p>The hull figure is the average of ten parts, each with its own condition. A knock against a station hurts the structure and the parts nearest
 the point that struck. What each part does when damaged:</p>
@@ -622,8 +625,10 @@ The coilgun and drones are restocked, at a price, whenever you dock at a yard th
   <li>A save that will not load is set aside rather than deleted, and the game tells you so.</li>
 </ul>
 <h3>The wreck screen</h3>
-<p>If your ship is lost, a <b>SHIP WRECKED</b> panel says how, and offers <b>Load last save</b> (the newest save before the wreck; autosaves are not written on a course into the ground) or <b>New game</b>.
-A wreck cannot be quick-saved.</p>
+<p>If your ship is lost, a <b>SHIP WRECKED</b> panel says how. If another ship of your fleet is sound, it lists them, nearest first, with a <b>Fly</b> button each, a <b>Fleet</b> button for the fleet panel, and <b>Load last save</b>.
+The wreck stays in your fleet where she lies, and saving starts again as soon as you take command of another ship.
+If nothing sound is left, the panel offers <b>Load last save</b> (the newest save before the wreck; autosaves are not written on a course into the ground) or <b>New game</b>.
+While you are aboard a wreck the game is not saved.</p>
 
 <!-- ============================================================ 14 -->
 <h2 id="settings">14. Settings and performance</h2>
