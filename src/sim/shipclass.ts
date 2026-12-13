@@ -16,7 +16,7 @@
 // the thrust being held to the grapple's push when a rock is clamped.
 import { vec3, type Vec3 } from './kepler';
 import { PACKET_GEAR, type Gear } from './surface';
-import { BELLY_GEAR, NOSE_TIP, type Ship } from './ship';
+import { BELLY_GEAR, NOSE_TIP, type DriveMode, type Ship } from './ship';
 import { SHIP_PORT } from './docking';
 import { PACKET_DRY_MASS, PACKET_HOLD_TONNES, PACKET_TANK, dvSpentAt, fullPropellant, tankFraction, type Tank } from './trade';
 import { TUG, TUG_LAYOUT, towShipParams } from './tug';
@@ -27,11 +27,11 @@ import { SLOTS, type CradleSlot } from './cradles';
 import { BARQUE, BARQUE_PORT } from './barque';
 import { LUGGER, PRIVATEER, PRIVATEER_YARDS, RAIDER_YARD_NOTE } from './raiders';
 import { PACKET_LAYOUT, layoutForHull, type PartLayout } from './damage';
-import { heatClassOf, type HeatClass } from './heat';
+import { WASTE, heatClassOf, type HeatClass } from './heat';
 import { hullFor, type HullSphere } from './hulls';
 import { HULL_CRUSH_BAR } from './giant';
 
-export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'privateer' | 'lugger';
+export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'privateer' | 'lugger' | 'tender';
 
 /** A hull sphere for collisions (sim/hulls.ts): centre in ship axes, m, and radius, m. */
 export type { HullSphere } from './hulls';
@@ -93,6 +93,13 @@ export interface ShipClass {
   airRating: AirRating;
   /** Her hull's crush rating, bar outside, in a giant's deep air (sim/giant.ts); unset: an ordinary hull's 3 bar. */
   crushBar?: number;
+  /**
+   * A two-mode drive (the tender; ship.ts DualDrive): one engine's thrust, N,
+   * each mode's exhaust speed and tank, and the mode a new ship starts in.
+   * `tank` and `accel` above are then the start mode's (wet), the other
+   * tank full as dead mass.
+   */
+  dual?: { thrust: number; start: DriveMode; wet: { ve: number; tonnes: number; waste: number }; torch: { ve: number; tonnes: number; waste: number } };
   /** An air lander's entry figures (shield, flaps, lift over drag). */
   entry?: EntryShape;
   /** A built-in ablative shield's ablator when new, kg/m^2 of its face (the air lander's). */
@@ -295,6 +302,79 @@ export function lighterDrive(mode: LighterDrive = LIGHTER_DRIVE): { tank: Tank; 
 }
 const LIGHTER_NOW = lighterDrive();
 
+// ------------------------------------------------------------ the tender
+//
+// The heavy lander for the giants' cloud stations (docs/jupiter.md 2; the
+// owner named the class, 2026-12-12: a vessel serving ships lying off a
+// harbour). Jupiter's clouds pull 2.4 g and the climb to orbit is about
+// 38-44 km/s: no reaction drive does that, so she has a caloric TORCH for
+// the descent and the climb (about 4 t of water each way), and a WET mode
+// (hydrogen heated to 10 km/s) for the last 30 km round a floating station,
+// where the torch's plume would burn it (sim/tender.ts). One engine set, two
+// tanks (ship.ts DualDrive).
+//  - Shape: the Lighter's (a base-first blunt cone, legs and engines in the
+//    base, stable entry) but squatter: 44 m from the shield face to the port,
+//    30 m across the base, six legs on a 26 m circle. The six engines are
+//    recessed in the base round an open middle: on a station's pier ring
+//    her plume goes down through the ring's open well.
+//  - Dry 520 t: a pressure cabin and structure rated 10 bar outside
+//    (crushBar), the ablative base 42 t (60 kg/m^2 over 707 m^2: one aero
+//    entry with margin), engines 90 t, tanks, legs.
+//  - Hold 200 t (cargo, and up to 40 people in couches); crew 6.
+//  - Hydrogen 200 t (wet: 2.4 km/s laden); water 20 t (torch: about 190 km/s).
+//  - Thrust 40 MN either way: 4.3 g full and laden (940 t), 1.7 times her
+//    weight at Jupiter's clouds (the climb needs 1.3: sim/giant.ts CLIMB).
+//  - Price about 1.6 million (the barque 2.4, a privateer 0.9).
+// The model (render/ships/tender.ts) is a plain stand-in until stage J5's
+// concept renders.
+export const TENDER = {
+  dryTonnes: 520,
+  payloadTonnes: 200,
+  hydrogenTonnes: 200,
+  waterTonnes: 20,
+  thrust: 40e6,
+  /** The shield face below the origin and the port face above it, m; the base's radius. */
+  base: 15,
+  port: 29,
+  radius: 15,
+  /** Origin to the soles of the deployed feet, and the feet's circle (radius), m. */
+  foot: 18.5,
+  span: 13,
+  crushBar: 10,
+} as const;
+
+/** Her ablative base, t (counted in her dry mass). */
+export const TENDER_ABLATOR_TONNES = 42;
+
+export const TENDER_ENTRY: EntryShape = {
+  broadside: 836,
+  endOn: Math.PI * TENDER.radius ** 2,
+  shieldArea: Math.PI * TENDER.radius ** 2 + 1250,
+  shieldNormal: vec3(-1, 0, 0),
+  noseRadius: 1.2 * 2 * TENDER.radius,
+  shieldX: -TENDER.base,
+  flaps: 0,
+  flapArea: 0,
+  flapX: 0,
+  liftToDrag: 0.3,
+};
+
+/** As LIGHTER_AERO, scaled to her: base first, ablative base and lower cone. */
+export const TENDER_AERO: AeroShape = {
+  length: TENDER.base + TENDER.port,
+  diameter: 2 * TENDER.radius,
+  tail: 1.4 * TENDER_ENTRY.endOn, nose: 60, cross: 1.2 * TENDER_ENTRY.broadside,
+  tailSub: 1.05 * TENDER_ENTRY.endOn, noseSub: 120, crossSub: 1.0 * TENDER_ENTRY.broadside,
+  tailFM: 2.0 * TENDER_ENTRY.endOn, noseFM: 240, crossFM: 2.2 * TENDER_ENTRY.broadside,
+  friction: 6,
+  rn: { tail: TENDER_ENTRY.noseRadius, nose: 3, belly: TENDER.radius, side: TENDER.radius },
+  built: { tail: 'ablator', belly: 'ablator' },
+  shadow: Math.atan2(TENDER.radius - 12.5, 12),
+};
+
+const TENDER_WET = { ve: 1e4, tonnes: TENDER.hydrogenTonnes, waste: WASTE.hydrogen };
+const TENDER_TORCH = { ve: 1e7, tonnes: TENDER.waterTonnes, waste: WASTE.torch };
+
 // ------------------------------------------------------------ the pinnace
 //
 // The airless lander (render/ships/lander.ts), on the same 10 km/s reaction-
@@ -493,6 +573,29 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     yards: PRIVATEER_YARDS, yardNote: RAIDER_YARD_NOTE,
     price: LUGGER.price, hirePerDay: null,
   },
+  tender: {
+    // See TENDER above; docs/jupiter.md 2.
+    id: 'tender', name: 'Tender',
+    blurb: 'Heavy lander for the giants\' cloud stations: a 44 m cone on a 30 m ablative base, six legs, a hull rated 10 bar. ' +
+      'One engine set, two drives: the torch (20 t of water) down to the clouds and back to orbit, hydrogen (200 t at 10 km/s) within 30 km of a floating station. ' +
+      '520 t dry, a 200 t hold; 40 MN, 4.3 g full and laden. Based at a giant\'s low orbital port.',
+    length: TENDER.foot + TENDER.port, radius: 40,
+    dryTonnes: TENDER.dryTonnes, holdTonnes: TENDER.payloadTonnes, landerWater: 0,
+    tank: { dvCapacity: TENDER_WET.ve * Math.log((TENDER.dryTonnes + TENDER.hydrogenTonnes) / TENDER.dryTonnes), dvSpent: 0, exhaustVelocity: TENDER_WET.ve },
+    accel: TENDER.thrust / ((TENDER.dryTonnes + TENDER.hydrogenTonnes + TENDER.waterTonnes) * 1000), fixedThrust: true,
+    dual: { thrust: TENDER.thrust, start: 'wet', wet: TENDER_WET, torch: TENDER_TORCH },
+    // Thruster quads round the cabin and on the base's rim, on a 940 t hull.
+    rcsAccel: 0.3, rcsAngular: 0.05,
+    legs: { foot: TENDER.foot, span: TENDER.span }, belly: { foot: TENDER.base, span: 12 }, noseTip: TENDER.port,
+    port: { pos: vec3(TENDER.port, 0, 0), axis: vec3(1, 0, 0) },
+    fits: { gear: false, grapple: false }, cradles: [],
+    airRating: 'deep', crushBar: TENDER.crushBar,
+    cradleRefusal: 'A tender is 44 m and 940 t fuelled: no cradle takes her',
+    aero: TENDER_AERO, entry: TENDER_ENTRY,
+    builtAblator: (TENDER_ABLATOR_TONNES * 1000) / TENDER_ENTRY.endOn,
+    crew: 6,
+    price: 1_600_000, hirePerDay: 5_000,
+  },
 };
 
 export const CLASS_IDS = Object.keys(SHIP_CLASSES) as ClassId[];
@@ -524,6 +627,7 @@ export interface ClassLoadable extends Tank {
 
 /** Her load (or rock) has changed: new drive and capacity, the same propellant aboard. */
 export function applyClassLoad(s: ClassLoadable, c: ShipClass, loadTonnes: number, rockKg = 0): void {
+  if (c.dual && isShip(s)) return dualLoaded(s, c, loadTonnes, rockKg, true);
   const f = tankFraction(s);
   const L = classFigures(c, loadTonnes, rockKg / 1000);
   s.accel = L.accel;
@@ -535,8 +639,33 @@ export function applyClassLoad(s: ClassLoadable, c: ShipClass, loadTonnes: numbe
   s.dvSpent = f >= 1 ? 0 : dvSpentAt(s, f);
 }
 
+/** Is this a Ship (with a two-mode drive's place), rather than a plain tank record? */
+const isShip = (s: ClassLoadable): s is ClassLoadable & Ship => 'dual' in s && 'retank' in s;
+
+/** Give a ship her class's two-mode drive (kept as it was if she has one, from her save if restored, else the start mode, both tanks as dvSpent says / full). */
+function ensureDual(s: Ship, c: ShipClass): void {
+  const d = c.dual!;
+  const drives = { wet: { ve: d.wet.ve, fullKg: d.wet.tonnes * 1000, waste: d.wet.waste }, torch: { ve: d.torch.ve, fullKg: d.torch.tonnes * 1000, waste: d.torch.waste } };
+  if (s.dual) { s.dual.drives = drives; s.dual.thrust = d.thrust; return; }
+  const saved = s.dualSaved;
+  s.dualSaved = null;
+  const mode = saved?.mode ?? d.start, other: DriveMode = mode === 'wet' ? 'torch' : 'wet';
+  s.dual = { mode, thrust: d.thrust, drives, idleKg: Math.max(0, Math.min(drives[other].fullKg, saved?.idleKg ?? drives[other].fullKg)) };
+}
+
+/** A two-mode drive's figures for this load (sim/ship.ts retank): `keep` the active tank's propellant mass (a load changed), else her dvSpent as saved. */
+function dualLoaded(s: Ship, c: ShipClass, loadTonnes: number, rockKg: number, keep: boolean): void {
+  const kg = keep && s.dual ? s.activeKg : undefined;
+  ensureDual(s, c);
+  s.clampMass = rockKg;
+  s.loadKg = Math.max(0, loadTonnes) * 1000;
+  s.retank(kg);
+}
+
 /** For a ship just restored (her dvSpent saved with this load): the figures only. */
 export function setClassLoaded(s: ClassLoadable, c: ShipClass, loadTonnes: number, rockKg = 0): void {
+  if (c.dual && isShip(s)) return dualLoaded(s, c, loadTonnes, rockKg, false);
+  if (isShip(s) && s.dual) { s.dual = null; s.dualSaved = null; }
   const L = classFigures(c, loadTonnes, rockKg / 1000);
   s.accel = L.accel;
   s.clampMass = rockKg;

@@ -34,7 +34,8 @@ export type NpcRole =
   | 'ferry';
 
 // (No NPC barques yet: the player's exploration ship only. No NPC privateers or luggers until stage P5, docs/privateer.md.)
-export type NpcClassId = Exclude<ClassId, 'barque' | 'privateer' | 'lugger'> | 'brig' | 'transport' | 'sloop' | 'cutter';
+// (NPC tenders come with the giants' traffic: docs/jupiter.md J7.)
+export type NpcClassId = Exclude<ClassId, 'barque' | 'privateer' | 'lugger' | 'tender'> | 'brig' | 'transport' | 'sloop' | 'cutter';
 
 export interface NpcClass {
   id: NpcClassId;
@@ -68,7 +69,7 @@ export interface NpcClass {
 const torch = (dv: number): Tank => ({ dvCapacity: dv, dvSpent: 0, exhaustVelocity: 1e7 });
 
 /** From the player's table: the same figures, so an NPC Packet is a Packet. */
-function fromShipClass(id: Exclude<ClassId, 'barque' | 'privateer' | 'lugger'>, roles: NpcRole[], lands: number): NpcClass {
+function fromShipClass(id: Exclude<ClassId, 'barque' | 'privateer' | 'lugger' | 'tender'>, roles: NpcRole[], lands: number): NpcClass {
   const c = SHIP_CLASSES[id];
   return {
     id, name: c.name, blurb: c.blurb, length: c.length, dryTonnes: c.dryTonnes, holdTonnes: c.holdTonnes,
