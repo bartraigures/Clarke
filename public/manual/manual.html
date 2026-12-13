@@ -47,7 +47,7 @@
         <ol><li><a href="#touchdown">Touchdown rules</a></li><li><a href="#earth">Landing on Earth</a></li></ol>
       </li>
       <li><a href="#fleet">8. Ships and the fleet</a>
-        <ol><li><a href="#classes">The classes</a></li><li><a href="#cradles">Cradles</a></li><li><a href="#rovers">Rovers</a></li><li><a href="#damage">Damage and heat</a></li></ol>
+        <ol><li><a href="#classes">The classes</a></li><li><a href="#cradles">Cradles</a></li><li><a href="#rovers">Rovers</a></li><li><a href="#oceans">Under the ice</a></li><li><a href="#damage">Damage and heat</a></li></ol>
       </li>
       <li><a href="#mining">9. Mining and rocks</a>
         <ol><li><a href="#digging">Digging ore</a></li><li><a href="#grapple">The grapple</a></li><li><a href="#boulders">Boulders and delivery</a></li><li><a href="#rings">Saturn's rings</a></li></ol>
@@ -511,6 +511,42 @@ choosing her launches her off the wreck (or berths her at the station, if the wr
   <li><b>Prospecting:</b> the readout shows the ore grade under her wheels (the same grades as <a href="#digging">digging</a>), so you can drive out to find a better site, then land the ship there.</li>
   <li>Time warp is held to x100 while a rover is moving. A parked rover waits where she is; her crew stays aboard her.</li>
 </ul>
+<h3 id="oceans">Under the ice: wells, the bell and the Phorcys</h3>
+<p>Some icy moons have an ocean under their shell. Where the ice is thin enough, a <b>well</b> is bored right through it: Ballast Well on
+Europa (20 km of ice, 241 bar at the foot) and Barque Well near Enceladus's south pole (3 km, about 3 bar). Worlds in other systems get
+wells by the same rules. Sea water stands in the well to about nine tenths of the way up, so each well has a dry shaft, a sealed
+<b>moon-pool hall</b> at 1 bar where the water's surface is, and a flooded shaft down to the ocean. At its foot, beside the shaft's mouth,
+the <b>under-ice station</b> (five titanium spheres against the ice, two docking collars facing down) has a market and a phorcys yard.</p>
+<ul>
+  <li><b>Going down:</b> land at the well head's pads. The under-the-ice panel (bottom right) offers <b>Bell down</b> to the station or to
+    the hall. The bell runs on rails without a rope, 15 m/s dry and 5 m/s in water: about 8 minutes at Barque Well, an hour at Ballast
+    Well. You watch the ride; time warp works, up to x100. <b>Stop here</b> stops it anywhere. Your ship waits at the head.</li>
+  <li><b>The station:</b> <kbd>B</kbd> opens its market (it buys provisions and machinery, and sells specimens and water cheaply). The
+    yard sells a <b>phorcys</b> (600,000 cr) or hires one (2,500 cr a day, settled when you hand her back here). A new phorcys is berthed at
+    a free collar, or in the moon pool if both collars are taken.</li>
+  <li><b>The Phorcys</b> (after the old Greek god of the hidden dangers of the deep): a 32 m research submarine for four, rated 500 bar (she collapses at 700), 8 m/s flat out. <b>Launch</b>
+    (<kbd>U</kbd>) takes her out from her berth with you at the helm. Her controls are in the key table below: throttle with
+    <kbd>=</kbd> <kbd>-</kbd>, planes with <kbd>W</kbd> <kbd>S</kbd>, rudder with <kbd>A</kbd> <kbd>D</kbd>, thrusters with
+    <kbd>I</kbd> <kbd>K</kbd> <kbd>J</kbd> <kbd>L</kbd>, ballast with <kbd>Q</kbd> (flood) and <kbd>E</kbd> (pump out), <kbd>Y</kbd> to trim
+    neutral, <kbd>F</kbd> for the lamps (off, dim, full). The planes and rudder bite only once she is moving; below about 1 m/s the
+    thrusters steer. On a touch screen a pad of held buttons flies her.</li>
+  <li><b>Real water:</b> she weighs and floats the same on every world, but how hard her trim and her righting moment act scales with gravity:
+    on Enceladus she wallows and settles slowly; on Europa she sits firmly. Deeper water squeezes her hull less than the water, so her
+    neutral trim drifts as she dives: re-trim with <kbd>Y</kbd>. Past 90% of her rating she creaks; past it she takes damage; at 700 bar
+    she is lost. Striking ice or rock at over 1 m/s does damage; at full speed it wrecks her. <kbd>Shift+X</kbd> drops her weights
+    for an emergency rise.</li>
+  <li><b>The readout</b> shows her depth and pressure, how much of her rating that is, speed, heading, pitch and roll, rising or
+    sinking, throttle, ballast against neutral, the pump, lamps, hull, stores, and the range and bearing of the nearest collar and of the
+    moon pool. Her power is a caloric turbine (no limit); her stores last 30 days and are made up at any berth.</li>
+  <li><b>Docking:</b> bring her docking skirt (on her back, behind the fin) up under a free collar: within 4 m across, no more than 6 m
+    below it, slower than 0.5 m/s and within 10 degrees of level. Then <kbd>G</kbd>: the collar's guides draw her in over a few seconds and
+    you step into the station. In the moon pool: surface in the basin under the hall (pump out with <kbd>E</kbd>), slow, and <kbd>G</kbd>
+    moors her there. The shaft is 12 m across and she is 32 m long: she can only ride it nose up or nose down.</li>
+  <li><b>Coming up:</b> from the station or the hall, <b>Bell to the head</b>. If the bell is elsewhere in the well it comes to you first.
+    You can leave a phorcys only berthed; while you are below, your ship's own keys are held off.</li>
+  <li>The camera follows the Phorcys from behind (<kbd>C</kbd>) in the well's own axes, kept out of the ice; drag to look round. Under the
+    ice there is no light but the lamps.</li>
+</ul>
 <h3 id="damage">Damage and heat</h3>
 <p>The hull figure is the average of ten parts, each with its own condition. A knock against a station hurts the structure and the parts nearest
 the point that struck. What each part does when damaged:</p>
@@ -815,6 +851,23 @@ Full details: <a href="../textures/CREDITS.md">textures/CREDITS.md</a> and <a hr
   <tr><td class="k"><kbd>X</kbd></td><td>driving: brakes</td></tr>
   <tr><td class="k"><kbd>G</kbd></td><td>driving: drive back to the ship by herself; again to stop</td></tr>
   <tr><td class="k"><kbd>C</kbd></td><td>driving: chase camera behind her</td></tr>
+
+  <tr class="grp"><th colspan="2">UNDER THE ICE: THE BELL AND THE PHORCYS</th></tr>
+  <tr><td class="k"><kbd>panel</kbd></td><td>at a well head, the bell, the hall or the station: the under-the-ice panel (bell, yard, launch)</td></tr>
+  <tr><td class="k"><kbd>U</kbd></td><td>at the station or the moon-pool hall: launch your phorcys berthed there and take her helm</td></tr>
+  <tr><td class="k"><kbd>W</kbd> <kbd>S</kbd></td><td>at the helm: planes, dive / rise (at low speed the vertical thrusters pitch her)</td></tr>
+  <tr><td class="k"><kbd>A</kbd> <kbd>D</kbd></td><td>at the helm: rudder, left / right (at low speed the tunnel thrusters turn her)</td></tr>
+  <tr><td class="k"><kbd>=</kbd> <kbd>-</kbd></td><td>at the helm: throttle ahead / astern by a tenth (Shift: a fiftieth)</td></tr>
+  <tr><td class="k"><kbd>X</kbd></td><td>at the helm: all stop</td></tr>
+  <tr><td class="k"><kbd>Shift+X</kbd></td><td>at the helm: let go the drop weights (she rises; new ones at a yard)</td></tr>
+  <tr><td class="k"><kbd>I</kbd> <kbd>K</kbd></td><td>at the helm: vertical thrusters, up / down</td></tr>
+  <tr><td class="k"><kbd>J</kbd> <kbd>L</kbd></td><td>at the helm: tunnel thrusters, left / right</td></tr>
+  <tr><td class="k"><kbd>Q</kbd> <kbd>E</kbd></td><td>at the helm: ballast, flood (heavier) / pump out (lighter)</td></tr>
+  <tr><td class="k"><kbd>Y</kbd></td><td>at the helm: trim to neutral here (the pump holds it)</td></tr>
+  <tr><td class="k"><kbd>F</kbd></td><td>at the helm: lamps, off / dim / full</td></tr>
+  <tr><td class="k"><kbd>G</kbd></td><td>at the helm: dock at the collar above her, or moor in the moon pool (within reach and slow)</td></tr>
+  <tr><td class="k"><kbd>C</kbd></td><td>at the helm: the camera behind her</td></tr>
+  <tr><td class="k"><kbd>Shift</kbd></td><td>at the helm: hold for fine planes, rudder, thrusters and pump</td></tr>
 
   <tr class="grp"><th colspan="2">MINING, GRAPPLE AND ROCKS</th></tr>
   <tr><td class="k"><kbd>4</kbd></td><td>dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away</td></tr>

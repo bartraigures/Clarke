@@ -133,7 +133,7 @@ export interface UnderStation {
   /** Net lift (+, floats) or weight (-) of the spheres in the water, t. */
   netT: number;
   collars: Collar[];
-  /** Its yard builds and hires smacks (docs/oceans.md 10.7: only here). */
+  /** Its yard builds and hires phorcyses (the submarine class, once 'smack') (docs/oceans.md 10.7: only here). */
   yard: readonly string[];
   /** Ice its waste heat would melt off the roof over it if all of it went up, m a year (so it is dumped downwards). */
   meltPerYear: number;
@@ -208,7 +208,7 @@ export function wellOf(site: GeneratedSite, def: BodyDef, rec: OceanRecord, defs
     id: `${id}-under`, name: `${word} Under`, body: def.id, well: id,
     spheres, wall, sphereT, displaceT,
     mode: sphereT < displaceT ? 'floats' : 'hangs', netT: S.spheres * (displaceT - sphereT),
-    collars, yard: ['smack'],
+    collars, yard: ['phorcys'],
     meltPerYear: (S.wasteHeat * 3.156e7) / (334e3 * 917) / area,
   };
   return {

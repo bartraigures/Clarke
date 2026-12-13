@@ -18,6 +18,7 @@ import { fleetOfOne, type FleetSnap } from './sim/fleet';
 import { isClassId } from './sim/shipclass';
 import { isRoverClass } from './sim/rover';
 import type { RoverParkSnap } from './sim/rovers';
+import { emptyUnderSave } from './sim/undersea';
 
 /**
  * Bump when the shape changes, and add a migration from the old number below.
@@ -58,8 +59,14 @@ import type { RoverParkSnap } from './sim/rovers';
  *      (Within version 10, a ship whose rock grapple is out or moving gains
  *      `grapple`: how far out, 0..1, and which way it is driven; absent, it is
  *      stowed, or out if she is clamped. src/sim/grapple.ts GRAPPLE_RIG.)
+ *  11: under the ice (src/sim/undersea.ts, docs/oceans.md O4). The section
+ *      `oceans`: where the player is (aboard the ship, in a well's bell, at
+ *      its moon-pool hall or under-ice station, or at a smack's helm), her
+ *      smacks (each one's well, berth or state in the water, controls,
+ *      lamps, hire) and the bells. Older saves gain an empty one: the
+ *      player aboard her ship, no smacks.
  */
-export const SAVE_VERSION = 10;
+export const SAVE_VERSION = 11;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -173,6 +180,8 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
   8: (s) => ({ ...s, version: 9, rovers: { seq: 1, rovers: [] } }),
   // Version 9 had no two-mode drives (no tenders).
   9: (s) => ({ ...s, version: 10 }),
+  // Version 10 had nothing under the ice: aboard the ship, no smacks, the bells at their heads.
+  10: (s) => ({ ...s, version: 11, sections: { ...(s.sections && typeof s.sections === 'object' ? s.sections : {}), oceans: emptyUnderSave() } }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */

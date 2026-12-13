@@ -69,6 +69,8 @@ export interface TradeHooks {
   landerWater?(): { level: number; capacity: number } | null;
   /** Buy up to `tonnes` more lander water here (commit false: quote); the hook keeps the level and her mass. */
   fillLanderWater?(tonnes: number, commit: boolean): WaterQuote;
+  /** False while the player is away from her ship (under the ice): the ship's services are hidden. */
+  shipServices?(): boolean;
 }
 
 type Side = 'buy' | 'sell';
@@ -105,6 +107,7 @@ export function createTradeUi(hooks: TradeHooks) {
       <span id="trade-sel"></span><button id="trade-qbuy">Buy</button><button id="trade-qsell">Sell</button></div>
     <div id="trade-qquote" class="out"></div>
     <div id="trade-quote" class="out"></div>
+    <div id="trade-shipserv">
     <div class="sub">SHIP SERVICES</div>
     <div class="row"><span id="trade-fuel" class="grow"></span><button id="trade-fuel10">+10%</button><button id="trade-fuelfill">Fill</button></div>
     <div class="row" id="trade-water-row" style="display: none"><span id="trade-water" class="grow"></span><button id="trade-water10">+10%</button><button id="trade-waterfill">Fill</button></div>
@@ -116,6 +119,7 @@ export function createTradeUi(hooks: TradeHooks) {
     <div id="trade-arms"></div>
     <div id="trade-perf" class="out"></div>
     <div id="trade-carrier" class="out"></div>
+    </div>
     <div class="sub">HINTS</div>
     <div id="trade-hints" class="out"></div>
     <div class="sub">TRAFFIC</div>
@@ -497,7 +501,9 @@ export function createTradeUi(hooks: TradeHooks) {
     typedQuote();
   }
 
+  const shipServ = $('trade-shipserv');
   function setOpen(on: boolean) {
+    shipServ.style.display = hooks.shipServices?.() === false ? 'none' : '';
     open = on && !!station();
     el.style.display = open ? '' : 'none';
     if (!open) tips.hide();

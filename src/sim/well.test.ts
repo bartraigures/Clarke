@@ -106,7 +106,7 @@ describe('well heads (O1)', () => {
       expect(st.collars.length).toBe(2);
       for (const c of st.collars) expect(Math.hypot(c.east, c.north)).toBeGreaterThan(w.bore / 2 + 10);
       for (const sp of st.spheres) expect(Math.hypot(sp.east, sp.north) - sp.r).toBeGreaterThan(w.bore / 2 + 10);
-      expect(st.yard).toContain('smack');
+      expect(st.yard).toContain('phorcys');
     }
     // Europa: an 87 mm wall, about 80 t of titanium and 100 t of fit-out against about 297 t displaced.
     const e = wellAt('europa').station;

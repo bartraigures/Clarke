@@ -90,7 +90,7 @@ export interface WaterFrame {
   forward: THREE.Vector3;
   up: THREE.Vector3;
   /** The smack's pose in the frame (null: none in the water), the bell's height in the frame (null: none). */
-  smack: { p: V3; q: [number, number, number, number]; pose?: Partial<SmackPose> } | null;
+  smack: { p: V3; q: [number, number, number, number]; pose?: Partial<SmackPose>; /** Her floods' brightness, 0 (off) .. 1 (full; the default). */ lamps?: number } | null;
   bell: number | null;
   /** Home time, s; the eye's velocity through the water (m/s, frame axes); the subject's distance (white balance, exposure). */
   t: number;
@@ -827,10 +827,11 @@ export function createUnderwater(small: boolean) {
     if (on.shaft && Math.hypot(f.eye.x, f.eye.y) < 200) {
       all.push(...shaftLamps(site, f.eye.z, 0, env.topZ - 40, 140), ...shaftLamps(site, f.eye.z, env.topZ + 20, well.shell, 140));
     }
-    if (f.smack && on.smack) {
+    if (f.smack && on.smack && (f.smack.lamps ?? 1) > 0) {
+      const lg = f.smack.lamps ?? 1;
       for (const l of SMACK_LAMPS) {
         const p = rot(f.smack.q, l.p), d = rot(f.smack.q, l.d);
-        all.push({ ...l, p: { x: f.smack.p.x + p.x, y: f.smack.p.y + p.y, z: f.smack.p.z + p.z }, d, colour: LED, range: 90, group: 'smack' });
+        all.push({ ...l, kW: l.kW * lg, p: { x: f.smack.p.x + p.x, y: f.smack.p.y + p.y, z: f.smack.p.z + p.z }, d, colour: LED, range: 90, group: 'smack' });
       }
     }
     if (f.bell !== null && on.bell) {

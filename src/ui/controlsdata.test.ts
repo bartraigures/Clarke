@@ -55,8 +55,8 @@ describe('the controls table covers every key main.ts handles', () => {
 });
 
 describe('controls table', () => {
-  it('has the eleven groups, each with entries', () => {
-    expect(CONTROL_GROUPS.map((g) => g.id)).toEqual(['camera', 'time', 'nav', 'dock', 'hand', 'land', 'rover', 'mine', 'fleet', 'save', 'map']);
+  it('has the twelve groups, each with entries', () => {
+    expect(CONTROL_GROUPS.map((g) => g.id)).toEqual(['camera', 'time', 'nav', 'dock', 'hand', 'land', 'rover', 'phorcys', 'mine', 'fleet', 'save', 'map']);
     for (const g of CONTROL_GROUPS) expect(g.entries.length).toBeGreaterThan(0);
   });
   it('names special caps', () => {
@@ -89,8 +89,8 @@ describe('group order by context', () => {
   it('every order holds every group once', () => {
     for (const c of [IDLE_CONTEXT, ctx({ landed: true, clamped: true, miningGear: true, docked: true, mapOpen: true, handFlying: true })]) {
       const o = groupOrder(c);
-      expect(new Set(o).size).toBe(11);
-      expect(o.length).toBe(11);
+      expect(new Set(o).size).toBe(12);
+      expect(o.length).toBe(12);
     }
   });
 });
@@ -183,4 +183,23 @@ describe('first-sessions hint', () => {
     expect(shown).toEqual([true, true, true, false, false]);
   });
   it('a junk value starts again', () => expect(hintSession('x')).toEqual({ count: 1, show: true }));
+});
+
+describe('under the ice (docs/oceans.md O4)', () => {
+  it("at a phorcys's helm: her group first, her buttons and her pad", () => {
+    const c = ctx({ phorcys: true, landed: true });
+    expect(relevantGroups(c)[0]).toBe('phorcys');
+    const ids = touchButtons(c).map((b) => b.id);
+    for (const id of ['thr+', 'thr-', 'allstop', 'dock', 'trim', 'lamps', 'chase']) expect(ids).toContain(id);
+    expect(ids).not.toContain('liftoff');
+    const pad = touchFlightPad(c);
+    expect(pad.every((b) => b.hold)).toBe(true);
+    expect(pad.map((b) => b.key).sort()).toEqual(['a', 'd', 'e', 'i', 'j', 'k', 'l', 'q', 's', 'shift', 'w']);
+  });
+  it('below, not at a helm: launch and the market; no ship flying buttons', () => {
+    const ids = touchButtons(ctx({ under: true, landed: true })).map((b) => b.id);
+    expect(ids).toEqual(expect.arrayContaining(['launch', 'services']));
+    expect(ids).not.toContain('liftoff');
+    expect(touchFlightPad(ctx({ under: true }))).toEqual([]);
+  });
 });

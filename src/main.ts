@@ -172,6 +172,8 @@ import { lifeField, lifeNear, lifeOf, lifeSummary, newLifeSeed, readLifeSave, si
 import { bellGo, bellNow, bellStop, newBell, underMarket, wellOf, type Bell, type Well } from './sim/well';
 import { WATER_WARP_MAX, pressureAt as waterPressureAt, advanceSmack, attitude as smackAttitude, blow as blowSmack, neutralBallast, newSmack, noControls as noSmackControls, poseAt as smackPoseAt, smackReadout, wellWater, type SmackControls, type SmackState, type WaterEnv } from './sim/hydro';
 import { SMACK, smackFigures } from './sim/smack';
+import { LAMP_GAIN, PHORCYS_CLASS, Undersea, berthName, bellLines, drawPose, helmControls, helmLines, panelView, propRate, readUnderSave } from './sim/undersea';
+import { createUnderPanel } from './ui/undersea';
 import { chaseYaw, enuAxes, patchPoint, viewDir, type Axes3 } from './sim/viewground';
 import { createUnderwater, type Underwater } from './render/underwater';
 import { WEAR_MEM } from './render/ocean/paint';
@@ -3047,6 +3049,8 @@ function controlContext(): ControlContext {
     fleetSize: fleet.ships.length,
     armed: armedNow(),
     driving: !!driving,
+    phorcys: !!under.helm(),
+    under: under.below && !under.helm(),
     rover: (!!ship.landed && pool.aboard(fleet.current.id).length > 0) || pool.out(ship.parent.def.id).some((u) => u.st!.hull > 0),
   };
 }
@@ -3215,6 +3219,7 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
   // The star map: m or Esc closes it; while open only its own keys and the time-warp keys work.
   if (key === 'm' || (starMap.open && rawKey === 'Escape')) return starMap.toggle();
   if (starMap.open && (starMap.key(key) || !(rawKey === ',' || rawKey === '.' || rawKey === ' '))) return;
+  if (under.below && underKey(key, rawKey, shiftKey)) return PREVENT; // under the ice (sim/undersea.ts): the smack's keys at her helm; the ship's held off
   if (key === '0') return void roverKey0(); // rovers: drive one off the landed ship, take her wheel, leave her or drive her aboard
   if (driving && roverKey(key)) return PREVENT; // driving a rover: her keys (W S A D X G C), and the ship's flying keys held off
   if (key === 'p' && !repeat) return shiftKey ? void loadSlot('quick') : quickSave(); // saved games
@@ -3291,8 +3296,9 @@ function warpLimit(): number {
   if (wr < Infinity) while (w > 0 && WARPS[w] > wr) w--;
   // A phorcys in the water, while watched (the eye under the ice or the camera on her): x100 at most (sim/hydro.ts).
   // Unwatched she is carried on from now after a long warp (oceanTick), so warp elsewhere is not held back.
+  // The player riding a bell or at a helm (sim/undersea.ts): x100 too. A berthed one (held) does not count.
   const watched = !!oceanEye || (!!oceanRun.views.smack && state.focus === oceanRun.views.smack.target);
-  if (oceanRun.smack && !oceanRun.smack.s.lost && watched) w = Math.min(w, WARPS.indexOf(WATER_WARP_MAX));
+  if ((oceanRun.smack && !oceanRun.smack.s.lost && !oceanRun.smack.held && watched) || under.warpCap() < Infinity) w = Math.min(w, WARPS.indexOf(WATER_WARP_MAX));
   return roverMoving() ? Math.min(w, 2) : w;
 }
 function shipWarpLimit(): number {
@@ -3804,6 +3810,10 @@ function landedBase(): { site: SurfaceSite; pad: Pad | null } | null {
 }
 /** Landed at a base (on a pad, or its hard standing): its market and yard, as tradeUi's dockedAt sees a station. */
 function landedMarket() {
+  if (under.below) return under.place.at === 'stop' && under.place.stop === 'hall' ? landedMarketAtHead() : underMarketHere(); // under the ice: its station's market (none in the bell or at the helm)
+  return landedMarketAtHead();
+}
+function landedMarketAtHead() {
   const lp = landedBase();
   if (!lp || away()) return null;
   // A floating station's decks share its market (its id).
@@ -4911,6 +4921,7 @@ const surfaceApi = {
 /** Cargo has come aboard or gone ashore: drive and tanks follow it, with the same propellant aboard. */
 const cargoChanged = () => fleet.reload(fleet.current); // (src/sim/fleet.ts: the hold, any fitted gear, a lander on her cradle; and a rock she is clamped to)
 const tradeUi = createTradeUi({
+  shipServices: () => !under.below,
   econ: () => econ,
   now: () => state.t,
   ship,
@@ -7743,15 +7754,15 @@ function registerWells(bases: readonly GeneratedSite[], defs: readonly BodyDef[]
   }
   return out;
 }
-interface OceanSmack { well: Well; env: WaterEnv; s: SmackState; c: SmackControls }
-const oceanRun: { bells: Map<string, Bell>; smack: OceanSmack | null; views: { smack: View | null; bell: View | null }; bellOf: string | null } = {
-  bells: new Map(), smack: null, views: { smack: null, bell: null }, bellOf: null,
+/** A smack in the water (or berthed, `held`: not stepped); `play`: one of the player's (sim/undersea.ts), not a console test one. */
+interface OceanSmack { well: Well; env: WaterEnv; s: SmackState; c: SmackControls; held?: boolean; play?: boolean; name?: string; lamps?: number; spin?: number }
+const oceanRun: { smack: OceanSmack | null; views: { smack: View | null; bell: View | null }; bellOf: string | null; bellPlay: boolean } = {
+  smack: null, views: { smack: null, bell: null }, bellOf: null, bellPlay: false,
 };
-const bellFor = (w: Well): Bell => {
-  let b = oceanRun.bells.get(w.id);
-  if (!b) oceanRun.bells.set(w.id, (b = newBell(w)));
-  return b;
-};
+/** The player under the ice (docs/oceans.md O4, sim/undersea.ts): her place, her smacks, the bells. */
+const under = new Undersea((id) => wells.get(id), (w) => waterOf(w));
+const bellFor = (w: Well): Bell => under.bellFor(w);
+void newBell;
 /** A well by id or name; default the one nearest the flown ship's world (or the first). */
 function wellBy(id?: string): Well | null {
   if (id) return wells.get(id) ?? [...wells.values()].find((w) => w.name === id || w.station.id === id || w.body === id) ?? null;
@@ -7795,16 +7806,20 @@ function placeInWell(v: View, w: Well, x: number, y: number, z: number, q: [numb
 }
 /** Each frame: the smack stepped to now (whole steps), the bell moved, the placeholders placed. */
 function oceanTick(): void {
+  underBefore(); // the player's smack and bell (sim/undersea.ts): the helm's keys, which smack and bell are drawn
   const m = oceanRun.smack;
   if (m) {
     // Home time ran backwards (a load) or far ahead (a long warp elsewhere): carry her on from now.
     if (m.s.t > state.t + 1 || state.t - m.s.t > 600) m.s.t = Math.floor(state.t * 32) / 32;
-    advanceSmack(m.env, m.s, m.c, state.t, 40000);
-    if (!oceanRun.views.smack) oceanRun.views.smack = oceanView('Smack (placeholder)', [SMACK.length, SMACK.beam, SMACK.beam]);
+    const t0 = m.s.t;
+    if (!m.held) advanceSmack(m.env, m.s, m.c, state.t, 40000);
+    m.spin = ((m.spin ?? 0) + propRate(m.c.throttle * (m.held ? 0 : 1)) * Math.min(0.25, Math.max(0, m.s.t - t0))) % (2 * Math.PI);
+    if (!oceanRun.views.smack) oceanRun.views.smack = oceanView(m.name ?? 'Phorcys', [SMACK.length, SMACK.beam, SMACK.beam]);
+    if (m.name && !m.s.lost) oceanRun.views.smack.target.name = m.name;
     const pose = smackPoseAt(m.s, state.t);
     placeInWell(oceanRun.views.smack, m.well, pose.p.x, pose.p.y, pose.p.z, pose.q);
-    if (m.s.lost && !oceanRun.views.smack.target.name.includes('lost')) say(`The smack is lost: ${m.s.lost}`, 8000);
-    if (m.s.lost) oceanRun.views.smack.target.name = 'Smack (lost)';
+    if (m.s.lost && !oceanRun.views.smack.target.name.includes('lost')) say(`The phorcys is lost: ${m.s.lost}`, 8000);
+    if (m.s.lost) oceanRun.views.smack.target.name = 'Phorcys (lost)';
   } else dropOceanView('smack');
   const bw = oceanRun.bellOf ? wells.get(oceanRun.bellOf) : null;
   if (bw) {
@@ -7812,6 +7827,7 @@ function oceanTick(): void {
     const z = bellNow(bw, bellFor(bw), state.t).z;
     placeInWell(oceanRun.views.bell, bw, 0, 0, bw.shell - z, null);
   } else dropOceanView('bell');
+  underAfter(); // bells arrived, hauls done, a smack lost; the camera on what the player is in
 }
 /** Every body's def in the systems made so far (the rule finds parents and stars by id). */
 const allDefs = (): BodyDef[] => sys.bodies.map((b) => b.def);
@@ -7905,7 +7921,7 @@ function updateUnderwater(at: { well: Well; p: Vec3 }, cx: number, cy: number, c
   const subject = oceanEye ? Math.hypot(oceanEye.look.x - oceanEye.eye.x, oceanEye.look.y - oceanEye.eye.y, oceanEye.look.z - oceanEye.eye.z) : state.dist;
   uw.update({
     origin: uwOrigin, q: uwQ, eye: at.p, forward: uwFwd, up: uwUp,
-    smack: pose ? { p: pose.p, q: pose.q } : null,
+    smack: pose && m ? { p: pose.p, q: pose.q, pose: drawPose(m.c, m.spin ?? 0), lamps: m.lamps ?? 1 } : null,
     bell: bw ? bw.shell - bellNow(bw, bellFor(bw), state.t).z : null,
     t: state.t, vel, subject: Math.min(60, subject), pixel: (2 * Math.tan((camera.fov * Math.PI) / 360)) / Math.max(1, innerHeight),
   });
@@ -8003,23 +8019,23 @@ const oceanApi = {
   /** Hold these controls until changed: throttle, planes (+ up), rudder (+ starboard), heave, sway, pump (-1..1). */
   drive: (c: Partial<SmackControls> = {}) => {
     const m = oceanRun.smack;
-    if (!m) return 'No smack in the water';
+    if (!m) return 'No phorcys in the water';
     Object.assign(m.c, c);
     return { ...m.c };
   },
   /** Pump the tanks to neutral trim here (and keep at it). */
   trim: () => {
     const m = oceanRun.smack;
-    if (!m) return 'No smack in the water';
+    if (!m) return 'No phorcys in the water';
     m.c.trimTo = neutralBallast(m.env, m.s);
     return `trimming to ${fix(m.c.trimTo, 0)} kg (now ${fix(m.s.ballast, 0)})`;
   },
   /** Let go of the drop weights. */
-  blow: () => (oceanRun.smack ? (blowSmack(oceanRun.smack.s), 'drop weights gone') : 'No smack in the water'),
+  blow: () => (oceanRun.smack ? (blowSmack(oceanRun.smack.s), 'drop weights gone') : 'No phorcys in the water'),
   /** Turn her: heading, pitch, roll (deg), at rest. */
   pose: (heading = 0, pitch = 0, roll = 0) => {
     const m = oceanRun.smack;
-    if (!m) return 'No smack in the water';
+    if (!m) return 'No phorcys in the water';
     m.s.q = smackAttitude(heading, pitch, roll);
     m.s.v = vec3(); m.s.w = vec3();
     return smackReadout(m.env, m.s);
@@ -8093,6 +8109,234 @@ const oceanApi = {
   scene: () => (underwater ? { ...underwater.stats, drawn: !!wellAround(camPos.x, camPos.y, camPos.z) } : 'not made yet'),
   /** The smack's figures from her parts. */
   figures: () => ({ ...smackFigures(), rating: { working: SMACK.workingBar, collapse: SMACK.collapseBar } }),
+};
+
+// ---------- the smack in play (docs/oceans.md O4: sim/undersea.ts, ui/undersea.ts) ----------
+// The player can leave her ship at a well head, ride the bell down, buy or hire a smack at the under-ice station,
+// fly her by keys and dock her at a collar or in the moon pool. While she is below, the ship's own keys are held off.
+/** The well whose head the flown ship stands at (aboard, landed, not wrecked), or null. */
+function wellAtHead(): Well | null {
+  if (!ship.landed || ship.crashed || cross.ship) return null;
+  const lp = landedBase();
+  return lp ? wells.get(lp.site.id) ?? null : null;
+}
+/** The helm's keys into her controls; which smack and bell are drawn (before the step). */
+function underBefore(): void {
+  const h = under.helm();
+  if (h) helmControls(h, held);
+  const w = under.well();
+  const shown = w ? under.shown(w.id) : null;
+  if (shown) {
+    const sw = wells.get(shown.well)!;
+    if (oceanRun.smack?.s !== shown.s) oceanRun.smack = { well: sw, env: waterOf(sw), s: shown.s, c: shown.c, play: true, spin: 0 };
+    Object.assign(oceanRun.smack!, { c: shown.c, held: !!(shown.berth || shown.haul), name: shown.name, lamps: LAMP_GAIN[shown.lamps], play: true });
+  } else if (oceanRun.smack?.play) oceanRun.smack = null;
+  if (w) {
+    oceanRun.bellOf = w.id;
+    oceanRun.bellPlay = true;
+  } else if (oceanRun.bellPlay) {
+    oceanRun.bellOf = null;
+    oceanRun.bellPlay = false;
+  }
+}
+let underLast: string | null = null;
+/** The camera's look, applied once the frame's axes are settled (pitch in the well's axes; chase: behind her). */
+let underLook: { pitch: number; chase: boolean } | null = null;
+const underCam = { chase: true };
+/** After the step: news; a lost hired smack's charge; the camera on what the player is in when her place changes. */
+function underAfter(): void {
+  for (const n of under.tick(state.t)) say(n, 8000);
+  if (under.owed) {
+    econ.account.credits = Math.max(0, econ.account.credits - under.owed);
+    under.owed = 0;
+  }
+  const p = under.place;
+  const key = p.at === 'ship' ? 'ship' : p.at === 'helm' ? `helm:${p.smack}` : p.at === 'bell' ? `bell:${p.well}:${p.to}:${p.calling}` : `stop:${p.well}:${p.stop}`;
+  if (key === underLast) return;
+  const first = underLast === null;
+  underLast = key;
+  if (first && p.at === 'ship') return;
+  oceanEye = null;
+  held.clear();
+  const w = under.well();
+  if (p.at === 'ship' || !w) {
+    if (!first) setFocus(shipTarget);
+    return;
+  }
+  if (p.at === 'helm' && oceanRun.views.smack) {
+    setFocus(oceanRun.views.smack.target);
+    state.dist = 45;
+    underCam.chase = true;
+    underLook = { pitch: 0.25, chase: true };
+  } else if (p.at === 'bell' && oceanRun.views.bell) {
+    setFocus(oceanRun.views.bell.target);
+    state.dist = 22;
+    const z = bellNow(w, bellFor(w), state.t).z, to = w.stops[p.calling ?? p.to];
+    underLook = { pitch: to >= z ? 1.35 : -1.35, chase: false }; // above it going down, below it going up: the shaft rushing past
+  } else if (p.at === 'stop') {
+    const k = under.shown(w.id);
+    const v = k && k.berth && oceanRun.views.smack ? oceanRun.views.smack : oceanRun.views.bell;
+    if (v) {
+      setFocus(v.target);
+      state.dist = v === oceanRun.views.smack ? 50 : 30;
+      underLook = { pitch: v === oceanRun.views.smack ? -0.35 : 0.3, chase: false };
+    }
+  }
+}
+/** The well's axes when the camera is on the smack or the bell (yaw and pitch in its east-north-up). */
+function wellAxesFocused(): Axes3 | null {
+  const f = state.focus;
+  const w = f === oceanRun.views.smack?.target ? oceanRun.smack?.well : f === oceanRun.views.bell?.target && oceanRun.bellOf ? wells.get(oceanRun.bellOf) : null;
+  const fr = w ? wellFrameNow(w)?.fr : null;
+  return fr ? { e: fr.east, n: fr.north, u: fr.up } : null;
+}
+/** At the helm with the camera on her: the eye eases round behind her. */
+function smackChase(dt: number): void {
+  const h = under.helm();
+  if (!h || !underCam.chase || state.focus !== oceanRun.views.smack?.target) return;
+  const fw = qrotate(h.s.q, vec3(1, 0, 0), vec3());
+  if (Math.hypot(fw.x, fw.y) < 0.2) return; // nose up or down the well: no heading to follow
+  const want = chaseYaw((Math.atan2(fw.x, fw.y) * 180) / Math.PI);
+  let d = want - state.yaw;
+  d = Math.atan2(Math.sin(d), Math.cos(d));
+  state.yaw += d * Math.min(1, dt * 2);
+}
+/** The station's market while the player is in it (trade panel; ship services are hidden below). */
+function underMarketHere() {
+  const p = under.place;
+  if (p.at !== 'stop' || p.stop !== 'under') return null;
+  const w = wells.get(p.well)!;
+  return { id: w.station.id, name: w.station.name, body: `under the ice of ${findBody(w.body)?.def.name ?? w.body}, at the foot of ${w.name}`, system: here().name };
+}
+/** Bell to a stop, from the head (landed there) or a stop. */
+function underBell(to: 'head' | 'hall' | 'under'): string {
+  const w = under.well() ?? wellAtHead();
+  if (!w) return say('Land at a well head first (Ballast Well on Europa, Barque Well on Enceladus)', 6000), 'No well';
+  const no = under.ride(w, to, state.t, wellAtHead() === w);
+  if (no) return say(no, 6000), no;
+  if (under.place.at === 'bell' && under.place.calling) return say(`Calling the bell: it comes to you first (${Math.round(bellNow(w, bellFor(w), state.t).eta)} s)`, 6000), 'calling';
+  const m = `The bell: to ${to === 'head' ? `${w.name}'s head` : to === 'hall' ? 'the moon-pool hall' : w.station.name}, ${Math.ceil(bellNow(w, bellFor(w), state.t).eta / 60)} min (warp up to x${WATER_WARP_MAX})`;
+  return say(m, 7000), m;
+}
+/** A panel button or a key: do it, and say what happened. */
+function underAct(act: string, arg?: string): string {
+  const t = state.t, purse = econ.account;
+  const out = (m: string) => (say(m, 7000), m);
+  switch (act) {
+    case 'bell': return underBell((arg ?? 'under') as 'head' | 'hall' | 'under');
+    case 'stopbell': return out(under.stopBell(t) ?? 'The bell is stopping');
+    case 'buy': case 'hire': {
+      const r = act === 'buy' ? under.buy(t, purse.credits) : under.hire(t, purse.credits);
+      if (typeof r === 'string') return out(r);
+      if (act === 'buy') purse.credits -= PHORCYS_CLASS.price;
+      return out(`${r.name} ${act === 'buy' ? `bought for ${fmtCr(PHORCYS_CLASS.price)}` : `hired at ${fmtCr(PHORCYS_CLASS.hirePerDay)} a day`}: at ${berthName(under.well()!, r.berth!)}. u (or Launch) to take her out`);
+    }
+    case 'sell': {
+      const k = arg ? under.byId(arg) : undefined;
+      const r = under.sell(arg ?? '', t);
+      if (typeof r === 'string') return out(r);
+      purse.credits = Math.max(0, purse.credits + r);
+      return out(r >= 0 ? `Sold ${k?.name} for ${fmtCr(r)}` : `Handed ${k?.name} back: ${fmtCr(-r)} of hire paid`);
+    }
+    case 'repair': {
+      const r = under.repair(arg ?? '', purse.credits);
+      if (typeof r === 'string') return out(r);
+      purse.credits -= r;
+      return out(r > 0 ? `Repaired for ${fmtCr(r)}` : 'She is sound');
+    }
+    case 'launch': {
+      const r = under.launch(arg, t);
+      if (typeof r === 'string') return out(r);
+      if (tradeUi.open) tradeUi.toggle();
+      return out(`${r.name} cast off: = - throttle, W S planes, A D rudder, I K thrusters up and down, Q E ballast, F lamps, G dock. ? for every key`);
+    }
+    case 'dock': return out(under.dock(t));
+    case 'lamps': { const r = under.lamps(); return out(r === 'off' || r === 'dim' || r === 'full' ? `Lamps ${r}` : r); }
+    case 'trim': { const r = under.trim(); return out(r === null ? 'Not at a phorcys\'s helm' : `Trimming to neutral: ${(r / 1000).toFixed(1)} t of ballast`); }
+    case 'allstop': under.throttle(null); return out('All stop');
+    case 'services': return void (tradeUi.open || tradeUi.toggle()), 'services';
+  }
+  return 'No such action';
+}
+/** Keys while the player is under the ice (from pressKey): true if taken. At the helm, the smack's own (controlsdata.ts group 'phorcys'). */
+function underKey(key: string, rawKey: string, shiftKey: boolean): boolean {
+  // Time, saving, panels and the camera's own keys work as ever.
+  if ([',', '.', ' ', 'p', '?', '/', 'escape', 'm', 'o', 'l', '[', ']', 'b', '6', '7'].includes(key)) return false;
+  if (key === 'f' && shiftKey) return false; // full screen
+  const h = under.helm();
+  if (h) {
+    if (key === 'shift' || (key.length === 1 && 'wasdijklqe'.includes(key))) {
+      held.add(key);
+      return true;
+    }
+    if (key === '=' || key === '+') return under.throttle(key === '+' || shiftKey ? 0.02 : 0.1), true;
+    if (key === '-' || key === '_') return under.throttle(key === '_' || shiftKey ? -0.02 : -0.1), true;
+    if (key === 'x' && (shiftKey || rawKey === 'X')) {
+      if (!h.s.dropped) { blowSmack(h.s); say('Drop weights gone: she rises (new ones at a yard)', 7000); }
+      return true;
+    }
+    if (key === 'x') return underAct('allstop'), true;
+    if (key === 'y') return underAct('trim'), true;
+    if (key === 'f') return underAct('lamps'), true;
+    if (key === 'g') return underAct('dock'), true;
+    if (key === 'c') {
+      if (oceanRun.views.smack) setFocus(oceanRun.views.smack.target);
+      state.dist = 45;
+      underCam.chase = true;
+      return true;
+    }
+    say(`At ${h.name}'s helm: dock her (g) to leave her. ? for her keys`, 4000);
+    return true;
+  }
+  if (key === 'u' && under.place.at === 'stop') return underAct('launch'), true;
+  if (key === 'c') {
+    const v = oceanRun.views.smack && under.shown(under.well()?.id ?? '')?.berth ? oceanRun.views.smack : oceanRun.views.bell;
+    if (v) setFocus(v.target);
+    return true;
+  }
+  say(`Under the ice: the panel's bell takes you up to ${under.well()?.name ?? 'the head'} and your ship`, 4000);
+  return true;
+}
+/** HUD lines under the ice. */
+function underHud(lines: string[]): void {
+  const p = under.place, w = under.well();
+  if (p.at === 'ship' || !w) {
+    const head = wellAtHead();
+    if (head && state.focus === shipTarget) lines.push(`<b>WELL HEAD</b> ${head.name}: the bell runs down to ${head.station.name} (panel)`);
+    return;
+  }
+  if (p.at === 'helm') {
+    const h = under.helm()!;
+    lines.push(...helmLines(waterOf(w), w, h, state.t));
+  } else if (p.at === 'bell') lines.push(...bellLines(w, bellFor(w), p, state.t));
+  else {
+    const bar = waterPressureAt(waterOf(w), w.shell - w.stops.under) / BAR;
+    lines.push(p.stop === 'under'
+      ? `<b>UNDER THE ICE</b> at ${w.station.name}, ${bar.toFixed(bar < 10 ? 1 : 0)} bar outside   b: market   u: launch a phorcys   panel: bell, yard`
+      : `<b>MOON-POOL HALL</b> of ${w.name}, ${fix(w.waterline, 0).toLocaleString('en-GB')} m down   u: launch a phorcys moored here   panel: bell`);
+  }
+}
+const underPanel = createUnderPanel({
+  view: () => starMap.open ? null : panelView(under, {
+    t: state.t, credits: econ.account.credits, atHead: wellAtHead(),
+    bodyName: (id) => findBody(id)?.def.name ?? id,
+    bar: (w) => waterPressureAt(waterOf(w), w.shell - w.stops.under) / BAR,
+  }),
+  act: (a, arg) => void underAct(a, arg),
+});
+registerSaveSection('oceans', {
+  save: () => under.snapshot(state.t),
+  load: (d) => { under.restore(readUnderSave(d), state.t); underLast = null; oceanRun.smack = oceanRun.smack?.play ? null : oceanRun.smack; },
+  reset: () => { under.restore(null, state.t); underLast = null; },
+});
+/** window.space.ocean.play: the player's side under the ice, for test scripts (the same as the panel's buttons and keys). */
+const underApi = {
+  state: () => ({ place: { ...under.place }, smacks: under.smacks.map((k) => ({ id: k.id, name: k.name, well: k.well, berth: k.berth, hire: k.hire, lamps: k.lamps, throttle: k.throttle, hull: k.s.hull, at: { east: fix(k.s.p.x, 2), north: fix(k.s.p.y, 2), up: fix(k.s.p.z, 2) } })), atHead: wellAtHead()?.name ?? null, panel: panelView(under, { t: state.t, credits: econ.account.credits, atHead: wellAtHead(), bodyName: (id) => id, bar: () => 0 }) }),
+  act: (a: string, arg?: string) => underAct(a, arg),
+  bell: (to: 'head' | 'hall' | 'under' = 'under') => underBell(to),
+  /** At the helm: dock (g), or why not; check: the berth in reach, or why not. */
+  dock: () => underAct('dock'),
+  check: () => { const h = under.helm(); return h ? under.dockCheck(h) : 'Not at the helm'; },
 };
 
 // ---------- life under the ice (docs/oceanlife.md L0): an easter egg, sim only. Owner, 2026-12-13: nothing in the
@@ -9287,6 +9531,7 @@ renderer.setAnimationLoop(() => {
   contactsPanel.update();
   combatPanel.update();
   controlsTick(performance.now());
+  underPanel.tick(performance.now()); // the under-the-ice panel (ui/undersea.ts)
   // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
   const flying = ship.nodes.length > 0 || !!ship.burn || !!auto.target || !!surface;
   if (wasFlying && !flying) state.warp = 0;
@@ -9316,10 +9561,12 @@ renderer.setAnimationLoop(() => {
   // level with the horizon); elsewhere in the system's. Changed over without a jump.
   const fRover = roverFocused();
   roverCamera(dt); // driving: the eye eases round behind her
+  smackChase(dt); // at a smack's helm: the eye eases round behind her
   // (In a giant's deep air too: no ground, but a horizon to keep level.)
   // A craft in the air that is not the flown ship (the test gig, src/wingtest.ts): her own ground's axes.
   const fCraft = !fRover && !cross.ship ? craftFocused() : null;
-  const gAxes = fRover ? roverAxes(fRover) : fCraft ? groundAxesAt(fCraft.body, fCraft.r)
+  const wAxes = !fRover && !cross.ship ? wellAxesFocused() : null; // on the smack or the bell: the well's east-north-up
+  const gAxes = wAxes ? wAxes : fRover ? roverAxes(fRover) : fCraft ? groundAxesAt(fCraft.body, fCraft.r)
     : f === shipTarget && (sread || ship.landed || inDeepAir()) && !ship.habitat ? groundAxes() : null;
   if (!!gAxes !== !!viewAxes) {
     const d = viewDir(state.yaw, state.pitch, viewAxes ?? gAxes);
@@ -9329,6 +9576,11 @@ renderer.setAnimationLoop(() => {
     state.pitch = Math.asin(Math.max(-1, Math.min(1, z)));
   }
   viewAxes = gAxes;
+  if (underLook && wAxes) {
+    state.pitch = underLook.pitch;
+    if (underLook.chase) { const h = under.helm(); if (h) { const fw = qrotate(h.s.q, vec3(1, 0, 0), vec3()); state.yaw = chaseYaw((Math.atan2(fw.x, fw.y) * 180) / Math.PI); } }
+    underLook = null;
+  }
   if (wingLook && fCraft && gAxes) {
     // Behind her (yaw in her ground's east-north plane, from her heading) and 12 deg above her: sim/viewground.ts chaseYaw.
     state.yaw = chaseYaw(fCraft.heading);
@@ -9674,6 +9926,7 @@ renderer.setAnimationLoop(() => {
     `focus   <b>${f.name}</b>   camera ${fmtDist(state.dist - f.radius)} away`,
   ];
   roverHud(lines); // driving a rover, or looking at one
+  underHud(lines); // under the ice: the bell, the station, a smack's helm (sim/undersea.ts)
   if (f.body?.parent && !(away() && rides(f))) {
     const b = f.body;
     const r = Math.hypot(b.relPos.x, b.relPos.y, b.relPos.z);
@@ -10248,7 +10501,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, ocean: oceanApi, life: lifeApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, ocean: { ...oceanApi, play: underApi }, life: lifeApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 /** window.space.shiphit: ship against ship (sim/shiphit.ts), for the console and test scripts. */
 (window as unknown as { space: Record<string, unknown> }).space.shiphit = {
   /**

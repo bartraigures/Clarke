@@ -5,7 +5,7 @@
 //
 // No DOM here: plain data and pure functions, so the choices are testable.
 
-export type GroupId = 'camera' | 'time' | 'nav' | 'dock' | 'hand' | 'land' | 'rover' | 'mine' | 'fleet' | 'save' | 'map';
+export type GroupId = 'camera' | 'time' | 'nav' | 'dock' | 'hand' | 'land' | 'rover' | 'phorcys' | 'mine' | 'fleet' | 'save' | 'map';
 
 export interface ControlEntry {
   /** The keys, as `KeyboardEvent.key.toLowerCase()` (' ' is space). Empty for mouse or touch gestures. */
@@ -108,6 +108,27 @@ export const CONTROL_GROUPS: ControlGroup[] = [
     ],
   },
   {
+    id: 'phorcys',
+    title: 'Under the ice: the bell and the Phorcys',
+    entries: [
+      { keys: [], caps: ['panel'], text: 'at a well head, the bell, the hall or the station: the under-the-ice panel (bell, yard, launch)' },
+      { keys: ['u'], caps: ['U'], text: 'at the station or the moon-pool hall: launch your phorcys berthed there and take her helm' },
+      { keys: ['w', 's'], caps: ['W', 'S'], text: 'at the helm: planes, dive / rise (at low speed the vertical thrusters pitch her)' },
+      { keys: ['a', 'd'], caps: ['A', 'D'], text: 'at the helm: rudder, left / right (at low speed the tunnel thrusters turn her)' },
+      { keys: ['=', '-'], caps: ['=', '-'], text: 'at the helm: throttle ahead / astern by a tenth (Shift: a fiftieth)' },
+      { keys: ['x'], caps: ['X'], text: 'at the helm: all stop' },
+      { keys: ['x'], caps: ['Shift+X'], text: 'at the helm: let go the drop weights (she rises; new ones at a yard)' },
+      { keys: ['i', 'k'], caps: ['I', 'K'], text: 'at the helm: vertical thrusters, up / down' },
+      { keys: ['j', 'l'], caps: ['J', 'L'], text: 'at the helm: tunnel thrusters, left / right' },
+      { keys: ['q', 'e'], caps: ['Q', 'E'], text: 'at the helm: ballast, flood (heavier) / pump out (lighter)' },
+      { keys: ['y'], caps: ['Y'], text: 'at the helm: trim to neutral here (the pump holds it)' },
+      { keys: ['f'], caps: ['F'], text: 'at the helm: lamps, off / dim / full' },
+      { keys: ['g'], caps: ['G'], text: 'at the helm: dock at the collar above her, or moor in the moon pool (within reach and slow)' },
+      { keys: ['c'], caps: ['C'], text: 'at the helm: the camera behind her' },
+      { keys: ['shift'], caps: ['Shift'], text: 'at the helm: hold for fine planes, rudder, thrusters and pump' },
+    ],
+  },
+  {
     id: 'mine',
     title: 'Mining, grapple and rocks',
     entries: [
@@ -194,6 +215,10 @@ export interface ControlContext {
   driving?: boolean;
   /** A rover she can drive now: one in the landed ship's hold, or one out on this world. */
   rover?: boolean;
+  /** At a phorcys's helm, under the ice (sim/undersea.ts). */
+  phorcys?: boolean;
+  /** Under the ice, not at a helm: in the bell, at the moon-pool hall or the under-ice station. */
+  under?: boolean;
 }
 
 export const IDLE_CONTEXT: ControlContext = {
@@ -201,13 +226,14 @@ export const IDLE_CONTEXT: ControlContext = {
   docking: false, handFlying: false, clamped: false, grapple: false, miningGear: false, starFlight: false, fleetSize: 1,
 };
 
-const DEFAULT_ORDER: GroupId[] = ['camera', 'time', 'nav', 'dock', 'hand', 'land', 'rover', 'mine', 'fleet', 'save', 'map'];
+const DEFAULT_ORDER: GroupId[] = ['camera', 'time', 'nav', 'dock', 'hand', 'land', 'rover', 'phorcys', 'mine', 'fleet', 'save', 'map'];
 
 /** The groups that matter most now, most relevant first (may be empty). */
 export function relevantGroups(c: ControlContext): GroupId[] {
   const out: GroupId[] = [];
   const add = (...ids: GroupId[]) => { for (const id of ids) if (!out.includes(id)) out.push(id); };
   if (c.mapOpen) add('map');
+  if (c.phorcys || c.under) add('phorcys');
   if (c.driving) add('rover');
   if (c.clamped) add('mine');
   if (c.landed) add('land', ...(c.miningGear ? (['mine'] as GroupId[]) : []), ...(c.rover ? (['rover'] as GroupId[]) : []));
@@ -247,6 +273,14 @@ export function touchButtons(c: ControlContext): TouchButton[] {
   if (c.mapOpen) {
     return [...time, B('mapc', 'Centre', 'c'), B('mapz', 'Ship', 'z'), B('map', 'Close map', 'm'), B('help', '?', '?')];
   }
+  if (c.phorcys) {
+    // At a phorcys's helm: the pad (touchFlightPad) flies her; these set the throttle, dock, trim, lamps and the camera.
+    return [...time, B('thr+', 'Thr +', '='), B('thr-', 'Thr -', '-'), B('allstop', 'Stop', 'x'), B('dock', 'Dock', 'g'), B('trim', 'Trim', 'y'), B('lamps', 'Lamps', 'f'), B('chase', 'Behind', 'c'), B('save', 'Save', 'p'), B('help', '?', '?')];
+  }
+  if (c.under) {
+    // In the bell, at the hall or the station: the panel has the bell and the yard; these launch and open the market.
+    return [...time, B('launch', 'Launch', 'u'), B('services', 'Market', 'b'), B('save', 'Save', 'p'), B('help', '?', '?')];
+  }
   if (c.driving) {
     // Driving a rover: the pad (touchFlightPad) drives her; these leave her, send her home, and put the camera behind her.
     return [...time, B('rover', 'Leave rover', '0'), B('home', 'Drive home', 'g'), B('chase', 'Behind', 'c'), B('fleet', 'Fleet', '6'), B('save', 'Save', 'p'), B('help', '?', '?')];
@@ -285,6 +319,14 @@ export function touchButtons(c: ControlContext): TouchButton[] {
 /** The hand-flying pad: held while touched (thrusters and turning). Empty unless flying by hand. */
 export function touchFlightPad(c: ControlContext): TouchButton[] {
   const H = (id: string, label: string, key: string) => B(id, label, key, { hold: true });
+  if (c.phorcys && !c.mapOpen) {
+    return [
+      H('s-left', 'A left', 'a'), H('s-dive', 'W dive', 'w'), H('s-right', 'D right', 'd'),
+      H('s-flood', 'Q flood', 'q'), H('s-rise', 'S rise', 's'), H('s-pump', 'E pump', 'e'),
+      H('s-up', 'I up', 'i'), H('s-down', 'K down', 'k'), H('s-fine', 'Fine', 'shift'),
+      H('s-port', 'J left', 'j'), H('s-stbd', 'L right', 'l'),
+    ];
+  }
   if (c.driving && !c.mapOpen) {
     return [H('r-left', 'A left', 'a'), H('r-ahead', 'W ahead', 'w'), H('r-right', 'D right', 'd'), H('r-brake', 'X brake', 'x'), H('r-back', 'S back', 's'), H('r-gentle', 'Gently', 'shift')];
   }
