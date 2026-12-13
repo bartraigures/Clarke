@@ -9,13 +9,14 @@ import { AU, SOL, type BodyDef } from './sol';
 import { buildStarSystem } from './starsystem';
 import type { Catalogue } from './stars';
 import { System, type Body } from './system';
+import { installedHeightMap } from './testmaps';
 import {
   PACKET_GEAR, TOUCHDOWN, aimAtPad, contactState, fixedDir, guideAscent, guideDescent, inertialToFixed, latLon,
-  minSafeOrbitHeight, noseOf, padLatLon, planAscent, pointFrame, settle, liftOff, toLocal, levelledFor, meshGroundRadius,
+  HEIGHT_MAP_TERRAIN, minSafeOrbitHeight, noseOf, padLatLon, planAscent, pointFrame, settle, liftOff, toLocal, levelledFor, meshGroundRadius,
   type AscentPhase, type Aim, type DescentPhase, type Ground,
 } from './surface';
 import {
-  BASE_KEEPOUT, LATTICE_SPACING, descentOptions, SITE_MAX_LAT, globeFactors, globeVertexRadius, groundFor, judgeTouchdown, landability, latticePatch,
+  BASE_KEEPOUT, LATTICE_SPACING, attachHeightMap, descentOptions, SITE_MAX_LAT, globeFactors, globeVertexRadius, groundFor, judgeTouchdown, landability, latticePatch,
   paintShapeOf, paintedTypeOf, padLayout, padsClear, reliefBudget, seedOf, siteMarket, siteOn, sitesFor, surfaceAt, systemSites,
   terrainRangeOf, worldOf, type GeneratedSite, type GroundType,
 } from './worldground';
@@ -485,6 +486,8 @@ describe('generated surface bases', () => {
         expect(s.pads.length).toBeGreaterThanOrEqual(2);
         expect(s.pads.length).toBeLessThanOrEqual(8);
         // Unlevelled ground over the apron and around: no more than a few tens of metres off the site's level.
+        // (A height-map body's base is placed on its measured ground: that ground, as main.ts attaches it.)
+        if (HEIGHT_MAP_TERRAIN.has(def.id)) attachHeightMap(def.id, installedHeightMap(def.id));
         const raw = groundFor(def), at = surfaceAt(def);
         let worst = 0;
         for (const rr of [500, 1000, 1500, 3000]) for (let k = 0; k < 12; k++) {

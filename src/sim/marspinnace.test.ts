@@ -21,7 +21,8 @@ import { SOL } from './sol';
 import { System, type Body } from './system';
 import { TOUCHDOWN, bodyFrame, padAt, pointFrame, type Ground } from './surface';
 import { SurfacePilot, choosePad, parkedAt } from './surfacepilot';
-import { generatedGround, registerSites, sitesOn } from './landings';
+import { heightMapGround, registerSites, sitesOn } from './landings';
+import { installedHeightMap } from './testmaps';
 import { systemSites, type GeneratedSite } from './worldground';
 import { SHIP_CLASSES, fitClass, type ClassId } from './shipclass';
 
@@ -69,7 +70,7 @@ describe('powered landings through Mars\'s thin air', () => {
   registerSites(systemSites({ defs: SOL }));
   const body = sys.get('mars');
   const site = sitesOn('mars')[0] as GeneratedSite;
-  const ground = generatedGround(body.def)!;
+  const ground = heightMapGround(body.def, installedHeightMap('mars')); // MOLA's Mars, as main.ts builds it
 
   function land(cls: ClassId, h: number, short: number, step: number, inc = 0, load = 0, dragK = 1) {
     const ship = over(body, site.lat, site.lon, h, short, t, ground, cls, inc, load);
@@ -122,6 +123,10 @@ describe('powered landings through Mars\'s thin air', () => {
   it('the Packet and the Lighter too', () => {
     land('packet', 221e3, 2.4, 1.67);
     land('lighter', 221e3, 2.4, 1.67);
+  }, 240000);
+
+  it('the Packet from 221 km at a slow x100 frame and at x10,000, onto the measured ground', () => {
+    for (const step of [10, 167]) land('packet', 221e3, 2.4, step);
   }, 240000);
 
   it('an orbit inside the air is refused with the reason', () => {

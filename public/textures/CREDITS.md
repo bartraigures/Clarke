@@ -60,6 +60,16 @@ NASA/JHUAPL/SwRI and the USGS.
 
 These are US Government works in the public domain.
 
+## Martian terrain (NASA Mars Global Surveyor)
+
+- `mars_height.bin`, `mars_height.json`, `mars_normal.jpg` — derived from the
+  Mars Orbiter Laser Altimeter (MOLA) Mission Experiment Gridded Data Record
+  global topography at 16 pixels per degree (`MEGT90N000EB`, data set
+  MGS-M-MOLA-5-MEGDR-L3-V1.0; NASA Planetary Data System Geosciences Node;
+  NASA/GSFC MOLA Science Team). Reduced to 2880 x 1440 for the height grid and
+  turned into a normal map by `tools/mola/build.mjs`. US Government work, public
+  domain.
+
 ## Hull textures
 
 `hull-cream.jpg` and `hull-mech.jpg` were generated for this project with OpenAI's image model (prompts in `art/concepts/tex-hull-*.txt`).

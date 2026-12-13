@@ -16,7 +16,8 @@ import type { Catalogue } from './stars';
 import { System, type Body } from './system';
 import { PACKET_GEAR, TOUCHDOWN, bodyFrame, minSafeOrbitHeight, noseOf, padAt, pointFrame, type Ground } from './surface';
 import { SurfacePilot, autopilotRefusal, choosePad, landHereTarget, parkedAt } from './surfacepilot';
-import { descentFor, generatedGround, judgeLanding, knownSites, registerSites, siteById, sitesOn, terrainOf } from './landings';
+import { heightMapGround, descentFor, generatedGround, judgeLanding, knownSites, registerSites, siteById, sitesOn, terrainOf } from './landings';
+import { installedHeightMap } from './testmaps';
 import { landability, paintedTypeOf, siteOn, systemSites, type GeneratedSite } from './worldground';
 import { applyCore, decode, encode, placesOf, resolveSnapshot, takeSnapshot, SectionRegistry } from '../save';
 
@@ -159,7 +160,7 @@ describe('the landing autopilot on generated worlds, flying the real Ship', () =
     expect(periapsis(ship.el) - body.def.radius).toBeGreaterThan(terrainOf(body.def).max + 5000);
   }, 240000);
 
-  it('Mars: lat 0 base, from an equatorial orbit above the air, its thin air flown', () => {
+  it('Mars: Fairlead Strand on the measured ground, from an equatorial orbit above the air, its thin air flown', () => {
     const sys = new System(SOL);
     const t = 4.2e8;
     sys.update(t);
@@ -167,7 +168,7 @@ describe('the landing autopilot on generated worlds, flying the real Ship', () =
     const body = sys.get('mars');
     expect(landability(body.def).thinAir).toBe(true);
     const site = sitesOn('mars')[0] as GeneratedSite;
-    const ground = generatedGround(body.def)!;
+    const ground = heightMapGround(body.def, installedHeightMap('mars')); // MOLA's Mars, as main.ts builds it
     const opt = descentFor(body, site.groundRadius, 9.81);
     // Waiting above the air, coasting no lower than her bare tail can take, braking high (aero.ts, landings.ts airLimits).
     expect(opt.orbit).toBeGreaterThan(airOf(body.def)!.top);

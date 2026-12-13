@@ -40,7 +40,7 @@
 //
 // Units: metres; latitude and longitude in degrees, east positive (surface.ts).
 import {
-  apronGround, heightMapRadius, levelled, levelledFor, classifyTouchdown, meshGroundRadius, offsetLatLon, rangeBearing, PACKET_GEAR, RELIEF_SEGMENTS, TOUCHDOWN,
+  HEIGHT_MAP_TERRAIN, apronGround, heightMapRadius, levelled, levelledFor, classifyTouchdown, meshGroundRadius, offsetLatLon, rangeBearing, PACKET_GEAR, RELIEF_SEGMENTS, TOUCHDOWN,
   type Contact, type Gear, type Ground, type HeightMap, type Levelled, type Pad, type SurfaceSite, type TerrainRange, type Touchdown, type VertexRadius,
 } from './surface';
 import { AU, type BodyDef } from './sol';
@@ -930,6 +930,8 @@ export function seaAt(def: BodyDef, lat: number, lon: number): boolean | null {
 export const seaColour = (r: number, g: number, b: number): boolean => b > r + 0.1 && b >= g && Math.max(r, g, b) < 0.7;
 
 export function terrainRangeOf(def: BodyDef): TerrainRange {
+  const measured = HEIGHT_MAP_TERRAIN.get(def.id);
+  if (measured) return measured; // a height-map body: its samples' range, known before the map is fetched
   const w = worldOf(def);
   if (!w) return { min: 0, max: 0 };
   const cached = ranges.get(def.id);
@@ -1076,7 +1078,7 @@ export function landability(def: BodyDef, opts: { accel?: number; rating?: AirRa
   const temp = painted?.temp ?? photo?.temp ?? 100;
   const air = airClassOf(def);
   const severity = airSeverity(def);
-  const heightMap = def.id === 'moon';
+  const heightMap = HEIGHT_MAP_TERRAIN.has(def.id);
   const over = !!severity && RATING_ORDER[severity] > RATING_ORDER[rating];
   const b = { ...base, heightMap, air: severity, thinAir: air === 'thin', needsAtmosphere: over };
   // Ground no ship survives on: Venus (737 K, 92 bar) and the hot, crushing thick-air generated worlds.
@@ -1091,7 +1093,7 @@ export function landability(def: BodyDef, opts: { accel?: number; rating?: AirRa
   // Through thick air the guidance meets the ground from the air's terminal speed, not from orbit: it flies to 0.75 of full thrust.
   return {
     ...b, ground: true, landable: true, autopilot: g <= (air === 'thick' ? 0.75 : 0.5) * accel,
-    reason: heightMap ? 'airless; real height map' : air === 'thin' ? 'thin air' : severity ? `${air} air, entry flown (${severity === 'mild' ? 'slow' : 'shielded'})` : 'airless', type,
+    reason: heightMap ? `${air === 'thin' ? 'thin air' : 'airless'}; real height map` : air === 'thin' ? 'thin air' : severity ? `${air} air, entry flown (${severity === 'mild' ? 'slow' : 'shielded'})` : 'airless', type,
   };
 }
 
@@ -1219,8 +1221,13 @@ export interface SystemContext {
  * itself is the mean sphere with fine roughness: Earth's sea is not
  * modelled, so the bases stand well inland of any coast).
  */
-const SOL_BASES: { id: string; kind: SiteKind; size: 1 | 2 | 3; n?: number; rating?: AirRating; at?: { lat: number; lon: number; setting: string } }[] = [
-  { id: 'mars', kind: 'port', size: 3 },
+const SOL_BASES: { id: string; kind: SiteKind; size: 1 | 2 | 3; n?: number; rating?: AirRating; at?: SiteAt }[] = [
+  // Mars (a height-map body: placed by hand on the MOLA map, surface.ts HEIGHT_MAP_TERRAIN). Fairlead Strand
+  // stands on the plain south-west of Isidis, at 1.5 N 77.75 E, 840 m up: the ground within 17 km of
+  // it spans 74 m, within 42 km 186 m (where the generated Mars had put it, 0 N 85.8 E, the real
+  // ground spans 1.9 km within 17 km, on the slopes of Libya Montes). groundRadius is the map's mean
+  // height over the levelled disc (worldground.test.ts checks it against mars_height.bin).
+  { id: 'mars', kind: 'port', size: 3, at: { lat: 1.5, lon: 77.75, setting: 'plain', groundRadius: 3389500 + 839 } },
   { id: 'ceres', kind: 'iceworks', size: 2 },
   { id: 'callisto', kind: 'iceworks', size: 2 },
   // Earth: a port on the coastal plain of west equatorial Africa, and a field on the east African plateau.
@@ -1229,6 +1236,18 @@ const SOL_BASES: { id: string; kind: SiteKind; size: 1 | 2 | 3; n?: number; rati
   // Titan: an ice works on the equatorial dune plains, reached by the Packet through slow, thick air.
   { id: 'titan', kind: 'iceworks', size: 2, rating: 'mild' },
 ];
+
+/**
+ * Where a base is put by hand (degrees). On a height-map body groundRadius
+ * (m from the centre: the level the base is graded to) must be given too, so
+ * that the base does not depend on whether the map has been fetched yet.
+ */
+interface SiteAt {
+  lat: number;
+  lon: number;
+  setting: string;
+  groundRadius?: number;
+}
 
 const siteCache = new Map<string, GeneratedSite[]>();
 
@@ -1392,10 +1411,12 @@ export function siteOn(def: BodyDef, opts: { n?: number; kind?: SiteKind; size?:
 
 function makeSite(
   def: BodyDef, n: number, kind: SiteKind, size: 1 | 2 | 3, taken: Set<string>, accel: number,
-  rating?: AirRating, at?: { lat: number; lon: number; setting: string },
+  rating?: AirRating, at?: SiteAt,
 ): GeneratedSite | null {
   const w = worldOf(def);
   if (!w) return null;
+  // A height-map body's bases are put by hand, level included (SiteAt): never chosen on the ground as it happens to be loaded.
+  if (HEIGHT_MAP_TERRAIN.has(def.id) && at?.groundRadius === undefined) return null;
   const R = w.R;
   const L = landability(def, { accel, rating });
   const info: PointInfo = { material: 'rock', craterFloor: 0, plain: 0, volcano: 0, canyon: 0, shore: 1 };
@@ -1454,7 +1475,7 @@ function makeSite(
   const Lt = w.lattice;
   const i = Math.round((best.lon + 180) / Lt.dlon), j = Math.round((best.lat + 90) / Lt.dlat);
   const lat = -90 + j * Lt.dlat, lon = -180 + (i % Lt.N) * Lt.dlon;
-  const groundRadius = worldVertexRadius(w, [], true)(i / Lt.N, j / Lt.M);
+  const groundRadius = at?.groundRadius ?? worldVertexRadius(w, [], true)(i / Lt.N, j / Lt.M);
   const seed = (w.seed ^ Math.imul(n, 0x9e3779b1)) >>> 0;
   const { layout, pads } = padLayout(seed, size, kind);
   const name = siteName(seed, taken);

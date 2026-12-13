@@ -110,7 +110,7 @@ import {
 import { PAD_USE, PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, padTaken, parkedAt, type SurfaceTarget } from './sim/surfacepilot';
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
-import { descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, surfaceInfo, usesHeightMap } from './sim/landings';
+import { HEIGHT_MAP_BODIES, descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, surfaceInfo, usesHeightMap } from './sim/landings';
 import { paintedTypeOf, worldOf, seaAt, seaColour, siteMarket, systemSites, type GeneratedSite, type Material } from './sim/worldground';
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type TerrainPatch } from './render/worldrelief';
 import { releaseGeometryAfterUpload, releaseTextureAfterUpload, released } from './render/release';
@@ -693,8 +693,9 @@ function dropFull(k: Skin) {
 // patch draws exactly that, and blends at its rim into the relief mesh's own
 // triangles, so a pad the eye sees is the pad the ship stands on. Until the
 // map is in, the physics has the mean radius with the sites' aprons
-// (smoothGround).
-const TERRAIN_BODIES = new Set(['moon']);
+// (smoothGround). Which bodies have one: sim/surface.ts HEIGHT_MAP_TERRAIN
+// (the Moon, Mars).
+const TERRAIN_BODIES = HEIGHT_MAP_BODIES;
 const heightMaps = new Map<string, Promise<HeightMap | null>>();
 function heightMap(name: string): Promise<HeightMap | null> {
   let p = heightMaps.get(name);
@@ -715,7 +716,7 @@ function heightMap(name: string): Promise<HeightMap | null> {
 }
 const grounds = new Map<string, Ground>(), smoothGrounds = new Map<string, Ground>();
 /**
- * The physics' ground of a body: the Moon's height map; every other body a
+ * The physics' ground of a body: its height map (the Moon, Mars); every other body a
  * ship can land on, its generated ground (sim/landings.ts); null for one with
  * none (atmospheres, giants, lumpy rocks: the old smooth-ball rule then holds).
  */
@@ -729,14 +730,14 @@ function groundFor(b: Body): Ground | null {
   if (!heightMaps.has(id)) {
     // The map made smooth, with fine detail, on the 20 m lattice (sim/landings.ts heightMapGround), levelled as the drawn globe is.
     void heightMap(id).then((map) => {
-      const g = map ? heightMapGround(b.def, map) : smoothGround(b, levelledFor(id));
+      const g = map ? heightMapGround(b.def, map) : smoothGround(b, levelledFor(id, sitesOn(id)));
       grounds.set(id, g);
       // A ship standing there (a saved game) stands on the ground as it is now.
       if (ship.landed && ship.landed.body === id) ship.resettle(g);
     });
   }
   let sg = smoothGrounds.get(id);
-  if (!sg) smoothGrounds.set(id, (sg = smoothGround(b, levelledFor(id))));
+  if (!sg) smoothGrounds.set(id, (sg = smoothGround(b, levelledFor(id, sitesOn(id)))));
   return sg;
 }
 // Floating stations (sim/aerostat.ts; sol.ts SOL_FLOATS): Sol's, with their figures against their worlds.
@@ -779,7 +780,7 @@ async function loadTerrain(k: Skin) {
       if (!mem.entry(`relief:${k.name}`)?.resident) return; // the budget took it back meanwhile
       const R = k.body.def.radius;
       // Levelled under surface sites exactly as the physics' ground is (groundFor).
-      const vr = levelled((u, y) => heightMapRadius(map, u, y), levelledFor(k.body.def.id), R);
+      const vr = levelled((u, y) => heightMapRadius(map, u, y), levelledFor(k.body.def.id, sitesOn(k.body.def.id)), R);
       // The sphere straight into typed arrays (render/worldrelief.ts reliefSphere: the same vertices as SphereGeometry scaled, without its 100+ MB of plain arrays).
       const geo = reliefSphere(RELIEF_SEGMENTS.w, RELIEF_SEGMENTS.h, (u, y) => vr(u, y) / R);
       geo.computeBoundingSphere();
@@ -956,7 +957,7 @@ interface Relief {
   mask: ReturnType<typeof globeMask>;
   smooth?: THREE.BufferGeometry;
   relief?: THREE.BufferGeometry;
-  /** A height-map body (the Moon): its relief mesh is loadTerrain's, not rebuilt here; only the hole is used. */
+  /** A height-map body (the Moon, Mars): its relief mesh is loadTerrain's, not rebuilt here; only the hole is used. */
   fixed?: boolean;
   /** Pixels its globe covers in radius (the budget's priority), and no new build before `retry` (s). */
   pri?: number;
@@ -1167,7 +1168,7 @@ function makeView(target: Target): View {
       // Photographic surface map, if one has been installed; otherwise one painted from noise, if it has a known make-up.
       const spec = surfaceFor(def);
       if (spec) paints.push({ body, mesh: sphere, material: material as THREE.MeshStandardMaterial, spec });
-      else if (!/^s\d/.test(def.id)) addSkin({ body, mesh: sphere, material, slot: 'map', name: def.id, terrain: def.id === 'moon' });
+      else if (!/^s\d/.test(def.id)) addSkin({ body, mesh: sphere, material, slot: 'map', name: def.id, terrain: usesHeightMap(def) });
       // A world a ship can land on with generated ground: a finer globe when close, and a hole for the terrain patch.
       if (landingRule(def).ground && !usesHeightMap(def)) {
         const m = material as THREE.MeshStandardMaterial;
@@ -1175,9 +1176,10 @@ function makeView(target: Target): View {
         // Under a thick air the globe round the patch takes the same haze as the patch (render/groundcover.ts; none from outside the air).
         if (groundCover(def)) globeHaze(m);
       } else if (landingRule(def).ground && usesHeightMap(def)) {
-        // The Moon: its relief is loadTerrain's; the close-up patch is drawn in a hole in it as on the generated worlds.
+        // A height-map body (the Moon, Mars): its relief is loadTerrain's; the close-up patch is drawn in a hole in it as on the generated worlds.
         const m = material as THREE.MeshStandardMaterial;
         reliefs.set(body, { body, mesh: sphere, material: m, mask: globeMask(m, sphere), fixed: true });
+        if (groundCover(def)) globeHaze(m);
       }
     }
     if (def.id === 'earth') {
@@ -7267,7 +7269,7 @@ function restoreGame(s: Snapshot, mid: { changing: boolean }): string[] {
   fleetChanged();
   lastClamp = ship.clampedTo?.def.id ?? '';
   lastRockVersion = ship.rockVersion;
-  // Standing on generated ground: on the ground as it is made now (it is derived, not saved; the Moon's map may still be loading).
+  // Standing on generated ground: on the ground as it is made now (it is derived, not saved; a height map may still be loading, and resettles her when in).
   if (ship.landed && !usesHeightMap(ship.parent.def)) {
     const g = groundFor(ship.parent);
     if (g) ship.resettle(g);
