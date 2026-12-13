@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  METER, NIGHT, adaptExposure, apparentSize, beaconFlash, exposureFor, meteredExposure, nightGain, floodIntensity, plumeShape, puffStep, spool, starLook,
+  METER, NIGHT, acesGrey, adaptExposure, apparentSize, beaconFlash, dayBase, exposureFor, meteredExposure, nightGain, srgb8, floodIntensity, plumeShape, puffStep, spool, starLook,
   PUFF_DECAY, type PuffState,
 } from './fxmath';
 
@@ -152,20 +152,40 @@ describe('beaconFlash', () => {
 });
 
 describe('metered exposure', () => {
-  it('bright ground no longer washes out; the prior stands with little lit on screen; clamped both ways', () => {
-    // Sunlit lunar ground at a 30 deg sun: about 0.17 x 1.6 / pi on screen at exposure 1: near the key, little change.
-    const moon = meteredExposure(1, Math.log(0.087), 0.5);
-    expect(moon).toBeGreaterThan(0.95);
-    expect(moon).toBeLessThan(1.1);
-    // Bright ice under a high sun: stopped down, to the clamp at most.
-    const ice = meteredExposure(1, Math.log(0.55), 0.6);
-    expect(ice).toBeLessThan(0.5 + 1e-9);
-    expect(ice).toBeGreaterThanOrEqual(METER.down - 1e-9);
-    // Space (black sky over most of the screen): the prior.
-    expect(meteredExposure(2, Math.log(0.6), 0.1)).toBe(2);
-    // Dark ground: lifted a little only.
-    expect(meteredExposure(1, Math.log(0.001), 0.9)).toBeCloseTo(METER.up, 9);
-    expect(meteredExposure(1, NaN, 0.9)).toBe(1);
+  // Sunlit regolith (albedo 0.12) under the full sun at 1 AU (three: 3.2 / pi on level ground with the sun overhead).
+  const flat = 3.2 / Math.PI, L = (sine: number) => 0.12 * flat * sine;
+  it('sunlit regolith a middle grey (sRGB 100-140) at a 10-60 deg sun by the day base alone; shadows stay black', () => {
+    for (const deg of [10, 20, 30, 45, 60]) {
+      const s = Math.sin((deg * Math.PI) / 180);
+      const e = dayBase(1, flat, s);
+      // The slopes facing a low sun (at least METER.minSine) are what is exposed for; level ground at 30-60 deg.
+      const lit = srgb8(acesGrey(L(Math.max(s, METER.minSine)) * e));
+      expect(lit, `${deg} deg`).toBeGreaterThanOrEqual(100);
+      expect(lit, `${deg} deg`).toBeLessThanOrEqual(140);
+      // Level ground in the open at that sun: no darker than dusk (sRGB 60) even at 10 deg.
+      expect(srgb8(acesGrey(L(s) * e)), `${deg} deg level`).toBeGreaterThan(60);
+      // A shadow lit only by the 0.02 ambient: black.
+      expect(srgb8(acesGrey(0.12 * 0.02 / Math.PI * e)), `${deg} deg shadow`).toBeLessThan(25);
+    }
+    // At 30 deg: the S1 exposure (the prior, 1) left it at about sRGB 60, the coordinator's "dusk".
+    expect(srgb8(acesGrey(L(0.5)))).toBeLessThan(70);
+  });
+  it('an icy world brighter than the Moon (from the light, not the picture); far from the sun bounded by the prior', () => {
+    const e = dayBase(1, flat, 0.5);
+    expect(srgb8(acesGrey(0.6 * flat * 0.5 * e))).toBeGreaterThan(200);
+    expect(dayBase(4, flat / 900, 0.5)).toBe(4 * METER.hi);
+    expect(dayBase(2, 0, 0.5)).toBe(2);
+  });
+  it('the screen corrects partially, within its clamp; too little sunlit on screen and the base stands', () => {
+    const base = dayBase(1, flat, 0.5);
+    // The screen agreeing with the base: no change.
+    expect(meteredExposure(base, Math.log(METER.key / base), 0.5)).toBeCloseTo(base, 9);
+    // Bright ice filling the screen: stopped down, to the clamp at most.
+    expect(meteredExposure(base, Math.log(0.6 * flat * 0.5), 0.6)).toBeCloseTo(base * METER.down, 9);
+    // Dark ground: lifted within the clamp.
+    expect(meteredExposure(base, Math.log(0.001), 0.9)).toBeCloseTo(base * METER.up, 9);
+    expect(meteredExposure(base, Math.log(0.6), 0.05)).toBe(base);
+    expect(meteredExposure(base, NaN, 0.9)).toBe(base);
   });
 });
 

@@ -128,21 +128,46 @@ export function beaconFlash(t: number, period = 1.6, phase = 0, on = 0.12): numb
 }
 
 /**
- * Metering (render/fx.ts, near the ground by day): the exposure from the
- * light-level prior (exposureFor), corrected toward a key for what is on the
- * screen. `meanLog`: the mean natural log of the scene-linear luminance of the
- * lit pixels (before exposure); `litShare`: their share of the screen (black
- * sky and space are not lit). With too little lit (under METER.minLit) the
- * prior stands. The correction is partial (power METER.k) and clamped to
- * METER.down .. METER.up: bright ground stops washing out; dim ground is lifted
- * only a little (the light-level prior already opens up as the light fails).
+ * three's ACES filmic curve for a grey (scene-linear value after exposure ->
+ * display-linear), as render/fx.ts's output applies it (exposure / 0.6, the
+ * RRT+ODT fit; for a grey the colour matrices cancel to within 0.3%). For the
+ * metering's tests.
  */
-export const METER = { key: 0.09, minLit: 0.25, k: 0.6, down: 0.5, up: 1.2 };
-export function meteredExposure(prior: number, meanLog: number, litShare: number): number {
-  if (!(litShare >= METER.minLit) || !Number.isFinite(meanLog)) return prior;
-  const shown = Math.exp(meanLog) * prior;
+export function acesGrey(v: number): number {
+  const x = v / 0.6;
+  return Math.min(1, Math.max(0, (x * (x + 0.0245786) - 0.000090537) / (x * (0.983729 * x + 0.432951) + 0.238081)));
+}
+/** Display-linear to an 8-bit sRGB value. */
+export const srgb8 = (c: number) => Math.round(255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055));
+
+/**
+ * Exposure near the ground by day (render/fx.ts). Two steps:
+ *  1. dayBase: as a photographer's "sunny 16": from the light on the ground,
+ *     not from the picture, so a dark world looks dark and an icy one bright.
+ *     Ground of albedo METER.albedo (regolith's) lit by the sun at its
+ *     elevation (no less than METER.minSine: at a low sun one exposes for the
+ *     slopes that face it) shows at METER.key after exposure: a middle grey
+ *     through ACES (sRGB about 120). Bounded to METER.lo..METER.hi times the
+ *     light-level prior (far from the sun the prior has already opened up).
+ *     `flat`: the sunlight on level ground with the sun overhead, as three
+ *     shades it (intensity / pi); `sine`: the sun's elevation's sine.
+ *  2. meteredExposure: a partial correction from the screen: `meanLog`, the
+ *     mean natural log of the scene-linear luminance (before exposure) of the
+ *     sunlit pixels (those over a tenth of the key's level); `litShare`, their
+ *     share of the screen. Toward the key by (key / shown)^METER.k, clamped to
+ *     METER.down..METER.up; with under METER.minLit of the screen sunlit, none.
+ */
+export const METER = { key: 0.164, albedo: 0.12, minSine: 0.3, lo: 0.5, hi: 6, minLit: 0.1, k: 0.5, down: 0.6, up: 1.4, floor: 0.1 };
+export function dayBase(prior: number, flat: number, sine: number): number {
+  if (!(flat > 0) || !(sine > 0)) return prior;
+  const ground = METER.albedo * flat * Math.max(sine, METER.minSine);
+  return Math.min(prior * METER.hi, Math.max(prior * METER.lo, METER.key / ground));
+}
+export function meteredExposure(base: number, meanLog: number, litShare: number): number {
+  if (!(litShare >= METER.minLit) || !Number.isFinite(meanLog)) return base;
+  const shown = Math.exp(meanLog) * base;
   const c = Math.pow(METER.key / Math.max(1e-12, shown), METER.k);
-  return prior * Math.min(METER.up, Math.max(METER.down, c));
+  return base * Math.min(METER.up, Math.max(METER.down, c));
 }
 
 /**

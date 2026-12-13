@@ -204,6 +204,13 @@ describe('who the autopilot will fly, and where', () => {
     expect(autopilotRefusal(sys.get('titan'), 9.81)).toMatch(/atmosphere/);
     expect(autopilotRefusal(sys.get('jupiter'), 9.81)).toMatch(/No landing/);
     expect(autopilotRefusal(sys.get('phobos'), 9.81)).toBeNull(); // a small rock: hovered down to (rockpilot.ts)
+    // A tiny rock never pulls too much: with no thrust the refusal says so, not "too much gravity" (seen at Apophis, 2026-12-13).
+    for (const a of [0, NaN]) {
+      const m = autopilotRefusal(sys.get('phobos'), a)!;
+      expect(m).toMatch(/no thrust/);
+      expect(m).not.toMatch(/too much/);
+    }
+    expect(autopilotRefusal(sys.get('mercury'), 7)).toMatch(/0\.38 g, more than half her thrust \(0\.71 g\)/);
     for (const id of ['moon', 'mars', 'ceres', 'callisto', 'mercury', 'pluto']) expect(autopilotRefusal(sys.get(id), 9.81), id).toBeNull();
     // Mercury at 0.38 g: by hand only for a ship whose drive is weaker than 0.76 g.
     expect(autopilotRefusal(sys.get('mercury'), 7)).toMatch(/by hand/);

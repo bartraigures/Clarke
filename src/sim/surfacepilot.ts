@@ -89,12 +89,22 @@ export const terrainOf = (b: Body): TerrainRange => terrainOfDef(b.def);
  * why not, for the pilot: no ground, an atmosphere, or gravity too strong
  * for the guidance's margin (then she can still be flown by hand).
  */
+/** A pull in g, readable from a pebble's to a giant's (0.00009 g, 0.17 g, 2.5 g). */
+export const gees = (a: number): string => {
+  const g = a / 9.81;
+  return `${g >= 0.1 ? g.toFixed(2) : g.toPrecision(2)} g`;
+};
+
 export function autopilotRefusal(body: Body, accel: number, rating: AirRating = 'thin'): string | null {
   const rule = landingRule(body.def, accel, rating);
   const name = body.def.name;
   if (rule.needsAtmosphere) return `${name} has a thick atmosphere, and she is not rated for it: ${rule.reason.replace(/^[a-z]+ air: /, '')}`;
   if (!rule.landable) return `No landing on ${name}: ${rule.reason}`;
-  if (!rule.autopilot) return `${name} pulls ${(rule.gravity / 9.81).toFixed(2)} g, too much for the landing autopilot: fly her down by hand (r)`;
+  if (!rule.autopilot) {
+    // No thrust at all (drive out, tanks dry, or not known): that, not the world's pull, is the reason.
+    if (!(accel > 0)) return `She has no thrust to land with${accel === 0 ? '' : ' (her drive figures are unknown)'}: the landing autopilot needs her drive (repair it, or refuel)`;
+    return `${name} pulls ${gees(rule.gravity)}, more than half her thrust (${gees(accel)}), too much for the landing autopilot: fly her down by hand (r)`;
+  }
   // Air she is rated for, fast or deep and slow (Titan): whether this ship can come down through it
   // now is the physics' to say (entry.ts entryCheck, when the landing is asked for).
   return null;
