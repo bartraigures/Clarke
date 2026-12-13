@@ -7,6 +7,7 @@ import { apoapsis, elementsFromState, hyperbolaSpan, periapsis, periapsisTime, p
 import { AU, J2000_UNIX, SOL, SOL_FLOATS, type BodyDef, type BodyKind } from './sim/sol';
 import { deckBody, deckGround, deckOf, deckRefusal, deckToBodyLon, floatLatLon, floatsIn, levelOfSite, sizeOf, type Float } from './sim/aerostat';
 import { buildAerostat } from './render/aerostat';
+import { DECK_SHEETS } from './render/clouddecks';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
 import { NOSE_TIP, Ship, airWarpRate, findEvent, predict, type Patch } from './sim/ship';
@@ -5846,6 +5847,16 @@ const airApi = {
     };
   },
   /**
+   * The cloud decks round her as sheets with depth (render/clouddecks.ts), inside an air with decks (Jupiter's at 1.2
+   * bar): on or off, lightning on or off, or (no argument) what is drawn (sheets, the decks below and above, the flash
+   * now, CPU ms). figures: render/clouddecks.ts DECK_SHEETS (reach, flash rate and gain act at once; shades, cell and cover on reload).
+   */
+  decks: (on?: boolean, lightning?: boolean) => {
+    if (on !== undefined) airSky.sheets.enabled = on;
+    if (lightning !== undefined) airSky.sheets.lightning = lightning;
+    return { on: airSky.sheets.enabled, lightning: airSky.sheets.lightning, ...airSky.sheets.last, figures: DECK_SHEETS };
+  },
+  /**
    * The thick-air correction to the sky's light (render/airsky.ts THICK_AIR: under a deep haze, as Titan's, only
    * what the column lets down lights the ground): on or off to compare (no argument: as it is), with the figures at
    * the eye: the sky light on the ground (pi times the zenith, per unit sunlight), the direct sunlight left, and for
@@ -8756,7 +8767,7 @@ renderer.setAnimationLoop(() => {
   placeWorld(cx, cy, cz);
   {
     const airBody = cross.ship ? null : airAround(cx, cy, cz), starK = here().star ? starTemperature(here().star!) ?? 5772 : 5772;
-    airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunRaw / 3.2, starK, airBody ? bandAt(airBody, cx, cy, cz) : null);
+    airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunRaw / 3.2, starK, airBody ? bandAt(airBody, cx, cy, cz) : null, state.t);
     // The direct sunlight left at the eye (the cloud toward the sun; the ground once the sun has set).
     sunVeil = airSky.sunVeil;
     sunLight.intensity = sunRaw * sunVeil;
