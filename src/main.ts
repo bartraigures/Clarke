@@ -8070,6 +8070,15 @@ const oceanApi = {
     Object.assign(uw.settings, patch);
     return { settings: { ...uw.settings }, optics: uw.optics, gain: uw.stats.gain, exposure: uw.stats.exposure };
   },
+  /**
+   * What the underwater scene draws, to measure each part's cost against space.fx.timings: beams, snow, ceiling,
+   * icicles, floor, shaft, station, hall (true or false). No argument: the switches.
+   */
+  parts: (patch: Partial<Underwater['parts']> = {}) => {
+    const uw = underwaterScene();
+    Object.assign(uw.parts, patch);
+    return { ...uw.parts };
+  },
   /** 'high' (desktop) or 'low' (phones: fewer lamps a surface, fewer beams and samples, less snow, coarser ice, smaller textures). */
   quality: (level?: 'high' | 'low') => {
     const uw = underwaterScene();

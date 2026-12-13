@@ -34,7 +34,7 @@ import * as TSL from 'three/tsl';
 import type { Well } from '../sim/well';
 import type { WaterEnv } from '../sim/hydro';
 import {
-  CROSSTALK, FLOODS, LAMP_GAIN, LUMA, LED, PHASE, SMACK_LAMPS, FILL, ICE_TILE, FLOOR_TILE, bakeFloor, bakeIce, cameraFor, chooseFor, chooseLamps, floorRelief, iceRelief, icicles,
+  CROSSTALK, FLOODS, LAMP_GAIN, LUMA, lampAt, LED, PHASE, SMACK_LAMPS, FILL, ICE_TILE, FLOOR_TILE, bakeFloor, bakeIce, cameraFor, chooseFor, chooseLamps, floorRelief, iceRelief, icicles,
   opticsOf, shaftLamps, stationLamps, type Lamp, type LampSite, type Optics, type V3,
 } from './watermath';
 import { buildBellStub, buildSmackStub, buildStationStub, type WaterMats } from './oceanmodels';
@@ -43,7 +43,7 @@ import { buildBellStub, buildSmackStub, buildStationStub, type WaterMats } from 
 type N = any;
 const {
   Fn, If, Loop, abs, atan, attribute, cos, cross, dFdx, dFdy, dot, exp, float, instanceIndex, interleavedGradientNoise, length, max, min, mix, mod,
-  modelWorldMatrix, mrt, normalWorld, normalize, positionLocal, positionWorld, pow, screenCoordinate, screenUV, select, sign, sin, smoothstep,
+  modelWorldMatrix, normalWorld, normalize, positionLocal, positionWorld, pow, screenCoordinate, screenUV, select, sign, sin, smoothstep,
   sqrt, step, tan, texture, uint, uniformArray, varyingProperty, vec2, vec3, vec4,
 } = TSL as any;
 const uniform = TSL.uniform as any;
@@ -67,13 +67,15 @@ export interface WaterQuality {
   tex: number;
 }
 export const WATER_QUALITY: Record<'high' | 'low', WaterQuality> = {
-  high: { lamps: 6, iceLamps: 6, beams: 16, samples: 8, beamScale: 0.5, snowNear: 5000, snowFar: 6000, cells: 150, half: 110, icicles: 1, tex: 512 },
-  low: { lamps: 4, iceLamps: 4, beams: 8, samples: 4, beamScale: 0.5, snowNear: 2000, snowFar: 2500, cells: 90, half: 90, icicles: 0.4, tex: 512 },
+  high: { lamps: 6, iceLamps: 6, beams: 12, samples: 6, beamScale: 0.4, snowNear: 5000, snowFar: 6000, cells: 150, half: 110, icicles: 1, tex: 512 },
+  low: { lamps: 4, iceLamps: 4, beams: 6, samples: 4, beamScale: 0.4, snowNear: 2000, snowFar: 2500, cells: 90, half: 90, icicles: 0.4, tex: 512 },
 };
 const SNOW = { near: 16, far: 56, sinkMs: 0.0015 };
 const BG_RADIUS = 600;
 /** Light carried sideways through the ice's first metres (its scattering): a broad glow tens of metres round each lamp that reaches it. */
 const ICE_SPREAD = 0.25;
+/** The lit ice as a light from above on hardware: its radiance from its lamps (times its albedo), times this for the glow from inside it. */
+const ICE_FILL = 3;
 const MAX_SET = 8;
 
 /** What the frame wants each frame (main.ts). */
@@ -108,6 +110,10 @@ export function createUnderwater(small: boolean) {
   const frame = new THREE.Group();
   frame.name = 'well-frame';
   scene.add(frame);
+  /** The same frame in the overlay (beams and marine snow, drawn at the beams' resolution over pass 1). */
+  const frameB = new THREE.Group();
+  frameB.name = 'well-frame-overlay';
+  beamScene.add(frameB);
 
   // ---------- uniforms ----------
   const mkSet = () => ({ A: uniformArray(Array.from({ length: MAX_SET }, () => new THREE.Vector4()), 'vec4'), B: uniformArray(Array.from({ length: MAX_SET }, () => new THREE.Vector4()), 'vec4'), C: uniformArray(Array.from({ length: MAX_SET }, () => new THREE.Vector4()), 'vec4'), n: uniform(0) });
@@ -124,11 +130,17 @@ export function createUnderwater(small: boolean) {
   const uCamR = uniform(new THREE.Vector3(1, 0, 0)), uCamU = uniform(new THREE.Vector3(0, 1, 0)), uVelF = uniform(new THREE.Vector3());
   const uPix = uniform(1e-3), uSnow = uniform(1), uBeam = uniform(1);
   const uHall = uniform(new THREE.Vector3(1, 0.72, 0.45));
+  /** The lit ice's glow as a light from above (underwater.ts update): its radiance (before the camera), its height along up (world), the lit patch's radius (m). */
+  const uIceL = uniform(new THREE.Vector3()), uCeil = uniform(0), uIceR = uniform(30);
+  /** The camera's exposure alone (lamp lenses: a clipped sensor is white whatever the balance). */
+  const uExp = uniform(1);
+  /** The dark water's own faint glow as recorded (light scattered many times from every lamp in the well): very dark navy. */
+  const uNavy = uniform(new THREE.Vector3(0.0035, 0.009, 0.02));
   /** Pass 1's distances (render/fx.ts renderScene sets it). */
   const uDist = texture(new THREE.Texture());
   let distNow: THREE.Texture | null = null;
   const distTex = { get value() { return distNow; }, set value(t: THREE.Texture | null) { distNow = t; if (t) uDist.value = t; } };
-  const settings = { exposure: 1, snow: 1, beams: 1, b: null as number | null, g: PHASE.g, iso: PHASE.iso, fill: FILL, wb: true };
+  const settings = { exposure: 1, snow: 1, beams: 1, iceFill: 1, b: null as number | null, g: PHASE.g, iso: PHASE.iso, fill: FILL, wb: true };
 
   // ---------- baked textures ----------
   let iceTex: THREE.DataTexture, floorTex: THREE.DataTexture;
@@ -218,22 +230,27 @@ export function createUnderwater(small: boolean) {
       const F = positionLocal;
       if (kind === 'ice' || kind === 'wall') {
         // Coordinates over the surface (m): the ceiling's x, y; the shaft's wall unrolled (round, then up).
-        const q = (kind === 'ice' ? F.xy : vec2(atan(F.y, F.x).mul(6), F.z)).toVar();
-        const s1 = uIce.sample(q.div(ICE_TILE)).toVar();
+        const q0 = (kind === 'ice' ? F.xy : vec2(atan(F.y, F.x).mul(6), F.z)).toVar();
+        // A large, blurred sample first (strata, patches), whose figures warp and rescale the finer ones: no cells in rows.
+        const s3 = uIce.sample(rot2(q0, 2.3).div(ICE_TILE * 9)).toVar();
+        const q = q0.add(s3.zw.sub(0.5).mul(9)).toVar();
+        const sc = mix(float(0.75), float(1.35), s3.x);
+        const s1 = uIce.sample(q.div(sc.mul(ICE_TILE))).toVar();
         const s2 = uIce.sample(rot2(q, 1.1).div(ICE_TILE * 0.37).add(vec2(0.31, 0.57))).toVar();
-        const s3 = uIce.sample(rot2(q, 2.3).div(ICE_TILE * 9)).toVar(); // large, blurred: strata and patches
-        const chan = max(s1.z, s2.z.mul(0.6)).toVar();
-        // Height towards the water (m): scallop ridges stand down, dishes and channels are cut up into the ice.
-        const H = s1.x.mul(0.34).add(s2.y.mul(0.07)).sub(chan.mul(0.05)).add(s3.x.mul(0.3));
+        const chan = max(s1.z.mul(smoothstep(0.3, 0.6, s3.y)), s2.z.mul(0.5)).toVar();
+        const H = s1.x.mul(0.12).add(s2.y.mul(0.05)).sub(chan.mul(0.04));
         N_ = bump(nf, H);
+        const rel = kind === 'ice' ? attribute('relief', 'float') : float(2);
         const depthTint = kind === 'wall' ? smoothstep(0, uShell.mul(0.8), uShell.sub(F.z)) : float(1);
-        // Ice: pale blue-white crust on the ridges, glassier blue in the dishes, whiter and bluer strata.
-        const white = vec3(0.8, 0.88, 0.93), glass = vec3(0.5, 0.7, 0.86), grey = vec3(0.62, 0.64, 0.66);
-        const strata = smoothstep(0.25, 0.75, s3.y);
-        alb = mix(mix(grey, white, depthTint), glass, float(1).sub(s1.x).mul(0.45).add(strata.mul(0.3))).mul(float(1).sub(chan.mul(0.4)));
-        glow = true; wrap = 0.5; specPow = 50;
-        specK = float(0.3).add(s1.w.mul(4));
-        extra = vec3(0.12, 0.5, 0.95).mul(float(0.7).add(chan.mul(0.8)).add(float(1).sub(s1.x).mul(0.4)));
+        // Frozen layering: bands with the depth of the hollows, broken up by the large sample.
+        const band = smoothstep(0.35, 0.65, sin(rel.mul(3.1).add(s3.y.mul(5))).mul(0.5).add(0.5));
+        const white = vec3(0.82, 0.9, 0.94), glass = vec3(0.42, 0.68, 0.82), grey = vec3(0.62, 0.64, 0.66);
+        alb = mix(mix(grey, white, depthTint), glass, band.mul(0.35).add(float(1).sub(s1.x).mul(0.2))).mul(float(1).sub(chan.mul(0.35)));
+        glow = true; wrap = 0.6; specPow = 60;
+        specK = float(0.25).add(s1.w.mul(3));
+        // Light inside the ice: turquoise, strongest in thin hanging lobes (little relief) and along brine channels.
+        const thin = float(1).sub(smoothstep(0.5, 4, rel));
+        extra = vec3(0.16, 0.78, 0.9).mul(float(0.8).add(thin.mul(0.9)).add(chan.mul(0.7)).add(band.mul(0.25)));
       } else if (kind === 'icicle') {
         alb = vec3(0.66, 0.8, 0.9);
         glow = true; wrap = 0.6; specPow = 50; specK = float(0.4);
@@ -258,11 +275,17 @@ export function createUnderwater(small: boolean) {
       }
       const L = lightAt(iceLike ? setI : setS, iceLike ? Q.iceLamps : Q.lamps, P, N_, V, wrap, specPow, glow);
       let c: N = alb.mul(1 / Math.PI).mul(L.diff).add(L.spec.mul(specK));
-      if (glow) c = c.add(L.sss.mul(extra).mul(0.45));
+      if (glow) c = c.add(L.sss.mul(extra).mul(0.8));
+      if (!iceLike) {
+        // The lit ice overhead as a broad light from above (a disc of radius uIceR at the ceiling's height): white paint near the ice reads pale.
+        const h = max(uCeil.sub(dot(uUp, P)), 0.5);
+        const E = uIceL.mul(Math.PI).mul(uIceR.mul(uIceR).div(h.mul(h).add(uIceR.mul(uIceR)))).mul(exp(uLit.mul(h).negate()));
+        c = c.add(alb.mul(1 / Math.PI).mul(E).mul(dot(N_, uUp).mul(0.5).add(0.5)));
+      }
       if (o.emissive) c = c.add(vec3(...o.emissive));
       const eyeWater = d.mul(share(uTopD.negate(), hOf(P)));
-      c = c.mul(exp(uView.mul(eyeWater).negate()));
-      return vec4(cam(c), 1);
+      const T = exp(uView.mul(eyeWater).negate());
+      return vec4(cam(c.mul(T)).add(uNavy.mul(float(1).sub(T.y))), 1);
     })();
     built.push(mat);
     return mat;
@@ -276,7 +299,8 @@ export function createUnderwater(small: boolean) {
       const ew = d.mul(share(uTopD.negate(), hOf(P)));
       // A bright source clips the camera's sensor in every channel: the core stays nearly white while green gets through.
       const T = exp(uView.mul(ew).negate());
-      return vec4(cam(vec3(...rgb).mul(T.mul(0.4).add(T.y.mul(0.6)))), 1);
+      const lens = rgb[0] > 5 ? vec3(...rgb).mul(T.y).mul(uExp) : cam(vec3(...rgb).mul(T)); // lamp lenses clip white; portholes and strips keep their colour
+      return vec4(lens.add(uNavy.mul(float(1).sub(T.y))), 1);
     })();
     built.push(mat);
     return mat;
@@ -293,7 +317,7 @@ export function createUnderwater(small: boolean) {
     steel: waterMaterial('plain', { colour: [0.45, 0.46, 0.47], spec: 0.25 }),
     yellow: waterMaterial('plain', { colour: [0.85, 0.62, 0.08] }),
     lining: waterMaterial('paint', { colour: [0.55, 0.57, 0.58] }),
-    lamp: glowMaterial([9, 8.6, 8]),
+    lamp: glowMaterial([6, 6, 6]),
     porthole: glowMaterial([2.2, 1.45, 0.8]),
     viewport: glowMaterial([0.6, 0.4, 0.24]),
     strip: glowMaterial([5, 4.2, 3.4]),
@@ -302,7 +326,7 @@ export function createUnderwater(small: boolean) {
 
   // ---------- the water round the eye: black (what the beams do not light), at 600 m for the distance target ----------
   const bgMat = new THREE.MeshBasicNodeMaterial({ fog: false, side: THREE.BackSide, depthWrite: false });
-  bgMat.colorNode = vec4(0, 0, 0, 1);
+  bgMat.colorNode = vec4(uNavy, 1);
   built.push(bgMat);
   const bg = new THREE.Mesh(new THREE.SphereGeometry(BG_RADIUS, 16, 8), bgMat);
   bg.name = 'water-around';
@@ -413,7 +437,8 @@ export function createUnderwater(small: boolean) {
       return word.shiftRight(uint(22)).bitXor(word);
     };
     const unit = (h: N) => float(h.shiftRight(uint(8))).mul(1 / 16777216);
-    const vCol = varyingProperty('vec3', `vSnowCol${salt}`), vUV = varyingProperty('vec2', `vSnowUV${salt}`);
+    const vCol = varyingProperty('vec3', `vSnowCol${salt}`), vUV = varyingProperty('vec2', `vSnowUV${salt}`), vDist = varyingProperty('float', `vSnowD${salt}`);
+    const SNOW_AMB = vec3(0.0008, 0.0025, 0.004); // the dark water's glow on a mote: faint snow everywhere
     const mat = new THREE.MeshBasicNodeMaterial({ fog: false, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
     mat.positionNode = Fn(() => {
       const h0 = pcg(uint(instanceIndex).add(uint(salt * 7919))).toVar();
@@ -450,13 +475,13 @@ export function createUnderwater(small: boolean) {
       const len = select(useStreak, streak.mul(0.5).add(rDraw), rDraw);
       const dim = rDraw.div(len);
       const inWater = step(hP, 0);
-      vCol.assign(Ls.mul(T).mul(cover).mul(dim).mul(uSnow).mul(inWater).mul(5));
+      vCol.assign(Ls.mul(T).add(SNOW_AMB).mul(cover).mul(dim).mul(uSnow).mul(inWater).mul(5));
+      vDist.assign(d);
       vUV.assign(corner.xy);
       return pF.add(ax.mul(corner.x).mul(len).add(ay.mul(corner.y).mul(rDraw)));
     })();
-    mat.colorNode = Fn(() => vec4(cam(vCol.mul(exp(dot(vUV, vUV).mul(-3)))), 1))();
-    // Snow adds to the colour, not to the distance target (fx.renderScene's MRT).
-    (mat as unknown as { mrtNode: unknown }).mrtNode = mrt({ dist: vec4(0) });
+    // Drawn in the overlay: hidden behind whatever pass 1 drew nearer (its distance target).
+    mat.colorNode = Fn(() => vec4(cam(vCol.mul(exp(dot(vUV, vUV).mul(-3)))).mul(step(vDist, uDist.sample(screenUV).x)), 1))();
     const geo = new THREE.InstancedBufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, -1, 0, 1, 1, 0, -1, 1, 0], 3));
     geo.instanceCount = count;
@@ -464,6 +489,7 @@ export function createUnderwater(small: boolean) {
     mesh.frustumCulled = false;
     mesh.renderOrder = 12;
     mesh.name = 'marine-snow';
+    (mat as THREE.Material).depthTest = false;
     built.push(mat);
     return mesh;
   }
@@ -478,7 +504,18 @@ export function createUnderwater(small: boolean) {
   const icicleGeo = new THREE.ConeGeometry(1, 1, 7, 3);
   icicleGeo.rotateX(-Math.PI / 2); // axis along z: the tip (at +y) to z = -0.5
   icicleGeo.translate(0, 0, -0.5); // base at 0, tip at -1 (scaled by the icicle's length)
-  const MAX_ICICLES = 1600;
+  const MAX_ICICLES = 3000;
+  /** How long an icicle may hang at (x, y): none in the shaft's mouth, short ones only over the station (it must not hang into it). */
+  const icicleRoom = (x: number, y: number): number => {
+    if (Math.hypot(x, y) < (well ? well.bore / 2 + 5 : 9)) return 0;
+    if (site) {
+      for (const q of site.spheres) if (Math.hypot(x - q.east, y - q.north) < q.r + 10) return 1.2;
+      const e0 = Math.min(...site.spheres.map((q) => q.east)) - 6, e1 = Math.max(...site.spheres.map((q) => q.east)) + 6;
+      const n0 = site.spheres[0]?.north ?? 0;
+      if (x > e0 && x < e1 && Math.abs(y - n0) < 9) return 1.2;
+    }
+    return 99;
+  };
   const icicleMesh = new THREE.InstancedMesh(icicleGeo, mats.icicle, MAX_ICICLES);
   icicleMesh.name = 'icicles';
   icicleMesh.frustumCulled = false;
@@ -498,7 +535,7 @@ export function createUnderwater(small: boolean) {
   bellModel.visible = false;
   frame.add(smackModel, bellModel);
   let snowNear = buildSnow(Q.snowNear, SNOW.near, [0.002, 0.012], 1), snowFar = buildSnow(Q.snowFar, SNOW.far, [0.004, 0.025], 2);
-  frame.add(snowNear, snowFar);
+  frameB.add(snowNear, snowFar);
 
   function clearGroup(g: THREE.Object3D) {
     g.traverse((o) => { if ((o as THREE.Mesh).isMesh) (o as THREE.Mesh).geometry.dispose(); });
@@ -509,20 +546,24 @@ export function createUnderwater(small: boolean) {
     g.translate(0, 0, z);
     return g;
   }
-  function patchGeometry(mesh: THREE.Mesh, cx: number, cy: number, z: (x: number, y: number) => number, hole: number) {
-    const n = Q.cells, half = Q.half, step_ = (2 * half) / n;
-    const pos = new Float32Array((n + 1) * (n + 1) * 3);
+  /** A patch round (cx, cy): cells finer near the middle (where the eye is) and coarser out to the edge; `relief` (m) kept as an attribute. */
+  function patchGeometry(mesh: THREE.Mesh, cx: number, cy: number, z: (x: number, y: number) => number, hole: number, relief?: (x: number, y: number) => number) {
+    const n = Q.cells, half = Q.half;
+    const at = (i: number) => { const u = (2 * i) / n - 1; return half * Math.sign(u) * Math.pow(Math.abs(u), 1.5); };
+    const pos = new Float32Array((n + 1) * (n + 1) * 3), rel = new Float32Array((n + 1) * (n + 1));
     for (let j = 0; j <= n; j++) {
       for (let i = 0; i <= n; i++) {
-        const x = cx - half + i * step_, y = cy - half + j * step_, k = (j * (n + 1) + i) * 3;
-        pos[k] = x; pos[k + 1] = y; pos[k + 2] = z(x, y);
+        const x = cx + at(i), y = cy + at(j), k = j * (n + 1) + i;
+        const r = relief ? relief(x, y) : 0;
+        pos[k * 3] = x; pos[k * 3 + 1] = y; pos[k * 3 + 2] = z(x, y) + r;
+        rel[k] = r;
       }
     }
     const idx: number[] = [];
     for (let j = 0; j < n; j++) {
       for (let i = 0; i < n; i++) {
         const a = j * (n + 1) + i, b = a + 1, c = a + n + 1, d = c + 1;
-        const mx = cx - half + (i + 0.5) * step_, my = cy - half + (j + 0.5) * step_;
+        const mx = cx + (at(i) + at(i + 1)) / 2, my = cy + (at(j) + at(j + 1)) / 2;
         if (hole > 0 && Math.hypot(mx, my) < hole) continue;
         idx.push(a, c, b, b, c, d);
       }
@@ -530,6 +571,7 @@ export function createUnderwater(small: boolean) {
     mesh.geometry.dispose();
     const g = (mesh.geometry = new THREE.BufferGeometry());
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('relief', new THREE.BufferAttribute(rel, 1));
     g.setIndex(idx);
     g.computeVertexNormals();
     g.computeBoundingSphere();
@@ -539,6 +581,8 @@ export function createUnderwater(small: boolean) {
   let fixedLamps: Lamp[] = [];
   let seed = 0;
   const patchAt = { ceil: { x: NaN, y: NaN }, floor: { x: NaN, y: NaN }, shaft: NaN };
+  /** What is drawn, for measuring each part's cost (space.ocean.parts). */
+  const parts = { beams: true, snow: true, ceiling: true, icicles: true, floor: true, shaft: true, station: true, hall: true };
   const on: Record<LampGroup, boolean> = { smack: true, station: true, foot: true, shaft: true, bell: true, hall: true, eye: true };
   const stats = { lamps: 0, surface: [] as string[], ice: [] as string[], beams: 0, ceilingTris: 0, icicles: 0, snow: Q.snowNear + Q.snowFar, patchMs: 0, quality: small ? 'low' : 'high', gain: [1, 1, 1], exposure: 1 };
 
@@ -640,9 +684,9 @@ export function createUnderwater(small: boolean) {
       const cx = Math.round(e.x / snap) * snap, cy = Math.round(e.y / snap) * snap;
       patchAt.ceil.x = cx; patchAt.ceil.y = cy;
       const ca = env.ceilingAt;
-      patchGeometry(ceiling, cx, cy, (x, y) => ca(x, y) + iceRelief(x, y, seed), well.bore / 2 + 0.1);
+      patchGeometry(ceiling, cx, cy, ca, well.bore / 2 + 0.1, (x, y) => iceRelief(x, y, seed));
       stats.ceilingTris = (ceiling.geometry.index?.count ?? 0) / 3;
-      const ics = icicles(cx, cy, Q.half * 0.8, seed, ca, Q.icicles).slice(0, MAX_ICICLES);
+      const ics = icicles(cx, cy, Q.half * 0.8, seed, ca, Q.icicles, icicleRoom).slice(0, MAX_ICICLES);
       const m = new THREE.Matrix4(), s = new THREE.Vector3(), p = new THREE.Vector3(), q = new THREE.Quaternion();
       ics.forEach((c, i) => {
         p.set(c.x, c.y, c.top);
@@ -712,7 +756,13 @@ export function createUnderwater(small: boolean) {
     frame.position.copy(f.origin);
     frame.quaternion.copy(f.q);
     frame.updateMatrixWorld(true);
+    frameB.position.copy(f.origin);
+    frameB.quaternion.copy(f.q);
+    frameB.updateMatrixWorld(true);
     follow(f.eye);
+    ceiling.visible &&= parts.ceiling; icicleMesh.visible &&= parts.icicles; floorMesh.visible &&= parts.floor;
+    shaftGroup.visible &&= parts.shaft; stationGroup.visible &&= parts.station; hallGroup.visible &&= parts.hall;
+    snowNear.visible = snowFar.visible = parts.snow;
     optics = opticsOf(well.record, { b: settings.b ?? undefined });
     uLit.value.set(...optics.lit);
     uView.value.set(...optics.view);
@@ -723,6 +773,7 @@ export function createUnderwater(small: boolean) {
     const ex = cam.exposure * settings.exposure;
     stats.gain = g.map((x) => Math.round(x * 100) / 100); stats.exposure = Math.round(ex * 100) / 100;
     uGain.value.set(g[0] * ex, g[1] * ex, g[2] * ex);
+    uExp.value = ex;
     vA.set(0, 0, 1).applyQuaternion(f.q);
     uUp.value.copy(vA);
     vB.set(0, 0, env.topZ).applyMatrix4(frame.matrixWorld);
@@ -730,7 +781,7 @@ export function createUnderwater(small: boolean) {
     uEyeF.value.set(f.eye.x, f.eye.y, f.eye.z);
     uTime.value = f.t % 1e5;
     uVelF.value.set(f.vel.x, f.vel.y, f.vel.z);
-    uPix.value = f.pixel;
+    uPix.value = f.pixel / Q.beamScale; // the snow is drawn at the overlay's resolution
     uSnow.value = settings.snow;
     uBeam.value = settings.beams;
     mInv.setFromMatrix4(mF.copy(frame.matrixWorld).invert());
@@ -779,13 +830,24 @@ export function createUnderwater(small: boolean) {
     const I = chooseFor(all, icePts, optics, Q.iceLamps, (l) => l.d.z > -0.5 || l.group === 'shaft');
     const near = chooseLamps(all, e, optics, MAX_SET);
     load(setS, S, f.q); load(setI, I, f.q); load(setSnow, near, f.q);
+    if (!parts.beams) beams.forEach((b) => (b.mesh.visible = false));
     stats.surface = S.map((l) => `${l.group} ${l.kW}`); stats.ice = I.map((l) => `${l.group} ${l.kW}`);
+    // The lit ice overhead as a light (its radiance where the view looks, and over the eye): its chosen lamps on it, its albedo, its inner glow.
+    {
+      const over = [...icePts, { x: e.x, y: e.y, z: env.ceilingAt(e.x, e.y) - 0.5 }];
+      const Lr = [0, 0, 0];
+      for (const q of over) for (const l of I) { const L = lampAt(l, q, optics); Lr[0] += L[0]; Lr[1] += L[1]; Lr[2] += L[2]; }
+      const k = (0.8 / Math.PI) * ICE_FILL * settings.iceFill / over.length; // albedo, plus the glow from inside
+      uIceL.value.set(Lr[0] * k, Lr[1] * k, Lr[2] * k);
+      vA.set(0, 0, env.ceilingAt(e.x, e.y)).applyMatrix4(frame.matrixWorld);
+      uCeil.value = uUp.value.dot(vA);
+    }
     // Beams: the lamps that matter most to the eye, each its cone.
     const bl = chooseLamps(all, e, optics, beams.length);
     stats.beams = bl.length;
     beams.forEach((b, i) => {
       const l = bl[i];
-      b.mesh.visible = !!l && settings.beams > 0;
+      b.mesh.visible = !!l && settings.beams > 0 && parts.beams;
       if (!l) return;
       let L = reachCache.get(l);
       if (L === undefined || l.group === 'smack' || l.group === 'eye' || l.group === 'bell') { L = beamReach(l); if (l.group !== 'smack' && l.group !== 'eye' && l.group !== 'bell') reachCache.set(l, L); }
@@ -808,16 +870,16 @@ export function createUnderwater(small: boolean) {
     stats.quality = level;
     for (const m of built) m.needsUpdate = true;
     makeBeams(Q.beams);
-    frame.remove(snowNear, snowFar);
+    frameB.remove(snowNear, snowFar);
     snowNear = buildSnow(Q.snowNear, SNOW.near, [0.002, 0.012], 1);
     snowFar = buildSnow(Q.snowFar, SNOW.far, [0.004, 0.025], 2);
-    frame.add(snowNear, snowFar);
+    frameB.add(snowNear, snowFar);
     stats.snow = Q.snowNear + Q.snowFar;
     patchAt.ceil.x = patchAt.floor.x = patchAt.shaft = NaN;
   }
 
   return {
-    scene, beamScene, frame, mats, settings, stats, on, distTex,
+    scene, beamScene, frame, mats, settings, stats, on, parts, distTex,
     setWell, update, quality,
     /** What fx.renderScene needs: the beams' overlay, its resolution, where to put pass 1's distances. */
     get extras() { return { overlay: beamScene, overlayScale: Q.beamScale, distTarget: distTex }; },

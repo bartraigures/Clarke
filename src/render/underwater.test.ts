@@ -81,8 +81,8 @@ it('lays the scene out round the eye: ceiling patch with icicles, the station, l
   expect(lo.stats.surface.length).toBe(4);
   expect(hi.stats.ice.length).toBeGreaterThan(2);
   expect(hi.stats.surface.concat(hi.stats.ice).some((c) => c.startsWith('station'))).toBe(true);
-  expect(hi.stats.beams).toBe(16);
-  expect(lo.stats.beams).toBe(8);
+  expect(hi.stats.beams).toBe(12);
+  expect(lo.stats.beams).toBe(6);
   expect(hi.scene.getObjectByName('station-stub')).toBeTruthy();
   expect(hi.scene.getObjectByName('smack-stub')!.visible).toBe(true);
 });

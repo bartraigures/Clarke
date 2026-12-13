@@ -46,14 +46,14 @@ export const ABSORB: RGB = [0.3, 0.055, 0.012];
  * Lit things at the subject's distance read near their own colour, nearer
  * ones warm, further ones blue-green and then nothing.
  */
-export const WB = { redMax: 6, blueMin: 0.12, open: 0.6, lamp: 8, pathMin: 4, pathMax: 60 };
+export const WB = { redMax: 2, blueMin: 0.12, open: 0.6, lamp: 8, pathMin: 4, pathMax: 60 };
 /**
  * A camera's colour channels overlap (a sensor's filters pass some of their
  * neighbours' light): after the white balance each channel takes this share
  * of the luminance, so a scene lit through metres of water reads as pale
  * blue-green rather than as pure green and blue.
  */
-export const CROSSTALK = 0.35;
+export const CROSSTALK = 0.5;
 export const LUMA: RGB = [0.3, 0.55, 0.15];
 /** The camera's colour from what reaches it (already white-balanced). */
 export function crosstalk(c: RGB): RGB {
@@ -86,8 +86,8 @@ export const B_MIN = 0.01, B_MAX = 0.2;
 export const PHASE = { g: 0.85, iso: 0.3 };
 /** Lamp intensity on the axis at 1 m per kW of lamp, in the scene's linear units (exposure 1: a white surface 10 m from a 20 kW flood shows mid-bright). */
 export const LAMP_GAIN = 13;
-/** White LED floods (about 5,000 K), linear RGB; the hall's and portholes' warm light (about 3,000 K). */
-export const LED: RGB = [1, 0.93, 0.85];
+/** Cool white LED floods (about 6,500 K), linear RGB; the hall's and portholes' warm light (about 3,000 K). */
+export const LED: RGB = [0.92, 0.97, 1];
 export const WARM: RGB = [1, 0.72, 0.45];
 
 export interface Optics {
@@ -393,14 +393,30 @@ export function vnoise(x: number, y: number, s: number): number {
 }
 
 /**
- * The ice's underside's relief over the sim's ceiling (m, upward: hollows
- * melted into it, never hanging lower than the sim's ice, so what she hits is
- * what she sees or a little short of it): broad melt hollows and their ridges.
+ * The ice's underside's relief over the sim's ceiling (m, upward: never
+ * hanging lower than the sim's ice, so what she hits is what she sees or a
+ * little short of it). Deep melt hollows (up to ICE_RELIEF m) between hanging
+ * lobes and pendants whose tips reach the sim's ice; the hollows' shapes
+ * warped so they are not cells; ridged keels between them; frozen layering
+ * as faint terraces on their walls; small smooth melt dishes.
  */
+export const ICE_RELIEF = 7;
+const fbm2 = (x: number, y: number, s: number, oct: number) => {
+  let sum = 0, amp = 0.5, f = 1, n = 0;
+  for (let o = 0; o < oct; o++) { sum += amp * vnoise(x * f, y * f, s + o * 13); n += amp; amp *= 0.5; f *= 2.03; }
+  return sum / n;
+};
 export function iceRelief(x: number, y: number, seed: number): number {
-  const a = vnoise(x / 23, y / 23, seed) * 0.5 + 0.5;
-  const b = vnoise(x / 7.3 + 11, y / 7.3, seed + 1) * 0.5 + 0.5;
-  return 1.1 * a * a + 0.45 * b * b;
+  const wx = x + 7 * vnoise(x / 29, y / 29, seed + 21), wy = y + 7 * vnoise(x / 29 + 5, y / 29, seed + 22);
+  const n = fbm2(wx / 21, wy / 21, seed, 3) * 0.5 + 0.5; // 0..1: high where the ice hangs
+  const hang = Math.min(1, Math.max(0, (n - 0.34) / 0.36));
+  let r = ICE_RELIEF * Math.pow(1 - hang * hang * (3 - 2 * hang), 1.25);
+  const k = 1 - Math.abs(vnoise(wx / 8.5, wy / 8.5, seed + 3)); // ridged keels
+  r -= 1.6 * k * k * k * Math.min(1, r / 2);
+  r += 0.22 * Math.sin(r * 2.6 + vnoise(x / 13, y / 13, seed + 4) * 2); // frozen layers on the walls
+  const d = vnoise(x / 4.1 + 11, y / 4.1, seed + 1) * 0.5 + 0.5;
+  r += 0.35 * d * d;
+  return Math.max(0, r);
 }
 
 /** The sea floor's relief over the sim's floor (m, either way): sediment swells, rock outcrops. */
@@ -410,18 +426,47 @@ export function floorRelief(x: number, y: number, seed: number): number {
   return 2.2 * a + 0.8 * b * (0.4 + rock) + 0.25 * c * rock * 2;
 }
 
-/** Icicles and brinicles on the ceiling within a square: seeded per 5 m cell (anchored in the ice), more where keels hang (m). */
-export function icicles(cx: number, cy: number, half: number, seed: number, ceilingAt: (x: number, y: number) => number, density = 1): { x: number; y: number; top: number; len: number; r: number }[] {
-  const C = 5, out: { x: number; y: number; top: number; len: number; r: number }[] = [];
+/**
+ * Icicles and brinicles hanging from the ice within a square (m): curtains of
+ * them along the hanging lobes, seeded per 22 m cell (anchored in the ice),
+ * each a curved row of 6-22 with lengths up to 15 m, longest mid-row; and
+ * scattered small ones per 5 m cell. `keep(x, y)`: the longest an icicle may
+ * hang there (m; 0: none), so they keep clear of the station and the shaft.
+ */
+export function icicles(cx: number, cy: number, half: number, seed: number, ceilingAt: (x: number, y: number) => number, density = 1, keep: (x: number, y: number) => number = (x, y) => (Math.hypot(x, y) < 9 ? 0 : 99)): { x: number; y: number; top: number; len: number; r: number }[] {
+  const out: { x: number; y: number; top: number; len: number; r: number }[] = [];
+  const put = (x: number, y: number, len: number, r: number) => {
+    const lim = keep(x, y);
+    if (lim <= 0.3) return;
+    const rel = iceRelief(x, y, seed);
+    out.push({ x, y, top: ceilingAt(x, y) + rel + 0.3, len: Math.min(len, lim) + rel * 0.7, r });
+  };
+  const CC = 22;
+  for (let i = Math.floor((cx - half) / CC); i <= Math.floor((cx + half) / CC); i++) {
+    for (let j = Math.floor((cy - half) / CC); j <= Math.floor((cy + half) / CC); j++) {
+      if (hash01(i, j, seed + 30) > 0.62 * Math.min(1, density * 1.5)) continue;
+      const x0 = (i + hash01(i, j, seed + 31)) * CC, y0 = (j + hash01(i, j, seed + 32)) * CC;
+      const a = hash01(i, j, seed + 33) * Math.PI * 2, bend = (hash01(i, j, seed + 34) - 0.5) * 0.12;
+      const n = Math.round((6 + 16 * hash01(i, j, seed + 35)) * Math.max(0.4, density));
+      const big = 0.5 + hash01(i, j, seed + 36);
+      for (let k = 0; k < n; k++) {
+        const u = k / Math.max(1, n - 1) - 0.5, s = u * n * 0.9;
+        const ang = a + bend * s;
+        const x = x0 + Math.cos(ang) * s + (hash01(i * 31 + k, j, seed + 37) - 0.5) * 0.8;
+        const y = y0 + Math.sin(ang) * s + (hash01(i, j * 31 + k, seed + 38) - 0.5) * 0.8;
+        const h = hash01(i * 17 + k, j * 13 - k, seed + 39);
+        const len = (1.5 + 11 * (1 - 4 * u * u) * h * h + 2 * h) * big;
+        put(x, y, len, 0.1 + 0.05 * len * (0.5 + h));
+      }
+    }
+  }
+  const C = 5;
   for (let i = Math.floor((cx - half) / C); i <= Math.floor((cx + half) / C); i++) {
     for (let j = Math.floor((cy - half) / C); j <= Math.floor((cy + half) / C); j++) {
+      if (hash01(i, j, seed + 2) > 0.3 * density) continue;
       const x = (i + hash01(i, j, seed)) * C, y = (j + hash01(i, j, seed + 1)) * C;
-      if (Math.hypot(x, y) < 9) continue; // not in the shaft's mouth
-      const z = ceilingAt(x, y);
-      const keel = Math.min(1, Math.max(0, -z / 4));
-      if (hash01(i, j, seed + 2) > (0.22 + 0.6 * keel) * density) continue;
       const big = hash01(i, j, seed + 3);
-      out.push({ x, y, top: z + iceRelief(x, y, seed) * 0.5 + 0.4, len: 0.4 + 5.5 * big ** 3 * (0.5 + keel), r: 0.08 + 0.4 * big ** 2 });
+      put(x, y, 0.4 + 3 * big ** 3, 0.06 + 0.25 * big ** 2);
     }
   }
   return out;
@@ -525,7 +570,9 @@ export function bakeIce(n: number, seed = 7): Uint8Array {
       const w = tileFbm(u * 4, v * 4, 4, seed + 40, 2) - 0.5;
       const [a1, b1] = tileWorley(u * C1 + w * 0.9, v * C1 - w * 0.9, C1, seed);
       const [a2, b2] = tileWorley(u * C2, v * C2, C2, seed + 3);
-      const r1 = 1 - Math.sqrt(Math.min(1, (b1 - a1) * 2.4));
+      // Melt dishes (smooth, deepest mid-cell) with only a faint sharp ridge between: scallops, not paving.
+      const dish = Math.min(1, a1 * 1.5), edge = 1 - Math.sqrt(Math.min(1, (b1 - a1) * 2.4));
+      const r1 = 0.65 * dish * dish + 0.35 * edge;
       const r2 = 1 - Math.sqrt(Math.min(1, (b2 - a2) * 2.6));
       const wx = (tileFbm(u * 3, v * 3, 3, seed + 50, 2) - 0.5) * 0.25, wy = (tileFbm(u * 3, v * 3, 3, seed + 60, 2) - 0.5) * 0.25;
       const c1 = Math.abs(tileFbm((u + wx) * 5, (v + wy) * 5, 5, seed + 70, 3) - 0.5);
