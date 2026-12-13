@@ -84,7 +84,7 @@ import { DELIVER } from './capture';
 import {
   PUSH_AXIS, PUSH_WINDOW, polePoint, pushBudget, pushGate, pushPhase, pushRule, pushWindow, rockMass,
 } from './grapple';
-import { Ship, enterFrame, findEvent, ignitionTime, nodeDeltaV, nodeMagnitude, predictFrom, type ManeuverNode, type Patch } from './ship';
+import { Ship, enterFrame, findEvent, ignitionTime, nodeDeltaV, nodeMagnitude, predictFrom, predictPair, type ManeuverNode, type Patch } from './ship';
 import { airMargin, patchLowest } from './airsafe';
 import { airTopRadius } from './aero';
 import { lowestOrbit } from './loworbit';
@@ -311,21 +311,28 @@ export function gripPoint(
     }
   }
   const lonWeight = (lon: number) => Math.abs(((((lon - lon0) % 360) + 540) % 360) - 180);
+  // The faces round the latitude band that are square enough to clamp on. Where the longitude matters (her window
+  // must come round at a set time, phaseAt: on a slowly turning rock, a ring piece turning once an orbit, there is
+  // one window in many hours) the band is wider (the window, set by alignPush, takes up a few degrees of latitude)
+  // and a face near that longitude is worth a few degrees of latitude.
+  const band = phaseAt !== undefined ? [0, 0.5, -0.5, 1, -1, 1.5, -1.5, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 8, -8, 10, -10] : [0, 0.5, -0.5, 1, -1, 1.5, -1.5, 2, -2, 3, -3];
   let squarest = { lat: lat0, lon: lon0, angle: Infinity };
-  for (const dl of [0, 0.5, -0.5, 1, -1, 1.5, -1.5, 2, -2, 3, -3]) {
+  let best: { lat: number; lon: number; w: number } | null = null;
+  for (const dl of band) {
     const lat = Math.max(-88, Math.min(88, lat0 + dl));
-    let best: { lon: number; w: number } | null = null;
     for (let i = 0; i < 120; i++) {
       const lon = i * 3 - 180;
       const nrm = groundNormal(ground, lat, lon), u = fixedDir(lat, lon);
       const a = Math.acos(Math.max(-1, Math.min(1, dot(nrm, u))));
       if (a < squarest.angle) squarest = { lat, lon, angle: a };
       if (a > GRIP_FACE) continue;
-      const w = lonWeight(lon);
-      if (!best || w < best.w) best = { lon, w };
+      const w = lonWeight(lon) + (phaseAt !== undefined ? 3 * Math.abs(dl) : 0);
+      if (!best || w < best.w) best = { lat, lon, w };
     }
-    if (best) return { lat, lon: best.lon, line: 'radial' };
+    // (Without a time to meet, the first latitude with a square face will do, as before.)
+    if (best && phaseAt === undefined) break;
   }
+  if (best) return { lat: best.lat, lon: best.lon, line: 'radial' };
   return { lat: squarest.lat, lon: squarest.lon, line: 'radial' };
 }
 
@@ -727,6 +734,12 @@ class Course {
     this.hop = { t2: best.t2, side: best.side };
     const mag = len(best.dv);
     return { kind: 'burn', dv: best.dv, t: Math.max(best.t1 - mag / aEff / 2, t + 60), centre: best.t1, label: `closing on ${st.def.name}: ${((best.t2 - best.t1) / 60).toFixed(0)} min hop to the berth ${best.side > 0 ? 'behind' : 'ahead of'} it` };
+  }
+
+  /** Drop what is in hand (the leg's burns to come, the transfer being aimed): the next decision plans afresh. */
+  reset(): void {
+    this.pending = [];
+    this.transfer = null;
   }
 
   /** Where the meeting with a station stands: 'shape' while matching its orbit, 'meet' once matched. */
@@ -1203,6 +1216,8 @@ export class PairPilot {
   private armedAt = -Infinity;
   private grip: SurfacePilot | null = null;
   private gripTries = 0;
+  /** Pushes not made in a row because, flown as they would be, they took the pair into a world. */
+  private refused = 0;
   /** Just clamped on again for the push in hand: it is flown from here, as near as the window allows. */
   private gripped = false;
   private readonly window: number;
@@ -1349,6 +1364,25 @@ export class PairPilot {
     this.gripTries = 0;
     ship.nodes = [{ t: t0, prograde: 0, normal: 0, radial: 0, inertial: { ...a.dv }, push: true, window: al.window }];
     ship.armed = true;
+    // The push as it will really be flown (from the opening of its window, which on a slowly turning rock can come
+    // hours from the time the course asked: ship.ts predictPair flies it window by window) must keep the pair clear
+    // of every world too. If not, it is not made: the course is planned afresh a little later (a few times at most).
+    const P = ship.flightOrbit().parent;
+    const dip = pathDip(predictPair(ship, 8));
+    if (dip && (dip.body === P || dip.t < t0 + span + 2 * DAY)) {
+      ship.nodes = [];
+      ship.armed = false;
+      this.course.reset();
+      if (++this.refused > 6) {
+        this.fail(`Stopped before a push (${a.label}) that, flown when its firing window comes round, would take ${this.rock.def.name} ${dipText(dip)}`);
+        return;
+      }
+      const w = Math.abs(spinRate(this.rock, ship.t));
+      this.next = ship.t + Math.min(6 * 3600, w > 0 ? Math.PI / 4 / w : 3600);
+      this.status = `${this.head()}: not pushing (${a.label}): flown as its firing window allows, it would take the pair ${dipText(dip)}; planning again shortly`;
+      return;
+    }
+    this.refused = 0;
     this.armedAt = ship.t;
     this.burn = { label: a.label, dv: mag, t: t0, window: al.window, err: al.err };
     this.status = `${this.head()}: ${a.label}: push ${mag < 1000 ? `${mag.toFixed(1)} m/s` : `${(mag / 1000).toFixed(2)} km/s`}`;
