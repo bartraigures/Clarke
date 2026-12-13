@@ -202,5 +202,19 @@ export function createWingTest(d: WingTestDeps) {
     craft: () => flown?.c ?? null,
   };
 
-  return { tick, warpRate, api };
+  /**
+   * Where she is now, for the view (main.ts: the orbit camera in her ground's axes, the close ground under her):
+   * her body, her place from its centre (system axes), the point under her, her height over the ground there and her heading (deg).
+   * Null: no craft.
+   */
+  const where = (): { body: Body; r: Vec3; lat: number; lon: number; height: number; heading: number } | null => {
+    const f = flown;
+    if (!f) return null;
+    const t = d.now(), r = wingPlace(f.c, t);
+    const ll = latLon(inertialToFixed(f.body, t, r).r);
+    const g = f.ctx.ground ? f.ctx.ground(r, t) : f.body.def.radius;
+    return { body: f.body, r, lat: ll.lat, lon: ll.lon, height: Math.hypot(r.x, r.y, r.z) - g, heading: wingReadout(f.ctx, f.c).heading };
+  };
+
+  return { tick, warpRate, where, api };
 }

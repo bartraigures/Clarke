@@ -59,6 +59,8 @@ Owner: "The flier looks crappy. Render one with openai that looks good then work
 - Generated thick-air worlds (my sample of 200): 100% flyable, 83% hover at T/W 1.3 (plan: 98% and 63% at 1.15, on a different sample).
 - Not modelled yet: alpha-dot damping (tail downwash lag), ground effect, vortex-ring state (sinking into her own jet takes inflow 0), Mach effect on CLmax.
 
+**The view round the test gig** (2026-12-13): with the view on her (`space.wings.drop` puts it there) the orbit camera takes yaw and pitch in her own ground's east-north-up axes (pitch 0 level, yaw about the local vertical; the drop puts the eye behind her, 12 deg up), keeps the eye 2 m over the ground, and the close terrain patch (`worldrelief.ts`, as under a landed Lighter) is built under her below 25 km instead of under the flown ship. Pure parts in `sim/viewground.ts` (`enuAxes`, `viewDir`, `chaseYaw`, `patchPoint`), tested in `viewground.test.ts`; `wingtest.ts where()`. Before this the camera used system axes and the patch followed only the flown ship, so the gig was seen from below against sky with only the far coarse globe at the horizon.
+
 ## Stages
 
 | Stage | What | Size | Risk |
