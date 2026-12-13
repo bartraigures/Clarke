@@ -53,6 +53,7 @@ import { RingNear, discFade } from './render/ringfield'; // the rings close up: 
 import { RingField, pieceId, ringBasis, type RingQuality } from './sim/ringfield';
 import { CAPTURE_MIN, RingRecord, pieceBodyDef, pieceById, pieceMass } from './sim/ringpieces'; // ring pieces taken or knocked out (docs/rings.md R3)
 import { RING_SAFE, RingHitter, hullFor, speedInLayer } from './sim/ringhit'; // the ship among the ring pieces
+import { PLAN_LOSS, registerRings, ringDip, ringLossText, type RingDip } from './sim/ringsafe'; // the autopilot and the warp keep out of the rings
 import { disposeSurface, paintSurface, surfaceFor, surfaceTextures, type SurfaceImages, type SurfaceSpec, type SurfaceTextures } from './render/planettex';
 import { createStarUi } from './ui/stars';
 import { createStarMap } from './render/starmap';
@@ -242,6 +243,7 @@ const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.5, 1e
 camera.up.set(0, 0, 1);
 const catalogue = await loadCatalogue(`${import.meta.env.BASE_URL}data/stars.json`);
 const rings = await loadRings(import.meta.env.BASE_URL); // ring profiles (render/rings.ts; public/data/rings_*.json)
+for (const [id, R] of rings) registerRings(id, R); // the planner's ring hazard (sim/ringsafe.ts)
 /**
  * Saturn's ring pieces as the game's (docs/rings.md R2, R3): one field shared by
  * the drawing (render/ringfield.ts), the ship's collisions (sim/ringhit.ts) and
@@ -2426,6 +2428,9 @@ function lowestChoice(b: Body): LowestChoice {
   // orbits as low as the sphere allows (sim/autopilot.ts planLegRaw), so that is the lowest offered.
   const cap = Math.max(0.4 * b.soi, 1.06 * R) - R;
   const km = lo.height > cap ? Math.floor(cap / 100) / 10 : lowestOrbitKm(b.def);
+  // The rings' keep-out band (sim/ringsafe.ts): the autopilot never parks with a low or high point in it.
+  const band = lo.rings;
+  if (band) return { km, by: lo.by, mu: b.def.mu, radius: R, ringBandKm: [Math.floor(band.inner / 1e3), Math.ceil(band.outer / 1e3)], ringClearKm: Math.ceil(band.clear / 1e3) };
   const c = hasRings(b) ? ringCrossing(b.def.rings, R + km * 1e3, rings.get(b.def.id)?.regions) : null;
   const up = (r: number) => `${Math.round((r - R) / 1e3).toLocaleString('en')} km up`;
   const note = !c ? undefined
@@ -8068,6 +8073,8 @@ renderer.setAnimationLoop(() => {
   }
   const rl = ringLine();
   if (rl) lines.push(rl);
+  const ahead = ringAheadLine();
+  if (ahead) lines.push(ahead);
   // The message line, when the docking display (which shows it otherwise) is not up.
   if (!showDock && !showLand && performance.now() < flight.noteUntil) lines.push(`<b>${flight.note.replace(/[<&]/g, (ch) => (ch === '<' ? '&lt;' : '&amp;'))}</b>`);
   hud.innerHTML = lines.join('\n');
@@ -8505,8 +8512,38 @@ function ringHitTick(pre: ReturnType<typeof ringSnap>): void {
     say(`RING ICE at ${res.speed.toFixed(1)} m/s${big}: hull ${(ship.hull * 100).toFixed(1)}%`, 5000);
   }
 }
-/** Warp at most while she moves through the ring's layer against it at RING_SAFE or more: a frame carries her a chunk or two. */
+/**
+ * The next crossing of a ring plane on her predicted path (her own orbit, or
+ * the legs planned) that would cost her more than the autopilot allows
+ * (sim/ringsafe.ts), for the warp and the HUD. Looked at four times a second.
+ */
+let ringAheadAt = -Infinity, ringAheadDip: RingDip | null = null;
+function ringAhead(): RingDip | null {
+  const now = performance.now();
+  if (now - ringAheadAt > 250) {
+    ringAheadAt = now;
+    ringAheadDip = cross.ship || ship.docked || ship.landed || ship.crashed || !patches.some((p) => p.parent.def.rings) ? null
+      : ringDip(patches, { massKg: ship.airMass, hull: ship.hullSpheres, plannedOnly: false, after: state.t });
+  }
+  return ringAheadDip && ringAheadDip.t >= state.t ? ringAheadDip : null;
+}
+/** The HUD's warning of a harmful ring crossing ahead (within 30 days). */
+function ringAheadLine(): string | null {
+  const d = ringAhead();
+  if (!d || d.t - state.t > 30 * 86400) return null;
+  return `rings   <b>crosses the ${d.ring}</b> of ${d.body.def.name} in ${fmtDuration(d.t - state.t)} at ${fmtSpeed(d.speed)} against the ice: ${ringLossText(d.loss)}`;
+}
+/**
+ * Warp at most while she moves through the ring's layer against it at RING_SAFE or more: a frame carries her a chunk or two.
+ * Ahead of a harmful crossing of any world's rings on her path, easing down so it is at least 5 s away at the warp set.
+ */
 function ringWarpMax(): number {
+  const d = ringAhead();
+  let ahead = WARPS.length - 1;
+  if (d && d.loss > PLAN_LOSS) while (ahead > 0 && WARPS[ahead] * 5 > d.t - state.t) ahead--;
+  return Math.min(ahead, ringLayerWarpMax());
+}
+function ringLayerWarpMax(): number {
   const w = ringWorld();
   if (!w || cross.ship || ship.parent.def.id !== 'saturn' || ship.docked || ship.landed) return WARPS.length - 1;
   const reach = Math.max(...hullFor(flownClass().id).map((h) => Math.hypot(h.at.x, h.at.y, h.at.z) + h.r));

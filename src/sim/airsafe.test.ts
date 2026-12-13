@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { AIR_GUARD, parkingRadius, planLeg, type PlanMode } from './autopilot';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { AIR_GUARD, RING_GUARD, parkingRadius, planLeg, type PlanMode } from './autopilot';
 import { airTopRadius } from './aero';
 import { airDip, airSafeRadius } from './airsafe';
 import { periapsis } from './kepler';
@@ -178,6 +178,10 @@ describe('leaving a low Saturn orbit (where the owner burnt up going to Titan)',
   // Low over Saturn its pull is 0.88 g against the Packet's 1 g: holding height costs dearly
   // when the burn wants to point down, and a plane change is cheaper high up, so there the
   // climb first is sometimes the cheaper all told; airGuard prices both and takes the cheaper.
+  // (The air alone: the rings' guard, which parks outside Saturn's rings and climbs clear of them
+  // first from below, is off here, so she starts in the old low parking orbit. ringsafe.test.ts.)
+  beforeAll(() => { RING_GUARD.on = false; });
+  afterAll(() => { RING_GUARD.on = true; });
   for (const [i, lan] of [[0.5, 1], [0.5, 2], [0.25, 2], [0, 0]] as const) {
     it(`parked ${(i * 180 / Math.PI).toFixed(0)} deg off the ecliptic, node ${lan} rad: to Titan, never in the air, no dearer than climbing first`, () => {
       const f = fly('titan', 'now', { from: 'saturn', i, lan });

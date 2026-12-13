@@ -17,6 +17,7 @@ import { airTopRadius } from './aero';
 import { airDip, airDipText, airMargin, airSafeRadius } from './airsafe';
 import { lowestHeight } from './spheroid';
 import { lowestOrbit, lowestOrbitRadius } from './loworbit';
+import { orbitMeetsBand, patchCrossings, ringDip, ringDipText, ringHazard, type RingHazard } from './ringsafe';
 import {
   exitFrame, flyBurn, ignitionTime, nodeFromDeltaV, nodeMagnitude, predictFrom, simulateBurn,
   type FlightState, type ManeuverNode, type Patch, type Ship,
@@ -61,7 +62,24 @@ const HOLD_GAP = 10e3, HOLD_SPEED = 2;
 export const parkingRadius = (b: Body) => {
   const top = airTopRadius(b.def);
   const base = Math.min(b.def.radius * 1.1 + 100e3, Math.max(0.3 * b.soi, 1.06 * b.def.radius));
-  return top > 0 ? Math.max(base, top + Math.max(airMargin(b.def), 50e3, 0.02 * b.def.radius)) : base;
+  const low = top > 0 ? Math.max(base, top + Math.max(airMargin(b.def), 50e3, 0.02 * b.def.radius)) : base;
+  return Math.max(low, ringClear(b));
+};
+
+/** The rings' guard (ringsafe.ts): `on` false plans as before it (for tests comparing the two). */
+export const RING_GUARD = { on: true };
+
+/**
+ * Round a ringed world (ringsafe.ts), the lowest radius an approach may come
+ * in to: just outside the rings' keep-out band, whose ice wrecks a ship
+ * crossing it at orbital speed. A pass aimed lower must cross the ring plane
+ * somewhere between its low point and infinity, most often in the rings (the
+ * owner's Packet, wrecked in the A ring). Orbits below the rings are reached
+ * from there, by burns at the ring plane's nodes (planReshape). 0 without rings.
+ */
+const ringClear = (b: Body) => {
+  const H = b.soi > 0 && RING_GUARD.on ? ringHazard(b.def) : null;
+  return H && H.clear > 0 ? Math.min(H.clear, 0.6 * b.soi) : 0;
 };
 
 /**
@@ -155,7 +173,7 @@ function clearanceOf(ship: Ship, G: Body, nodes: ManeuverNode[]): number {
 /** The orbit asked for at the final destination, while a leg is being planned. */
 let wanted: { body: Body; rp: number; ra: number } | null = null;
 /** Radius the autopilot aims for around a body: the player's choice at the destination, a low parking orbit elsewhere. */
-const park = (b: Body) => (wanted && wanted.body === b ? wanted.rp : parkingRadius(b));
+const park = (b: Body) => (wanted && wanted.body === b ? Math.max(wanted.rp, ringClear(b)) : parkingRadius(b));
 
 
 // ---------- small vector helpers (allocating; this code is not per-frame) ----------
@@ -903,13 +921,39 @@ function planReshape(ship: Ship, rpW: number, raW: number): LegPlan | null {
   const atPe = near(ra, raW) ? false : near(rp, rpW) ? true : raW >= rp;
   const rb = atPe ? rp : ra, other = atPe ? ra : rp;
   const goal = atPe ? Math.max(raW, rp) : Math.min(rpW, ra);
+  const alt = (r: number) => `${Math.round((r - P.def.radius) / 1e3).toLocaleString('en')} km`;
+  // Round a ringed world, reshaping across its rings from a round orbit: the burn goes at a node of the
+  // ring plane, so the new low and high points both lie on the line of nodes and the orbit crosses the
+  // plane only there, clear of the ice (ringsafe.ts). From an orbit already lopsided its apsides are
+  // where earlier burns put them: on the nodes.
+  const H = RING_GUARD.on ? ringHazard(P.def) : null;
+  if (H && el.e < 0.05 && orbitMeetsBand(H, Math.min(rp, goal), Math.max(ra, goal))) {
+    const tn = nextNode(P, el, ship.t + 60, H);
+    if (tn !== null) {
+      const s = stateOf(P, el, tn);
+      const r = len(s.r), ru = unit(s.r);
+      const horiz = unit(sub(s.v, mul(ru, dot(s.v, ru))));
+      const want = mul(horiz, apsisSpeed(mu, r, goal));
+      return planned(
+        `Adjusting orbit at ${P.def.name} to ${alt(rpW)}${near(raW, rpW) ? '' : ` × ${alt(raW)}`} across its rings, burning where she crosses their plane: burn in ${fmtT(tn - ship.t)}, ${fmtV(len(sub(want, s.v)))}`,
+        [nodeFromDeltaV(s.r, s.v, sub(want, s.v), tn)],
+      );
+    }
+  }
   const t = timeAtMeanAnomaly(el, mu, atPe ? 0 : Math.PI, ship.t + 60);
   const dv = apsisSpeed(mu, rb, goal) - apsisSpeed(mu, rb, other);
-  const alt = (r: number) => `${Math.round((r - P.def.radius) / 1e3).toLocaleString('en')} km`;
   return planned(
     `Adjusting orbit at ${P.def.name} to ${alt(rpW)}${near(raW, rpW) ? '' : ` × ${alt(raW)}`}: burn in ${fmtT(t - ship.t)}, ${fmtV(Math.abs(dv))}`,
     [{ t, prograde: dv, normal: 0, radial: 0 }],
   );
+}
+
+/** The next time from t that an orbit round P crosses its ring plane, or null. */
+function nextNode(P: Body, el: Elements, t: number, H: RingHazard): number | null {
+  const T = el.e < 1 ? period(el.a, P.def.mu) : 0;
+  if (!T) return null;
+  const c = patchCrossings({ parent: P, el, t0: t, t1: t + T, end: 'orbit', next: null, planned: true }, H);
+  return c.length && c[0].wz !== 0 ? c[0].t : null;
 }
 
 /**
@@ -932,7 +976,110 @@ export function planLeg(ship: Ship, target: Body, mode: PlanMode = 'now', arriva
       steerOk = () => true;
     }
   };
-  return airGuard(ship, target, planLegRaw(ship, target, mode, arrival), steered, (from) => planLegRaw(from, target, mode, arrival));
+  const leg = (m: PlanMode) => airGuard(ship, target, planLegRaw(ship, target, m, arrival), steered, (from) => planLegRaw(from, target, m, arrival));
+  return ringGuard(ship, target, leg(mode), mode, () => leg('now'), steered);
+}
+
+/**
+ * Every leg the autopilot hands back keeps out of every world's rings
+ * (ringsafe.ts): no planned coast or burn crosses a ring plane where the ice
+ * would cost her more than PLAN_LOSS of the hull, the orbit she is left in
+ * included. The legs already aim clear (parking orbits outside the rings,
+ * reshaping at the plane's nodes); what still crosses is put right when it
+ * can be, by a leg first:
+ *   in the rings, moving with the ice (a ring orbit): a nudge of under 1 m/s
+ *     out of the plane, then at her highest over it a burn along her orbit
+ *     that puts both its crossings of the plane outside the rings;
+ *   in an orbit below or among the rings: a climb clear of them, both burns
+ *     where she crosses the plane;
+ *   leaving on a long burn that sags in among them: the leg planned again
+ *     with its burns steered (as airGuard does for the air);
+ *   a Fast trip that would cross them: Economy instead;
+ * and otherwise refused, with the reason.
+ */
+function ringGuard(
+  ship: Ship, target: Body, plan: LegPlan, mode: PlanMode, economy: () => LegPlan, steered: (ok: (nodes: ManeuverNode[]) => boolean) => LegPlan,
+): LegPlan {
+  if (plan.status !== 'planned' || !plan.nodes.length || !RING_GUARD.on) return plan;
+  const start = { parent: ship.parent, el: ship.el, t: ship.t };
+  const check = (nodes: ManeuverNode[]) => ringDip(predictFrom(start, nodes, ship.accel), { massKg: ship.airMass, hull: ship.hullSpheres });
+  const dip = check(plan.nodes);
+  if (!dip) return plan;
+  const P = ship.parent, H = ringHazard(P.def);
+  if (H && H.outer > 0 && P.soi > 0) {
+    const st = H.ringState(ship.r, ship.v);
+    if (H.inBand(st.rho) && Math.abs(st.z) < 20e3 && st.w < 20) {
+      const out = ringLeave(ship, H);
+      if (out && !check(out.nodes)) return out;
+    } else if (ship.el.e < 0.3 && (orbitMeetsBand(H, periapsis(ship.el), apoapsis(ship.el)) || apoapsis(ship.el) < H.inner)) {
+      const up = ringClimb(ship, H);
+      if (up && !check(up.nodes)) return up;
+    }
+  }
+  // A long burn fixed in direction sags in towards the world as it leaves: planned again with its burns
+  // steered (as airGuard does for the air), she climbs from the first second.
+  if (dip.body === P && AIR_GUARD.steer) {
+    const clean = (nodes: ManeuverNode[]) => !check(nodes) && !airDip(predictFrom(start, nodes, ship.accel));
+    const s = steered(clean);
+    if (s.status === 'planned' && s.nodes.length && clean(s.nodes)) return s;
+  }
+  if (mode === 'fast') {
+    const slow = economy();
+    if (slow.status === 'planned' && !check(slow.nodes)) return { ...slow, message: `Fast would cross the rings of ${dip.body.def.name}. Economy instead. ${slow.message}` };
+  }
+  const inside = target.parent && target.def.elements && ringHazard(target.parent.def)?.inBand(periapsis(target.def.elements));
+  return failed(`Refused: ${ringDipText(dip)}.${inside ? ` ${target.def.name} lies in the rings: go among them by Ring orbit.` : ''} ${plan.message}`);
+}
+
+/**
+ * From an orbit below or among a world's rings, a climb clear of them: at
+ * the next crossing of the ring plane (below the rings) a burn along her
+ * orbit lifts the far side to the clear radius (ringsafe.ts), which lies on
+ * the other crossing; there she is rounded off. Both crossings stay clear.
+ */
+function ringClimb(ship: Ship, H: RingHazard): LegPlan | null {
+  const P = ship.parent, mu = P.def.mu, el = ship.el;
+  const tn = nextNode(P, el, ship.t + LEAD, H);
+  if (tn === null) return null;
+  const s = stateOf(P, el, tn);
+  const r = len(s.r), ru = unit(s.r);
+  if (H.inBand(r) || !(H.clear > r)) return null;
+  const horiz = unit(sub(s.v, mul(ru, dot(s.v, ru))));
+  const want = mul(horiz, apsisSpeed(mu, r, H.clear));
+  const n1 = nodeFromDeltaV(s.r, s.v, sub(want, s.v), tn);
+  const b = simulateBurn(P, el, n1, ship.accel, ship.t);
+  const n2 = circulariseAtApoapsis(P, b.el, b.tEnd);
+  if (!n2) return null;
+  const alt = `${Math.round((H.clear - P.def.radius) / 1e3).toLocaleString('en')} km`;
+  return { ...planned(`Climbing clear of the rings of ${P.def.name} first (to ${alt}, burning where she crosses their plane): burn in ${fmtT(tn - ship.t)}, ${fmtV(len(sub(want, s.v)) + nodeMagnitude(n2))}`, [n1, n2]), prelude: true };
+}
+
+/**
+ * From among a world's rings, moving with the ice: a nudge straight out of
+ * the plane (0.8 m/s, under ringhit.ts RING_SAFE, so it harms nothing), and a
+ * quarter of an orbit later, at her highest over it (a few km), a burn along
+ * her orbit that makes the semi-latus rectum (the radius at both of the
+ * plane's crossings, 90 deg either side of the burn) the clear radius.
+ */
+function ringLeave(ship: Ship, H: RingHazard): LegPlan | null {
+  const P = ship.parent, mu = P.def.mu;
+  const t0 = ship.t + 60;
+  const s0 = stateOf(P, ship.el, t0);
+  const up = H.B.z, vz = dot(s0.v, up);
+  const nudge = mul(up, 0.8 - vz);
+  const n1 = nodeFromDeltaV(s0.r, s0.v, nudge, t0);
+  const el1 = elementsFromState(s0.r, add(s0.v, nudge), mu, t0);
+  const t1 = t0 + 0.25 * period(el1.a, mu);
+  const s1 = stateOf(P, el1, t1);
+  const r1 = len(s1.r), ru = unit(s1.r);
+  const horiz = unit(sub(s1.v, mul(ru, dot(s1.v, ru))));
+  const want = mul(horiz, Math.sqrt(mu * H.clear) / r1);
+  const dv = sub(want, s1.v);
+  const n2 = nodeFromDeltaV(s1.r, s1.v, dv, t1);
+  return {
+    ...planned(`Leaving the rings of ${P.def.name}: a nudge of 0.8 m/s out of their plane, then at her highest over it ${fmtV(len(dv))} along her orbit, crossing the plane again only outside them`, [n1, n2]),
+    prelude: true,
+  };
 }
 
 /**
@@ -1079,8 +1226,18 @@ function planLegRaw(ship: Ship, target: Body, mode: PlanMode, arrival?: Arrival)
     // Keep the whole orbit above the peaks and the air (loworbit.ts lowestOrbit: the plan
     // panel's "lowest" figure) and well inside the body's sphere of influence.
     const rp = Math.min(Math.max(R + arrival.altitude, lowestOrbitRadius(target.def)), Math.max(0.4 * target.soi, R * 1.06));
-    const ra = Math.min(Math.max(R + (arrival.apoapsis ?? 0), rp), Math.max(0.7 * target.soi, rp));
-    wanted = { body: target, rp, ra };
+    let ra = Math.min(Math.max(R + (arrival.apoapsis ?? 0), rp), Math.max(0.7 * target.soi, rp));
+    // Never an orbit with a low or high point among a world's rings (ringsafe.ts: it would cross them at
+    // speed twice an orbit): outside them instead. Low points below them and high points beyond are kept
+    // (planReshape puts both on the ring plane's nodes).
+    const H = ringHazard(target.def), clear = ringClear(target);
+    let lo = rp;
+    if (H && clear > 0) {
+      if (H.inBand(lo)) lo = clear;
+      if (H.inBand(ra)) ra = clear;
+      ra = Math.max(ra, lo);
+    }
+    wanted = { body: target, rp: lo, ra };
   }
   try {
     if (target.soi > 0 || isUnbound(target)) return planLegInner(ship, target, mode);

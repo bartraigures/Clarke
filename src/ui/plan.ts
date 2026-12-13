@@ -6,6 +6,7 @@ import { PUSH_DIRS, PUSH_WINDOW, isPushDirName, pushWindow, type PushDirName } f
 import { PACKET_TANK, fullPropellant } from '../sim/trade';
 import { fmtDist, fmtDuration, fmtSpeed } from './format';
 import { airDip, airDipText } from '../sim/airsafe';
+import { ringDip, ringDipText } from '../sim/ringsafe';
 import { landerDv } from '../sim/loworbit';
 
 type Axis = 'prograde' | 'normal' | 'radial';
@@ -84,6 +85,10 @@ export interface LowestChoice {
   radius: number;
   /** In plain words, where an orbit that low meets the world's rings (none: no rings). */
   rings?: string;
+  /** A ringed world: the lowest orbit outside its rings, whole km (sim/ringsafe.ts; the autopilot's default parking orbit there). */
+  ringClearKm?: number;
+  /** A ringed world: the heights its rings are kept clear between, whole km (sim/ringsafe.ts keep-out band). */
+  ringBandKm?: [number, number];
 }
 
 /** Ideal delta-v (m/s) for a lander from a circular orbit at height h (m) down to rest on the ground; the climb back is the same. */
@@ -109,6 +114,16 @@ export function lowestNote(low: LowestChoice, typedKm: number): { text: string; 
     } else parts.push(`Lowest safe orbit (${why}).`);
   }
   if (low.rings) parts.push(low.rings);
+  if (low.ringBandKm && low.ringClearKm !== undefined) {
+    const [a, b] = low.ringBandKm, c = low.ringClearKm, k = (x: number) => `${x.toLocaleString('en')} km`;
+    const h = Math.max(typedKm, low.km);
+    if (h >= a && h <= b) {
+      warn = true;
+      parts.push(`Among the rings (kept clear from ${k(a)} to ${k(b)}): an orbit there crosses them twice a revolution at speed, so the autopilot will stop outside them, at ${k(c)}. (Ring orbit puts her in their plane, moving with the ice.)`);
+    } else if (h < a) {
+      parts.push(`Below the rings (kept clear from ${k(a)} to ${k(b)}): the autopilot parks outside them first (lowest safe outside the rings: ${k(c)}), then comes down burning where she crosses their plane, clear of the ice.`);
+    } else parts.push(`Lowest safe outside the rings: ${k(c)}.`);
+  }
   return { text: parts.join(' '), warn };
 }
 
@@ -576,8 +591,11 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
         const planned = patches.filter((p) => p.planned);
         // Any planned leg (the autopilot's or one dialled in by hand) that dips into a world's air: say so before it is flown.
         const dip = planned.length ? airDip(planned) : null;
+        // And any that crosses a world's rings where the ice would harm her (sim/ringsafe.ts).
+        const ring = planned.length ? ringDip(planned, { massKg: ship.airMass, hull: ship.hullSpheres }) : null;
         resultOut.innerHTML = (planned.length ? describePatches(planned, t) : '') +
-          (dip ? `\n<span class="warn">Warning: ${esc(airDipText(dip))}, in ${fmtDuration(Math.max(0, dip.t - t))}</span>` : '');
+          (dip ? `\n<span class="warn">Warning: ${esc(airDipText(dip))}, in ${fmtDuration(Math.max(0, dip.t - t))}</span>` : '') +
+          (ring ? `\n<span class="warn">Warning: ${esc(ringDipText(ring))}, in ${fmtDuration(Math.max(0, ring.t - t))}</span>` : '');
       }
       armBtn.textContent = ship.armed ? 'Disarm' : 'Arm auto-burn';
       armBtn.classList.toggle('on', ship.armed);
