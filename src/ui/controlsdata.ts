@@ -35,6 +35,7 @@ export const CONTROL_GROUPS: ControlGroup[] = [
       { keys: ['l'], text: 'star names: cycle' },
       { keys: ['v'], text: 'port view (out of the docking port)' },
       { keys: ['f'], text: 'floodlights' },
+      { keys: ['f'], caps: ['Shift+F'], text: 'full screen on / off (iPhone: Share, Add to Home Screen)' },
       { keys: ['escape'], text: 'clear the selected star; close this panel' },
       { keys: ['?', '/'], text: 'this controls panel' },
     ],
@@ -274,7 +275,7 @@ export function touchButtons(c: ControlContext): TouchButton[] {
   out.push(B('map', 'Star map', 'm'), B('contacts', 'Contacts', '7'));
   if (c.armed && !c.mapOpen) out.push(B('weapons', 'Weapons', '9'));
   if (c.fleetSize > 1 || c.docked) out.push(B('fleet', 'Fleet', '6'));
-  out.push(B('save', 'Save', 'p'), B('help', '?', '?'));
+  out.push(B('save', 'Save', 'p'), B('full', '⛶', 'f', { shift: true }), B('help', '?', '?'));
   return dedupe(out);
 }
 

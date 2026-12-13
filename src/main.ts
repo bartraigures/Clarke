@@ -2893,6 +2893,24 @@ addEventListener('keydown', (e) => {
 });
 /** pressKey's answer when the browser's own use of the key is to be stopped. */
 const PREVENT = Symbol('prevent');
+/** Full screen on and off (Shift+F, the bar's button). iPhones refuse it to pages: there, Add to Home Screen opens the game without the browser's bars. */
+function toggleFullScreen(): void {
+  const d = document as Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => void };
+  const el = document.documentElement as HTMLElement & { webkitRequestFullscreen?: () => void };
+  if (d.fullscreenElement || d.webkitFullscreenElement) return void (d.exitFullscreen ? d.exitFullscreen() : d.webkitExitFullscreen?.());
+  if (el.requestFullscreen) return void el.requestFullscreen().catch(() => say('Full screen refused by the browser'));
+  if (el.webkitRequestFullscreen) return void el.webkitRequestFullscreen();
+  say('This browser cannot go full screen. On an iPhone: Share, then Add to Home Screen, and open the game from there', 8000);
+}
+{
+  // On the save bar, after Credits.
+  const btn = document.createElement('button');
+  btn.textContent = '⛶';
+  btn.title = 'Full screen on / off (Shift+F)';
+  btn.addEventListener('click', () => { btn.blur(); toggleFullScreen(); });
+  const place = () => { const bar = document.getElementById('savebar'); if (bar) setTimeout(() => bar.append(btn), 0); else requestAnimationFrame(place); };
+  place();
+}
 /**
  * A key pressed: from the keyboard, or from a touch button (ui/touch.ts), so both share one path.
  * Every key handled here (and in surfaceKey) is listed in ui/controlsdata.ts; controlsdata.test.ts checks.
@@ -2921,6 +2939,7 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
     return startDocking(ap.station);
   }
   if (key === 'v') return void ((flight.portView = !flight.portView), (flight.portAuto = false));
+  if (key === 'f' && shiftKey) return void toggleFullScreen();
   if (key === 'f') return void (flight.lights = !flight.lights);
   if (key === 'u' && ship.docked && away()) return say('Stay berthed: the carrier is away from her parking orbit');
   if (key === 'u' && ship.docked) {
@@ -4827,6 +4846,7 @@ const combatPanel = createCombatPanel({
   cease: () => { ensureFight().cease(); combatNote = 'Cease fire'; },
   auto: (on) => { if (!armedNow()) return; const f = ensureFight(); f.auto = on; if (on) { if (!f.target) cycleTarget(1); state.warp = 0; } combatNote = on ? `Auto: firing while the odds are ${Math.round(f.autoMin * 100)}% or better` : 'Auto off'; },
   drone: () => (combatNote = fireWeapons('drone')),
+  goTo: (id) => (combatNote = traffic.byId(id) ? flyToNpc(id) : 'The autopilot goes only to ships (a practice hulk: fly to her by hand)'),
 });
 /** window.space.combat: for the console and test scripts. */
 const combatApi = {

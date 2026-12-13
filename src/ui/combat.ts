@@ -42,6 +42,8 @@ export interface CombatHooks {
   cease(): void;
   auto(on: boolean): void;
   drone(): string;
+  /** Fly to the target (the autopilot meets her): what it says. */
+  goTo(id: string): string;
 }
 
 const esc = (s: string) => s.replace(/[<&>"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]!);
@@ -67,7 +69,7 @@ export function combatHtml(v: CombatView): string {
   if (!v.armed) return '<div class="dim">No weapons fitted. A yard that fits arms (High Dock, Mars Roads, ...) fits lasers, a coilgun, drones and point defence to a privateer, a lugger, or a Packet (one turret).</div>';
   const out: string[] = [];
   const tl = v.targets.find((x) => x.id === v.target);
-  out.push(`<div class="row"><span class="sub">TARGET</span><span class="name">${tl ? esc(tl.name) : 'none in range'}</span>${tl ? `<span class="dim">${esc(tl.what)}</span><span class="grow"></span><span>range <b>${fmtDist(v.range)}</b></span><span>closing <b>${speed(v.closing)}</b></span>` : ''}</div>`);
+  out.push(`<div class="row"><span class="sub">TARGET</span><span class="name">${tl ? esc(tl.name) : 'none in range'}</span>${tl ? `<span class="dim">${esc(tl.what)}</span><span class="grow"></span><span>range <b>${fmtDist(v.range)}</b></span><span>closing <b>${speed(v.closing)}</b></span><a data-go="${esc(tl.id)}" title="Fly to her: the autopilot matches her course and holds a few hundred metres off">go to her</a>` : ''}</div>`);
   if (v.targets.length > 1) out.push(`<div class="dim">${v.targets.length} targets within reach: ${v.targets.slice(0, 8).map((x) => `<a data-tgt="${esc(x.id)}"${x.id === v.target ? ' class="on"' : ''}>${esc(x.name)} ${fmtDist(x.range)}</a>`).join(' · ')}</div>`);
   out.push('<table><thead><tr><th class="name">weapon</th><th>state</th><th>odds</th><th>time</th><th>ammo</th></tr></thead><tbody>');
   for (const w of v.weapons) {
@@ -117,6 +119,8 @@ export function createCombatPanel(hooks: CombatHooks) {
   body.addEventListener('click', (e) => {
     const a = (e.target as HTMLElement).closest('a[data-tgt]') as HTMLElement | null;
     if (a) { hooks.select(a.dataset.tgt!); refresh(true); }
+    const g = (e.target as HTMLElement).closest('a[data-go]') as HTMLElement | null;
+    if (g) { note.textContent = hooks.goTo(g.dataset.go!); refresh(true); }
   });
 
   function refresh(force = false) {
