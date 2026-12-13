@@ -34,6 +34,14 @@
 // of the air (airsafe.ts) and hands her to her rails; the meeting with a
 // station is the ordinary autopilot's (autopilot.ts planLeg).
 //
+// CLEARING A STATION. Started within CLEAR.to of a station in orbit (just
+// undocked, say), she first backs away from it: on her thrusters alone,
+// keeping her attitude, until her whole length is well clear of its
+// structure, then on her drive (wet, inside the torch's keep-out:
+// tender.ts), towards a point behind and below it on its orbit, so that the
+// descent's braking (against her motion round the planet) carries her
+// further from it, never back through it.
+//
 // Warp-invariant: every decision is made on a fixed grid of GIANT_PILOT.step
 // seconds of game time, whatever the frame.
 import { elementsFromState, vec3, type Vec3 } from './kepler';
@@ -47,6 +55,8 @@ import { qFromAxes } from './quat';
 import { airSafeRadius } from './airsafe';
 import { liftTrim, trimAlpha } from './entry';
 import { heightOver, surfaceRadius } from './spheroid';
+import { TORCH_KEEP_OUT, nearestStation } from './tender';
+import { qrotate, type Quat } from './quat';
 
 const add = (a: Vec3, b: Vec3) => vec3(a.x + b.x, a.y + b.y, a.z + b.z);
 const sub = (a: Vec3, b: Vec3) => vec3(a.x - b.x, a.y - b.y, a.z - b.z);
@@ -89,6 +99,17 @@ export const GIANT_PILOT = {
   phaseBelow: 600e3,
 };
 
+/** Clearing a station before the descent. */
+export const CLEAR = {
+  /** Clear when this far from any station's centre, m: a two-mode drive, past the torch's keep-out; any other ship, this. */
+  to: 5e3,
+  /** On her thrusters alone (no turning) until this far from its centre, m. */
+  rcsOnly: 3500,
+  /** Speed away she builds up to, m/s, and the most she pushes on the drive, m/s^2. */
+  vMax: 60,
+  aDrive: 1,
+};
+
 export const AERO = {
   /** Periapsis aimed for by the deorbit burn: where the air's pressure is this, bar (deep enough for the air to take her). */
   periBar: 2e-4,
@@ -110,7 +131,28 @@ export function lowPortRadius(def: BodyDef): number {
   return def.radius + 1.5 * (airSafeRadius(def) - def.radius);
 }
 
-export type GiantPhase = 'descent' | 'deorbit' | 'entry' | 'hover' | 'lift' | 'ascent' | 'circularize' | 'orbit' | 'failed';
+export type GiantPhase = 'clear' | 'descent' | 'deorbit' | 'entry' | 'hover' | 'lift' | 'ascent' | 'circularize' | 'orbit' | 'failed';
+
+/** A free-air autopilot's progress in a save. */
+export interface GiantPilotSnap {
+  body: string;
+  phase: GiantPhase;
+  why: string | null;
+  point: AirPoint | null;
+  orbitR: number;
+  aero: boolean;
+  fixedPoint: boolean;
+  tPoint: number;
+  n: Vec3;
+  h0: number;
+  fig: GiantFigures;
+  abl0: number;
+  t0: number;
+  tanks0: { water: number; hydrogen: number };
+  next: number;
+  lastG: number;
+  vPrev: Vec3 | null;
+}
 
 /** Where she is going in the air: a pressure level (bar) over (lat, lon), degrees. */
 export interface AirPoint { lat: number; lon: number; bar: number }
@@ -145,6 +187,12 @@ export class GiantPilot {
   orbitR = 0;
   /** Aero entry rather than the torch. */
   aero = false;
+  /** The point was given (else it is chosen downrange, again after clearing a station). */
+  fixedPoint = false;
+  /** Clear of stations at this distance, m (CLEAR.to; past the torch's keep-out for a two-mode drive). */
+  get clearTo(): number {
+    return this.ship.dual ? TORCH_KEEP_OUT + 2e3 : CLEAR.to;
+  }
   readonly fig: GiantFigures = { dvTorch: 0, dvWet: 0, waterKg: 0, hydrogenKg: 0, peakG: 0, peakHeat: 0, heatLoad: 0, ablator: 0, time: 0 };
   private next: number;
   n: Vec3 = vec3();
@@ -181,9 +229,11 @@ export class GiantPilot {
       return p;
     }
     p.tPoint = ship.t;
-    p.point = point?.lat !== undefined && point.lon !== undefined ? { lat: point.lat, lon: point.lon, bar } : { ...p.downrange(), bar };
+    p.fixedPoint = point?.lat !== undefined && point.lon !== undefined;
+    p.point = p.fixedPoint ? { lat: point!.lat!, lon: point!.lon!, bar } : { ...p.downrange(), bar };
     ship.setFree(true);
     ship.setTrim(null);
+    if (nearestStation(body, ship.r, ship.t, p.clearTo)) p.phase = 'clear';
     p.torchOrWet();
     return p;
   }
@@ -200,6 +250,38 @@ export class GiantPilot {
     ship.setFree(true);
     ship.setTrim(null);
     p.torchOrWet();
+    return p;
+  }
+
+  /** What a save keeps of her flight (the ship herself is saved with the game). */
+  snapshot(): GiantPilotSnap {
+    return {
+      body: this.body.def.id, phase: this.phase, why: this.why, point: this.point ? { ...this.point } : null, orbitR: this.orbitR,
+      aero: this.aero, fixedPoint: this.fixedPoint, tPoint: this.tPoint, n: { ...this.n }, h0: this.h0, fig: { ...this.fig },
+      abl0: this.abl0, t0: this.t0, tanks0: { ...this.tanks0 }, next: this.next, lastG: this.lastG, vPrev: this.vPrev ? { ...this.vPrev } : null,
+    };
+  }
+
+  /** Carry on from a save: she must be round the same body (the caller checks). Throws if the body has no deep air. */
+  static restore(ship: Ship, body: Body, x: GiantPilotSnap): GiantPilot {
+    const p = new GiantPilot(ship, body, x.phase);
+    p.why = x.why;
+    p.point = x.point ? { ...x.point } : null;
+    p.orbitR = x.orbitR;
+    p.aero = !!x.aero;
+    p.fixedPoint = !!x.fixedPoint;
+    p.tPoint = x.tPoint;
+    p.n = vec3(x.n.x, x.n.y, x.n.z);
+    p.h0 = x.h0;
+    Object.assign(p.fig, x.fig);
+    p.abl0 = x.abl0;
+    p.t0 = x.t0;
+    p.tanks0 = { ...x.tanks0 };
+    // On the decision grid from where she is now (her clock may differ by a frame from the saved grid).
+    p.next = Math.max(x.next, Math.ceil(ship.t / GIANT_PILOT.step) * GIANT_PILOT.step);
+    p.lastG = x.lastG;
+    p.vPrev = x.vPrev ? vec3(x.vPrev.x, x.vPrev.y, x.vPrev.z) : null;
+    ship.setFree(true);
     return p;
   }
 
@@ -234,7 +316,11 @@ export class GiantPilot {
   private decide(): void {
     const s = this.ship;
     s.controls.hold = true;
+    if (this.phase !== 'clear') s.controls.thrust.x = s.controls.thrust.y = s.controls.thrust.z = 0;
     switch (this.phase) {
+      case 'clear':
+        this.torchOrWet();
+        return this.clear();
       case 'descent':
       case 'hover':
         this.torchOrWet();
@@ -291,6 +377,53 @@ export class GiantPilot {
     const inAir = !!s.airNow && s.airNow.q > GIANT_PILOT.airQ;
     if (this.phase === 'descent' && d < GIANT_PILOT.arrive && len(sub(s.v, T.v)) < GIANT_PILOT.still) this.phase = 'hover';
     this.thrust(want, inAir);
+  }
+
+  /** Backing away from the station she started beside (CLEAR), then on to the descent. */
+  private clear(): void {
+    const s = this.ship, b = this.body;
+    const st = nearestStation(b, s.r, s.t, this.clearTo);
+    if (!st) {
+      s.controls.main = 0;
+      s.controls.thrust.x = s.controls.thrust.y = s.controls.thrust.z = 0;
+      if (!this.aero && !this.fixedPoint) {
+        this.point = { ...this.downrange(), bar: this.point!.bar };
+        this.tPoint = s.t;
+      }
+      this.phase = this.aero ? 'deorbit' : 'descent';
+      return;
+    }
+    const p = sub(s.r, st.r), u = sub(s.v, st.v), d = st.d;
+    // The place to go: behind it on its orbit and below, a little past the clear distance.
+    const back = unit(add(mul(unit(st.v), -1), mul(unit(st.r), -1)));
+    const goal = mul(back, this.clearTo * 1.1);
+    const toGoal = sub(goal, p);
+    // Close in, straight away from its centre first (out of the port's line, clear of its structure).
+    const near = Math.max(0, (CLEAR.rcsOnly + 1500 - d) / 1500);
+    const dir = unit(add(unit(toGoal), mul(unit(p), 3 * near)));
+    const rcsOnly = d < CLEAR.rcsOnly;
+    const aUse = rcsOnly ? 0.8 * s.rcsAccel : Math.min(CLEAR.aDrive, s.accelNow);
+    const vDes = mul(dir, Math.min(CLEAR.vMax, Math.sqrt(2 * 0.5 * aUse * len(toGoal)), rcsOnly ? 20 : Infinity));
+    const want = mul(sub(vDes, u), 0.3);
+    const a = len(want);
+    if (rcsOnly) {
+      // Thrusters, in her own axes; her attitude kept as it is (a turn beside the hull could swing her into it).
+      s.controls.main = 0;
+      const q = s.q, inv: Quat = [-q[0], -q[1], -q[2], q[3]];
+      const body = qrotate(inv, unit(want), vec3());
+      const level = Math.min(1, a / Math.max(1e-9, s.rcsAccel));
+      s.controls.thrust.x = body.x * level;
+      s.controls.thrust.y = body.y * level;
+      s.controls.thrust.z = body.z * level;
+      return;
+    }
+    s.controls.thrust.x = s.controls.thrust.y = s.controls.thrust.z = 0;
+    if (!(a > 1e-4)) {
+      s.controls.main = 0;
+      return;
+    }
+    point(s, unit(want));
+    s.controls.main = Math.min(1, Math.min(a, aUse) / Math.max(1e-9, s.accelNow));
   }
 
   /** Point her along `want` (an acceleration, m/s^2, system axes) and set the throttle; in air never pushing down. */

@@ -842,6 +842,19 @@ export class Ship {
     this.heatClass = { ...this.heatClass, drive: d.waste * 0.5 * tw.thrust * d.ve };
   }
 
+  /**
+   * A two-mode drive: the delta-v left in each mode, m/s, each with the other
+   * tank carried as dead mass (what she would have if she switched now), and
+   * both tanks' propellant aboard as a share of both full. Null: one drive.
+   */
+  get dualReserve(): { torch: number; wet: number; fill: number } | null {
+    const tw = this.dual, t = this.tanks;
+    if (!tw || !t) return null;
+    const m = this.dryKg + this.loadKg + this.clampMass;
+    const dv = (mode: DriveMode, other: DriveMode) => tw.drives[mode].ve * Math.log((m + t[mode].kg + t[other].kg) / (m + t[other].kg));
+    return { torch: dv('torch', 'wet'), wet: dv('wet', 'torch'), fill: (t.torch.kg + t.wet.kg) / (t.torch.fullKg + t.wet.fullKg) };
+  }
+
   /** Both tanks, kg: the wet (hydrogen) and the torch's (water), now and full. */
   get tanks(): Record<DriveMode, { kg: number; fullKg: number }> | null {
     const tw = this.dual;

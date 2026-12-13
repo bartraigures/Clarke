@@ -12,6 +12,12 @@ import { airOf, pressure } from './aero';
 import { GIANT_PILOT, GiantPilot, lowPortRadius } from './giantpilot';
 import { planLeg } from './autopilot';
 import { heightOver } from './spheroid';
+import { stationPorts, undock } from './docking';
+import { collide } from './collision';
+import { qFromAxes, qrotate } from './quat';
+import { TORCH_KEEP_OUT, nearestStation, torchKeepOut } from './tender';
+import { floatsIn } from './aerostat';
+import { SOL_FLOATS } from './sol';
 
 const T0 = 4.2e8;
 const report = (line: string) => (globalThis as { process?: { stdout?: { write(s: string): void } } }).process?.stdout?.write(`${line}\n`);
@@ -111,5 +117,90 @@ describe('the tender, low port to 1.2 bar and back', () => {
     expect(p.phase, p.why ?? '').toBe('hover');
     expect(p.fig.peakG).toBeLessThan(8);
     expect(p.fig.ablator).toBeGreaterThan(0);
+  }, 600000);
+});
+
+/** A fuelled tender docked at Jove Roads' first port, as a capture would leave her, then let go and left 25 s. */
+function justUndocked() {
+  const sys = new System(SOL);
+  sys.update(T0);
+  const jup = sys.get('jupiter'), port = sys.get('joveroads');
+  const ship = new Ship(jup, { ...port.def.elements!, epoch: port.def.elements!.epoch }, T0);
+  fitClass(ship, SHIP_CLASSES.tender);
+  ship.refuel();
+  const P = stationPorts(port)[0];
+  const nose = vec3(-P.axis.x, -P.axis.y, -P.axis.z);
+  const ref = Math.abs(nose.z) > 0.9 ? vec3(1, 0, 0) : vec3(0, 0, 1);
+  const side = vec3(ref.y * nose.z - ref.z * nose.y, ref.z * nose.x - ref.x * nose.z, ref.x * nose.y - ref.y * nose.x);
+  const m = Math.hypot(side.x, side.y, side.z); side.x /= m; side.y /= m; side.z /= m;
+  const up = vec3(nose.y * side.z - nose.z * side.y, nose.z * side.x - nose.x * side.z, nose.x * side.y - nose.y * side.x);
+  ship.q = qFromAxes(nose, side, up);
+  const tip = qrotate(ship.q, ship.port!.pos, vec3());
+  ship.dock(port, vec3(P.pos.x - tip.x, P.pos.y - tip.y, P.pos.z - tip.z));
+  const floats = floatsIn(SOL, SOL_FLOATS);
+  ship.torchGuard = (r, b) => torchKeepOut(floats, b, r, ship.t);
+  ship.advance(T0 + 10);
+  undock(ship);
+  for (let k = 0; k < 250; k++) {
+    ship.advance(ship.t + 0.1);
+    expect(collide(ship, port)).toBeNull();
+  }
+  return { sys, jup, port, ship };
+}
+
+describe('the descent from just undocked', () => {
+  for (const [name, frame] of [['x1 (frames of 1/60 s, then 0.5 s)', 1 / 60], ['warp 100 (frames of 1.7 s)', 100 / 60]] as const) {
+    it(`backs away from the port on her thrusters, then on wet, and lights the torch only past ${TORCH_KEEP_OUT / 1e3} km: ${name}`, () => {
+      const { jup, port, ship } = justUndocked();
+      const p = GiantPilot.descend(ship, jup, { bar: 1.2 });
+      expect(p.phase).toBe('clear');
+      let t = ship.t, hits = 0, torchNear = 0, cleared = 0, dMin = Infinity;
+      const t0 = t;
+      while (t < t0 + 3600 && p.phase !== 'hover' && !p.done) {
+        const dt = frame < 1 && t - t0 > 120 ? 0.5 : frame;
+        p.flyTo((t += dt));
+        if (collide(ship, port)) hits++;
+        const st = nearestStation(jup, ship.r, ship.t, TORCH_KEEP_OUT);
+        if (st) dMin = Math.min(dMin, st.d);
+        if (st && ship.dual?.mode === 'torch' && ship.controls.main > 0) torchNear++;
+        if (!cleared && p.phase !== 'clear') cleared = ship.t - t0;
+      }
+      report(`cleared Jove Roads in ${(cleared / 60).toFixed(1)} min (${name}); hydrogen ${(p.fig.hydrogenKg / 1e3).toFixed(2)} t; then ${p.phase} at ${((ship.t - t0) / 60).toFixed(0)} min`);
+      expect(hits).toBe(0);
+      expect(torchNear).toBe(0);
+      expect(cleared).toBeGreaterThan(0);
+      expect(p.phase, p.why ?? '').toBe('hover');
+      expect(ship.crashed).toBeFalsy();
+    }, 600000);
+  }
+});
+
+describe('a save in the air', () => {
+  it('a hover at 1.2 bar carries on after a load (pilot and ship from JSON), without dropping her', () => {
+    const { jup, ship } = atPort();
+    const p = GiantPilot.descend(ship, jup, { bar: 1.2 });
+    let t = ship.t;
+    while (!p.done && p.phase !== 'hover' && t < T0 + 3 * 3600) p.flyTo((t += 5));
+    expect(p.phase).toBe('hover');
+    const saved = JSON.parse(JSON.stringify({ ship: ship.snapshot(), pilot: p.snapshot() }));
+    // A fresh game: the same world, her ship as saved, the pilot from its section.
+    const sys2 = new System(SOL);
+    sys2.update(ship.t);
+    const jup2 = sys2.get('jupiter');
+    const s2 = new Ship(jup2, { ...sys2.get('joveroads').def.elements! }, ship.t);
+    s2.restore(saved.ship, (id) => sys2.get(id));
+    fitClass(s2, SHIP_CLASSES.tender);
+    const p2 = GiantPilot.restore(s2, jup2, saved.pilot);
+    expect(p2.phase).toBe('hover');
+    let t2 = s2.t;
+    for (let k = 0; k < 24; k++) {
+      p2.flyTo((t2 += 5));
+      p.flyTo(t2);
+    }
+    expect(s2.crashed).toBeFalsy();
+    expect(p2.phase).toBe('hover');
+    expect(p2.look.d).toBeLessThan(200);
+    // The same flight as had she never been saved.
+    expect(Math.hypot(s2.r.x - ship.r.x, s2.r.y - ship.r.y, s2.r.z - ship.r.z)).toBeLessThan(1);
   }, 600000);
 });

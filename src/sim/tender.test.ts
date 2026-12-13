@@ -6,11 +6,12 @@ import { elementsFromState, type Vec3 } from './kepler';
 import { Ship } from './ship';
 import { SOL, SOL_FLOATS } from './sol';
 import { System } from './system';
-import { SHIP_CLASSES, TENDER, applyClassLoad, fitClass, setClassLoaded } from './shipclass';
+import { SHIP_CLASSES, TENDER, applyClassLoad, classFigures, fitClass, propellantOf, setClassLoaded } from './shipclass';
 import { airOf } from './aero';
 import { heightOfBar, stillAir } from './giant';
 import { qFromAxes } from './quat';
-import { floatCentre, torchKeepOut } from './tender';
+import { floatCentre, nearestStation, torchKeepOut } from './tender';
+import { stateAt, vec3 } from './kepler';
 import { floatsIn } from './aerostat';
 
 const T0 = 4.2e8;
@@ -57,6 +58,32 @@ describe('the tender: one engine, two tanks', () => {
     expect(t.wet.kg).toBeCloseTo(TENDER.hydrogenTonnes * 1000, 3);
     expect(t.torch.kg).toBeCloseTo(TENDER.waterTonnes * 1000, 3);
     expect(ship.accelNow).toBeCloseTo(40e6 / 940e3, 6);
+  });
+
+  it('counts both tanks: the class\'s propellant and thrust, and each mode\'s delta-v left with the other tank as dead mass', () => {
+    expect(propellantOf(C)).toBeCloseTo(TENDER.hydrogenTonnes + TENDER.waterTonnes, 9);
+    const f = classFigures(C, 0);
+    expect(f.push).toBeCloseTo(TENDER.thrust, 3);
+    const { ship } = at(0.5);
+    expect(f.dvCapacity).toBeCloseTo(ship.dvCapacity, 3);
+    const r = ship.dualReserve!;
+    expect(r.fill).toBeCloseTo(1, 9);
+    expect(r.wet).toBeCloseTo(ship.dvLeft, 3);
+    expect(ship.setDriveMode('torch')).toBeNull();
+    expect(ship.dualReserve!.torch).toBeCloseTo(ship.dvLeft, 3);
+    expect(ship.dualReserve!.wet).toBeCloseTo(r.wet, 3);
+  });
+
+  it('no torch within 30 km of a station in orbit either (Jove Roads), generic: any station round her world', () => {
+    const s = new System(SOL);
+    s.update(T0);
+    const jup = s.get('jupiter'), port = s.get('joveroads');
+    const r = vec3(), v = vec3();
+    stateAt(port.def.elements!, port.orbitMu, T0, r, v);
+    const off = (km: number) => vec3(r.x + km * 1e3, r.y, r.z);
+    expect(nearestStation(jup, off(10), T0, 30e3)?.body.def.id).toBe('joveroads');
+    expect(torchKeepOut([], jup, off(10), T0)).toMatch(/Torch held: 10\.0 km from Jove Roads/);
+    expect(torchKeepOut([], jup, off(31), T0)).toBeNull();
   });
 
   it('switching back and forth after burning keeps both tanks to the gram; refused mid-burn', () => {

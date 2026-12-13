@@ -605,8 +605,8 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
 export const CLASS_IDS = Object.keys(SHIP_CLASSES) as ClassId[];
 export const isClassId = (x: unknown): x is ClassId => typeof x === 'string' && x in SHIP_CLASSES;
 
-/** Propellant in full tanks, tonnes. */
-export const propellantOf = (c: ShipClass) => fullPropellant(c.tank, c.dryTonnes);
+/** Propellant in full tanks, tonnes (a two-mode drive: both tanks). */
+export const propellantOf = (c: ShipClass) => (c.dual ? c.dual.wet.tonnes + c.dual.torch.tonnes : fullPropellant(c.tank, c.dryTonnes));
 
 /** Mass now, tonnes: dry, load, and the propellant aboard (as a fraction of full tanks). */
 export const massNow = (c: ShipClass, loadTonnes: number, fill: number) => c.dryTonnes + loadTonnes + propellantOf(c) * fill;
@@ -617,6 +617,11 @@ export function classFigures(c: ShipClass, loadTonnes: number, rockTonnes = 0): 
   const thrust = c.accel * (c.dryTonnes + P) * 1000;
   const push = rockTonnes > 0 ? Math.min(thrust, grapplePush()) : thrust;
   const m = c.dryTonnes + Math.max(0, loadTonnes) + Math.max(0, rockTonnes);
+  if (c.dual) {
+    // A two-mode drive: her start mode's delta-v on a full tank, the other full tank carried as dead mass (ship.ts retank).
+    const act = c.dual[c.dual.start], idle = P - act.tonnes;
+    return { dvCapacity: act.ve * Math.log((m + P) / (m + idle)), accel: push / ((m + P) * 1000), push, mass: (m + P) * 1000 };
+  }
   if (!(loadTonnes > 0) && !(rockTonnes > 0)) return { dvCapacity: c.tank.dvCapacity, accel: c.accel, push, mass: (m + P) * 1000 };
   return { dvCapacity: c.tank.exhaustVelocity * Math.log((m + P) / m), accel: push / ((m + P) * 1000), push, mass: (m + P) * 1000 };
 }
