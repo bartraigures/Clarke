@@ -10,6 +10,7 @@ import type { Body } from './system';
 import { SCRAPE, WRECK, fromStation, layout } from './collision';
 import { carrier, isCarrier } from './carrier';
 import { dockRefusal } from './damage';
+import { grappleDockRefusal } from './grapple';
 import { RAMA_PORTS, fromBody, isVisitor, spinVector, spinVelocity } from './rama';
 
 /** A docking port: where it is from its owner's centre, and the direction it faces. A ship's is in ship axes; a station's in system axes. */
@@ -230,7 +231,8 @@ export function contact(ship: Ship, station: Body, only?: Port): Contact {
   if (ap.closing < -0.02) return null; // backing away: just undocked, or already rebounding
   const now = portNow(station, ap.port, ship.t);
   // A port damaged past holding (sim/damage.ts dockRefusal): the latches do not catch, and she bounces off.
-  if (ap.speed <= CAPTURE.speed && ap.angle <= CAPTURE.angle && ap.turnError <= CAPTURE.turn && !dockRefusal(ship.parts)) {
+  // The grapple out (grapple.ts grappleDockRefusal): its pads stand beyond her port, and meet the station first.
+  if (ap.speed <= CAPTURE.speed && ap.angle <= CAPTURE.angle && ap.turnError <= CAPTURE.turn && !dockRefusal(ship.parts) && !grappleDockRefusal(ship)) {
     // Latches pull the two faces square and together.
     const n = now.axis;
     const nose = vec3(-n.x, -n.y, -n.z);

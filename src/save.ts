@@ -55,6 +55,9 @@ import type { RoverParkSnap } from './sim/rovers';
  *      J2). A stored ship with one gains `dual`: the mode flown ('wet' or
  *      'torch') and the idle tank's propellant, kg (the active tank's is her
  *      dvSpent as before). Older saves have no tenders: nothing to add.
+ *      (Within version 10, a ship whose rock grapple is out or moving gains
+ *      `grapple`: how far out, 0..1, and which way it is driven; absent, it is
+ *      stowed, or out if she is clamped. src/sim/grapple.ts GRAPPLE_RIG.)
  */
 export const SAVE_VERSION = 10;
 

@@ -49,6 +49,8 @@ export class DockPilot {
     ship.setFree(true);
     ship.controls.hold = true;
     ship.controls.fine = false;
+    // The grapple's pads stand beyond her port when out: it is stowed on the way in (docking.ts contact will not latch until it is).
+    if (!ship.landed?.clamped) ship.grappleWant = 0;
   }
 
   /** Fly the ship up to time t, deciding afresh every DOCK_TICK. Returns true once docked. */

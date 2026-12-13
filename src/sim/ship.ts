@@ -15,7 +15,7 @@ import {
 import { judgeLanding } from './landings';
 import { TORCH_ON_DECK, deckOf, groundCeiling } from './aerostat';
 import {
-  PUSH_WINDOW, clampRefusal, gatedThrust, judgeClamp, pushPhase, moveRock, pushDirection, pushGate, pushRule, pushWindow, rockMass,
+  PUSH_WINDOW, clampRefusal, deployRefusal, gatedThrust, grappleOut, stepDeploy, stowRefusal, judgeClamp, pushPhase, moveRock, pushDirection, pushGate, pushRule, pushWindow, rockMass,
   pushBudget, rehomeRock, type Grapple, type PushBudget, type PushDirName, type PushGate, type PushReport,
 } from './grapple';
 import { RAMA_FLOOR, attitudeInBody, carriedBy, inShipAxes, isVisitor, spinVector, toBody, visitorBasis } from './rama';
@@ -386,6 +386,8 @@ export interface ShipSnapshot {
   heat?: HeatState;
   /** A two-tank ship's drive mode and the idle tank's propellant, kg (version 10: the tender; absent: one tank). */
   dual?: { mode: DriveMode; idleKg: number };
+  /** Her grapple: how far out (0..1) and which way it is being driven (absent: stowed; clamped it is out whatever this says). */
+  grapple?: { out: number; want: 0 | 1 };
 }
 
 /**
@@ -712,6 +714,13 @@ export class Ship {
   touchdown: (Touchdown & { t: number; down: number; side: number; tilt: number; rate: number }) | null = null;
   /** The rock grapple at her nose, if fitted (src/sim/grapple.ts): she may then clamp on nose-first. main.ts sets it from what is fitted. */
   grapple: Grapple | null = null;
+  /**
+   * How far her grapple is out, 0 stowed along her shoulders .. 1 deployed
+   * (grapple.ts GRAPPLE_RIG), and which way it is being driven (1 out, 0 in).
+   * She clamps on only at 1 and docks only at 0. Moved in advance().
+   */
+  grappleDeployed = 0;
+  grappleWant: 0 | 1 = 0;
   /**
    * The rock's mass counted in accel and dvCapacity, kg (grapple.ts
    * applyPairLoad sets both together); 0 when none. The drive will not push a
@@ -1270,9 +1279,38 @@ export class Ship {
     return lo;
   }
 
-  /** How far forward of her origin her foremost point is: the grapple's pads if fitted, else her nose tip, m. */
+  /** How far forward of her origin her foremost point is: the grapple's pads as far as they are out (grapple.ts grappleOut), else her nose tip, m. */
   get noseReach(): number {
+    return this.noseTip + (this.grapple ? this.grapple.reach * grappleOut(this.grappleDeployed) : 0);
+  }
+  /** Where the grapple's pads stand deployed, m forward of her origin (what the clamp is planned for); her nose tip if none. */
+  get grappleReach(): number {
     return this.noseTip + (this.grapple?.reach ?? 0);
+  }
+
+  /** Run the grapple out (grapple.ts GRAPPLE_RIG.seconds). The reason if it cannot be, else null. */
+  deployGrapple(): string | null {
+    const no = deployRefusal(this);
+    if (no) return no;
+    this.grappleWant = 1;
+    return null;
+  }
+  /** Stow the grapple along her shoulders. The reason if it cannot be, else null. */
+  stowGrapple(): string | null {
+    const no = stowRefusal(this);
+    if (no) return no;
+    this.grappleWant = 0;
+    return null;
+  }
+  /** The grapple driven towards its want over the time to tTarget; clamped it is held out, without one nothing is out. */
+  private stepGrapple(tTarget: number): void {
+    if (!this.grapple) {
+      this.grappleDeployed = 0;
+      this.grappleWant = 0;
+    } else if (this.landed?.clamped) {
+      this.grappleDeployed = 1;
+      this.grappleWant = 1;
+    } else this.grappleDeployed = stepDeploy(this.grappleDeployed, this.grappleWant, tTarget - this.t);
   }
 
   /** In free flight or under a planned burn over known ground: has she met it? If so, judge the touchdown. */
@@ -1289,7 +1327,7 @@ export class Ship {
     const tipH = tip.radius - ground(tip.lat, tip.lon, tip.radius);
     const low = Math.min(cs.height, tipH);
     if (low > 0) return;
-    if (tipH < cs.height && this.grapple && !clampRefusal(this.parent)) {
+    if (tipH < cs.height && this.grapple && this.grappleDeployed >= 1 && !clampRefusal(this.parent)) {
       this.noseDown(ground, f, nose, P, tip.lat, tip.lon, tipH);
       return;
     }
@@ -1297,7 +1335,7 @@ export class Ship {
     if (cs.down < 0 && low > -3) return;
     let td: Touchdown;
     if (tipH < cs.height) {
-      td = { kind: 'crash', site: null, pad: null, damage: 1, impact: Math.hypot(Math.max(0, cs.down), 0.5 * cs.side), reason: 'came down nose first' };
+      td = { kind: 'crash', site: null, pad: null, damage: 1, impact: Math.hypot(Math.max(0, cs.down), 0.5 * cs.side), reason: this.grapple && this.grappleDeployed < 1 && !clampRefusal(this.parent) ? 'came down nose first with the grapple not out' : 'came down nose first' };
     } else {
       td = this.judge(cs, surf, gear);
       // A floating station's deck takes reaction-drive landers only (sim/aerostat.ts deckRefusal).
@@ -1523,6 +1561,9 @@ export class Ship {
     this.docked = isVisitor(station)
       ? { station, offset: toBody(station.def, offset.x, offset.y, offset.z, this.t), q: attitudeInBody(station.def, this.q, this.t) }
       : { station, offset: { ...offset } };
+    // In port the grapple is stowed (docking.ts contact latches only so; an instant docking, fleet.ts dockAt, stows it outright).
+    this.grappleDeployed = 0;
+    this.grappleWant = 0;
     this.free = false;
     this.w.x = this.w.y = this.w.z = 0;
     this.nodes = [];
@@ -1650,6 +1691,7 @@ export class Ship {
 
   /** Move the ship forward to time tTarget, handling SOI changes and burns on the way. */
   advance(tTarget: number): void {
+    this.stepGrapple(tTarget);
     this.stepHeatAndLeak(tTarget);
     // No drive (shot away, or held to nothing by heat): a burn in progress stops, and planned ones wait.
     if (this.burn && this.driveOut && !this.landed?.clamped) {
@@ -1936,7 +1978,7 @@ export class Ship {
       this.keelGear = false;
       this.airLosses.push({ what: 'gear', t: this.t });
     }
-    if (this.grapple && s.wind.nose > 0.5) {
+    if (this.grapple && this.grappleDeployed > 0 && s.wind.nose > 0.5) { // (stowed along her shoulders it rides out the air)
       this.grapple = null;
       this.airLosses.push({ what: 'grapple', t: this.t });
     }
@@ -2340,6 +2382,7 @@ export class Ship {
       damage: { parts: { ...this.parts }, casualties: this.casualties },
       heat: { ...this.heat },
       ...(this.dual ? { dual: { mode: this.dual.mode, idleKg: this.dual.idleKg } } : {}),
+      ...(this.grappleDeployed > 0 || this.grappleWant ? { grapple: { out: this.grappleDeployed, want: this.grappleWant } } : {}),
     };
   }
 
@@ -2385,6 +2428,9 @@ export class Ship {
     this.gear = s.gear ?? false;
     this.touchdown = null;
     if (this.landed) this.carryLanded();
+    const gr = s.grapple, out = gr && Number.isFinite(gr.out) ? Math.max(0, Math.min(1, gr.out)) : 0;
+    this.grappleDeployed = this.landed?.clamped ? 1 : out;
+    this.grappleWant = this.landed?.clamped || gr?.want === 1 ? 1 : 0;
     this.habitat = s.habitat ? body(s.habitat) : null;
     this.habLanded = this.habitat && s.habLanded ? { pos: { ...s.habLanded.pos }, q: [s.habLanded.q[0], s.habLanded.q[1], s.habLanded.q[2], s.habLanded.q[3]] } : null;
     if (this.habLanded) this.carryHab();

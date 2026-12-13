@@ -166,8 +166,8 @@ describe('the clamp capture rule', () => {
     expect(judgeClamp(contact({ down: 3.5 })).kind).toBe('crash');
   });
 
-  it('a nose-first touch with no grapple is still a crash; with one, by hand, slow and square, she clamps', () => {
-    for (const fitted of [false, true]) {
+  it('a nose-first touch with no grapple, or with it stowed, is still a crash; with one out, by hand, slow and square, she clamps', () => {
+    for (const [fitted, out] of [[false, false], [true, false], [true, true]] as const) {
       const sys = world();
       const body = sys.get('bennu');
       const g = generatedGround(body.def)!;
@@ -177,11 +177,12 @@ describe('the clamp capture rule', () => {
       const up = fromFixedAxes(f, fixedDir(90, 0));
       const P = fromFixedAxes(f, fixedDir(at.lat, at.lon));
       const gr = g(at.lat, at.lon);
-      const reach = NOSE_TIP + (fitted ? GRAPPLE.reach : 0);
+      const reach = NOSE_TIP + (out ? GRAPPLE.reach : 0);
       const o = vec3(P.x * gr + up.x * (reach + 1), P.y * gr + up.y * (reach + 1), P.z * gr + up.z * (reach + 1));
       const ship = new Ship(body, elementsFromState(o, vec3(-up.x * 0.2 + 0.002, -up.y * 0.2, -up.z * 0.2), body.def.mu, T0), T0); // (a little across: a purely radial path has no orbit's elements)
       ship.groundOf = (b: Body) => (b === body ? g : null);
       if (fitted) ship.grapple = GRAPPLE;
+      if (out) ship.grappleDeployed = ship.grappleWant = 1;
       // Nose (+x) down the axis.
       const n = vec3(-up.x, -up.y, -up.z);
       const yv = unitV(crossV(n, Math.abs(n.x) < 0.9 ? vec3(1, 0, 0) : vec3(0, 1, 0)));
@@ -191,9 +192,9 @@ describe('the clamp capture rule', () => {
       ship.controls.hold = true;
       // Spin the ship with the rock is not needed: Bennu turns 0.023 deg/s, inside the rule.
       ship.advance(T0 + 20);
-      if (!fitted) {
+      if (!out) {
         expect(ship.crashed).toBe(true);
-        expect(ship.touchdown!.reason).toMatch(/nose first/);
+        expect(ship.touchdown!.reason).toMatch(fitted ? /nose first with the grapple not out/ : /nose first/);
       } else {
         expect(ship.crashed, JSON.stringify(ship.touchdown)).toBe(false);
         expect(ship.landed?.clamped, JSON.stringify([ship.touchdown, ship.r, ship.free, ship.landed])).toBe(true);

@@ -112,8 +112,9 @@ export const CONTROL_GROUPS: ControlGroup[] = [
     title: 'Mining, grapple and rocks',
     entries: [
       { keys: ['4'], text: 'dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away' },
-      { keys: ['5'], text: 'clamp nose-first at the nearer pole of a small rock (grapple fitted); ring pieces: take one; again to cancel' },
-      { keys: ['u'], text: 'let go of a clamped rock' },
+      { keys: ['5'], text: 'clamp nose-first at the nearer pole of a small rock (grapple fitted: it runs out first); ring pieces: take one; again to cancel' },
+      { keys: ['5'], caps: ['Shift+5'], text: 'run the grapple out, or stow it along her shoulders (10 s; she docks only with it stowed)' },
+      { keys: ['u'], text: 'let go of a clamped rock (the grapple then stows)' },
       { keys: ['8'], text: 'deliver a clamped rock to the station beside it (within 5 km and 5 m/s)' },
     ],
   },
@@ -268,6 +269,7 @@ export function touchButtons(c: ControlContext): TouchButton[] {
     out.push(B('pad', 'Land pad', '1'), B('here', 'Land here', '2'), B('climb', 'To orbit', '3'), B('legs', 'Legs', 'y'));
     if (c.grapple) out.push(B('clamp', 'Clamp', '5'));
   }
+  if (c.grapple && !c.docked && !c.clamped && !c.starFlight) out.push(B('grapple', 'Grapple', '5', { shift: true })); // out or stowed
   if (c.clamped && !c.landed) out.push(B('letgo', 'Let go', 'u'));
   if (c.clamped) out.push(B('deliver', 'Deliver', '8'));
   // Hand flying: the switch always; the throttle while flying by hand.

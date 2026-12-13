@@ -177,6 +177,186 @@ export function removeGrapple(econ: Economy, stationId: string, commit = true): 
 /** The grapple's mass if fitted, tonnes. */
 export const grappleMass = (account: Account): number => grappleById(account.grapple)?.mass ?? 0;
 
+// ------------------------------------------------------------------ stowing and deploying
+//
+// The grapple stows (owner, 2026-12-13: it stood out in front of her nose all
+// the time and in the way of the docking port). Each of the four arms is a
+// three-stage telescopic box boom on a slewing pedestal: a turntable on her
+// forward shoulders (two on the roof's, two on the keel's) GRAPPLE_RIG.rootX
+// from her origin, 34 m aft of the docking collar, with a hydraulic luffing
+// ram. Stowed, the boom is run in to GRAPPLE_RIG.retracted and lies aft along
+// its shoulder in saddles, its pad folded face-down into a nest on the hull:
+// nothing of it stands forward of about 25 m, so the port's approach and its
+// collar are clear. Deploying (fraction 0 to 1 of GRAPPLE_RIG.seconds):
+//   0 to 0.5   the boom luffs up off its saddles (to about 30 deg) and slews
+//              out through the outboard side and round to point forward;
+//   0.45-0.85  the two inner stages run out (to about 40 m);
+//   0.8 to 1   the wrist turns the pad from face-down to facing forward.
+// Stowing is the same backwards. Deployed, the pads' faces stand
+// GRAPPLE.reach forward of her nose tip on the circle GRAPPLE.padRadius round
+// the port's axis, as every clamp rule has them (judgeClamp, polePoint,
+// settleNose through Ship.noseReach). She clamps on only fully deployed, and
+// docks only fully stowed. The poses are the model's (render/ships/grapple.ts
+// draws exactly these), in metres, ship axes: +x nose, +y port, +z up.
+
+export const GRAPPLE_RIG = {
+  /** Time to deploy or stow, s. */
+  seconds: 10,
+  /** The pedestals' station along her axis, m (design x 9: the hull nearly full width, aft of the bridge glazing). */
+  rootX: 22.5,
+  /** The boom run in, hinge to wrist pivot, m. */
+  retracted: 15.5,
+  /** Wrist pivot to the pad's mid-plane, m. */
+  wrist: 0.9,
+  /** Pad plate: thickness and radius, m (4 m plates). */
+  padThick: 0.35,
+  padRadius: 2,
+  /** How far the boom luffs up while it slews round, rad. */
+  lift: 30 * D,
+  /** The docking port's axis: height in ship axes, m (docking.ts SHIP_PORT.pos.z; the pads stand round it). */
+  portZ: -4.4,
+};
+
+/** One arm's fixed figures: its pedestal (on the hull's facet, `n` out of it), and how far its stowed boom tips up to follow the hull aft. */
+interface ArmDef { root: Vec3; n: Vec3; stowLift: number; side: 1 | -1; upper: boolean }
+const unit3 = (x: number, y: number, z: number): Vec3 => { const m = Math.hypot(x, y, z); return vec3(x / m, y / m, z / m); };
+/** Port roof, starboard roof, port keel, starboard keel. Roots 1.5 m out from the shoulder facets (render/ships/packet.ts STATIONS at design x 9). */
+const ARM_DEFS: ArmDef[] = ([1, -1] as const).flatMap((s) => [
+  { root: vec3(GRAPPLE_RIG.rootX, 9.39 * s, 6.27), n: unit3(0, 0.625 * s, 0.781), stowLift: 3.4 * D, side: s, upper: true },
+  { root: vec3(GRAPPLE_RIG.rootX, 10.32 * s, -8.47), n: unit3(0, 0.581 * s, -0.814), stowLift: 0.6 * D, side: s, upper: false },
+]).sort((p, q) => Number(q.upper) - Number(p.upper));
+
+const dot3 = (a: Vec3, b: Vec3) => a.x * b.x + a.y * b.y + a.z * b.z;
+const cross3 = (a: Vec3, b: Vec3): Vec3 => vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+const add3 = (a: Vec3, b: Vec3, k = 1): Vec3 => vec3(a.x + b.x * k, a.y + b.y * k, a.z + b.z * k);
+const norm3 = (a: Vec3): Vec3 => unit3(a.x, a.y, a.z);
+const smooth01 = (x: number) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
+
+/** Each arm's working figures, from where its pad must stand deployed. */
+const ARMS = ARM_DEFS.map((a) => {
+  const g = GRAPPLE, R = g.padRadius / Math.SQRT2;
+  const face = vec3(PACKET_AXIS.noseTip + g.reach, a.side * R, GRAPPLE_RIG.portZ + (a.upper ? R : -R));
+  const wrist = add3(face, vec3(1, 0, 0), -(GRAPPLE_RIG.wrist + GRAPPLE_RIG.padThick / 2));
+  const D3 = vec3(wrist.x - a.root.x, wrist.y - a.root.y, wrist.z - a.root.z);
+  const length = Math.hypot(D3.x, D3.y, D3.z), u = norm3(D3);
+  const aft = vec3(-1, 0, 0);
+  // Slewing out through the outboard side: b, the pedestal's sideways axis, points outboard.
+  let b = norm3(cross3(a.n, aft));
+  if (b.y * a.side < 0) b = vec3(-b.x, -b.y, -b.z);
+  let psi = Math.atan2(dot3(u, b), dot3(u, aft));
+  if (psi < 0) psi += 2 * Math.PI;
+  return { ...a, aft, b, face, length, psi, eps: Math.asin(dot3(u, a.n)) };
+});
+
+/** One arm's pose: every point and axis the model needs, ship axes, m. */
+export interface ArmPose {
+  /** The turntable: its centre (the luffing hinge) and axis out of the hull. */
+  root: Vec3;
+  n: Vec3;
+  /** The turntable's heading now: the boom's direction flattened onto it. */
+  heading: Vec3;
+  /** The boom's frame: x along it, z its back (away from the hull when stowed), y = z cross x. */
+  x: Vec3; y: Vec3; z: Vec3;
+  /** Hinge to wrist pivot, m; and how far the inner stages are run out, 0..1. */
+  length: number;
+  extend: number;
+  /** The wrist pivot at the boom's end. */
+  wrist: Vec3;
+  /** The pad's frame: p the face's normal (the way it pushes), q and r across it; how far the wrist has turned it out, 0..1. */
+  p: Vec3; q: Vec3; r: Vec3;
+  unfold: number;
+  /** The pad's mid-plane centre and its face's centre. */
+  centre: Vec3;
+  face: Vec3;
+  /** Whether the arm is on her roof's shoulder (else her keel's), and on her port side (+y). */
+  upper: boolean;
+  port: boolean;
+}
+
+/** The grapple's four arms at deployed fraction d (0 stowed, 1 out). Pure. */
+export function grapplePose(d: number): ArmPose[] {
+  const us = smooth01(d / 0.5), ue = smooth01((d - 0.45) / 0.4), up = smooth01((d - 0.8) / 0.2);
+  return ARMS.map((a) => {
+    const psi = a.psi * us;
+    const eps = a.stowLift + (a.eps - a.stowLift) * us + GRAPPLE_RIG.lift * Math.sin(Math.PI * us);
+    const heading = add3(vec3(a.aft.x * Math.cos(psi), a.aft.y * Math.cos(psi), a.aft.z * Math.cos(psi)), a.b, Math.sin(psi));
+    const x = add3(vec3(heading.x * Math.cos(eps), heading.y * Math.cos(eps), heading.z * Math.cos(eps)), a.n, Math.sin(eps));
+    const z = add3(vec3(-heading.x * Math.sin(eps), -heading.y * Math.sin(eps), -heading.z * Math.sin(eps)), a.n, Math.cos(eps));
+    const y = cross3(z, x);
+    const length = GRAPPLE_RIG.retracted + (a.length - GRAPPLE_RIG.retracted) * ue;
+    const wrist = add3(a.root, x, length);
+    // The pad turns from face-down (against the hull's nest) to facing straight forward.
+    const down = vec3(-z.x, -z.y, -z.z), fwd = vec3(1, 0, 0);
+    const om = Math.acos(Math.max(-1, Math.min(1, dot3(down, fwd))));
+    const k0 = Math.sin((1 - up) * om) / Math.sin(om), k1 = Math.sin(up * om) / Math.sin(om);
+    const p = norm3(add3(vec3(down.x * k0, down.y * k0, down.z * k0), fwd, k1));
+    const q = norm3(add3(y, p, -dot3(y, p)));
+    const r = cross3(p, q);
+    const centre = add3(wrist, p, GRAPPLE_RIG.wrist);
+    const face = add3(centre, p, GRAPPLE_RIG.padThick / 2);
+    return { root: { ...a.root }, n: { ...a.n }, heading, x, y, z, length, extend: ue, wrist, p, q, r, unfold: up, centre, face, upper: a.upper, port: a.side > 0 };
+  });
+}
+
+/**
+ * How far out the pads stand, as a share of GRAPPLE.reach forward of her
+ * nose tip (0 while they are aft of it, as stowed; 1 deployed): her foremost
+ * point is her nose tip plus that share of her grapple's reach (Ship.noseReach).
+ */
+let outMemo = { d: NaN, out: 0 };
+export function grappleOut(d: number): number {
+  if (d >= 1) return 1;
+  if (d <= 0) return 0;
+  if (d !== outMemo.d) {
+    const front = Math.max(...grapplePose(d).map((a) => a.face.x + GRAPPLE_RIG.padRadius * Math.sqrt(Math.max(0, 1 - a.p.x * a.p.x))));
+    outMemo = { d, out: Math.max(0, Math.min(1, (front - PACKET_AXIS.noseTip) / GRAPPLE.reach)) };
+  }
+  return outMemo.out;
+}
+
+/** The deployed fraction after dt seconds of driving towards `want` (1 out, 0 stowed): linear in time, so a long step (time warp) lands exactly on the end. */
+export function stepDeploy(d: number, want: 0 | 1, dt: number, seconds = GRAPPLE_RIG.seconds): number {
+  if (!(dt > 0)) return d;
+  return want ? Math.min(1, d + dt / seconds) : Math.max(0, d - dt / seconds);
+}
+
+/** What the grapple rules need of a ship. */
+export interface GrappleHolder {
+  grapple: Grapple | null;
+  grappleDeployed: number;
+  crashed: boolean;
+  docked: unknown;
+  landed: { clamped?: boolean } | null;
+}
+
+/** Why the grapple cannot be run out now (null: it can). Not in port: docked, it stays stowed. */
+export function deployRefusal(s: GrappleHolder): string | null {
+  if (!s.grapple) return 'No rock grapple fitted (b: station services at a yard)';
+  if (s.crashed) return 'Ship lost';
+  if (s.docked) return 'Docked: the grapple stays stowed in port (u: undock first)';
+  return null;
+}
+
+/** Why the grapple cannot be stowed now (null: it can): not while it holds a rock. */
+export function stowRefusal(s: GrappleHolder): string | null {
+  if (!s.grapple) return 'No rock grapple fitted';
+  if (s.landed?.clamped) return 'Clamped to a rock: let go first (u)';
+  return null;
+}
+
+/** Why she cannot clamp on now for want of the grapple being out (null: it is fully out). */
+export function clampNotReady(s: GrappleHolder): string | null {
+  if (!s.grapple) return 'No rock grapple fitted (b: station services at a yard)';
+  if (s.grappleDeployed < 1) return `The grapple is not out (${Math.round(s.grappleDeployed * 100)}%)`;
+  return null;
+}
+
+/** Why she cannot dock now for the grapple (null: stowed, or none): its pads stand 6 m beyond her port. */
+export function grappleDockRefusal(s: GrappleHolder): string | null {
+  if (!s.grapple || s.grappleDeployed <= 0) return null;
+  return `The grapple is ${s.grappleDeployed >= 1 ? 'out' : `${Math.round(s.grappleDeployed * 100)}% out`}: its pads stand beyond her docking port. Stow it first (5 menu or space.grapple.stow())`;
+}
+
 // ------------------------------------------------------------------ which rocks
 
 /** A body's mass, kg, from its GM. */
