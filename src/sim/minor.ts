@@ -6,7 +6,14 @@
 // Apophis Sq, Eros, Gaspra, Ida, Juno S; Bennu B, Pallas B, Ceres C/G, Hygiea C,
 // Interamnia F, Davida C: carbon-rich; Psyche M (metal); Vesta V (basalt). The
 // dwarf planets beyond Neptune are ice and dark organics: C.
+// Ceres, Vesta and Pluto turn by their IAU models (iau.ts); the others by a
+// steady day about the ecliptic pole (their poles are not in the data).
+// Accuracy: two-body propagation from the osculating set drifts by roughly
+// an arcminute a year for a main-belt asteroid (Jupiter's pull); the epochs
+// are 2026-06 for most, 2016 for Pluto, 2011 for Bennu (CHECK: refresh from
+// the SBDB for a later date).
 import type { BodyDef } from './sol';
+import { IAU, iauFields } from './iau';
 
 const AU = 1.495978707e11;
 const D = Math.PI / 180;
@@ -20,11 +27,11 @@ export const MINOR: BodyDef[] = [
     elements: { a: 1.458243716760167 * AU, e: 0.2228779627700761, i: 10.82854410314273 * D, lan: 304.2679713350896 * D, argp: 178.9181319135911 * D, M0: 62.51145501986792 * D, epoch: 834235200.0 } },
   { id: 'gaspra', rock: 'S', name: 'Gaspra', kind: 'asteroid', parent: 'sun', mu: 126915, radius: 6100, color: 0x9a8c7c, dayHours: 7.042,
     elements: { a: 2.209978353670737 * AU, e: 0.1737374595425464, i: 4.10465496946464 * D, lan: 252.9672913251979 * D, argp: 130.0037637381037 * D, M0: 112.9508716440696 * D, epoch: 834235200.0 } },
-  { id: 'vesta', rock: 'V', name: 'Vesta', kind: 'asteroid', parent: 'sun', mu: 1.72883e+10, radius: 261400, color: 0xb3aa9a, tilt: 29.0, dayHours: 5.3421276322,
+  { id: 'vesta', rock: 'V', name: 'Vesta', kind: 'asteroid', parent: 'sun', mu: 1.72883e+10, radius: 261400, color: 0xb3aa9a, ...iauFields(IAU.vesta),
     elements: { a: 2.361365965127599 * AU, e: 0.09020374382834395, i: 7.143925545058711 * D, lan: 103.701293265032 * D, argp: 151.4686478221564 * D, M0: 81.19015607686903 * D, epoch: 834235200.0 } },
   { id: 'juno', rock: 'S', name: 'Juno', kind: 'asteroid', parent: 'sun', mu: 1.8e+09, radius: 123300, color: 0xa89f90, dayHours: 7.21,
     elements: { a: 2.670989527103278 * AU, e: 0.2556999836681878, i: 12.98659236598085 * D, lan: 169.8115953492418 * D, argp: 247.8950743075613 * D, M0: 262.7322944883855 * D, epoch: 834235200.0 } },
-  { id: 'ceres', rock: 'C', name: 'Ceres', kind: 'dwarf', parent: 'sun', mu: 6.26284e+10, radius: 469700, color: 0x9a948c, tilt: 4.0, dayHours: 9.07417,
+  { id: 'ceres', rock: 'C', name: 'Ceres', kind: 'dwarf', parent: 'sun', mu: 6.26284e+10, radius: 469700, color: 0x9a948c, ...iauFields(IAU.ceres),
     elements: { a: 2.765552595034094 * AU, e: 0.07969229514816586, i: 10.58802780183462 * D, lan: 80.24862682043221 * D, argp: 73.29421453021587 * D, M0: 274.4193463761342 * D, epoch: 834235200.0 } },
   { id: 'pallas', rock: 'C', name: 'Pallas', kind: 'asteroid', parent: 'sun', mu: 1.363e+10, radius: 256500, color: 0x9c9a96, dayHours: 7.8132214,
     elements: { a: 2.769559010737709 * AU, e: 0.2307000995648547, i: 34.93279321851542 * D, lan: 172.8866193357694 * D, argp: 310.9699161652136 * D, M0: 254.2496521742734 * D, epoch: 834235200.0 } },
@@ -38,7 +45,7 @@ export const MINOR: BodyDef[] = [
     elements: { a: 3.150974033963701 * AU, e: 0.1067092741240963, i: 3.829529946447122 * D, lan: 283.1198927508594 * D, argp: 312.4242387344704 * D, M0: 252.0344242359649 * D, epoch: 834235200.0 } },
   { id: 'davida', rock: 'C', name: 'Davida', kind: 'asteroid', parent: 'sun', mu: 2.5e+09, radius: 135200, color: 0x6e6964, dayHours: 5.1297,
     elements: { a: 3.161792846903028 * AU, e: 0.1893732654213308, i: 15.94980163416854 * D, lan: 107.5541377792688 * D, argp: 336.5298509620977 * D, M0: 70.43603818535601 * D, epoch: 834235200.0 } },
-  { id: 'pluto', rock: 'C', name: 'Pluto', kind: 'dwarf', parent: 'sun', mu: 8.696e+11, radius: 1.1883e+06, color: 0xc9b59a, tilt: 122.53, dayHours: 153.2935,
+  { id: 'pluto', rock: 'C', name: 'Pluto', kind: 'dwarf', parent: 'sun', mu: 8.696e+11, radius: 1.1883e+06, color: 0xc9b59a, ...iauFields(IAU.pluto),
     elements: { a: 39.58862938517124 * AU, e: 0.2518378778576892, i: 17.14771140999114 * D, lan: 110.2923840543057 * D, argp: 113.7090015158565 * D, M0: 38.68366347318184 * D, epoch: 522158400.0 } },
   { id: 'haumea', rock: 'C', name: 'Haumea', kind: 'dwarf', parent: 'sun', mu: 2.674e+11, radius: 780000, color: 0xcfcac4, dayHours: 3.9154,
     elements: { a: 43.06029023650952 * AU, e: 0.1944430148898797, i: 28.20847393040364 * D, lan: 121.7860561329425 * D, argp: 240.6905472508661 * D, M0: 223.2104118812299 * D, epoch: 834235200.0 } },
