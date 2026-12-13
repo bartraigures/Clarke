@@ -10,6 +10,7 @@
 //
 // Rules for anything passed here:
 // - never set needsUpdate on it again (the upload would be empty);
+// - texture coordinates (uv, uv1, ...) are kept: a material may first need them after the first draw;
 // - never read its arrays or pixels on the CPU after it has been drawn
 //   (ground heights, sea colour, collision, terrain shadows keep their own
 //   data and are not passed here);
@@ -64,8 +65,11 @@ export function releaseGeometryNow(g: THREE.BufferGeometry, keepIndex = false): 
   if (gone.has(g)) return;
   gone.add(g);
   let bytes = 0;
-  for (const a of Object.values(g.attributes) as THREE.BufferAttribute[]) {
+  for (const [name, a] of Object.entries(g.attributes) as [string, THREE.BufferAttribute][]) {
     if (!a.array || !ArrayBuffer.isView(a.array)) continue;
+    // Texture coordinates stay: a mesh first drawn without a map (a globe before its picture comes) never uploads them,
+    // and a later map would sample one corner of the picture for good (Jupiter drawn plain grey). They are small.
+    if (/^uv\d*$/.test(name)) continue;
     bytes += a.array.byteLength;
     a.array = emptyLike(a.array as Typed) as typeof a.array; // count stays: it is a plain field set when the attribute was made
   }
