@@ -62,14 +62,14 @@ describe("inside a giant's air: nothing in front of the scene", () => {
     sky.update(eye, jup, new THREE.Vector3(u.x, u.y, u.z), 1, 5772, null, 0);
     expect(sky.last.drawn).toBe(true);
     expect(sky.last.cloud?.fogSigma).toBe(0);
-    expect(sky.sheets.last.drawn).toBe(6);
+    expect(sky.sheets.last.drawn).toBe(4);
     const dome = scene.getObjectByName('air-sky') as THREE.Mesh;
     const dm = dome.material as THREE.Material;
     expect(dm.depthTest).toBe(false);
     expect(dm.depthWrite).toBe(false);
     expect(dm.transparent).toBe(false); // opaque: in the opaque list, first by its render order
     const sheets = scene.children.filter((o) => o.name.startsWith('cloud-sheet') && o.visible) as THREE.Mesh[];
-    expect(sheets.length).toBe(6);
+    expect(sheets.length).toBe(4);
     for (const m of sheets) {
       const mt = m.material as THREE.Material;
       expect(mt.depthTest).toBe(true);

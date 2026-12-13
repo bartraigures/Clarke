@@ -21,7 +21,7 @@ import * as THREE from 'three/webgpu';
 import { markNozzle } from './nozzles';
 import { releaseGeometryAfterUpload } from '../release';
 import { Raster, ablatorTile, bake, bellMaterial, chamferBox, dataTexture, glass, glow, revolve, rodMesh, stencilText, surface } from '../hullkit';
-import { LIGHTER } from '../../sim/shipclass';
+import { LIGHTER, TENDER_SCALE } from '../../sim/shipclass';
 
 /** Metres per design unit (the same as the Packet's). */
 export const SCALE = 2.5;
@@ -33,6 +33,8 @@ const X = (h: number) => B + h;
 const PROFILE: [number, number][] = [[0, 7.3], [0.25, 7.75], [1, LIGHTER.radius], [11, 6.3], [33, 3.6], [36.6, 2.4], [37.3, 1.6]];
 /** The shield ends (the white hull starts) here; the two open tank bays; the cabin's top. */
 const SHIELD_TOP = 11, BAYS: [number, number][] = [[13.5, 19.5], [22, 28]], TOP = 37.3, PORT_H = LIGHTER.base + LIGHTER.port;
+/** The tender's torch bay in the middle of the face (Lighter metres): radius and depth. */
+const TORCH_R = 2.3, TORCH_DEPTH = 3.4;
 /** Engines: eight on a 5 m circle in the face, in bays 1.25 m across and 2.7 m deep. */
 const ENGINE_R = 5, BAY_R = 1.25, BAY_DEPTH = 2.7;
 /** Legs: hinged on the dark cone at the diagonals, 6 m up; feet at LIGHTER.foot below the origin on LIGHTER.span. */
@@ -71,6 +73,8 @@ interface Kit {
   red: THREE.Material;
   green: THREE.Material;
   decal: THREE.Material;
+  tenderDecal: THREE.Material;
+  coil: THREE.Material;
 }
 let kit: Kit | null = null;
 /** The shared materials (made on first use, so importing this module needs no GPU or DOM). */
@@ -90,7 +94,9 @@ function materials(): Kit {
     amber: glow(0xffb347, 'lighter-beacon'),
     red: glow(0xff3020, 'lighter-light-port'),
     green: glow(0x30ff60, 'lighter-light-stbd'),
-    decal: decalMaterial(),
+    decal: decalMaterial(LABELS, 'lighter-labels'),
+    tenderDecal: decalMaterial(TENDER_LABELS, 'tender-labels'),
+    coil: surface({ name: 'tender-coil', color: 0xa86a3c, detail: 'machinery', roughness: 0.35, metalness: 0.9, wear: 0.1, grime: 0.3 }),
   });
 }
 
@@ -107,19 +113,30 @@ const LABELS: Label[] = [
   ...[0, 1, 2, 3].map((i) => ({ text: `RCS QUAD ${'ABCD'[i]}`, h: 20.1, a: Math.PI / 4 + (i * Math.PI) / 2 + 0.3, size: 0.22, on: 'white' as const })),
   ...[0, 1, 2, 3].map((i) => ({ text: `TRIM FLAP T${i + 1}`, h: LIGHTER.flap.hinge + 1.35, a: (i * Math.PI) / 2, size: 0.2, on: 'shield' as const })),
 ];
+/** The tender's (the same lander built half as big again for a giant's deep air): her hydrogen bays, the torch, the pressure hull. */
+const TENDER_LABELS: Label[] = [
+  { text: 'CREW CABIN', h: 33.6, a: Math.PI / 2, size: 0.3, on: 'white' },
+  { text: 'LH2 TANK BAY 2', h: 28.75, a: Math.PI / 2, size: 0.3, on: 'white' },
+  { text: 'LH2 TANK BAY 1', h: 20.75, a: Math.PI / 2, size: 0.3, on: 'white' },
+  { text: 'LH2 FILL', h: 12.3, a: Math.PI + 0.5, size: 0.26, on: 'white' },
+  { text: 'PRESSURE HULL', h: 31.1, a: -Math.PI / 2 + 0.5, size: 0.22, on: 'white' },
+  { text: 'TORCH - NO FIRING NEAR STATIONS', h: 7.6, a: Math.PI / 2 + 0.36, size: 0.2, on: 'shield' },
+  ...[0, 1, 2, 3].map((i) => ({ text: `RCS QUAD ${'ABCD'[i]}`, h: 20.1, a: Math.PI / 4 + (i * Math.PI) / 2 + 0.3, size: 0.22, on: 'white' as const })),
+  ...[0, 1, 2, 3].map((i) => ({ text: `TRIM FLAP T${i + 1}`, h: LIGHTER.flap.hinge + 1.35, a: (i * Math.PI) / 2, size: 0.2, on: 'shield' as const })),
+];
 const ATLAS_W = 1024, ROW = 48;
 const ATLAS_H = 512;
 const WHITE_RGB = [0.86, 0.855, 0.83], SHIELD_RGB = [0.2, 0.19, 0.18];
 /** Where each label lies in the atlas (pixels, top-down) and its width in m. */
-function labelLayout(): { x0: number; y0: number; w: number; metres: number }[] {
-  return LABELS.map((l, i) => {
+function labelLayout(labels: Label[]): { x0: number; y0: number; w: number; metres: number }[] {
+  return labels.map((l, i) => {
     const w = stencilText(new Raster(1, 1), l.text, 0, 0, ROW * 0.62, [0, 0, 0]);
     return { x0: 8, y0: i * ROW, w: w + 8, metres: ((w + 8) / (ROW * 0.62)) * l.size };
   });
 }
-function decalMaterial(): THREE.Material {
+function decalMaterial(LABELS: Label[], name: string): THREE.Material {
   const r = new Raster(ATLAS_W, ATLAS_H);
-  const lay = labelLayout();
+  const lay = labelLayout(LABELS);
   LABELS.forEach((l, i) => {
     const bg = l.on === 'white' ? WHITE_RGB : SHIELD_RGB;
     r.rect(0, lay[i].y0, ATLAS_W, lay[i].y0 + ROW, bg, 1);
@@ -137,9 +154,9 @@ function decalMaterial(): THREE.Material {
       bytes[i + 3] = LABELS[li] ? Math.min(255, Math.round((d / 0.9) * 255 * 1.6)) : 0;
     }
   }
-  const tex = dataTexture(bytes, ATLAS_W, ATLAS_H, { srgb: true, repeat: false, name: 'lighter-labels' });
+  const tex = dataTexture(bytes, ATLAS_W, ATLAS_H, { srgb: true, repeat: false, name });
   const m = new THREE.MeshStandardMaterial({ map: tex, alphaTest: 0.5, roughness: 0.6, metalness: 0.05, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
-  m.name = 'lighter-labels';
+  m.name = name;
   m.userData.previewMap = tex;
   m.userData.previewColor = 0xffffff;
   return m;
@@ -259,11 +276,11 @@ function quad(g: THREE.Object3D, k: Kit) {
   }
 }
 
-let template: THREE.Group | null = null;
+let template: THREE.Group | null = null, tenderTemplate: THREE.Group | null = null;
 
 /** A lighter: legs folded, flaps flush, engine covers open. Copies share geometry and materials. */
 export function buildAirLander(): THREE.Group {
-  template ??= releaseGeometryAfterUpload(makeAirLander()); // clones share its geometry: arrays let go once drawn (render/release.ts)
+  template ??= releaseGeometryAfterUpload(makeAirLander(false)); // clones share its geometry: arrays let go once drawn (render/release.ts)
   const g = template.clone();
   setLighterLegs(g, 0);
   setFlaps(g, 0);
@@ -271,13 +288,32 @@ export function buildAirLander(): THREE.Group {
   return g;
 }
 
-function makeAirLander(): THREE.Group {
+/**
+ * A tender (sim/shipclass.ts TENDER): the Lighter's design built TENDER_SCALE
+ * times as big, with what is her own: the torch's magnetic nozzle in the
+ * middle of the base (its bay closes with the engines' covers), the hydrogen
+ * for her wet drive in bigger tanks in both bays and a foil-wrapped tank
+ * band between them, a ring-stiffened pressure hull for 10 bar, and heavier
+ * legs on broad pads for a float's deck. Legs, flaps and covers as the
+ * Lighter's (setLighterLegs, setFlaps, setEngineCovers).
+ */
+export function buildTender(): THREE.Group {
+  tenderTemplate ??= releaseGeometryAfterUpload(makeAirLander(true));
+  const g = tenderTemplate.clone();
+  setLighterLegs(g, 0);
+  setFlaps(g, 0);
+  setEngineCovers(g, false);
+  return g;
+}
+
+function makeAirLander(tender: boolean): THREE.Group {
   const k = materials();
   const outer = new THREE.Group();
   outer.scale.setScalar(SCALE);
   const g = new THREE.Group();
-  g.name = 'lighter';
-  g.scale.setScalar(1 / SCALE);
+  g.name = tender ? 'tender' : 'lighter';
+  // Laid out in the Lighter's metres; the tender is the same drawing TENDER_SCALE times as big.
+  g.scale.setScalar((tender ? TENDER_SCALE : 1) / SCALE);
   outer.add(g);
   const engines: [number, number][] = [];
   for (let i = 0; i < 8; i++) { const a = (i * Math.PI) / 4 + Math.PI / 8; engines.push([ENGINE_R * Math.cos(a), ENGINE_R * Math.sin(a)]); }
@@ -296,6 +332,11 @@ function makeAirLander(): THREE.Group {
       hole.absarc(z, y, BAY_R, 0, Math.PI * 2, true);
       face.holes.push(hole);
     }
+    if (tender) {
+      const hole = new THREE.Path();
+      hole.absarc(0, 0, TORCH_R, 0, Math.PI * 2, true);
+      face.holes.push(hole);
+    }
     const geo = new THREE.ShapeGeometry(face, 24).rotateY(-Math.PI / 2); // shape (x, y) -> (z, y), facing -X
     add(g, dropSlivers(geo.toNonIndexed()), k.ablator, X(0));
     add(g, skin(span(0, SHIELD_TOP), 56, Math.PI * 2, 0, 4), k.ablator, 0, 0, 0, true);
@@ -307,10 +348,22 @@ function makeAirLander(): THREE.Group {
     bell(g, k, X(BAY_DEPTH - 0.05), y, z, 0.38, 1.1, BAY_DEPTH - 0.2, 22);
   }
 
+  // ---- the tender's torch: a deeper bay in the middle of the face, the magnetic nozzle's coil rings round a narrow throat
+  if (tender) {
+    add(g, revolve([[X(0), TORCH_R], [X(TORCH_DEPTH), TORCH_R]], 28, true), k.dark);
+    add(g, revolve([[X(TORCH_DEPTH), 0], [X(TORCH_DEPTH), TORCH_R]], 28), k.dark);
+    for (let i = 0; i < 4; i++) {
+      const x = X(0.35 + i * 0.75), r = TORCH_R * (0.78 - i * 0.1);
+      add(g, revolve([[x - 0.22, r - 0.3], [x - 0.22, r], [x + 0.22, r], [x + 0.22, r - 0.3], [x - 0.22, r - 0.3]], 28), k.coil);
+    }
+    add(g, revolve([[X(TORCH_DEPTH - 0.6), 0.55], [X(TORCH_DEPTH - 0.05), 0.4], [X(TORCH_DEPTH - 0.05), 0]], 20), k.bright); // the throat
+  }
+
   // ---- the white hull: solid where there are no bays; in the bays, panels on the diagonals and the windows open
   let h0 = SHIELD_TOP;
   for (const [b0, b1] of [...BAYS, [TOP, TOP] as [number, number]]) {
-    add(g, skin(span(h0, b0), 48, Math.PI * 2, 0, 5), k.white, 0, 0, 0, true);
+    // (The tender: the band between her two bays is a hydrogen tank's wall itself, under foil.)
+    add(g, skin(span(h0, b0), 48, Math.PI * 2, 0, 5), tender && h0 === BAYS[0][1] ? k.foil : k.white, 0, 0, 0, true);
     if (b1 > b0) {
       for (let i = 0; i < 4; i++) {
         const a = Math.PI / 4 + (i * Math.PI) / 2;
@@ -326,7 +379,7 @@ function makeAirLander(): THREE.Group {
       add(g, revolve([[X(b0) + 0.02, hullRadius(b0)], [X(b0) + 0.02, 0]], 32), k.dark);
       add(g, revolve([[X(b1) - 0.02, 0], [X(b1) - 0.02, hullRadius(b1)]], 32), k.dark);
       // The tanks: a foil-wrapped capsule in each window, girth bands, and their struts and feed lines.
-      const rb = hullRadius(mid) - 1.95, rt = 1.5, len = b1 - b0 - 0.6;
+      const rt = tender ? 1.8 : 1.5, rb = hullRadius(mid) - 0.45 - rt, len = b1 - b0 - 0.6;
       const cap: [number, number][] = [];
       for (let j = 0; j <= 6; j++) { const t = (j / 6) * (Math.PI / 2); cap.push([-len / 2 + rt - rt * Math.cos(t), rt * Math.sin(t)]); }
       for (let j = 0; j <= 6; j++) { const t = (j / 6) * (Math.PI / 2); cap.push([len / 2 - rt + rt * Math.sin(t), rt * Math.cos(t)]); }
@@ -355,7 +408,8 @@ function makeAirLander(): THREE.Group {
   // The cabin's top: a flat deck round the collar.
   add(g, revolve([[X(TOP), PROFILE[PROFILE.length - 1][1]], [X(TOP), 0]], 32), k.white);
   // Stiffener rings at every joint of the hull: proud bands.
-  for (const h of [SHIELD_TOP, ...BAYS.flat(), 29.6, 33]) {
+  // (The tender's pressure hull: frames every metre and a half on the solid hull.)
+  for (const h of [SHIELD_TOP, ...BAYS.flat(), 29.6, 33, ...(tender ? [12.2, 28.8, 31.4, 34.2, 35.8] : [])]) {
     const r0 = hullRadius(h - 0.18), r1 = hullRadius(h + 0.18);
     add(g, revolve([[X(h - 0.18), r0 - 0.06], [X(h - 0.18), r0 + 0.1], [X(h + 0.18), r1 + 0.1], [X(h + 0.18), r1 - 0.06], [X(h - 0.18), r0 - 0.06]], 56), h === SHIELD_TOP ? k.grey : k.white);
   }
@@ -417,15 +471,16 @@ function makeAirLander(): THREE.Group {
   }
 
   // ---- markings
-  const lay = labelLayout();
-  LABELS.forEach((l, i) => {
+  const labels = tender ? TENDER_LABELS : LABELS, decal = tender ? k.tenderDecal : k.decal;
+  const lay = labelLayout(labels);
+  labels.forEach((l, i) => {
     const { x0, y0, w, metres } = lay[i];
     const r = hullRadius(l.h), arc = metres / r, hh = l.size * (ROW / (ROW * 0.62));
     const geo = skin(span(l.h - hh / 2, l.h + hh / 2, l.on === 'shield' ? 0.04 : 0.025), 6, arc, l.a - arc / 2, 1);
     const uv = geo.attributes.uv, u0 = x0 / ATLAS_W, u1 = (x0 + w) / ATLAS_W, v0 = 1 - (y0 + ROW) / ATLAS_H, v1 = 1 - y0 / ATLAS_H;
     // skin() put u in metres round and v in metres along: back to 0..1, then into the label's box.
     for (let j = 0; j < uv.count; j++) uv.setXY(j, u0 + ((uv.getX(j) / (arc * r)) * (u1 - u0)), v0 + (uv.getY(j) / hh) * (v1 - v0));
-    add(g, geo, k.decal, 0, 0, 0, true);
+    add(g, geo, decal, 0, 0, 0, true);
   });
 
   bake(g, 1);
@@ -435,6 +490,7 @@ function makeAirLander(): THREE.Group {
     const covers = new THREE.Group();
     covers.name = 'covers';
     for (const [y, z] of engines) add(covers, new THREE.CircleGeometry(BAY_R + 0.08, 24).rotateY(-Math.PI / 2), k.ablator, X(0) - 0.015, y, z);
+    if (tender) add(covers, new THREE.CircleGeometry(TORCH_R + 0.08, 32).rotateY(-Math.PI / 2), k.ablator, X(0) - 0.015, 0, 0);
     bake(covers, 1);
     g.add(covers);
   }
@@ -464,23 +520,28 @@ function makeAirLander(): THREE.Group {
     const beam = new THREE.Group();
     const across = V(1, 0, 0).cross(r).normalize();
     beam.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(V(1, 0, 0), r, across));
-    beam.add(rodMesh(k.grey, V(0, 0, -1.0), V(0, 0, 1.0), 0.3, 12)); // hinge pin and knuckles
-    box(beam, k.grey, L * 0.55, 0.62, 0.58, L * 0.3, 0, 0, 0.1);
-    beam.add(rodMesh(k.grey, V(L * 0.5, 0, 0), V(L * 0.82, 0, 0), 0.38, 12)); // absorber
-    beam.add(rodMesh(k.grey, V(L * 0.8, 0, 0), V(L - 0.3, 0, 0), 0.21, 10)); // piston
-    box(beam, k.grey, 0.34, 0.85, 0.8, L * 0.52, 0, 0, 0.06); // absorber clamp
-    for (const z of [-1, 1]) beam.add(rodMesh(k.grey, V(0.1, 0, z * 0.9), V(L * 0.52, 0, z * 0.28), 0.13, 8)); // A-frame struts
+    // (The tender's legs carry ten times the Lighter's mass at Jupiter's 2.5 g: a third heavier in section, and doubled struts.)
+    const w = tender ? 1.35 : 1;
+    beam.add(rodMesh(k.grey, V(0, 0, -1.0), V(0, 0, 1.0), 0.3 * w, 12)); // hinge pin and knuckles
+    box(beam, k.grey, L * 0.55, 0.62 * w, 0.58 * w, L * 0.3, 0, 0, 0.1);
+    beam.add(rodMesh(k.grey, V(L * 0.5, 0, 0), V(L * 0.82, 0, 0), 0.38 * w, 12)); // absorber
+    beam.add(rodMesh(k.grey, V(L * 0.8, 0, 0), V(L - 0.3, 0, 0), 0.21 * w, 10)); // piston
+    box(beam, k.grey, 0.34, 0.85 * w, 0.8 * w, L * 0.52, 0, 0, 0.06); // absorber clamp
+    for (const z of [-1, 1]) beam.add(rodMesh(k.grey, V(0.1, 0, z * 0.9), V(L * 0.52, 0, z * 0.28), 0.13 * w, 8)); // A-frame struts
+    if (tender) for (const z of [-1, 1]) beam.add(rodMesh(k.grey, V(0.1, 0.4, z * 0.9), V(L * 0.7, 0.3, z * 0.2), 0.11, 8)); // second struts
     beam.add(rodMesh(k.grey, V(0.6, -0.36, 0.16), V(L * 0.78, -0.36, 0.16), 0.05, 5)); // hydraulic line
     pivot.add(beam);
     const foot = new THREE.Group();
     foot.name = 'foot';
     foot.position.x = L;
     const fm = new THREE.Group(); // the sole is the foot's x = 0 plane, facing -X
+    // (The tender's pads are broad, to spread her load on a float's deck plates.)
+    const pr = tender ? 1.6 : 1.1;
     add(fm, new THREE.SphereGeometry(0.3, 10, 8), k.dust, 0.38, 0, 0);
-    add(fm, revolve([[0, 0], [0, 1.1], [0.1, 1.16], [0.28, 1.0], [0.38, 0.38], [0.38, 0]], 20), k.dust);
+    add(fm, revolve([[0, 0], [0, pr], [0.1, pr + 0.06], [0.28, pr - 0.1], [0.38, 0.38], [0.38, 0]], 24), k.dust);
     for (let j = 0; j < 6; j++) {
       const b = (j * Math.PI) / 3;
-      const rib = box(fm, k.dust, 0.24, 0.05, 0.55, 0.26, 0.5 * Math.cos(b), 0.5 * Math.sin(b), 0.01);
+      const rib = box(fm, k.dust, 0.24, 0.05, pr * 0.5, 0.26, pr * 0.45 * Math.cos(b), pr * 0.45 * Math.sin(b), 0.01);
       rib.rotation.x = b + Math.PI / 2;
     }
     foot.add(fm);

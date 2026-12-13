@@ -160,6 +160,24 @@ function fabricMat(G: number): THREE.MeshPhysicalMaterial {
   }
   return m;
 }
+/**
+ * The night's light on the floating stations' own structure (every float
+ * shares these materials): `fill` the floodlights' and windows' light thrown
+ * on the frame, the envelopes' undersides and the decks (emitted, in drawn
+ * units: main.ts scales it to the day's light), `flash` a lightning flash
+ * below (bluish, on everything). 0, 0: by day, as built.
+ */
+export function setAerostatNight(fill: number, flash: number): void {
+  const mt = M();
+  const set = (m: THREE.MeshStandardMaterial, k: number) => {
+    m.emissive.setRGB(1 * fill * k + 0.78 * flash, 0.86 * fill * k + 0.84 * flash, 0.68 * fill * k + 1 * flash, THREE.LinearSRGBColorSpace);
+    m.emissiveIntensity = 1;
+  };
+  for (const m of [mt.STRUCT, mt.UNDER, mt.WEB, mt.HOUSE, mt.TAPE, mt.FIT, mt.RAIL]) set(m, 1);
+  set(mt.DECK, 1.6); // the deck itself under its floodlights
+  for (const m of fabricMats.values()) set(m, 0.6);
+}
+
 const spotMats = new Map<number, THREE.MeshStandardMaterial>();
 function spotMat(R: number): THREE.MeshStandardMaterial {
   let m = spotMats.get(R);
@@ -359,8 +377,15 @@ export function frameLevels(R: number): { ring: number; fitting: number; depth: 
   return { ring, fitting: ring + 3, depth: Math.max(5, 0.04 * R) };
 }
 
-/** The model: envelopes, frame, lines, decks; deck gear within NEAR_RANGE. */
+/** A light on the model, for a glow (render/fx.ts addGlow, from main.ts) and the night's lighting: where (local axes), colour, size (m), blinking or not. */
+export interface AerostatLamp { at: THREE.Vector3; colour: number; size: number; blink: boolean; kind: 'obstruction' | 'window' | 'flood' | 'end' }
+let LAMPS: AerostatLamp[] = [];
+const lampAt = (at: THREE.Vector3, kind: AerostatLamp['kind']) =>
+  LAMPS.push({ at: at.clone(), kind, colour: kind === 'obstruction' ? 0xff3020 : kind === 'window' ? 0xffc98a : 0xfff1d6, size: kind === 'window' ? 26 : kind === 'flood' ? 10 : 7, blink: kind === 'obstruction' });
+
+/** The model: envelopes, frame, lines, decks; deck gear within NEAR_RANGE. Its lamps in root.userData.lamps (AerostatLamp[]). */
 export function buildAerostat(f: Float): THREE.Group {
+  LAMPS = [];
   const root = new THREE.Group();
   root.name = `aerostat:${f.def.id}`;
   const seed = [...f.def.id].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 17);
@@ -378,6 +403,7 @@ export function buildAerostat(f: Float): THREE.Group {
   const ls = new THREE.LineSegments(lg, M().LINE);
   ls.name = 'aerostat-lines';
   root.add(ls);
+  root.userData.lamps = LAMPS;
   return releaseGeometryAfterUpload(root);
 }
 
@@ -449,6 +475,7 @@ function buildCluster(f: Float, root: THREE.Group, k: Kit, line: (a: THREE.Vecto
     k.add(mt.FIT, cylG(0.02 * R, 0.024 * R, 2, 16).rotateX(Math.PI / 2), T(e.x, e.y, e.z + top + 0.5));
     box(k, mt.STRUCT, 3, 2, 1.6, e.x + 1.5, e.y, e.z + top + 2.2);
     k.add(mt.RED, lampG(0.6), T(e.x, e.y, e.z + top + 3.2));
+    lampAt(V(e.x, e.y, e.z + top + 3.2), 'obstruction');
     k.add(mt.FIT, cylG(0.012 * R, 0.016 * R, 3, 12).rotateX(Math.PI / 2), T(e.x, e.y, e.z - top - 1));
     // Catenary: from load patches on every other tape, down to the fitting on the frame below.
     const F = V(e.x, e.y, fl.fitting + 1);
@@ -491,6 +518,7 @@ function buildCluster(f: Float, root: THREE.Group, k: Kit, line: (a: THREE.Vecto
     // The node: a cast fitting the bridles and ties hang from, with an obstruction light.
     box(k, mt.FIT, 2.6 * Math.max(col, 1), 2.6 * Math.max(col, 1), 5, c.x, c.y, -0.5);
     k.add(mt.RED, lampG(0.5), T(c.x, c.y, 2.6));
+    lampAt(V(c.x, c.y, 2.6), 'obstruction');
   }
 }
 
@@ -524,6 +552,7 @@ function buildNodes(f: Float, k: Kit, line: (a: THREE.Vector3, b: THREE.Vector3)
     if (platZ - D / 2 - spanZ > 2) truss(k, mt.STRUCT, V(c.x, c.y, platZ - D / 2), J, col, V(c.x, c.y, 0).normalize(), col * 3, 0.06 * col + 0.1, 0.03 * col + 0.05);
     box(k, mt.FIT, 3 * col, 3 * col, 3 * col, J.x, J.y, J.z);
     k.add(mt.RED, lampG(0.8), T(J.x, J.y, J.z - 1.5 * col - 1));
+    lampAt(V(J.x, J.y, J.z - 1.5 * col - 1), 'obstruction');
   }
   // The spans: deep girders, apex up, node to node (corners of 14 m: a 4.5 km span of a few thousand tonnes in 1 g-equivalent of load).
   const S = Math.max(6, 0.035 * R);
@@ -533,7 +562,11 @@ function buildNodes(f: Float, k: Kit, line: (a: THREE.Vector3, b: THREE.Vector3)
     line(A, B);
     // Obstruction lights along it.
     const L = A.distanceTo(B), n = Math.max(1, Math.round(L / 600));
-    for (let q = 1; q < n; q++) k.add(mt.RED, lampG(0.6), T(...A.clone().lerp(B, q / n).add(V(0, 0, S + 1)).toArray() as [number, number, number]));
+    for (let q = 1; q < n; q++) {
+      const P = A.clone().lerp(B, q / n).add(V(0, 0, S + 1));
+      k.add(mt.RED, lampG(0.6), T(P.x, P.y, P.z));
+      lampAt(P, 'obstruction');
+    }
   }
   // The streets: pressure hulls along the span's line, under it.
   const r = nd.street, hullL = 5 * r, gap = 0.4 * r;
@@ -555,6 +588,8 @@ function buildNodes(f: Float, k: Kit, line: (a: THREE.Vector3, b: THREE.Vector3)
       // Windows: a row of tall panes down each side at deck height, lit warm from within, set a little proud of the hull.
       // (Single quads facing out, just proud of the skin: 2 triangles a pane.)
       const panes = Math.max(2, Math.floor(len / 5));
+      // (One glow every other hull, sides alternating: each glow is a draw call.)
+      if (q % 2 === 0) lampAt(at(u, (q % 4 === 0 ? 1 : -1) * (r + 3), 0.1 * r), 'window');
       for (const sx of [-1, 1]) {
         const pane = (w: number, h: number) => new THREE.PlaneGeometry(h, w).rotateY((sx * Math.PI) / 2);
         for (let w = 0; w < panes; w++) {
@@ -580,6 +615,7 @@ function buildNodes(f: Float, k: Kit, line: (a: THREE.Vector3, b: THREE.Vector3)
       const end = P.clone().addScaledVector(ax, (-s * gap) / 2);
       k.add(mt.HOUSE, sphereG(r, 32, 12).scale(1, 0.45, 1), basis.clone().setPosition(end));
       k.add(mt.WHITE, lampG(0.6), T(end.x, end.y, end.z + r + 2));
+      lampAt(V(end.x, end.y, end.z + r + 2), 'end');
     }
   });
 }
@@ -866,6 +902,7 @@ function buildDeckGear(f: Float, k: Kit, z: number, lv: number, seed: number, li
       const a = l.ang + (s * 5) / Rd, r = Rd - 2.5, x = r * Math.cos(a), y = r * Math.sin(a);
       vcyl(k, mt.FIT, 0.16, 10, x, y, z, 8);
       const m = new THREE.Matrix4().makeRotationZ(l.ang).setPosition(x, y, z + 10);
+      lampAt(V(x, y, z + 10), 'flood');
       k.add(mt.DARK, boxG(0.5, 1.6, 0.8), m);
       k.add(mt.WHITE, boxG(0.08, 1.4, 0.6).translate(-0.3, 0, 0), m.clone());
     }

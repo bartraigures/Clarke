@@ -5,8 +5,8 @@
 // Jupiter.
 //
 // Impostor sheets with depth: the nearest deck below and the nearest deck
-// above (vertical optical depth 1 or more) each get a few curved sheets a
-// little way into the deck, the outermost broken (billows and gaps through
+// above (vertical optical depth 1 or more) each get two curved sheets, the
+// deck's face and one a few km into it, the face broken (billows and gaps through
 // which the deeper, darker sheets show), so that they stand apart by
 // parallax as she moves. Each sheet's colour is the air's own sky table
 // (render/airsky.ts: the same light the sky shows looking that way) times a
@@ -16,11 +16,12 @@
 // horizon: no seam with the sky beyond. Lightning (decks of water cloud in a
 // bottomless air) shows as glows spreading through the deck below.
 //
-// Cost: up to six transparent sheets of about 9,000 triangles, each covering
-// at most half the screen, five octaves of value noise and one table fetch a
-// pixel. About 3 half-screens of overdraw: CHECK in a browser (space.fx.timings).
+// Cost: four transparent sheets of about 11,000 triangles, each covering at
+// most half the screen: the faces 8 octaves of value noise (the floor's 6 more
+// for its relief), the deeper sheets 3, one table fetch a pixel. Two screens
+// of overdraw: CHECK in a browser (space.fx.timings).
 import * as THREE from 'three/webgpu';
-import { clamp, dot, exp, float, floor, fract, length, mix, positionLocal, positionWorld, smoothstep, uniform, vec2, vec3, vec4 } from 'three/tsl';
+import { clamp, dot, exp, float, floor, fract, length, max, mix, positionLocal, positionWorld, smoothstep, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import { airOf, zonalWind, type CloudLayer } from '../sim/aero';
 import { enu, fixedToInertial, inertialToFixed, latLon } from '../sim/surface';
 import type { Body } from '../sim/system';
@@ -33,7 +34,7 @@ type N1 = THREE.Node<'float'>;
 /** The sheets' layout and look. Distances m, shades as fractions of the sky table's light. */
 export const DECK_SHEETS = {
   /** Depths of the sheets into the deck, as fractions of its thickness (first: the deck's face, broken). */
-  depths: [0, 0.18, 0.45],
+  depths: [0, 0.4],
   /** Most of the depth used for the sheets, m (a thick deck still shows its face's relief within a few km). */
   maxDepth: 4000,
   /** Cell of the coarsest noise octave, m (four more, each half). */
@@ -46,7 +47,9 @@ export const DECK_SHEETS = {
   reach: 700e3,
   horizonShare: 0.85,
   /** Shade of each sheet: [dark, light] (a mean near 1 keeps the sky table's mean). */
-  shades: [[0.42, 1.45], [0.36, 0.78], [0.26, 0.58]] as [number, number][],
+  shades: [[0.42, 1.45], [0.3, 0.68]] as [number, number][],
+  /** A pixel's angular size, rad (50 deg over about 900 px): the detail's fade. */
+  pixel: 1e-3,
   /** Gain of the relief term (the noise's slope towards the light). */
   relief: 7,
   /** The floor's colour against the sky's own (saturation), the ceiling's (paler) and its brightness. */
@@ -96,7 +99,8 @@ const hashN = (p: N2) => {
   return fract(p3.x.add(p3.y).mul(p3.z));
 };
 const noiseP = (p: N2, per: number) => {
-  const i = floor(p), f = fract(p), u = f.mul(f).mul(f.mul(-2).add(3));
+  // Quintic fade (continuous slope and curvature): the relief term takes the noise's slope, and a cubic fade showed the lattice's squares in it.
+  const i = floor(p), f = fract(p), u = f.mul(f).mul(f).mul(f.mul(f.mul(6).sub(15)).add(10));
   // (Wrapped by hand: mod of a vector by a scalar is spelled differently by WGSL and GLSL.)
   const w = (q: N2) => hashN(q.sub(floor(q.div(per)).mul(per)) as N2);
   const a = w(i), b = w(i.add(vec2(1, 0))), c = w(i.add(vec2(0, 1))), d = w(i.add(vec2(1, 1)));
@@ -113,6 +117,22 @@ function fbm(p: N2, octaves: number, per: number): N1 {
     P *= 2;
   }
   return sum.div(norm) as N1;
+}
+/**
+ * The finer octaves past the base (starting at 2^from times the base's
+ * frequency), each faded out where a pixel covers more than a fraction of
+ * its cell (`foot`: a pixel's size over the coarse cell): detail near the eye,
+ * none to alias farther off. About -0.5..0.5 times the weights.
+ */
+function detail(p: N2, from: number, octaves: number, per: number, foot: N1): N1 {
+  let sum: N1 = float(0), amp = 0.5 ** (from + 1);
+  for (let o = 0; o < octaves; o++) {
+    const f = 2 ** (from + o);
+    const w = float(1).sub(smoothstep(0.15, 0.5, foot.mul(f)));
+    sum = sum.add(noiseP(p.mul(f).add(vec2(53.3 * o, 11.9 * o)), per * f).sub(0.5).mul(amp * 2.2).mul(w)) as N1;
+    amp *= 0.55;
+  }
+  return sum;
 }
 
 interface Sheet {
@@ -139,7 +159,7 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
   // Her local east and north in system axes (shared by every sheet).
   const uE = uniform(new THREE.Vector3(1, 0, 0)), uN = uniform(new THREE.Vector3(0, 1, 0));
   // The brightest part of the sky's bearing in the east-north plane (unit; zero with the sun down), and debug (0 or 1).
-  const uSunH = uniform(new THREE.Vector2(0, 0)), uDebug = uniform(0);
+  const uSunH = uniform(new THREE.Vector2(0, 0)), uDebug = uniform(0), uU = uniform(new THREE.Vector3(0, 0, 1));
   const make = (below: boolean, k: number): Sheet => {
     const uOff = uniform(new THREE.Vector2()), uInvR = uniform(0), uReach = uniform(1), uFlash = uniform(new THREE.Vector4(0, 0, 1, 0)), uFlashLight = uniform(0);
     const mat = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, depthTest: true, side: THREE.DoubleSide, fog: false });
@@ -150,8 +170,14 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
     const pw = positionWorld;
     const xy = vec2(dot(pw, vec3(uE)), dot(pw, vec3(uN)));
     const pat = xy.add(vec2(uOff)).div(S.cell);
-    const octaves = k === 2 ? 3 : 5;
-    const n = fbm(pat, octaves, S.period);
+    // A pixel's footprint on the sheet, in coarse cells (wider where the view grazes it).
+    const dist = length(pw);
+    const graze = max(dot(pw, vec3(uU)).abs().div(dist), 0.12);
+    const foot = dist.mul(S.pixel).div(graze).div(S.cell);
+    const face = k === 0;
+    const base = fbm(pat, face ? 5 : 3, S.period);
+    // The face gets finer billows near the eye (to about 190 m), faded by footprint: cloud, not a height map.
+    const n = face ? clamp(base.add(detail(pat, 5, 3, S.period, foot)), 0, 1) : base;
     const d = length(xy).div(uReach);
     const fade = float(1).sub(smoothstep(S.fade[0], S.fade[1], d));
     // Billows: sharpened, so tops and hollows read apart. Seen from below, a deck's base is brighter where it is
@@ -159,13 +185,17 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
     const tn = smoothstep(0.28, 0.72, n);
     const t = below ? tn : float(1).sub(tn);
     const [lo, hi] = S.shades[k];
-    // Relief: the slope towards the brightest part of the sky (the sun's bearing; overhead with the sun down) lights
-    // the sides of the billows that face it and shades the others (the noise again a little way towards it, 3 octaves).
-    const n2 = fbm(pat.add(vec2(uSunH).mul(0.05)), 3, S.period);
-    const relief = clamp(n.sub(n2).mul(S.relief).add(0.5), 0, 1);
-    const shade = mix(float(lo), float(hi), t).mul(mix(float(1), relief.mul(0.9).add(0.55), below ? 1 : 0.5));
-    // The face: broken by the cover; the deeper sheets whole.
-    const cover = k === 0 ? smoothstep(S.cover[0], S.cover[1], n) : float(1);
+    // Relief (the floor's face only): the slope towards the brightest part of the sky (the sun's bearing; none with
+    // the sun down) lights the billows' sides facing it and shades the others (the base noise a little way towards it).
+    let shade = mix(float(lo), float(hi), t);
+    if (face && below) {
+      const n2 = fbm(pat.add(vec2(uSunH).mul(0.04)), 3, S.period);
+      const b3 = fbm(pat, 3, S.period);
+      const relief = clamp(b3.sub(n2).mul(S.relief).add(0.5), 0, 1);
+      shade = shade.mul(relief.mul(0.9).add(0.55));
+    }
+    // The face: broken by the cover; the deeper sheet whole.
+    const cover = face ? smoothstep(S.cover[0], S.cover[1], n) : float(1);
     const sky = skyAt(pw.normalize() as N3);
     // The decks' own colour: the sky's light along the view, the floor's tan deepened, the ceiling's paled to white-grey.
     const lum = dot(sky, vec3(0.2126, 0.7152, 0.0722));
@@ -174,7 +204,8 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
     const col = mix(sky, tint.mul(shade), fade);
     // Lightning under the deck: a glow spreading through it, brightest on the deeper sheets.
     const fd = xy.sub(vec2(uFlash.x, uFlash.y));
-    const glow = exp(dot(fd, fd).div(uFlash.z.mul(uFlash.z)).negate()).mul(uFlash.w).mul(uFlashLight).mul(k === 0 ? 0.55 : 1);
+    // (Above: the flash lights the ceiling's underside, more faintly.)
+    const glow = exp(dot(fd, fd).div(uFlash.z.mul(uFlash.z)).negate()).mul(uFlash.w).mul(uFlashLight).mul(below ? (face ? 0.55 : 1) : 0.35);
     const lit = col.add(vec3(0.78, 0.84, 1).mul(glow));
     // Debug (space.air.decks('debug')): every sheet solid magenta, so one picture shows where they are drawn.
     mat.colorNode = vec4(mix(lit, vec3(1.5, 0, 1.5), uDebug), 1);
@@ -183,7 +214,7 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
     mesh.name = `cloud-sheet-${below ? 'below' : 'above'}-${k}`;
     mesh.frustumCulled = false;
     // Drawn before the other transparent things, the farthest sheet first (below: the deepest; above: the highest).
-    mesh.renderOrder = -15 + (below ? k === 2 ? 0 : k === 1 ? 1 : 2 : k === 2 ? 3 : k === 1 ? 4 : 5);
+    mesh.renderOrder = -15 + (below ? 0 : 2) + (S.depths.length - 1 - k);
     mesh.visible = false;
     scene.add(mesh);
     return { mesh, uOff, uInvR, uReach, uFlash, uFlashLight, below, k };
@@ -237,6 +268,7 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
       M.makeBasis(E, Nn, U);
       uE.value.copy(E);
       uN.value.copy(Nn);
+      uU.value.copy(U);
       const R0 = body.def.radius, cl = Math.cos((ll.lat * Math.PI) / 180);
       const air0 = airOf(body.def);
       const L = S.cell * S.period;
@@ -284,7 +316,7 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
         const east = R0 * cl * ((ll.lon * Math.PI) / 180) - wind * t;
         const north = R0 * ((ll.lat * Math.PI) / 180);
         sh.uOff.value.set(((east % L) + L) % L, ((north % L) + L) % L);
-        sh.uFlash.value.set(flash.x, flash.y, flash.size, sh.below ? fl : 0);
+        sh.uFlash.value.set(flash.x, flash.y, sh.below ? flash.size : 2.5 * flash.size, fl);
         sh.uFlashLight.value = S.flashGain * dayLevel;
         sh.mesh.matrixAutoUpdate = false;
         sh.mesh.matrix.copy(M).scale(SC.set(reach, reach, 1)).setPosition(U.x * dz, U.y * dz, U.z * dz);

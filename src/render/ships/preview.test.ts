@@ -9,7 +9,7 @@ import * as THREE from 'three/webgpu';
 import { buildPacket } from './packet';
 import { buildTug, setGrapple } from './tug';
 import { buildLander, buildLandingLegs, setLegDeploy } from './lander';
-import { buildAirLander, previewTiles, setEngineCovers, setFlaps, setLighterLegs } from './airlander';
+import { buildAirLander, buildTender, previewTiles, setEngineCovers, setFlaps, setLighterLegs } from './airlander';
 import { buildBarque } from './barque';
 import { buildPrivateer } from './privateer';
 import { buildLugger } from './lugger';
@@ -93,6 +93,34 @@ describe.skipIf(!OUT)('ship previews', () => {
       base: shot([-40, 16, 24], [-12, 0, 0], 40, [1, 0, 0]),
       bay: shot([16, 6, 22], [13, 0, 4], 40, [1, 0, 0]),
     });
+  });
+  test('tender', () => {
+    mkdirSync(OUT!, { recursive: true });
+    previewTiles();
+    const t = buildTender();
+    setLighterLegs(t, Number(process.env.SHIP_PREVIEW_LEGS ?? 1));
+    setFlaps(t, Number(process.env.SHIP_PREVIEW_FLAPS ?? 0));
+    setEngineCovers(t, process.env.SHIP_PREVIEW_COVERS === '1');
+    // The Lighter's shots at 1.5 times the distance (she is the same drawing half as big again).
+    shots('tender', t, {
+      front: shot([12, 0, 165], [9, 0, 0], 30, [1, 0, 0]),
+      quarter: shot([36, 105, 120], [9, 0, 0], 30, [1, 0, 0]),
+      low: shot([-12, 60, 90], [3, 0, 0], 34, [1, 0, 0]),
+      top: shot([57, 21, 33], [36, 0, 3], 40, [1, 0, 0]),
+      base: shot([-60, 24, 36], [-18, 0, 0], 40, [1, 0, 0]),
+      bay: shot([24, 9, 33], [19.5, 0, 6], 40, [1, 0, 0]),
+    });
+  });
+  test('tender and lighter', () => {
+    mkdirSync(OUT!, { recursive: true });
+    previewTiles();
+    const t = buildTender(), l = buildAirLander();
+    for (const m of [t, l]) setLighterLegs(m, 1);
+    // Both standing on the same ground (feet at x = -foot), 45 m apart.
+    t.position.set(0, -24, 0);
+    l.position.set(15.5 - 23.25, 24, 0);
+    const pair = new THREE.Group().add(t, l);
+    shots('tender-lighter', pair, { side: shot([10, 0, 200], [8, 0, 0], 34, [1, 0, 0]), quarter: shot([60, 120, 150], [8, 0, 0], 30, [1, 0, 0]) });
   });
   test('barque', () => {
     mkdirSync(OUT!, { recursive: true });

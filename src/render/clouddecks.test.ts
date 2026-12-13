@@ -30,14 +30,14 @@ function eyeAt(def: BodyDef, s: { floor: number }, bar: number) {
 }
 
 describe('cloud decks seen from inside', () => {
-  it("at 1.2 bar in Jupiter's air: the ammonia ceiling above, the ammonium hydrosulphide floor below, three sheets each", () => {
+  it("at 1.2 bar in Jupiter's air: the ammonia ceiling above, the ammonium hydrosulphide floor below, two sheets each", () => {
     const { jup, s, scene, decks, R } = setup();
     const e = eyeAt(jup.def, s, 1.2);
     decks.update(s, R, e.h, jup, 1000, e.rel, 1);
     const shown = scene.children.filter((o) => o.visible);
     console.log(`1.2 bar: ${decks.last.drawn} sheets, below ${decks.last.below}, above ${decks.last.above}, ${decks.last.ms.toFixed(2)} ms`);
-    expect(decks.last.drawn).toBe(6);
-    expect(shown.length).toBe(6);
+    expect(decks.last.drawn).toBe(4);
+    expect(shown.length).toBe(4);
     expect(decks.last.below).toMatch(/hydrosulphide/);
     expect(decks.last.above).toMatch(/ammonia ice/);
     // Each sheet straight under or over her, at its depth into the deck.
@@ -72,7 +72,7 @@ describe('cloud decks seen from inside', () => {
     expect(decks.last.drawn).toBe(0);
     // Just over the ammonia tops: the deck below only.
     decks.update(s, R, top + 500, jup, 0, { x: R + top + 500, y: 0, z: 0 }, 1);
-    expect(decks.last.drawn).toBe(3);
+    expect(decks.last.drawn).toBe(2);
     expect(decks.last.above).toBe(null);
   });
 });
