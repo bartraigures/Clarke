@@ -126,3 +126,38 @@ export function beaconFlash(t: number, period = 1.6, phase = 0, on = 0.12): numb
   if (x < on) return 1;
   return Math.exp(-(x - on) * 18);
 }
+
+/**
+ * Metering (render/fx.ts, near the ground by day): the exposure from the
+ * light-level prior (exposureFor), corrected toward a key for what is on the
+ * screen. `meanLog`: the mean natural log of the scene-linear luminance of the
+ * lit pixels (before exposure); `litShare`: their share of the screen (black
+ * sky and space are not lit). With too little lit (under METER.minLit) the
+ * prior stands. The correction is partial (power METER.k) and clamped to
+ * METER.down .. METER.up: bright ground stops washing out; dim ground is lifted
+ * only a little (the light-level prior already opens up as the light fails).
+ */
+export const METER = { key: 0.09, minLit: 0.25, k: 0.6, down: 0.5, up: 1.2 };
+export function meteredExposure(prior: number, meanLog: number, litShare: number): number {
+  if (!(litShare >= METER.minLit) || !Number.isFinite(meanLog)) return prior;
+  const shown = Math.exp(meanLog) * prior;
+  const c = Math.pow(METER.key / Math.max(1e-12, shown), METER.k);
+  return prior * Math.min(METER.up, Math.max(METER.down, c));
+}
+
+/**
+ * Night on airless ground (the sun under the horizon): how far the exposure
+ * opens beyond the prior for planetshine (render/lightmath.ts planetshine:
+ * its share of the sunlight), as an eye adapts: so the ground under full
+ * Earthshine (about 5e-5 of the sun) reads as a faint grey (NIGHT.key over
+ * the share, about 2,000 times), never past `cap`; with no world in the sky
+ * (under about 1e-6) nothing: a night lit by stars alone stays black.
+ */
+export const NIGHT = { key: 0.1, cap: 3000, from: 1e-6, full: 1e-5 };
+export function nightGain(share: number, cap = NIGHT.cap): number {
+  if (!(share > 0)) return 1;
+  const want = Math.min(cap, Math.max(1, NIGHT.key / share));
+  const t = Math.max(0, Math.min(1, (share - NIGHT.from) / (NIGHT.full - NIGHT.from)));
+  const w = t * t * (3 - 2 * t);
+  return Math.exp(Math.log(want) * w);
+}

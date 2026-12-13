@@ -28,7 +28,7 @@ import * as THREE from 'three/webgpu';
 import {
   cameraPosition, dot, exp, materialColor, materialEmissive, vec4, float, floor, fract, length, max, mix, normalize, positionWorld, saturate, smoothstep, uniform, vec2, vec3,
 } from 'three/tsl';
-import { APRON_DRY, APRON_THIN, COVER_SCALES, HASH_FOLD, PALETTE_BARE, PALETTE_LUSH, SNOW_LAPSE, detailCells, uvCells, type GroundCover } from '../sim/groundcover';
+import { APRON_DRY, APRON_THIN, COVER_SCALES, HASH_FOLD, PALETTE_BARE, PALETTE_LUSH, SNOW_LAPSE, detailCells, groundCover as groundCoverOf, uvCells, type GroundCover } from '../sim/groundcover';
 import { cloudSky, skyOf, skyRadiance } from './airsky';
 import { deckTop, verticalDepth } from '../sim/clouds';
 import type { BodyDef } from '../sim/sol';
@@ -96,6 +96,23 @@ export function hazeFigures(def: BodyDef, h: number, muSun: number, gain: number
     }
   }
   return { beta, toSun, away, on };
+}
+
+/** How far the close-up ground reaches from the eye, m (about the patch's mask radius): the haze over it is judged there. */
+export const HAZE_REACH = 18e3;
+/** Least the haze may take out over HAZE_REACH for a world without a ground cover to be drawn hazed. */
+export const HAZE_MIN = 0.02;
+/**
+ * The ground is drawn hazed: under a thick air (its ground cover), or under
+ * a thin one whose haze takes out more than HAZE_MIN of the light over the
+ * close-up ground (Mars's dust; from the air record alone, whatever the air's
+ * class). The airless worlds' shaders are not touched.
+ */
+export function hazedGround(def: BodyDef): boolean {
+  if (groundCoverOf(def)) return true;
+  const s = skyOf(def);
+  if (!s) return false;
+  return 1 - Math.exp(-(s.rayleigh[1] + s.haze[1]) * HAZE_REACH) > HAZE_MIN;
 }
 
 /** Set the shared haze (null: none). */
