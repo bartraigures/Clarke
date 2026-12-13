@@ -10,7 +10,7 @@ import * as THREE from 'three/webgpu';
 import { SOL, SOL_FLOATS, type BodyDef } from '../sim/sol';
 import { SHIP_CLASSES } from '../sim/shipclass';
 import { floatsIn, sizeOf, type Float } from '../sim/aerostat';
-import { aerostatTextureBytes, buildAerostat, envelopeShape, envelopePoint, gearPlaces, NEAR_RANGE } from './aerostat';
+import { aerostatTextureBytes, buildAerostat, setAerostatNight, type AerostatLamp, envelopeShape, envelopePoint, gearPlaces, NEAR_RANGE } from './aerostat';
 import { fabricSet, spotPixels } from './aerotex';
 
 const LANDERS = Object.values(SHIP_CLASSES).filter((c) => c.airRating === 'thick' && c.fixedThrust).map((c) => sizeOf(c, c.name));
@@ -137,6 +137,16 @@ describe('floating station model', () => {
   test("a station in nodes (Jupiter's Weather Float): clusters, spans, habitat streets", () => {
     const wf = floatsIn(SOL, SOL_FLOATS, (rating) => Object.values(SHIP_CLASSES).filter((c) => c.airRating === rating && c.fixedThrust).map((c) => sizeOf(c, c.name))).find((f) => f.def.id === 'weatherfloat')!;
     check(wf, 'Weather Float');
+    // Its lights, for the night's glows: an obstruction light on every envelope's crown and along the spans, windows down the streets, deck floodlights.
+    const lamps = buildAerostat(wf).userData.lamps as AerostatLamp[];
+    const n = (k: string) => lamps.filter((l) => l.kind === k).length;
+    console.log(`Weather Float lamps: ${n('obstruction')} obstruction, ${n('window')} window, ${n('flood')} flood, ${n('end')} end`);
+    expect(n('obstruction')).toBeGreaterThanOrEqual(wf.shape.envelopes.length);
+    expect(n('window')).toBeGreaterThan(50);
+    expect(n('flood')).toBeGreaterThan(0);
+    expect(lamps.length).toBeLessThan(600);
+    setAerostatNight(0.01, 0.5);
+    setAerostatNight(0, 0);
   });
   test('another float: other counts and sizes, same code', () => {
     check(other(), 'Test Float');

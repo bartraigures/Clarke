@@ -310,23 +310,28 @@ const LIGHTER_NOW = lighterDrive();
 // 38-44 km/s: no reaction drive does that, so she has a caloric TORCH for
 // the descent and the climb (about 4 t of water each way), and a WET mode
 // (hydrogen heated to 10 km/s) for the last 30 km round a floating station,
-// where the torch's plume would burn it (sim/tender.ts). One engine set, two
-// tanks (ship.ts DualDrive).
-//  - Shape: the Lighter's (a base-first blunt cone, legs and engines in the
-//    base, stable entry) but squatter: 44 m from the shield face to the port,
-//    30 m across the base, six legs on a 26 m circle. The six engines are
-//    recessed in the base round an open middle: on a station's pier ring
-//    her plume goes down through the ring's open well.
+// where the torch's plume would burn it (sim/tender.ts). Two tanks
+// (ship.ts DualDrive), the same 40 MN either way.
+//  - Shape (owner, 2026-12-13: "make it like the Lighter, just a bit
+//    bigger"): the Lighter's design built TENDER_SCALE (1.5) times as big:
+//    60 m from the shield face to the port, 24 m across the base, four
+//    trim flaps, four heavier legs on broad pads for a float's deck. The
+//    torch's magnetic nozzle sits in the middle of the base, the eight
+//    hydrogen engines round it, all behind covers for entry
+//    (render/ships/airlander.ts buildTender).
 //  - Dry 520 t: a pressure cabin and structure rated 10 bar outside
-//    (crushBar), the ablative base 42 t (60 kg/m^2 over 707 m^2: one aero
-//    entry with margin), engines 90 t, tanks, legs.
+//    (crushBar; frames every 1.5 m on the solid hull), the ablative base
+//    42 t (about 90 kg/m^2 over the 452 m^2 face: one aero entry with
+//    margin), engines 90 t, tanks, legs.
 //  - Hold 200 t (cargo, and up to 40 people in couches); crew 6.
-//  - Hydrogen 200 t (wet: 2.4 km/s laden); water 20 t (torch: about 190 km/s).
+//  - Hydrogen 200 t in eight capsules in her two bays and the foil-wrapped
+//    band between them (wet: 2.4 km/s laden); water 20 t (torch: about
+//    190 km/s).
 //  - Thrust 40 MN either way: 4.3 g full and laden (940 t), 1.7 times her
 //    weight at Jupiter's clouds (the climb needs 1.3: sim/giant.ts CLIMB).
 //  - Price about 1.6 million (the barque 2.4, a privateer 0.9).
-// The model (render/ships/tender.ts) is a plain stand-in until stage J5's
-// concept renders.
+/** The tender is the Lighter's drawing this many times as big (her figures below follow). */
+export const TENDER_SCALE = 1.5;
 export const TENDER = {
   dryTonnes: 520,
   payloadTonnes: 200,
@@ -334,42 +339,45 @@ export const TENDER = {
   waterTonnes: 20,
   thrust: 40e6,
   /** The shield face below the origin and the port face above it, m; the base's radius. */
-  base: 15,
-  port: 29,
-  radius: 15,
+  base: LIGHTER.base * TENDER_SCALE,
+  port: LIGHTER.port * TENDER_SCALE,
+  radius: LIGHTER.radius * TENDER_SCALE,
   /** Origin to the soles of the deployed feet, and the feet's circle (radius), m. */
-  foot: 18.5,
-  span: 13,
+  foot: LIGHTER.foot * TENDER_SCALE,
+  span: LIGHTER.span * TENDER_SCALE,
+  /** Trim flaps, as the Lighter's. */
+  flap: { hinge: LIGHTER.flap.hinge * TENDER_SCALE, length: LIGHTER.flap.length * TENDER_SCALE, width: LIGHTER.flap.width * TENDER_SCALE },
   crushBar: 10,
 } as const;
 
 /** Her ablative base, t (counted in her dry mass). */
 export const TENDER_ABLATOR_TONNES = 42;
 
+/** The Lighter's entry figures scaled to her (areas by TENDER_SCALE squared). */
 export const TENDER_ENTRY: EntryShape = {
-  broadside: 836,
+  broadside: LIGHTER_ENTRY.broadside * TENDER_SCALE ** 2,
   endOn: Math.PI * TENDER.radius ** 2,
-  shieldArea: Math.PI * TENDER.radius ** 2 + 1250,
+  shieldArea: Math.PI * TENDER.radius ** 2 + (456 + 59) * TENDER_SCALE ** 2,
   shieldNormal: vec3(-1, 0, 0),
   noseRadius: 1.2 * 2 * TENDER.radius,
   shieldX: -TENDER.base,
-  flaps: 0,
-  flapArea: 0,
-  flapX: 0,
+  flaps: 4,
+  flapArea: TENDER.flap.length * TENDER.flap.width,
+  flapX: TENDER.flap.hinge - TENDER.base,
   liftToDrag: 0.3,
 };
 
-/** As LIGHTER_AERO, scaled to her: base first, ablative base and lower cone. */
+/** LIGHTER_AERO scaled to her: base first, ablative base and lower cone; areas by TENDER_SCALE squared, radii by it. */
 export const TENDER_AERO: AeroShape = {
   length: TENDER.base + TENDER.port,
   diameter: 2 * TENDER.radius,
-  tail: 1.4 * TENDER_ENTRY.endOn, nose: 60, cross: 1.2 * TENDER_ENTRY.broadside,
-  tailSub: 1.05 * TENDER_ENTRY.endOn, noseSub: 120, crossSub: 1.0 * TENDER_ENTRY.broadside,
-  tailFM: 2.0 * TENDER_ENTRY.endOn, noseFM: 240, crossFM: 2.2 * TENDER_ENTRY.broadside,
-  friction: 6,
-  rn: { tail: TENDER_ENTRY.noseRadius, nose: 3, belly: TENDER.radius, side: TENDER.radius },
+  tail: 1.4 * TENDER_ENTRY.endOn, nose: 30 * TENDER_SCALE ** 2, cross: 1.2 * TENDER_ENTRY.broadside,
+  tailSub: 1.05 * TENDER_ENTRY.endOn, noseSub: 60 * TENDER_SCALE ** 2, crossSub: 1.0 * TENDER_ENTRY.broadside,
+  tailFM: 2.0 * TENDER_ENTRY.endOn, noseFM: 120 * TENDER_SCALE ** 2, crossFM: 2.2 * TENDER_ENTRY.broadside,
+  friction: LIGHTER_AERO.friction * TENDER_SCALE ** 2,
+  rn: { tail: TENDER_ENTRY.noseRadius, nose: 1.6 * TENDER_SCALE, belly: TENDER.radius, side: TENDER.radius },
   built: { tail: 'ablator', belly: 'ablator' },
-  shadow: Math.atan2(TENDER.radius - 12.5, 12),
+  shadow: LIGHTER_AERO.shadow,
   // Built for her work: a 940 t hull pushed at 4.3 g laden, and aero entries at Jupiter's 2.4 g (about 6 g with
   // her lift up: docs/jupiter.md 1); rated 8 g along her axis (the Packet's ships 4).
   gAxial: 8,
@@ -589,12 +597,12 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     dual: { thrust: TENDER.thrust, start: 'wet', wet: TENDER_WET, torch: TENDER_TORCH },
     // Thruster quads round the cabin and on the base's rim, on a 940 t hull.
     rcsAccel: 0.3, rcsAngular: 0.05,
-    legs: { foot: TENDER.foot, span: TENDER.span }, belly: { foot: TENDER.base, span: 12 }, noseTip: TENDER.port,
+    legs: { foot: TENDER.foot, span: TENDER.span }, belly: { foot: TENDER.base, span: 6 * TENDER_SCALE }, noseTip: TENDER.port,
     port: { pos: vec3(TENDER.port, 0, 0), axis: vec3(1, 0, 0) },
     fits: { gear: false, grapple: false }, cradles: [],
     airRating: 'deep', crushBar: TENDER.crushBar,
     yards: ['joveroads'], yardNote: 'tenders are built and based at a giant\'s low port (Jove Roads)',
-    cradleRefusal: 'A tender is 44 m and 940 t fuelled: no cradle takes her',
+    cradleRefusal: 'A tender is 60 m and 940 t fuelled: no cradle takes her',
     aero: TENDER_AERO, entry: TENDER_ENTRY,
     builtAblator: (TENDER_ABLATOR_TONNES * 1000) / TENDER_ENTRY.endOn,
     crew: 6,

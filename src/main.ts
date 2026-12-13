@@ -6,7 +6,7 @@ import * as THREE from 'three/webgpu';
 import { apoapsis, elementsFromState, hyperbolaSpan, periapsis, periapsisTime, period, samplePath, stateAt, vec3, type Vec3 } from './sim/kepler';
 import { AU, J2000_UNIX, SOL, SOL_FLOATS, type BodyDef, type BodyKind } from './sim/sol';
 import { deckBody, deckGround, deckOf, eyeFloor, deckRefusal, deckToBodyLon, floatLatLon, floatsIn, levelOfSite, sizeOf, type Float } from './sim/aerostat';
-import { buildAerostat } from './render/aerostat';
+import { buildAerostat, setAerostatNight, type AerostatLamp } from './render/aerostat';
 import { DECK_SHEETS } from './render/clouddecks';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
@@ -4081,12 +4081,41 @@ function updateSurface(dt: number): void {
 
 /** The floating stations' models (render/aerostat.ts), made when first within 400 km. */
 const floatModels = new Map<string, THREE.Group>();
+/** Each floating station as something to focus on and a label (centre: the station's axis at its level), and its frame now. */
+const floatMarks = new Map<string, { view: View; frame: ReturnType<typeof pointFrame> | null }>();
+/** Each frame, before the camera: where every floating station of this system is now (its target's position). */
+function placeFloatTargets(): void {
+  for (const f of floats) {
+    if (!sys.has(f.body)) continue;
+    const body = sys.get(f.body), fl = f.def.float!;
+    let mark = floatMarks.get(f.def.id);
+    if (!mark) {
+      const sh = f.shape, reach = Math.max(...sh.envelopes.map((e) => Math.hypot(e.x, e.y))) + f.envelope;
+      const target: Target = { name: f.def.name, kind: 'station', radius: reach, pos: vec3(), body: null, home: body };
+      const label = makeLabel(f.def.name, 'station');
+      label.addEventListener('click', () => setFocus(target));
+      const view: View = { target, object: new THREE.Group(), orbit: null, label, spin: null, screen: { x: 0, y: 0, visible: false } };
+      scene.add(view.object);
+      views.push(view);
+      targets.push(target);
+      floatMarks.set(f.def.id, (mark = { view, frame: null }));
+    }
+    const fr = pointFrame(surfOf(body), fl.lat, fl.lon, body.def.radius + f.level, state.t);
+    mark.frame = fr;
+    const p = mark.view.target.pos;
+    p.x = body.pos.x + fr.origin.x; p.y = body.pos.y + fr.origin.y; p.z = body.pos.z + fr.origin.z;
+  }
+}
+/** A showcase eye fixed in a floating station's frame (space.giant.view), local axes (x east, y north, z up, from its centre at its level); null: the usual camera. */
+let giantEye: { id: string; name: string; eye: Vec3; look: Vec3 } | null = null;
+/** The night's light on the floating stations (render/aerostat.ts setAerostatNight): tunable (space.giant.lights). */
+const FLOAT_NIGHT = { fill: 0.12, flash: 3 };
 /** Put each floating station where the wind has carried it (its deck frame: sim/aerostat.ts deckBody), seen within 400 km. */
 function placeFloats(cx: number, cy: number, cz: number): void {
   for (const f of floats) {
     if (!sys.has(f.body)) continue;
     const body = sys.get(f.body), fl = f.def.float!;
-    const fr = pointFrame(surfOf(body), fl.lat, fl.lon, body.def.radius + f.level, state.t);
+    const fr = floatMarks.get(f.def.id)?.frame ?? pointFrame(surfOf(body), fl.lat, fl.lon, body.def.radius + f.level, state.t);
     const px = body.pos.x + fr.origin.x - cx, py = body.pos.y + fr.origin.y - cy, pz = body.pos.z + fr.origin.z - cz;
     let m = floatModels.get(f.def.id);
     if (cross.ship || sysOf(body) !== here() || Math.hypot(px, py, pz) > 400e3) {
@@ -4095,6 +4124,10 @@ function placeFloats(cx: number, cy: number, cz: number): void {
     }
     if (!m) {
       m = buildAerostat(f);
+      // Its lights as glows (bloom): obstruction lights blinking, windows, floodlights, the streets' end lamps.
+      for (const l of (m.userData.lamps ?? []) as AerostatLamp[]) {
+        fx.addGlow(m, l.colour, { at: l.at, size: l.size, minPx: l.kind === 'window' ? 2 : 1.5, maxDist: l.kind === 'obstruction' ? 120e3 : 60e3, brightness: l.kind === 'window' ? 1.6 : 3, blink: l.blink ? 1.5 : 0, phase: l.at.x * 1e-3 });
+      }
       scene.add(m);
       floatModels.set(f.def.id, m);
     }
@@ -6031,6 +6064,82 @@ const giantApi = {
     };
   },
   /** Stop it (the drive cut: in the deep air she then falls). */
+  /**
+   * Showcase views of the giant's cloud station (or `id`'s): 'station' (from 5 km outside the ring), 'deck' (standing at
+   * the landing deck's rail, looking up at a node), 'street' (beside a habitat street, along it), 'under' (below the
+   * deck, looking up through the ring); null: back to the usual camera. The eye rides with the station.
+   */
+  view: (name: 'station' | 'deck' | 'street' | 'under' | null = 'station', id?: string) => {
+    if (name === null) return (giantEye = null), 'Camera back';
+    const f = (id ? floats.find((x) => x.def.id === id) : floats.find((x) => x.body === ship.parent.def.id && x.air.bottomless)) ?? floats.find((x) => x.def.id === 'weatherfloat');
+    if (!f) return 'No floating station';
+    const ring = Math.max(...f.shape.envelopes.map((e) => Math.hypot(e.x, e.y))), deck = f.shape.decks[0], Rd = f.deckRadius;
+    const nd = f.nodes, c0 = nd ? nd.centres[1] : vec3(ring, 0, 0);
+    let eye: Vec3, look: Vec3;
+    if (name === 'deck') {
+      const a = Math.PI / 4;
+      eye = vec3((Rd - 6) * Math.cos(a), (Rd - 6) * Math.sin(a), deck + 1.8);
+      look = vec3(c0.x, c0.y, -f.envelope * 0.6);
+    } else if (name === 'street' && nd) {
+      const [A, B] = nd.streets[0], mx = (A.x + B.x) / 2, my = (A.y + B.y) / 2;
+      const ox = mx / Math.hypot(mx, my), oy = my / Math.hypot(mx, my);
+      eye = vec3(mx + ox * 90, my + oy * 90, A.z + 12);
+      look = vec3(B.x, B.y, B.z);
+    } else if (name === 'under') {
+      eye = vec3(-Rd * 3, -Rd * 2, deck - 600);
+      look = vec3(0, 0, -f.envelope);
+    } else {
+      eye = vec3(-(ring + 5000), -0.55 * ring, 150);
+      look = vec3(0, 0, -400);
+    }
+    giantEye = { id: f.def.id, name, eye, look };
+    return `Camera: ${f.def.name}, ${name} view (space.giant.view(null) to end it)`;
+  },
+  /**
+   * Move time on to local day at the giant's cloud station (sun at least `minMu` up, cos of its zenith angle): landed on
+   * its deck she rides along; in its air she is put back where she was against the station and holds there.
+   */
+  daylight: (minMu = 0.8) => {
+    const f = floats.find((x) => x.body === ship.parent.def.id && x.air.bottomless) ?? floats.find((x) => x.def.id === 'weatherfloat');
+    if (!f || cross.ship) return 'No cloud station here';
+    const b = sys.get(f.body), fl = f.def.float!, root = here().root;
+    const s0 = { x: root.pos.x - b.pos.x, y: root.pos.y - b.pos.y, z: root.pos.z - b.pos.z }, sl = Math.hypot(s0.x, s0.y, s0.z);
+    const muAt = (t: number) => {
+      const fr = pointFrame(surfOf(b), fl.lat, fl.lon, b.def.radius + f.level, t);
+      return (fr.up.x * s0.x + fr.up.y * s0.y + fr.up.z * s0.z) / sl;
+    };
+    const t0 = state.t;
+    let t1 = NaN;
+    for (let t = t0; t < t0 + 3 * 86400; t += 300) if (muAt(t) >= minMu) { t1 = t; break; }
+    if (!Number.isFinite(t1)) return 'No daylight found';
+    if (t1 === t0) return `Already day at ${f.def.name}: sun ${(90 - (Math.acos(muAt(t0)) * 180) / Math.PI).toFixed(0)} deg up`;
+    const said = () => `Time moved on ${((t1 - t0) / 3600).toFixed(1)} h: sun ${(90 - (Math.acos(muAt(t1)) * 180) / Math.PI).toFixed(0)} deg up at ${f.def.name}`;
+    if (ship.landed || ship.docked) {
+      state.t = t1; sys.update(t1); ship.advance(t1);
+      return said();
+    }
+    if (inDeepAir() && ship.parent === b) {
+      // Her place against the station (its local axes), kept across the jump.
+      const fr0 = pointFrame(surfOf(b), fl.lat, fl.lon, b.def.radius + f.level, t0);
+      const d = { x: ship.r.x - fr0.origin.x, y: ship.r.y - fr0.origin.y, z: ship.r.z - fr0.origin.z };
+      const loc = { x: d.x * fr0.east.x + d.y * fr0.east.y + d.z * fr0.east.z, y: d.x * fr0.north.x + d.y * fr0.north.y + d.z * fr0.north.z, z: d.x * fr0.up.x + d.y * fr0.up.y + d.z * fr0.up.z };
+      stopGiantPilot();
+      state.t = t1; sys.update(t1);
+      const fr1 = pointFrame(surfOf(b), fl.lat, fl.lon, b.def.radius + f.level, t1);
+      const r = vec3(fr1.origin.x + fr1.east.x * loc.x + fr1.north.x * loc.y + fr1.up.x * loc.z, fr1.origin.y + fr1.east.y * loc.x + fr1.north.y * loc.y + fr1.up.y * loc.z, fr1.origin.z + fr1.east.z * loc.x + fr1.north.z * loc.y + fr1.up.z * loc.z);
+      const ll = latLon(inertialToFixed(b, t1, r).r), h = Math.hypot(r.x, r.y, r.z) - b.def.radius;
+      const x = stillAir(b, ll.lat, ll.lon, h, t1);
+      ship.place(b, x.r, x.v, t1);
+      ship.setFree(true);
+      trajectoryKey = '';
+      placeShip();
+      giantDescend(airPressure(airOf(b.def)!, h) / 1e5);
+      return `${said()}; holding where she was`;
+    }
+    return 'Only on its deck, docked, or in its air';
+  },
+  /** The floating stations' night light (fill: the lamps' light on the structure; flash: lightning's), against the day's: set or read. */
+  lights: (o?: { fill?: number; flash?: number }) => (Object.assign(FLOAT_NIGHT, o ?? {}), { ...FLOAT_NIGHT }),
   stop: () => (stopGiantPilot(), 'Stopped'),
   /** The free-air autopilot: phase, why it failed, a status line, figures (delta-v, water, hydrogen, peak g, heating, ablator, time), and its aim. */
   pilot: () => (giantPilot ? { phase: giantPilot.phase, why: giantPilot.why, line: giantLine(giantPilot), fig: { ...giantPilot.fig }, look: { ...giantPilot.look } } : null),
@@ -6495,7 +6604,7 @@ function syncFleet(): void {
     tg.home = s.parent;
     if (tg.name !== fs.name) fv.view.label.textContent = tg.name = fs.name;
     fv.view.object.quaternion.set(s.q[0], s.q[1], s.q[2], s.q[3]);
-    if (fs.cls === 'lighter') {
+    if (fs.cls === 'lighter' || fs.cls === 'tender') {
       setLighterLegs(fv.view.object, s.gear || s.landed ? 1 : 0); // her legs fold and unfold on the model
       const lg = fv.view.object.getObjectByName('legs');
       if (lg) lg.visible = !s.legsLost;
@@ -6561,7 +6670,7 @@ function dressActive(dt: number): void {
   for (const c of packetParts) c.visible = false; // (the rig, grapple and legs are shown by their own code each frame)
   if (cls === 'barque') spinBarqueRing(altModels.get(cls)!.model); // only her habitat ring turns (sim/barque.ts)
   if (hardpointsOf(cls).length) setArms(altModels.get(cls)!.model, econ.account.arms); // the arms fitted (render/ships/raiderkit.ts)
-  if (cls === 'lighter') {
+  if (cls === 'lighter' || cls === 'tender') {
     const model = altModels.get(cls)!.model;
     setLighterLegs(model, legDeploy); // her own legs, swung as the Packet's are
     const lg = model.getObjectByName('legs');
@@ -6995,6 +7104,26 @@ const npcApi = {
     .map((c) => `${c.ship.id} ${npcLabel(c.ship)} ${fmtDist(c.dist)} closing ${fmtSpeed(c.closing)} seen ${c.age.toFixed(1)} s ago ${c.state}${c.burning ? ' burning' : ''}`),
 };
 
+let compareGroup: THREE.Group | null = null;
+function compareModels(classes: (string | null)[]): string {
+  if (compareGroup) { shipView.object.remove(compareGroup); compareGroup = null; }
+  if (classes[0] === null) return 'removed';
+  const list = (classes.length ? classes : ['tender', 'lighter']) as string[];
+  compareGroup = new THREE.Group();
+  const feet = list.map((c) => (SHIP_CLASSES[c as ClassId]?.legs?.foot ?? 0));
+  const low = Math.max(...feet);
+  list.forEach((c, i) => {
+    const m = buildShipModel(c as ClassId);
+    if (c === 'lighter' || c === 'tender') setLighterLegs(m, 1);
+    m.position.set(feet[i] - low, 80 + 60 * i, 0); // soles level with the deepest-standing one's
+    compareGroup!.add(m);
+  });
+  shipView.object.add(compareGroup);
+  setFocus(shipTarget);
+  state.dist = 260;
+  return `${list.join(', ')} beside the flown ship: orbit the camera round with the mouse`;
+}
+
 /** window.space.fleet: for the console and test scripts. */
 const fleetApi = {
   list: () => fleet.list(),
@@ -7018,6 +7147,13 @@ const fleetApi = {
   /** Stow the pinnace on a docked host's cradle at a free port of that station. */
   stow: (i?: number) => stowLander(i),
   view: (i: number) => viewShip(i),
+  /**
+   * Show-and-compare (for a browser look; not saved): models of the given classes,
+   * legs down, standing side by side 60 m apart off the flown ship's +Y side, soles
+   * level, their axes along hers; the camera turned onto them. compare() alone puts
+   * the tender beside the lighter; compare(null) takes them away.
+   */
+  compare: (...classes: (string | null)[]) => compareModels(classes),
   /** The flown pinnace's port against the nearest free cradle. */
   cradle: () => fleet.cradleApproach(),
   /** Send the flown ship to ship i by the autopilot (on arrival a pinnace docks on the cradle unless dock is false). */
@@ -8883,6 +9019,7 @@ renderer.setAnimationLoop(() => {
   if (wasFlying && !flying) state.warp = 0;
   wasFlying = flying;
   placeShip();
+  placeFloatTargets(); // the floating stations' centres now (focus and labels)
   syncFleet(); // the ships not flown, where they are now
   syncRovers(); // rovers out on the ground: models placed and posed
   oceanTick(); // a smack in the water and the bells (docs/oceans.md O1-O2; grey placeholders)
@@ -8936,6 +9073,18 @@ renderer.setAnimationLoop(() => {
     cx = b.pos.x + at.x; cy = b.pos.y + at.y; cz = b.pos.z + at.z;
     camera.up.set(upv.x, upv.y, upv.z);
     camera.lookAt(ahead.x - at.x, ahead.y - at.y, ahead.z - at.z);
+  } else if (giantEye && floatMarks.get(giantEye.id)?.frame && !cross.ship) {
+    // Showcase views of a floating station (space.giant.view): an eye fixed in its frame, carried with it on the wind.
+    const fr = floatMarks.get(giantEye.id)!.frame!, b = sys.get(floats.find((x) => x.def.id === giantEye!.id)!.body);
+    const W = (p: Vec3) => ({
+      x: b.pos.x + fr.origin.x + fr.east.x * p.x + fr.north.x * p.y + fr.up.x * p.z,
+      y: b.pos.y + fr.origin.y + fr.east.y * p.x + fr.north.y * p.y + fr.up.y * p.z,
+      z: b.pos.z + fr.origin.z + fr.east.z * p.x + fr.north.z * p.y + fr.up.z * p.z,
+    });
+    const e = W(giantEye.eye), l = W(giantEye.look);
+    cx = e.x; cy = e.y; cz = e.z;
+    camera.up.set(fr.up.x, fr.up.y, fr.up.z);
+    camera.lookAt(l.x - cx, l.y - cy, l.z - cz);
   } else if (closeUp.eye && f === shipTarget && (ship.landed || sread)) {
     // Debug (space.surface.eye): a few metres over the ground beside the ship, looking at her.
     const b = ship.parent;
@@ -9010,6 +9159,11 @@ renderer.setAnimationLoop(() => {
     }
   }
   placeWorld(cx, cy, cz);
+  // In a giant's deep air (or on its station's deck) her orbit line is no orbit: hidden (it drew as a line across the horizon).
+  if (inDeepAir() || (ship.landed?.deck && airOf(ship.parent.def)?.bottomless)) {
+    for (const { line } of trajectory) line.visible = false;
+    liveLine.visible = false;
+  }
   {
     const airBody = cross.ship ? null : airAround(cx, cy, cz), starK = here().star ? starTemperature(here().star!) ?? 5772 : 5772;
     airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunRaw / 3.2, starK, airBody ? bandAt(airBody, cx, cy, cz) : null, state.t);
@@ -9021,6 +9175,12 @@ renderer.setAnimationLoop(() => {
     const a = airSky.last;
     setHaze(layerOn.haze && airBody && a.drawn && hazedGround(airBody.def) ? hazeFigures(airBody.def, a.heightKm * 1e3, a.muSun, a.gain, starK) : null, sunLight.position);
     veilSky(cx, cy, cz, cross.ship ? null : airBody, starK);
+    // The floating stations' own lights at night, and lightning below, on their structure (render/aerostat.ts).
+    {
+      const night = airSky.last.drawn ? Math.max(0, Math.min(1, 1 - airSky.light / 0.15)) : 0;
+      const day = sunRaw / 3.2;
+      setAerostatNight(FLOAT_NIGHT.fill * night * day, FLOAT_NIGHT.flash * airSky.sheets.last.flash * day * 0.5);
+    }
     // Among a world's cloud decks (render/clouddecks.ts) its globe is not drawn: its picture is the cloud tops seen from
     // space, a shell at the 1 bar level that would stand between the eye and the decks below (restored by veilSky).
     if (airBody && airSky.sheets.last.drawn > 0) {

@@ -83,8 +83,8 @@ export const HULLS: Record<string, readonly HullSphere[]> = {
   lander: [S(-7, 6), S(0, 5.5), S(7, 4.5), S(12.5, 3.5), S(16.4, 1)],
   // Lighter (shipclass.ts LIGHTER): shield face at -12, 8 m round at the shoulder, the cone to 7 m, port at 28.
   lighter: [S(-5, 7.5), S(3, 7), S(11, 7), S(18.5, 6.5), S(24.5, 3.5), S(27.2, 0.8)],
-  // Tender (render/ships/tender.ts): the 30 m base from 15 m below her origin, the cone narrowing to the port collar at 29 m.
-  tender: [S(-8, 14), S(0, 13), S(8, 10.5), S(15, 8), S(21, 6), S(26, 3.4)],
+  // Tender (render/ships/airlander.ts buildTender): the Lighter's spheres, 1.5 times as big (shipclass.ts TENDER_SCALE).
+  tender: [S(-7.5, 11.25), S(4.5, 10.5), S(16.5, 10.5), S(27.75, 9.75), S(36.75, 5.25), S(40.8, 1.2)],
   barque: barqueHull(),
   privateer: PRIVATEER.hull,
   lugger: LUGGER.hull,
