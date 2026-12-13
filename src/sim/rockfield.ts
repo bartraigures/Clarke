@@ -66,7 +66,7 @@ export const HAZARD_SIZE = 2;
 export const SITE_CLEAR = 150;
 
 /** Rocks per square metre over ROCK_MIN by what the ground is made of. */
-const DENSITY: Record<Material, number> = { regolith: 0.02, rock: 0.025, ice: 0.003, lava: 0, water: 0, soil: 0.004, snow: 0.0008 };
+const DENSITY: Record<Material, number> = { regolith: 0.02, rock: 0.025, ice: 0.003, lava: 0, water: 0, soil: 0.004, snow: 0.0008, sand: 0.0005, sea: 0 };
 /** Basalt worlds: their 'rock' is lava crust, blockier than regolith but not a cliff. */
 const BASALT = 0.015;
 /** Dusty deserts: fewer, half-buried. */

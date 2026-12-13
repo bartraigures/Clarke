@@ -47,6 +47,7 @@ import { AU, type BodyDef } from './sol';
 import { BASE_KEEPOUT } from './baseworks';
 import { SOL_SURFACE, cellEdge, clamp01, craterScales, fbm, hash4, makeNoise, quantile, remix, ridged, rng, seedOf, smooth, surfaceTypeFor, type Noise, type SurfaceType } from './paintcore';
 import type { StationSite } from './trade';
+import { LIQUIDS, liquidFor, unitAt, type Liquid, type UnitMap, type UnitSample } from './liquid';
 
 const D = Math.PI / 180;
 const TAU = 2 * Math.PI;
@@ -177,7 +178,9 @@ function craters(x: number, y: number, z: number, scale: number, density: number
 // =====================================================================
 
 /** What the ground is made of, for touchdown and the HUD. */
-export type Material = 'regolith' | 'rock' | 'ice' | 'lava' | 'water' | 'soil' | 'snow';
+export type Material = 'regolith' | 'rock' | 'ice' | 'lava' | 'water' | 'soil' | 'snow' | 'sand' | 'sea';
+/** Ground that is liquid: a painted world's water ('water'), or any world's sea or lake by its unit map ('sea', of the world's own liquid: sim/liquid.ts). */
+export const isLiquid = (m: Material): boolean => m === 'water' || m === 'sea';
 
 /** Extra facts about a point, filled in by World.sample. */
 export interface PointInfo {
@@ -261,6 +264,25 @@ export interface World {
   globe?: (patches: readonly Levelled[]) => Ground;
   /** Height-map worlds: the map. */
   heightMap?: HeightMap;
+  /** Its open liquid (sim/liquid.ts), if it has seas or lakes: what they are. */
+  liquid?: Liquid;
+  /**
+   * Where its liquid lies and at what level, and its land units (worlds with a
+   * unit map: sim/liquid.ts unitAt). The physics' ground is the liquid's flat
+   * surface where `wet` is 0.5 or more. Worlds without leave it out (a
+   * generated world's sea is where its painted field is under sea level: `sea`).
+   */
+  unitsAt?: (lat: number, lon: number) => UnitSample;
+}
+
+/** What each land unit of a unit map is made of (sim/liquid.ts UnitMap.units); bedrock is ice on an icy world, else rock. */
+function unitMaterial(unit: string, type: GroundType): Material | null {
+  switch (unit) {
+    case 'plains': case 'basin': return 'regolith'; // sediment; a dry lake bed
+    case 'dunes': return 'sand';
+    case 'mountains': case 'labyrinth': case 'craters': return type === 'ice' ? 'ice' : 'rock';
+    default: return null;
+  }
 }
 
 /**
@@ -313,7 +335,7 @@ function makeWorld(def: BodyDef): World | null {
   const H = reliefBudget(R, g, type);
   const isPhoto = !painted;
   const hm = HEIGHT_MAPS.get(def.id);
-  if (hm) return heightMapWorld(def, hm, type, seed, R, g, temp, H);
+  if (hm) return heightMapWorld(def, hm, type, seed, R, g, temp, H, UNIT_MAPS.get(def.id));
   const ev = evaluator(type, seed, temp, PAINT_WIDTH, R, g, H, isPhoto);
   const acc: Acc = { paint: 0, m: 0, floor: 0, floorR: 0, rim: 0 };
   const at = (x: number, y: number, z: number, fine: boolean, info?: PointInfo) => {
@@ -328,6 +350,8 @@ function makeWorld(def: BodyDef): World | null {
   };
   const w: World = {
     def, type, seed, R, g, H, photo: isPhoto, sea: type === 'temperate' || type === 'ocean', temp,
+    // The hook for generated worlds: a painted sea is of the liquid its temperature allows (water if none fits).
+    liquid: type === 'temperate' || type === 'ocean' ? LIQUIDS[liquidFor(temp) ?? 'water'] : undefined,
     height: (lat, lon) => at(...dir(lat, lon), true),
     coarse: (lat, lon) => at(...dir(lat, lon), false),
     at,
@@ -356,6 +380,24 @@ function makeWorld(def: BodyDef): World | null {
 // ground radius, pads and base do not move.
 
 const HEIGHT_MAPS = new Map<string, HeightMap>();
+
+const UNIT_MAPS = new Map<string, UnitMap>();
+
+/**
+ * Give a body its unit map (sim/liquid.ts: its geomorphological units and its
+ * seas and lakes): from now on its height-map world's ground is the flat
+ * liquid surface where the map says liquid, and its material the units'.
+ * Attach it before the height map, or attach the height map again after.
+ */
+export function attachUnitMap(id: string, map: UnitMap): void {
+  if (UNIT_MAPS.get(id) === map) return;
+  UNIT_MAPS.set(id, map);
+  worlds.delete(id);
+  ranges.delete(id);
+}
+
+/** A body's unit map, once attached. */
+export const unitMapOf = (id: string): UnitMap | undefined => UNIT_MAPS.get(id);
 
 /** Give a body its measured height map: from now on worldOf(def) is the smooth map plus fine detail (see above). */
 export function attachHeightMap(id: string, map: HeightMap): void {
@@ -405,11 +447,18 @@ function cachedVertexRadius(vr: VertexRadius): VertexRadius {
   };
 }
 
-function heightMapWorld(def: BodyDef, map: HeightMap, type: GroundType, seed: number, R: number, g: number, temp: number, H: number): World {
+function heightMapWorld(def: BodyDef, map: HeightMap, type: GroundType, seed: number, R: number, g: number, temp: number, H: number, units?: UnitMap): World {
   const smoothR = heightMapSmooth(map);
   // Small craters, the largest 400 m in radius (about a pixel of the 16k photo, so none contradicts it), and
-  // roughness from the map's own sample spacing (3.8 km on the Moon) down to the lattice.
-  const fine = fineDetail(seed, R, g, H, type, (0.3 * R) / 400, 0.6, 0.8, true, map.width / TAU);
+  // roughness from the map's own sample spacing (3.8 km on the Moon) down to the lattice. Under a thick air
+  // (Titan) small craters are few: the air stops the small impactors and wind and rain wear the rest away.
+  const thick = airClassOf(def) === 'thick';
+  const fine = fineDetail(seed, R, g, H, type, (0.3 * R) / 400, thick ? 0.05 : 0.6, 0.8, true, map.width / TAU);
+  // Seas and lakes from the unit map (sim/liquid.ts), of the liquid the world's temperature allows.
+  const liquidKind = units ? liquidFor(temp) : null;
+  const liquid = liquidKind ? LIQUIDS[liquidKind] : undefined;
+  const us: UnitSample = { unit: 'unmapped', wet: 0, level: NaN };
+  const unitsAt = units ? (lat: number, lon: number) => unitAt(units, lat, lon, { unit: 'unmapped', wet: 0, level: NaN }) : undefined;
   const acc: Acc = { paint: 0, m: 0, floor: 0, floorR: 0, rim: 0 };
   // How level the broad ground is (a mare is level over 10 km; uplands are not): 1 level .. 0 rough.
   const step = (3 * 360) / map.width;
@@ -426,8 +475,20 @@ function heightMapWorld(def: BodyDef, map: HeightMap, type: GroundType, seed: nu
     const r0 = smoothR(lat, lon);
     let h = r0 - R;
     acc.rim = 0;
-    if (f) h += fine(x, y, z, acc);
-    if (info) Object.assign(info, { material: type === 'ice' ? 'ice' : 'regolith', craterFloor: 0, plain: plainAt(lat, lon, r0), volcano: 0, canyon: 0, shore: 1, rim: acc.rim });
+    let material: Material = type === 'ice' ? 'ice' : 'regolith';
+    if (units) {
+      unitAt(units, lat, lon, us);
+      if (liquid && us.wet >= 0.5) {
+        // Open liquid: its flat surface at its level, nothing on it.
+        if (info) Object.assign(info, { material: 'sea', craterFloor: 0, plain: 1, volcano: 0, canyon: 0, shore: 0.5 - us.wet, rim: 0 });
+        return us.level;
+      }
+      material = unitMaterial(us.unit, type) ?? material;
+      if (f) h += fine(x, y, z, acc) * (liquid && us.wet > 0 ? 1 - 2 * us.wet : 1); // a smooth beach: the roughness fades out to the shore
+      // Land beside liquid never below it: held just over its level near the shore (the build raised the map there too).
+      if (liquid && us.wet > 0) h += smooth(0, 0.15, us.wet) * Math.max(0, us.level + 0.5 - h);
+    } else if (f) h += fine(x, y, z, acc);
+    if (info) Object.assign(info, { material, craterFloor: 0, plain: plainAt(lat, lon, r0), volcano: 0, canyon: 0, shore: units && us.wet > 0 ? 0.5 - us.wet : 1, rim: acc.rim });
     return h;
   };
   const dir = (lat: number, lon: number): [number, number, number] => {
@@ -435,7 +496,7 @@ function heightMapWorld(def: BodyDef, map: HeightMap, type: GroundType, seed: nu
     return [cl * Math.cos(lon * D), Math.sin(lat * D), -cl * Math.sin(lon * D)];
   };
   return {
-    def, type, seed, R, g, H, photo: true, sea: false, temp,
+    def, type, seed, R, g, H, photo: true, sea: false, temp, liquid, unitsAt,
     height: (lat, lon) => at(...dir(lat, lon), true),
     coarse: (lat, lon) => smoothR(lat, lon) - R,
     at,
@@ -918,6 +979,8 @@ export function surfaceAt(def: BodyDef, sites: readonly SurfaceSite[] = []): (la
  */
 export function seaAt(def: BodyDef, lat: number, lon: number): boolean | null {
   const w = worldOf(def);
+  // A world with a unit map (sim/liquid.ts): its seas and lakes, by the same shore the physics' ground has.
+  if (w?.unitsAt) return !!w.liquid && w.unitsAt(lat, lon).wet >= 0.5;
   if (!w || !w.sea) return false;
   if (w.photo) return null;
   const info = { material: 'rock' as Material, craterFloor: 0, plain: 0, volcano: 0, canyon: 0, shore: 1 };
@@ -1093,7 +1156,7 @@ export function landability(def: BodyDef, opts: { accel?: number; rating?: AirRa
   // Through thick air the guidance meets the ground from the air's terminal speed, not from orbit: it flies to 0.75 of full thrust.
   return {
     ...b, ground: true, landable: true, autopilot: g <= (air === 'thick' ? 0.75 : 0.5) * accel,
-    reason: heightMap ? `${air === 'thin' ? 'thin air' : 'airless'}; real height map` : air === 'thin' ? 'thin air' : severity ? `${air} air, entry flown (${severity === 'mild' ? 'slow' : 'shielded'})` : 'airless', type,
+    reason: `${air === 'thin' ? 'thin air' : severity ? `${air} air, entry flown (${severity === 'mild' ? 'slow' : 'shielded'})` : 'airless'}${heightMap ? '; real height map' : ''}`, type,
   };
 }
 
@@ -1135,7 +1198,10 @@ export function descentOptions(def: BodyDef, aimGroundRadius: number, accel = 9.
  * Pads and aprons are flat (slope ~0), so pad landings are unchanged.
  */
 export function judgeTouchdown(c: Contact, bodyId: string, ground: SurfaceInfo, gear: Gear = PACKET_GEAR, sites?: readonly SurfaceSite[]): Touchdown {
-  if (ground.material === 'water') return { kind: 'crash', site: null, pad: null, damage: 1, impact: c.down, reason: 'came down in the sea' };
+  if (isLiquid(ground.material)) {
+    const liquid = worlds.get(bodyId)?.liquid;
+    return { kind: 'crash', site: null, pad: null, damage: 1, impact: c.down, reason: `came down in the sea${liquid && liquid.kind !== 'water' ? ` (${liquid.name})` : ''}` };
+  }
   if (ground.material === 'lava') return { kind: 'crash', site: null, pad: null, damage: 1, impact: c.down, reason: 'came down on molten rock' };
   const slope = ground.slope * D;
   if (slope > TOUCHDOWN.tiltCrash) return { kind: 'crash', site: null, pad: null, damage: 1, impact: c.down, reason: `toppled on a ${ground.slope.toFixed(0)} deg slope` };
@@ -1233,8 +1299,12 @@ const SOL_BASES: { id: string; kind: SiteKind; size: 1 | 2 | 3; n?: number; rati
   // Earth: a port on the coastal plain of west equatorial Africa, and a field on the east African plateau.
   { id: 'earth', n: 1, kind: 'port', size: 3, rating: 'thick', at: { lat: 0.25, lon: 9.95, setting: 'coast' } },
   { id: 'earth', n: 2, kind: 'outpost', size: 2, rating: 'thick', at: { lat: 0.55, lon: 35.4, setting: 'plateau' } },
-  // Titan: an ice works on the equatorial dune plains, reached by the Packet through slow, thick air.
-  { id: 'titan', kind: 'iceworks', size: 2, rating: 'mild' },
+  // Titan (a height-map body with seas: surface.ts HEIGHT_MAP_TERRAIN, sim/liquid.ts): an ice works on the
+  // equatorial plains, reached by the Packet through slow, thick air. Marline Hard stands at 1.25 N 162.25 W
+  // on a plain between dune fields (Lopes et al. 2020's plains unit everywhere within 20 km), 70 m up: the
+  // ground within 42 km spans 10 m (the generated spot, 0 N 151.4 W, sat on dunes where the real ground
+  // spans 300 m). Heights there are interpolated between Cassini's measured tracks, as over most of Titan.
+  { id: 'titan', kind: 'iceworks', size: 2, rating: 'mild', at: { lat: 1.25, lon: -162.25, setting: 'plain', groundRadius: 2574700 + 70 } },
 ];
 
 /**

@@ -196,6 +196,9 @@ export const GRIP: Record<Material, { mu: number; crr: number } | null> = {
   water: null,
   soil: { mu: 0.65, crr: 0.08 },
   snow: { mu: 0.35, crr: 0.15 },
+  // Dune sand (Titan's is organic grains): wheels sink and slide; less grip, much more rolling resistance.
+  sand: { mu: 0.45, crr: 0.2 },
+  sea: null,
 };
 
 /** Landing from a hop: what the suspension takes without harm, and what breaks her outright, m/s. */

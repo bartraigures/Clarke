@@ -74,6 +74,7 @@ import {
 import type { BodyDef } from '../sim/sol';
 import { rangeBearing } from '../sim/surface';
 import { airClassOf, worldOf, type Material } from '../sim/worldground';
+import type { Liquid } from '../sim/liquid';
 import { rng } from '../sim/paintcore';
 import { groundCover, snowLine, type GroundCover } from '../sim/groundcover';
 import { coverColourNode, coverUniforms, hazeNodes } from './groundcover';
@@ -544,11 +545,18 @@ export interface GroundStyle {
   cover?: GroundCover | null;
   /** The body's mean radius, m (for the cover's noise and snow line). */
   radius?: number;
+  /**
+   * Its seas' liquid (sim/liquid.ts), drawn where the patch's `ground` w is -1
+   * (worldground.ts latticePatch: the physics' flat liquid surface): dark,
+   * smooth and glossy. Only under a thick air (the covered materials); liquid
+   * does not stand open without one.
+   */
+  liquid?: Liquid | null;
 }
 
 export function groundStyle(def: BodyDef): GroundStyle {
   const st = familiesOf(def);
-  return { ...st, cover: groundCover(def), radius: def.radius };
+  return { ...st, cover: groundCover(def), radius: def.radius, liquid: worldOf(def)?.liquid ?? null };
 }
 
 function familiesOf(def: BodyDef): GroundStyle {
@@ -559,7 +567,9 @@ function familiesOf(def: BodyDef): GroundStyle {
   const air = airClassOf(def);
   switch (type) {
     case 'desert': return { primary: air === 'thick' ? 'sand' : 'dust', secondary: 'ice', secondaryMaterial: 'ice' };
-    case 'ice': return { primary: 'ice', secondary: 'snow', secondaryMaterial: null };
+    // Under a thick air an icy world is mantled in wind-worked sediment (Titan's organic sands), the icy bedrock
+    // showing where the ground is ice (its mountains and labyrinths: a unit map's, worldground.ts unitMaterial).
+    case 'ice': return air === 'thick' ? { primary: 'sand', secondary: 'ice', secondaryMaterial: 'ice' } : { primary: 'ice', secondary: 'snow', secondaryMaterial: null };
     case 'lava': return { primary: 'basalt', secondary: 'basalt', secondaryMaterial: null };
     case 'temperate': case 'ocean': return { primary: air === 'thick' && (w?.temp ?? 0) >= 255 && (w?.temp ?? 0) <= 320 ? 'scrub' : 'soil', secondary: 'snow', secondaryMaterial: 'snow' };
     case 'generic': return { primary: 'rock', secondary: 'regolith', secondaryMaterial: null };
@@ -827,6 +837,8 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
   // The ground cover under a thick air (render/groundcover.ts): its own materials, so nothing else changes.
   const coverU = coverUniforms();
   const mapBlur = texture(blank, vec2(fract(uv().x), uv().y)).level(float(3));
+  // Open liquid (GroundStyle.liquid): its colour and roughness.
+  const seaCol = uniform(new THREE.Vector3(0, 0, 0)), seaRough = uniform(0.1);
   let cover: GroundCover | null = null, coverR = 1, coverSnow = false;
 
   const build = (q: DetailQuality | 'off', covered = false): THREE.MeshStandardMaterial => {
@@ -860,8 +872,16 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     const base = mix(ground.mul(siteAlb), vec3(0.5), greyOn);
     // The air's haze over the ground (render/groundcover.ts): what reaches the eye of its light, and the air's own.
     const haze = covered ? hazeNodes() : null;
+    // Open liquid where the patch's ground w is -1 (sim/worldground.ts latticePatch), only under an air: 1 on it, 0 on land, the
+    // shore where the vertices' -1 and 0..1 meet. Dark, smooth and glossy: what it shows is the sky's and the sun's reflection.
+    const sea = covered ? float(1).sub(smoothstep(-0.6, -0.2, gnd.w)).mul(float(1).sub(greyOn)).toVar() : null;
+    if (sea) {
+      material.roughnessNode = mix(float(1), seaRough, sea);
+      material.specularIntensityNode = sea;
+    }
     if (q === 'off') {
-      material.colorNode = vec4(haze ? base.mul(haze.T) : base, float(1));
+      const col = sea ? mix(base, seaCol, sea) : base;
+      material.colorNode = vec4(haze ? col.mul(haze.T) : col, float(1));
       if (haze) material.emissiveNode = haze.add;
       return material;
     }
@@ -965,7 +985,9 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       });
       return v;
     })().toVar();
-    const nLocal = normalize(normalLocal.add(vec3(gxL0.mul(soft).add(pr.x).negate(), gyL0.mul(soft).add(pr.y).negate(), 0))).toVar();
+    const nDetail = normalize(normalLocal.add(vec3(gxL0.mul(soft).add(pr.x).negate(), gyL0.mul(soft).add(pr.y).negate(), 0)));
+    // On open liquid no detail: its surface is the patch's own (flat at its level).
+    const nLocal = (sea ? normalize(mix(nDetail, normalLocal, sea)) : nDetail).toVar();
     material.normalNode = transformNormalToView(nLocal);
     const albF = float(1).add(albedo.mul(on)).clamp(0.35, 1.9).mul(pr.z);
     // Ice and snow: bluish where they turn from the sun.
@@ -979,8 +1001,11 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     const ratio = max(dot(nLocal, sunDir), 0).mul(float(1).sub(shadowed)).div(flatL.max(0.02));
     material.emissiveNode = base.mul(albF).mul(sunLight).mul(flatL).mul(FILL).mul(saturate(float(1).sub(ratio))).mul(on);
     if (haze) {
-      material.colorNode = vec4(base.mul(albF).mul(blue).mul(float(1).sub(shadowed)).mul(haze.T), float(1));
-      material.emissiveNode = (material.emissiveNode as THREE.Node<'vec3'>).mul(haze.T).add(haze.add);
+      const land = base.mul(albF).mul(blue).mul(float(1).sub(shadowed));
+      const col = sea ? mix(land, seaCol, sea) : land;
+      material.colorNode = vec4(col.mul(haze.T), float(1));
+      const fill = material.emissiveNode as THREE.Node<'vec3'>;
+      material.emissiveNode = (sea ? fill.mul(float(1).sub(sea)) : fill).mul(haze.T).add(haze.add);
     }
     return material;
   };
@@ -1036,6 +1061,10 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       holeR.value = radius;
     },
     style(st) {
+      // The liquid's colour and roughness: uniforms (none: black, never drawn).
+      const lq = st.liquid ?? null;
+      seaCol.value.set(lq?.colour[0] ?? 0, lq?.colour[1] ?? 0, lq?.colour[2] ?? 0);
+      seaRough.value = lq?.roughness ?? 0.1;
       // The cover is uniforms only (and which material: the covered one, built once).
       const c = st.cover ?? null;
       if (c !== cover) {

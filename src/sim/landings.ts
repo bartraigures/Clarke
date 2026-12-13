@@ -27,7 +27,8 @@ import { rockGround, rockRange } from './rockground';
 import { withSite } from './apollo11';
 import { deckOf, judgeDeck } from './aerostat';
 import { SUTTON_GRAVES, airOf, density, steadyLimit, suttonGraves } from './aero';
-import { attachHeightMap, descentOptions, groundFor, isLumpy, judgeTouchdown, landability, surfaceAt, terrainRangeOf, type AirRating, type Landability, type SurfaceInfo } from './worldground';
+import { attachHeightMap, attachUnitMap, descentOptions, groundFor, isLumpy, judgeTouchdown, landability, surfaceAt, terrainRangeOf, worldOf, type AirRating, type Landability, type SurfaceInfo, type World } from './worldground';
+import type { UnitMap } from './liquid';
 
 /** Bodies whose ground is a measured height map (main.ts fetches it; surface.ts HEIGHT_MAP_TERRAIN): their bases are set by hand, their range is measured. */
 export const HEIGHT_MAP_BODIES: ReadonlySet<string> = new Set(HEIGHT_MAP_TERRAIN.keys());
@@ -87,7 +88,7 @@ export function generatedGround(def: BodyDef): Ground | null {
   return g;
 }
 
-const mapGrounds = new Map<string, { map: HeightMap; sites: SurfaceSite[]; ground: Ground }>();
+const mapGrounds = new Map<string, { map: HeightMap; sites: SurfaceSite[]; units?: UnitMap; ground: Ground }>();
 /**
  * The physics' ground of a height-map body (the Moon) once its map is in:
  * the map interpolated smoothly plus seeded small craters and roughness, on
@@ -97,24 +98,31 @@ const mapGrounds = new Map<string, { map: HeightMap; sites: SurfaceSite[]; groun
  * globe is drawn with far off), so the close-up terrain patch can be drawn
  * from it as on every other world. Memoised per body, map and site list.
  */
-export function heightMapGround(def: BodyDef, map: HeightMap): Ground {
+export function heightMapGround(def: BodyDef, map: HeightMap, units?: UnitMap): Ground {
   const sites = sitesOn(def.id);
   const hit = mapGrounds.get(def.id);
-  if (hit && hit.map === map && hit.sites === sites) return hit.ground;
+  if (hit && hit.map === map && hit.sites === sites && hit.units === units) return hit.ground;
+  // Its seas and lakes first (sim/liquid.ts: the ground is their flat surface where they lie).
+  if (units) attachUnitMap(def.id, units);
   attachHeightMap(def.id, map);
   // Tranquility Base's craters (Little West, Double Crater), too small for the 20 m lattice, pressed in (sim/apollo11.ts).
   const ground = withSite(def.id, groundFor(def, sites));
-  mapGrounds.set(def.id, { map, sites, ground });
+  mapGrounds.set(def.id, { map, sites, units, ground });
   return ground;
 }
 
-const infos = new Map<string, (lat: number, lon: number) => SurfaceInfo>();
-/** What the ground is at a point (material, slope), for touchdown and the HUD; null for height-map bodies. */
+const infos = new Map<string, { w: World | null; f: (lat: number, lon: number) => SurfaceInfo }>();
+/**
+ * What the ground is at a point (material, slope), for touchdown and the HUD;
+ * null for height-map bodies, unless they have seas and lakes (a unit map,
+ * sim/liquid.ts: then once both maps are in, as for any world).
+ */
 export function surfaceInfo(def: BodyDef): ((lat: number, lon: number) => SurfaceInfo) | null {
-  if (HEIGHT_MAP_BODIES.has(def.id)) return null;
-  let f = infos.get(def.id);
-  if (!f) infos.set(def.id, (f = surfaceAt(def, sitesOn(def.id))));
-  return f;
+  const w = worldOf(def);
+  if (HEIGHT_MAP_BODIES.has(def.id) && !(w?.heightMap && w.unitsAt)) return null;
+  let e = infos.get(def.id);
+  if (!e || e.w !== w) infos.set(def.id, (e = { w, f: surfaceAt(def, sitesOn(def.id)) }));
+  return e.f;
 }
 
 /**

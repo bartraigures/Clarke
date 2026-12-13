@@ -380,7 +380,16 @@ export const MARS_TERRAIN: TerrainRange = { min: -8135, max: 21159.5 };
  * depend on whether the map has arrived yet. The range is known before the
  * map is fetched, so the safe orbits and the landing guidance never wait for it.
  */
-export const HEIGHT_MAP_TERRAIN: ReadonlyMap<string, TerrainRange> = new Map([['moon', MOON_TERRAIN], ['mars', MARS_TERRAIN]]);
+/**
+ * Titan's relief as installed (titan_height.bin, built by tools/titan/build.mjs
+ * from Corlies et al. 2017's global topography: measured by Cassini over 14% of
+ * the surface, interpolated between), with its seas held flat at their levels,
+ * measured: lowest -1693 m, highest +754 m. Kraken, Ligeia and Punga Maria stand
+ * at -1090 m. Its seas and lakes: sim/liquid.ts (the unit map).
+ */
+export const TITAN_TERRAIN: TerrainRange = { min: -1693.05, max: 754.45 };
+
+export const HEIGHT_MAP_TERRAIN: ReadonlyMap<string, TerrainRange> = new Map([['moon', MOON_TERRAIN], ['mars', MARS_TERRAIN], ['titan', TITAN_TERRAIN]]);
 
 /**
  * Lowest safe circular-orbit height above the MEAN radius for a body whose
