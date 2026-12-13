@@ -47,7 +47,7 @@
         <ol><li><a href="#touchdown">Touchdown rules</a></li><li><a href="#earth">Landing on Earth</a></li></ol>
       </li>
       <li><a href="#fleet">8. Ships and the fleet</a>
-        <ol><li><a href="#classes">The classes</a></li><li><a href="#cradles">Cradles</a></li><li><a href="#damage">Damage and heat</a></li></ol>
+        <ol><li><a href="#classes">The classes</a></li><li><a href="#cradles">Cradles</a></li><li><a href="#rovers">Rovers</a></li><li><a href="#damage">Damage and heat</a></li></ol>
       </li>
       <li><a href="#mining">9. Mining and rocks</a>
         <ol><li><a href="#digging">Digging ore</a></li><li><a href="#grapple">The grapple</a></li><li><a href="#boulders">Boulders and delivery</a></li><li><a href="#rings">Saturn's rings</a></li></ol>
@@ -448,6 +448,23 @@ it is taken automatically at your next dock if you do not pay at a yard first.</
 <p>Losing the ship you fly does not end the game while you own (or have hired) another sound ship: the wreck screen offers to fly one of them instead, nearest first.
 A ship on a wrecked ship's cradle shares her fate if she struck the ground or burnt up in air. If she was wrecked in open space, the lander is unharmed:
 choosing her launches her off the wreck (or berths her at the station, if the wreck was docked).</p>
+<h3 id="rovers">Rovers</h3>
+<p>A <b>rover</b> is a pressurised six-wheeler for two: 8.6 m long, 7.4 t with her crew, mesh wheels on independent arms, 90 kW of hub motors and 500 kWh of batteries and fuel cells.
+She rides in a lander's hold (a Pinnace, a Lighter or the Packet) and drives off beside her once she has landed.</p>
+<ul>
+  <li><b>Buying:</b> at a yard, docked or landed on a base's pad that has one: the fleet panel (<kbd>6</kbd>) lists <b>Rovers for sale</b>. She goes into the flown ship's hold (18,000 cr). Her mass counts like cargo.</li>
+  <li><b>Driving off:</b> land, then press <kbd>0</kbd>. She is set down beside the ship and you have her wheel; the camera follows behind her.
+    <kbd>W</kbd> ahead, <kbd>S</kbd> back (against her motion it brakes), <kbd>A</kbd> <kbd>D</kbd> steer, <kbd>X</kbd> brakes, <kbd>Shift</kbd> gently. On a touch screen the pad drives her.</li>
+  <li><b>Back aboard:</b> drive within 25 m of the landed ship's feet, stop, and press <kbd>0</kbd>. Anywhere else, <kbd>0</kbd> leaves her parked and gives the helm back to the ship.
+    <kbd>G</kbd> while driving sends her back to the ship by herself (<kbd>G</kbd> again stops her). The fleet panel has <b>drive</b>, <b>stow</b>, <b>view</b> and <b>sell</b> for each rover.</li>
+  <li><b>Real ground:</b> she drives on the same ground ships land on. Her grip comes from her weight: on the Moon (one sixth of a g) she pulls, brakes and corners gently, and from 8 m/s needs about 30 m to stop.
+    A turn too tight for her speed slides her wide. She climbs about 26&deg; of lunar dust; on steeper ground her brakes cannot hold her.
+    Over a crest taken fast, or a rock, she leaves the ground in low gravity and comes down a while later: a hard landing damages her.
+    Rocks too big to climb stop her; sliding sideways into one at more than about 2 m/s on the Moon rolls her over. A rover on her side cannot drive.</li>
+  <li><b>Power:</b> driving and life support draw on her store; the solar panels on her roof charge it in sunlight. On the Moon she drives several hundred km on a full store. Stowed, she is charged from the ship.</li>
+  <li><b>Prospecting:</b> the readout shows the ore grade under her wheels (the same grades as <a href="#digging">digging</a>), so you can drive out to find a better site, then land the ship there.</li>
+  <li>Time warp is held to x100 while a rover is moving. A parked rover waits where she is; her crew stays aboard her.</li>
+</ul>
 <h3 id="damage">Damage and heat</h3>
 <p>The hull figure is the average of ten parts, each with its own condition. A knock against a station hurts the structure and the parts nearest
 the point that struck. What each part does when damaged:</p>
@@ -735,6 +752,14 @@ Full details: <a href="../textures/CREDITS.md">textures/CREDITS.md</a> and <a hr
   <tr><td class="k"><kbd>Y</kbd></td><td>landing legs up / down</td></tr>
   <tr><td class="k"><kbd>U</kbd></td><td>lift off (landed)</td></tr>
 
+  <tr class="grp"><th colspan="2">ROVERS</th></tr>
+  <tr><td class="k"><kbd>0</kbd></td><td>rover: drive one off the landed ship (or take the wheel of one out); driving: leave her, or drive aboard within 25 m</td></tr>
+  <tr><td class="k"><kbd>W</kbd> <kbd>S</kbd></td><td>driving: ahead / back (against her motion: brakes); Shift: gently</td></tr>
+  <tr><td class="k"><kbd>A</kbd> <kbd>D</kbd></td><td>driving: steer left / right</td></tr>
+  <tr><td class="k"><kbd>X</kbd></td><td>driving: brakes</td></tr>
+  <tr><td class="k"><kbd>G</kbd></td><td>driving: drive back to the ship by herself; again to stop</td></tr>
+  <tr><td class="k"><kbd>C</kbd></td><td>driving: chase camera behind her</td></tr>
+
   <tr class="grp"><th colspan="2">MINING, GRAPPLE AND ROCKS</th></tr>
   <tr><td class="k"><kbd>4</kbd></td><td>dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away</td></tr>
   <tr><td class="k"><kbd>5</kbd></td><td>clamp nose-first at the nearer pole of a small rock (grapple fitted); ring pieces: take one; again to cancel</td></tr>
@@ -742,7 +767,7 @@ Full details: <a href="../textures/CREDITS.md">textures/CREDITS.md</a> and <a hr
   <tr><td class="k"><kbd>8</kbd></td><td>deliver a clamped rock to the station beside it (within 5 km and 5 m/s)</td></tr>
 
   <tr class="grp"><th colspan="2">FLEET, CONTACTS AND WEAPONS</th></tr>
-  <tr><td class="k"><kbd>6</kbd></td><td>fleet panel: switch ship, buy, sell, hire, launch</td></tr>
+  <tr><td class="k"><kbd>6</kbd></td><td>fleet panel: switch ship, buy, sell, hire, launch; rovers</td></tr>
   <tr><td class="k"><kbd>7</kbd></td><td>contacts: other ships, as seen at light speed</td></tr>
   <tr><td class="k"><kbd>9</kbd></td><td>weapons: target, part to aim at, fire (arms fitted)</td></tr>
 

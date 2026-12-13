@@ -8,6 +8,7 @@
 // Element ids, for driving it from a script:
 //   #fleet (the panel), #fleet-close, #fleet-note (the last result)
 //   buttons carry data-act (fly, view, rename, launch, refuel, stow, abandon, buy, hire, sell, scrap, settle) and data-i or data-cls (buy and hire).
+//   Rovers (sim/rovers.ts): data-act rdrive, rdeploy, rstow, rleave, rview, rsell (data-i: the rover's index) and rbuy (data-cls).
 import { fmtCr } from './tradeview';
 
 export interface FleetRow {
@@ -49,10 +50,32 @@ export interface YardView {
   settle?: { i: number; name: string; charge: number; ok: boolean; reason?: string }[];
 }
 
+/** A rover's line (sim/rovers.ts): where she is, her power and condition, and what can be done with her now. */
+export interface RoverRow {
+  i: number;
+  name: string;
+  cls: string;
+  where: string;
+  /** Power store, share of full. */
+  power: number;
+  hull: number;
+  driven: boolean;
+  acts: { act: string; label: string; tip: string }[];
+}
+
+/** Rovers for sale where the flown ship is (a yard, or a base's), and why not, each. */
+export interface RoverShop {
+  where: string;
+  items: { cls: string; name: string; price: number; blurb: string; ok: boolean; reason?: string }[];
+}
+
 export interface FleetHooks {
   rows(): FleetRow[];
   /** Docked at a yard: what it offers; else null. */
   yard(): YardView | null;
+  /** Rovers owned, and rovers for sale here. */
+  rovers?(): RoverRow[];
+  roverShop?(): RoverShop | null;
   act(act: string, i: number, cls: string): string;
 }
 
@@ -60,7 +83,7 @@ const esc = (s: string) => s.replace(/[<&>"]/g, (c) => ({ '<': '&lt;', '>': '&gt
 const t = (n: number) => (n >= 10 ? n.toFixed(0) : n.toFixed(1));
 
 /** The panel's HTML (no DOM). */
-export function fleetHtml(rows: FleetRow[], yard: YardView | null): string {
+export function fleetHtml(rows: FleetRow[], yard: YardView | null, rovers: RoverRow[] = [], shop: RoverShop | null = null): string {
   const out: string[] = [];
   out.push('<table><thead><tr><th class="name">Ship</th><th>Class</th><th class="name">Where</th><th>Fuel</th><th>Cargo</th><th>Hull</th><th></th></tr></thead><tbody>');
   for (const r of rows) {
@@ -78,6 +101,22 @@ export function fleetHtml(rows: FleetRow[], yard: YardView | null): string {
       `<td>${(r.fuel * 100).toFixed(0)}%</td><td>${t(r.cargo)}/${t(r.hold)} t</td><td>${(r.hull * 100).toFixed(0)}%</td><td>${acts}</td></tr>`);
   }
   out.push('</tbody></table>');
+  if (rovers.length) {
+    out.push('<div class="sub">ROVERS</div><table><tbody>');
+    for (const r of rovers) {
+      const acts = r.acts.map((a) => `<button data-act="${a.act}" data-i="${r.i}" title="${esc(a.tip)}">${a.label}</button>`).join(' ');
+      out.push(`<tr${r.driven ? ' class="on"' : ''}><td class="name">${esc(r.name)}${r.driven ? ' (driven)' : ''}</td><td>${esc(r.cls)}</td><td class="name">${esc(r.where)}</td>` +
+        `<td>power ${(r.power * 100).toFixed(0)}%</td><td>${(r.hull * 100).toFixed(0)}%</td><td>${acts}</td></tr>`);
+    }
+    out.push('</tbody></table>');
+  }
+  if (shop) {
+    out.push(`<div class="sub">ROVERS FOR SALE  ${esc(shop.where)}</div><table><tbody>`);
+    for (const b of shop.items) {
+      out.push(`<tr><td class="name" title="${esc(b.blurb)}">${esc(b.name)}</td><td>${fmtCr(b.price)}</td><td><button data-act="rbuy" data-cls="${b.cls}"${b.ok ? '' : ` disabled title="${esc(b.reason ?? '')}"`}>buy</button></td><td class="name dim">${b.ok ? 'into the flown ship\'s hold' : esc(b.reason ?? '')}</td></tr>`);
+    }
+    out.push('</tbody></table>');
+  }
   if (yard) {
     out.push(`<div class="sub">SHIPYARD  ${esc(yard.station)}</div><table><tbody>`);
     for (const b of yard.buy) {
@@ -122,7 +161,7 @@ export function createFleetPanel(hooks: FleetHooks) {
     refresh(true);
   });
   function refresh(force = false) {
-    const html = fleetHtml(hooks.rows(), hooks.yard());
+    const html = fleetHtml(hooks.rows(), hooks.yard(), hooks.rovers?.() ?? [], hooks.roverShop?.() ?? null);
     if (html !== shown && (force || !down)) {
       shown = html;
       body.innerHTML = html;

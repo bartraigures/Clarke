@@ -16,6 +16,8 @@ import type { SurfacePilotSnap } from './sim/surfacepilot';
 import { restoreMovedRocks } from './sim/grapple';
 import { fleetOfOne, type FleetSnap } from './sim/fleet';
 import { isClassId } from './sim/shipclass';
+import { isRoverClass } from './sim/rover';
+import type { RoverParkSnap } from './sim/rovers';
 
 /**
  * Bump when the shape changes, and add a migration from the old number below.
@@ -45,8 +47,12 @@ import { isClassId } from './sim/shipclass';
  *   8: lander water (src/sim/shipclass.ts landerWater; the barque's 500 t, the
  *      Packet's 40 t). Every fleet ship (the flown one too) gains `water`, the
  *      tonnes in her lander tanks. Older saves have empty tanks.
+ *   9: rovers (src/sim/rovers.ts, docs/rovers.md stage 1). `rovers`: each rover
+ *      owned, in a fleet ship's hold (`aboard`, her id) or out on the ground
+ *      (`st`, her state: place, heading, speeds, power, condition, any drive-to
+ *      order). Older saves have none.
  */
-export const SAVE_VERSION = 8;
+export const SAVE_VERSION = 9;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -115,6 +121,8 @@ export interface Snapshot {
   moved: BodyPlace[];
   /** The fleet: the flown ship is `ship`; the others are here. Version 5 on. */
   fleet: FleetSnap;
+  /** Rovers, aboard ships of the fleet or out on the ground. Version 9 on. */
+  rovers: RoverParkSnap;
   /** Extra sections, by name (see registerSaveSection). */
   sections?: Record<string, unknown>;
 }
@@ -154,6 +162,8 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
       ? { ...s.fleet, ships: s.fleet.ships.map((x: any) => (x && typeof x === 'object' ? { ...x, water: 0 } : x)) }
       : s.fleet,
   }),
+  // Version 8 had no rovers.
+  8: (s) => ({ ...s, version: 9, rovers: { seq: 1, rovers: [] } }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */
@@ -362,6 +372,31 @@ function check(s: any): void {
     if (x.hire !== null) { str(obj(x.hire, `${w}.hire`).station, `${w}.hire`); num(x.hire.rate, `${w}.hire`); num(x.hire.since, `${w}.hire`); }
   });
   for (const x of ships) if (x.carriedBy !== null && (!ids.has(x.carriedBy) || x.carriedBy === x.id)) fail('fleet.carriedBy');
+  // (A save of this version written without the section, as tests and tools write them: no rovers.)
+  if (s.rovers === undefined) s.rovers = { seq: 1, rovers: [] };
+  const rv = obj(s.rovers, 'rovers');
+  num(rv.seq, 'rovers.seq');
+  const rids = new Set<string>();
+  arr(rv.rovers, 'rovers.rovers').forEach((r, i) => {
+    const w = `rovers.rovers[${i}]`;
+    str(obj(r, w).id, `${w}.id`); str(r.name, `${w}.name`);
+    if (rids.has(r.id)) fail(`${w}.id`);
+    rids.add(r.id);
+    if (!isRoverClass(r.cls)) fail(`${w}.cls`);
+    if (r.st === null) {
+      if (typeof r.aboard !== 'string' || !ids.has(r.aboard)) fail(`${w}.aboard`);
+    } else {
+      const st = obj(r.st, `${w}.st`);
+      str(st.body, `${w}.st.body`);
+      for (const k of ['lat', 'lon', 'r', 'heading', 'vf', 'vs', 'vu', 't', 'energy', 'hull', 'odometer', 'steer']) num(st[k], `${w}.st.${k}`);
+      bool(st.onGround, `${w}.st.onGround`); bool(st.tipped, `${w}.st.tipped`);
+      if (st.auto !== null && st.auto !== undefined) {
+        const a = obj(st.auto, `${w}.st.auto`);
+        for (const k of ['lat', 'lon', 'arrive', 'since']) num(a[k], `${w}.st.auto`);
+        str(a.name, `${w}.st.auto`);
+      }
+    }
+  });
   if (s.sections !== undefined) obj(s.sections, 'sections');
 }
 
@@ -412,6 +447,7 @@ export function resolveSnapshot(s: Snapshot, world: SaveWorld): (id: string) => 
     if (f.ship.habitat) ids.add(f.ship.habitat);
   }
   if (s.fleet.ships.some((f) => f.hire)) for (const f of s.fleet.ships) if (f.hire) ids.add(f.hire.station);
+  for (const r of s.rovers.rovers) if (r.st) ids.add(r.st.body);
   const missing = [...ids].filter((id) => !world.find(id));
   if (missing.length) throw new SaveError(`save names bodies that do not exist: ${missing.join(', ')}`);
   return (id: string) => world.find(id)!;
@@ -435,9 +471,9 @@ export const placesOf = (bodies: Body[]): BodyPlace[] =>
   bodies.filter((b) => b.parent && b.def.elements).map((b) => ({ id: b.def.id, parent: b.parent!.def.id, el: { ...b.def.elements! } }));
 
 /** Assemble a snapshot: the game's own state plus every registered section. */
-export function takeSnapshot(core: Omit<Snapshot, 'version' | 'savedAt' | 'sections'>, registry = defaultSections, now = Date.now()): Snapshot {
+export function takeSnapshot(core: Omit<Snapshot, 'version' | 'savedAt' | 'sections' | 'rovers'> & { rovers?: RoverParkSnap }, registry = defaultSections, now = Date.now()): Snapshot {
   const sections = registry.save();
-  return { version: SAVE_VERSION, savedAt: now, ...core, ...(Object.keys(sections).length ? { sections } : {}) };
+  return { version: SAVE_VERSION, savedAt: now, ...core, rovers: core.rovers ?? { seq: 1, rovers: [] }, ...(Object.keys(sections).length ? { sections } : {}) };
 }
 
 // ---------------------------------------------------------------- extra sections

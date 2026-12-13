@@ -195,7 +195,7 @@ describe('lander water tanks', () => {
       raw.version = 7;
       for (const x of raw.fleet.ships) delete x.water;
     });
-    expect(SAVE_VERSION).toBe(8);
+    expect(SAVE_VERSION).toBeGreaterThanOrEqual(8);
     expect(h.byId(f.barque.id)!.water).toBe(0);
     expect(h.byId(packet.id)!.water).toBe(0);
     expect(h.ships[h.active].ship.dvCapacity).toBeCloseTo(7e6, 0);
