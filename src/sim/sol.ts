@@ -134,6 +134,38 @@ export interface BodyDef {
    * white dwarf.
    */
   luminosity?: number;
+  /**
+   * An ocean under an ice shell (docs/oceans.md 2; src/sim/ocean.ts). Sol's
+   * moons carry published values, as data points; every other body gets
+   * ocean.ts oceanOf's generic rule.
+   */
+  ocean?: OceanRecord;
+}
+
+/** An ocean under ice (docs/oceans.md 2.1). Depths and thicknesses in m. */
+export interface OceanRecord {
+  /** Ice shell thickness, mean, m. */
+  shell: number;
+  /** Thinnest place (Enceladus's south pole), m, and where it is (degrees; radius m of arc over which it is thinnest, easing to the mean over as far again). */
+  shellMin?: number;
+  thinAt?: { lat: number; lon: number; radius: number };
+  /** Liquid depth under the mean shell, m (the floor is at one radius everywhere: deeper water under a thin spot). */
+  depth: number;
+  /** Silicate floor, or high-pressure ice (III, V, VI). */
+  floor: 'rock' | 'ice';
+  /** Salinity, g/kg. */
+  salinity: number;
+  /** Density at 1 bar, kg/m^3, where salt alone does not give it (Titan's dense brine). */
+  rho?: number;
+  /** Temperature at the ice-water boundary, K. */
+  Tb: number;
+  /** Light attenuation length, m (unknown everywhere: a game choice). */
+  clarity: number;
+  /** How active the floor is, 0..1 (rock floors only). */
+  vents: number;
+  confidence: 'measured' | 'likely' | 'possible';
+  /** Made by the generic rule (ocean.ts oceanOf), not published. */
+  rule?: boolean;
 }
 
 const D = Math.PI / 180;
@@ -191,6 +223,34 @@ function satPole(tilt: number, node: number, aKm: number, e: number, M0: number)
 const km = 1e3;
 const MARS = 25.19, JUP = 3.13, SAT = SATURN_POLE.tilt, SATN = SATURN_POLE.node, URA = 97.77, NEP = 28.32, PLU = 122.53;
 
+/**
+ * Oceans under the ice (docs/oceans.md 2.2): published values as data points
+ * (ocean.ts reads them; every other body gets its generic rule). Most are
+ * uncertain: CHECK marks the ones I could not check. Tb: the freezing point
+ * under the ice (ocean.ts freezingPoint). clarity is a game choice (nobody
+ * knows); vents a guess from the evidence.
+ */
+const OCEANS: Record<string, OceanRecord> = {
+  // Induced magnetic field, young chaos terrain. Shell 15-25 km (estimates from under 10 to over 30), ocean 60-150 km,
+  // salinity unknown (sea-like taken, CHECK), rock floor.
+  europa: { shell: 20e3, depth: 70e3, floor: 'rock', salinity: 35, Tb: 269.5, clarity: 40, vents: 0.5, confidence: 'likely' },
+  // Plumes of about 200 kg/s from the south polar terrain's four fractures; silica grains and H2 point to vents over 90 C.
+  // Shell 20-25 km mean, 2-5 km at the south pole (CHECK); ocean 26-31 km; NaCl 5-20 g/kg.
+  enceladus: { shell: 25e3, shellMin: 3e3, thinAt: { lat: -90, lon: 0, radius: 90e3 }, depth: 26e3, floor: 'rock', salinity: 15, Tb: 272.3, clarity: 25, vents: 0.8, confidence: 'measured' },
+  // Auroral rocking; an ocean between ice layers, floor ice VI (CHECK figures).
+  ganymede: { shell: 150e3, depth: 100e3, floor: 'ice', salinity: 20, Tb: 257.5, clarity: 40, vents: 0, confidence: 'likely' },
+  // Tides (k2 about 0.6): a dense brine, 1.27-1.35 t/m^3 (CHECK), over high-pressure ice.
+  titan: { shell: 80e3, depth: 200e3, floor: 'ice', salinity: 100, rho: 1300, Tb: 260, clarity: 30, vents: 0, confidence: 'likely' },
+  // Induced field, doubtful: thin or none.
+  callisto: { shell: 150e3, depth: 20e3, floor: 'ice', salinity: 20, Tb: 259, clarity: 40, vents: 0, confidence: 'possible' },
+  // Orbital libration: a young ocean (CHECK figures).
+  mimas: { shell: 25e3, depth: 40e3, floor: 'rock', salinity: 10, Tb: 272.6, clarity: 40, vents: 0.1, confidence: 'likely' },
+  // Tides and libration (CHECK figures).
+  dione: { shell: 100e3, depth: 65e3, floor: 'rock', salinity: 10, Tb: 271, clarity: 40, vents: 0.2, confidence: 'likely' },
+  // Possible oceans: shown in the fact sheet, no well.
+  triton: { shell: 150e3, depth: 50e3, floor: 'rock', salinity: 10, Tb: 255, clarity: 40, vents: 0, confidence: 'possible' },
+};
+
 export const SOL: BodyDef[] = [
   { tilt: 7.25, dayHours: 609.12, spin0: 0, id: 'sun', name: 'Sun', kind: 'star', mu: 1.32712440018e20, radius: 6.957e8, color: 0xfff2d0 },
 
@@ -224,17 +284,17 @@ export const SOL: BodyDef[] = [
 
   { id: 'amalthea', name: 'Amalthea', kind: 'moon', parent: 'jupiter', mu: 1.38e8, radius: 83.5 * km, color: 0xa8553a, elements: sat(JUP, 181400, 0.003, 130) },
   { id: 'io', rock: 'S', name: 'Io', kind: 'moon', parent: 'jupiter', mu: 5.9599e12, radius: 1.8216e6, color: 0xe0cf6a, elements: sat(JUP, 421800, 0.0041, 0) },
-  { id: 'europa', name: 'Europa', kind: 'moon', parent: 'jupiter', mu: 3.2027e12, radius: 1.5608e6, color: 0xcdbfa4, elements: sat(JUP, 671100, 0.009, 90) },
-  { id: 'ganymede', name: 'Ganymede', kind: 'moon', parent: 'jupiter', mu: 9.8878e12, radius: 2.6341e6, color: 0x9c8f80, elements: sat(JUP, 1070400, 0.0013, 180) },
-  { id: 'callisto', name: 'Callisto', kind: 'moon', parent: 'jupiter', mu: 7.1793e12, radius: 2.4103e6, color: 0x6e645a, elements: sat(JUP, 1882700, 0.0074, 270) },
+  { id: 'europa', name: 'Europa', kind: 'moon', parent: 'jupiter', mu: 3.2027e12, radius: 1.5608e6, color: 0xcdbfa4, ocean: OCEANS.europa, elements: sat(JUP, 671100, 0.009, 90) },
+  { id: 'ganymede', name: 'Ganymede', kind: 'moon', parent: 'jupiter', mu: 9.8878e12, radius: 2.6341e6, color: 0x9c8f80, ocean: OCEANS.ganymede, elements: sat(JUP, 1070400, 0.0013, 180) },
+  { id: 'callisto', name: 'Callisto', kind: 'moon', parent: 'jupiter', mu: 7.1793e12, radius: 2.4103e6, color: 0x6e645a, ocean: OCEANS.callisto, elements: sat(JUP, 1882700, 0.0074, 270) },
   { id: 'himalia', name: 'Himalia', kind: 'moon', parent: 'jupiter', mu: 2.8e8, radius: 70 * km, color: 0x8c8780, elements: sat(28, 11461000, 0.16, 40) },
 
-  { id: 'mimas', name: 'Mimas', kind: 'moon', parent: 'saturn', mu: 2.5026e9, radius: 198.2 * km, color: 0xc8c8c8, elements: satPole(SAT, SATN, 185539, 0.0196, 20) },
-  { id: 'enceladus', name: 'Enceladus', kind: 'moon', parent: 'saturn', mu: 7.2103e9, radius: 252.1 * km, color: 0xf2f4f6, elements: satPole(SAT, SATN, 238042, 0.0047, 110) },
+  { id: 'mimas', name: 'Mimas', kind: 'moon', parent: 'saturn', mu: 2.5026e9, radius: 198.2 * km, color: 0xc8c8c8, ocean: OCEANS.mimas, elements: satPole(SAT, SATN, 185539, 0.0196, 20) },
+  { id: 'enceladus', name: 'Enceladus', kind: 'moon', parent: 'saturn', mu: 7.2103e9, radius: 252.1 * km, color: 0xf2f4f6, ocean: OCEANS.enceladus, elements: satPole(SAT, SATN, 238042, 0.0047, 110) },
   { id: 'tethys', name: 'Tethys', kind: 'moon', parent: 'saturn', mu: 4.1209e10, radius: 531.1 * km, color: 0xdcdcda, elements: satPole(SAT, SATN, 294672, 0.0001, 200) },
-  { id: 'dione', name: 'Dione', kind: 'moon', parent: 'saturn', mu: 7.3111e10, radius: 561.4 * km, color: 0xd0d0cc, elements: satPole(SAT, SATN, 377415, 0.0022, 290) },
+  { id: 'dione', name: 'Dione', kind: 'moon', parent: 'saturn', mu: 7.3111e10, radius: 561.4 * km, color: 0xd0d0cc, ocean: OCEANS.dione, elements: satPole(SAT, SATN, 377415, 0.0022, 290) },
   { id: 'rhea', name: 'Rhea', kind: 'moon', parent: 'saturn', mu: 1.5394e11, radius: 763.8 * km, color: 0xc6c4be, elements: satPole(SAT, SATN, 527068, 0.001, 60) },
-  { id: 'titan', name: 'Titan', kind: 'moon', parent: 'saturn', mu: 8.9781e12, radius: 2.5747e6, color: 0xd9a54a, elements: satPole(SAT, SATN, 1221870, 0.0288, 0) },
+  { id: 'titan', name: 'Titan', kind: 'moon', parent: 'saturn', mu: 8.9781e12, radius: 2.5747e6, color: 0xd9a54a, ocean: OCEANS.titan, elements: satPole(SAT, SATN, 1221870, 0.0288, 0) },
   { id: 'hyperion', name: 'Hyperion', kind: 'moon', parent: 'saturn', mu: 3.7e8, radius: 135 * km, color: 0xb0a48c, elements: satPole(SAT, SATN, 1481009, 0.123, 150) },
   { id: 'iapetus', name: 'Iapetus', kind: 'moon', parent: 'saturn', mu: 1.205e11, radius: 734.5 * km, color: 0x8a7a66, elements: satPole(SAT - 15.5, SATN, 3560820, 0.0283, 240) },
 
@@ -246,7 +306,7 @@ export const SOL: BodyDef[] = [
 
   { id: 'proteus', name: 'Proteus', kind: 'moon', parent: 'neptune', mu: 2.9e9, radius: 210 * km, color: 0x8a8a8a, elements: sat(NEP, 117647, 0.0005, 160) },
   // Triton goes round backwards.
-  { id: 'triton', name: 'Triton', kind: 'moon', parent: 'neptune', mu: 1.4276e12, radius: 1353.4 * km, color: 0xd6c8c0, elements: sat(NEP + 157, 354759, 0.00002, 250) },
+  { id: 'triton', name: 'Triton', kind: 'moon', parent: 'neptune', mu: 1.4276e12, radius: 1353.4 * km, color: 0xd6c8c0, ocean: OCEANS.triton, elements: sat(NEP + 157, 354759, 0.00002, 250) },
   { id: 'nereid', name: 'Nereid', kind: 'moon', parent: 'neptune', mu: 2.06e9, radius: 170 * km, color: 0x9a9a9a, elements: sat(NEP + 7, 5513800, 0.7507, 340) },
 
   ...MINOR,

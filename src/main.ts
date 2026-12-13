@@ -167,6 +167,10 @@ import { hullReach } from './sim/hulls';
 import { playerAtPort } from './sim/harbour';
 import { buildHulkModel, createCombatView, type CombatDraw } from './render/combat';
 import { createCombatPanel, estimateParts } from './ui/combat';
+import { BAR, oceanOf, oceanRule, pressures as oceanPressures, wellRefusal } from './sim/ocean';
+import { bellGo, bellNow, bellStop, newBell, underMarket, wellOf, type Bell, type Well } from './sim/well';
+import { WATER_WARP_MAX, advanceSmack, attitude as smackAttitude, blow as blowSmack, neutralBallast, newSmack, noControls as noSmackControls, poseAt as smackPoseAt, smackReadout, wellWater, type SmackControls, type SmackState, type WaterEnv } from './sim/hydro';
+import { SMACK, smackFigures } from './sim/smack';
 
 const WARPS = [1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]; // the last two only on a crossing between stars
 const BURN_MAX_WARP = 5; // x100,000 while the drive is firing
@@ -1590,12 +1594,15 @@ const fleet = new Fleet(ship, () => econ.account, (id) => bodyById(id)); // (a b
 const flownClass = () => SHIP_CLASSES[fleet.current.cls];
 /** Market sites of each generated system made so far, to add again to an economy restored from a save. */
 const tradeSites: StationSite[][] = [];
+/** Every well made so far, by its head's site id (registerWells, docs/oceans.md). */
+const wells = new Map<string, Well>();
 // Sol's generated surface bases (Mars, Ceres, Callisto; Midbay Hard is the Moon's own): known to the
 // landing code, and markets like the stations.
 {
   const solSites = systemSites({ defs: SOL });
   registerSites(solSites);
-  const markets = solSites.map((s) => siteMarket(s, SOL));
+  const markets: StationSite[] = solSites.map((s) => siteMarket(s, SOL));
+  markets.push(...registerWells(solSites, SOL));
   tradeSites.push(markets);
   addSites(econ, markets);
 }
@@ -1868,6 +1875,7 @@ function ensureSystem(s: Star): Sys {
   const bases = systemSites({ defs, star: { index: s.index, pc: s.pc } });
   registerSites(bases);
   sites.push(...bases.map((b) => siteMarket(b, defs, { index: s.index, pc: s.pc })));
+  sites.push(...registerWells(bases, defs, { index: s.index, pc: s.pc })); // under-ice stations (docs/oceans.md)
   tradeSites.push(sites);
   addSites(econ, sites);
   const made = sys.add(defs);
@@ -3288,6 +3296,7 @@ function warpLimit(): number {
   let w = shipWarpLimit();
   const wr = wingTest.warpRate(); // a winged test craft in the air (src/wingtest.ts): x100 free, x10,000 in cruise
   if (wr < Infinity) while (w > 0 && WARPS[w] > wr) w--;
+  if (oceanRun.smack && !oceanRun.smack.s.lost) w = Math.min(w, WARPS.indexOf(WATER_WARP_MAX)); // a smack in the water: x100 at most (sim/hydro.ts)
   return roverMoving() ? Math.min(w, 2) : w;
 }
 function shipWarpLimit(): number {
@@ -7538,6 +7547,200 @@ const roverApi = {
   moving: () => roverMoving(),
 };
 
+// ---------- oceans under the ice (docs/oceans.md O0-O2: sim/ocean.ts, sim/well.ts, sim/hydro.ts) ----------
+// Wells under the well heads (bases of kind 'well'), their under-ice stations as markets, the bells, and
+// one smack in the water at a time for testing (stepped on a fixed grid of home time; warp held to x100).
+// Drawn as grey placeholders only (the smack a 32 m box, the bell a 5 m by 8 m box) until stages O3 and O6.
+/** Wells under the well heads among these bases; returns their under-ice stations' markets. */
+function registerWells(bases: readonly GeneratedSite[], defs: readonly BodyDef[], star?: { index: number; pc: number | null }): StationSite[] {
+  const out: StationSite[] = [];
+  for (const b of bases) {
+    if (b.kind !== 'well' || wells.has(b.id)) continue;
+    const def = defs.find((d) => d.id === b.body), rec = def ? oceanOf(def, defs) : null;
+    if (!def || !rec) continue;
+    const w = wellOf(b, def, rec, defs);
+    wells.set(b.id, w);
+    out.push(underMarket(w, defs, star));
+  }
+  return out;
+}
+interface OceanSmack { well: Well; env: WaterEnv; s: SmackState; c: SmackControls }
+const oceanRun: { bells: Map<string, Bell>; smack: OceanSmack | null; views: { smack: View | null; bell: View | null }; bellOf: string | null } = {
+  bells: new Map(), smack: null, views: { smack: null, bell: null }, bellOf: null,
+};
+const bellFor = (w: Well): Bell => {
+  let b = oceanRun.bells.get(w.id);
+  if (!b) oceanRun.bells.set(w.id, (b = newBell(w)));
+  return b;
+};
+/** A well by id or name; default the one nearest the flown ship's world (or the first). */
+function wellBy(id?: string): Well | null {
+  if (id) return wells.get(id) ?? [...wells.values()].find((w) => w.name === id || w.station.id === id || w.body === id) ?? null;
+  return [...wells.values()].find((w) => w.body === ship.parent.def.id) ?? oceanRun.smack?.well ?? [...wells.values()][0] ?? null;
+}
+function oceanView(name: string, size: [number, number, number]): View {
+  const target: Target = { name, kind: 'ship', radius: Math.max(...size), pos: vec3(), body: null };
+  const object = new THREE.Mesh(new THREE.BoxGeometry(...size), new THREE.MeshStandardMaterial({ color: 0x8a8a8a, roughness: 0.8 }));
+  scene.add(object);
+  const label = makeLabel(name, 'ship');
+  label.addEventListener('click', () => setFocus(target));
+  const v: View = { target, object, orbit: null, label, spin: null, screen: { x: 0, y: 0, visible: false } };
+  views.push(v);
+  targets.push(target);
+  return v;
+}
+function dropOceanView(k: 'smack' | 'bell'): void {
+  const v = oceanRun.views[k];
+  if (!v) return;
+  if (state.focus === v.target) setFocus(shipTarget);
+  views.splice(views.indexOf(v), 1);
+  targets.splice(targets.indexOf(v.target), 1);
+  scene.remove(v.object);
+  v.label.remove();
+  oceanRun.views[k] = null;
+}
+const oceanQ = new THREE.Quaternion(), oceanQ2 = new THREE.Quaternion();
+/** Place a view at (east, north, up) m in a well's water frame (origin: the shaft's axis at the ice's underside), turned by q (her axes to east-north-up). */
+function placeInWell(v: View, w: Well, x: number, y: number, z: number, q: [number, number, number, number] | null): void {
+  const b = findBody(w.body);
+  if (!b) return;
+  const fr = pointFrame(b, w.lat, w.lon, w.groundRadius - w.shell, state.t);
+  const tg = v.target;
+  tg.home = b;
+  tg.pos.x = b.pos.x + fr.origin.x + fr.east.x * x + fr.north.x * y + fr.up.x * z;
+  tg.pos.y = b.pos.y + fr.origin.y + fr.east.y * x + fr.north.y * y + fr.up.y * z;
+  tg.pos.z = b.pos.z + fr.origin.z + fr.east.z * x + fr.north.z * y + fr.up.z * z;
+  oceanQ.set(fr.q[0], fr.q[1], fr.q[2], fr.q[3]);
+  if (q) oceanQ.multiply(oceanQ2.set(q[0], q[1], q[2], q[3]));
+  v.object.quaternion.copy(oceanQ);
+}
+/** Each frame: the smack stepped to now (whole steps), the bell moved, the placeholders placed. */
+function oceanTick(): void {
+  const m = oceanRun.smack;
+  if (m) {
+    // Home time ran backwards (a load) or far ahead (a long warp elsewhere): carry her on from now.
+    if (m.s.t > state.t + 1 || state.t - m.s.t > 600) m.s.t = Math.floor(state.t * 32) / 32;
+    advanceSmack(m.env, m.s, m.c, state.t, 40000);
+    if (!oceanRun.views.smack) oceanRun.views.smack = oceanView('Smack (placeholder)', [SMACK.length, SMACK.beam, SMACK.beam]);
+    const pose = smackPoseAt(m.s, state.t);
+    placeInWell(oceanRun.views.smack, m.well, pose.p.x, pose.p.y, pose.p.z, pose.q);
+    if (m.s.lost && !oceanRun.views.smack.target.name.includes('lost')) say(`The smack is lost: ${m.s.lost}`, 8000);
+    if (m.s.lost) oceanRun.views.smack.target.name = 'Smack (lost)';
+  } else dropOceanView('smack');
+  const bw = oceanRun.bellOf ? wells.get(oceanRun.bellOf) : null;
+  if (bw) {
+    if (!oceanRun.views.bell) oceanRun.views.bell = oceanView('Bell (placeholder)', [5, 5, 8]);
+    const z = bellNow(bw, bellFor(bw), state.t).z;
+    placeInWell(oceanRun.views.bell, bw, 0, 0, bw.shell - z, null);
+  } else dropOceanView('bell');
+}
+/** Every body's def in the systems made so far (the rule finds parents and stars by id). */
+const allDefs = (): BodyDef[] => sys.bodies.map((b) => b.def);
+const fix = (x: number, d = 1) => Math.round(x * 10 ** d) / 10 ** d;
+/** window.space.ocean: for the console and test scripts (docs/oceans.md 8). */
+const oceanApi = {
+  /** Bodies with an ocean in the systems made so far: shell, depth, pressures, whether a well can go there. */
+  records: () => sys.bodies.map((b) => b.def).map((d) => ({ d, rec: oceanOf(d, allDefs()) })).filter((x) => x.rec).map(({ d, rec }) => {
+    const p = oceanPressures(d, rec!);
+    return { id: d.id, name: d.name, shellKm: fix(rec!.shell / 1e3), depthKm: fix(rec!.depth / 1e3), floor: rec!.floor, ceilingBar: fix(p.ceiling / BAR), floorBar: fix(p.floor / BAR, 0), confidence: rec!.confidence, rule: !!rec!.rule, well: wellRefusal(d, rec) ?? 'yes' };
+  }),
+  /** One body's record, its pressures (at a place: lat, lon), and what the generic rule makes of it. */
+  info: (body = ship.parent.def.id, lat = 0, lon = 0) => {
+    const b = findBody(body);
+    if (!b) return null;
+    const defs = allDefs(), rec = oceanOf(b.def, defs);
+    const rule = oceanRule({ ...b.def, ocean: undefined }, defs);
+    return { record: rec, pressures: rec ? oceanPressures(b.def, rec, lat, lon) : null, rule: { shellKm: rule.shell / 1e3, depthKm: rule.depth / 1e3, floor: rule.floor, Ts: rule.Ts }, well: wellRefusal(b.def, rec) };
+  },
+  /** The wells known (Sol's, and those of systems visited). */
+  wells: () => [...wells.values()].map((w) => ({ id: w.id, name: w.name, station: w.station.name, body: w.body, lat: fix(w.lat, 3), lon: fix(w.lon, 3), shellKm: fix(w.shell / 1e3, 2), hallDown: fix(w.waterline, 0), footBar: fix(w.footPa / BAR), heatMW: fix(w.heatW / 1e6), station_mode: w.station.mode })),
+  /** A well's figures and its bell now. */
+  well: (id?: string) => {
+    const w = wellBy(id);
+    if (!w) return null;
+    const { record, station, ...rest } = w;
+    return { ...rest, station: { ...station }, bell: bellNow(w, bellFor(w), state.t) };
+  },
+  /** Ride the bell: to 'head', 'hall' (the moon pool's quay), 'under' (the station) or a depth, m; shows its placeholder. Returns the ride's minutes. */
+  bell: (to: 'head' | 'hall' | 'under' | number = 'under', id?: string) => {
+    const w = wellBy(id);
+    if (!w) return 'No well';
+    oceanRun.bellOf = w.id;
+    const r = bellGo(w, bellFor(w), to, state.t);
+    return `${w.name}: bell to ${typeof to === 'number' ? `${to} m` : to}, ${fix(r.T / 60)} min`;
+  },
+  /** Stop the bell by hand where it is. */
+  stopBell: (id?: string) => {
+    const w = wellBy(id);
+    if (!w) return 'No well';
+    bellStop(w, bellFor(w), state.t);
+    return bellNow(w, bellFor(w), state.t);
+  },
+  /** Put a smack in the water `depth` m under the ice at the well's foot (east, north m from the shaft; heading deg), trimmed neutral; the camera on her. */
+  dive: (depth = 50, o: { well?: string; east?: number; north?: number; heading?: number; look?: boolean } = {}) => {
+    const w = wellBy(o.well);
+    if (!w) return 'No well';
+    const def = findBody(w.body)!.def;
+    const env = wellWater(w, def);
+    const s = newSmack(env, vec3(o.east ?? 0, o.north ?? -60, -depth), state.t, o.heading ?? 0);
+    oceanRun.smack = { well: w, env, s, c: noSmackControls() };
+    oceanTick();
+    if (o.look !== false && oceanRun.views.smack) { setFocus(oceanRun.views.smack.target); state.dist = 120; }
+    return smackReadout(env, s);
+  },
+  /** Hold these controls until changed: throttle, planes (+ up), rudder (+ starboard), heave, sway, pump (-1..1). */
+  drive: (c: Partial<SmackControls> = {}) => {
+    const m = oceanRun.smack;
+    if (!m) return 'No smack in the water';
+    Object.assign(m.c, c);
+    return { ...m.c };
+  },
+  /** Pump the tanks to neutral trim here (and keep at it). */
+  trim: () => {
+    const m = oceanRun.smack;
+    if (!m) return 'No smack in the water';
+    m.c.trimTo = neutralBallast(m.env, m.s);
+    return `trimming to ${fix(m.c.trimTo, 0)} kg (now ${fix(m.s.ballast, 0)})`;
+  },
+  /** Let go of the drop weights. */
+  blow: () => (oceanRun.smack ? (blowSmack(oceanRun.smack.s), 'drop weights gone') : 'No smack in the water'),
+  /** Turn her: heading, pitch, roll (deg), at rest. */
+  pose: (heading = 0, pitch = 0, roll = 0) => {
+    const m = oceanRun.smack;
+    if (!m) return 'No smack in the water';
+    m.s.q = smackAttitude(heading, pitch, roll);
+    m.s.v = vec3(); m.s.w = vec3();
+    return smackReadout(m.env, m.s);
+  },
+  /** Her instruments, position (m in the well's water frame), controls, and the bell. */
+  state: () => {
+    const m = oceanRun.smack;
+    const bw = oceanRun.bellOf ? wells.get(oceanRun.bellOf) : null;
+    return {
+      smack: m ? { well: m.well.name, ...smackReadout(m.env, m.s), at: { east: fix(m.s.p.x, 2), north: fix(m.s.p.y, 2), up: fix(m.s.p.z, 2) }, t: m.s.t, controls: { ...m.c }, lastHit: m.s.lastHit, parts: { ...m.s.parts } } : null,
+      bell: bw ? { well: bw.name, ...bellNow(bw, bellFor(bw), state.t) } : null,
+      warpCap: WATER_WARP_MAX,
+    };
+  },
+  /** The camera on the smack (or the bell). */
+  look: (what: 'smack' | 'bell' = 'smack') => {
+    const v = oceanRun.views[what];
+    if (!v) return `No ${what} out`;
+    setFocus(v.target);
+    state.dist = what === 'smack' ? 120 : 40;
+    return v.target.name;
+  },
+  /** Take the smack out of the water (and the bell's placeholder away). */
+  clear: () => {
+    oceanRun.smack = null;
+    oceanRun.bellOf = null;
+    oceanTick();
+    return 'cleared';
+  },
+  /** The smack's figures from her parts. */
+  figures: () => ({ ...smackFigures(), rating: { working: SMACK.workingBar, collapse: SMACK.collapseBar } }),
+};
+
 function resetTrade() {
   econ = createEconomy();
   for (const s of tradeSites) addSites(econ, s);
@@ -8682,6 +8885,7 @@ renderer.setAnimationLoop(() => {
   placeShip();
   syncFleet(); // the ships not flown, where they are now
   syncRovers(); // rovers out on the ground: models placed and posed
+  oceanTick(); // a smack in the water and the bells (docs/oceans.md O1-O2; grey placeholders)
   updateSurface(dt); // landing figures, touchdown news, legs
   miningTick(); // ore dug since last frame
   updatePatch(); // the close-up ground under a low ship
@@ -9546,7 +9750,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, ocean: oceanApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 /** window.space.shiphit: ship against ship (sim/shiphit.ts), for the console and test scripts. */
 (window as unknown as { space: Record<string, unknown> }).space.shiphit = {
   /**

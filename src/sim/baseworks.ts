@@ -27,7 +27,7 @@ export const BASE_WORKS: { part: WorksPart; box: [number, number, number, number
 export const BASE_KEEPOUT: [number, number, number, number][] = BASE_WORKS.map((w) => w.box);
 
 /** Kind of base (worldground.ts SiteKind); none for Midbay Hard. */
-export type BaseKind = 'mine' | 'iceworks' | 'port' | 'outpost';
+export type BaseKind = 'mine' | 'iceworks' | 'port' | 'outpost' | 'well';
 
 /** How much a base builds: which parts, and how many of the repeated things. */
 export interface BaseWorks {
@@ -69,6 +69,9 @@ export function worksFor(kind?: BaseKind, size: 1 | 2 | 3 = 3): BaseWorks {
     w.spheres = Math.min(6, w.spheres + 2);
     w.cylinders = Math.min(4, w.cylinders + 2);
     if (size === 3) w.parts.add('cargo');
+  } else if (kind === 'well') {
+    // A well head (docs/oceans.md 3.4; its own pieces, headframe and berms, come in stage O6): an ice works' tanks for the water pumped up.
+    w.spheres = Math.min(6, w.spheres + 2);
   }
   return w;
 }

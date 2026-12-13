@@ -461,8 +461,8 @@ describe('generated surface bases', () => {
     ...SYSTEMS.map((s) => ({ system: s.star.name || s.star.des, defs: s.defs, sites: s.sites, star: { index: s.star.index, pc: s.star.pc } })),
   ];
 
-  it('Sol gets Mars, Ceres, Callisto, two Earth bases (for air landers) and two on Titan; two generated systems get one or two each', () => {
-    expect(all[0].sites.map((s) => s.body)).toEqual(['mars', 'ceres', 'callisto', 'earth', 'earth', 'titan', 'titan']);
+  it('Sol gets Mars, Ceres, Callisto, two Earth bases (for air landers), two on Titan and well heads on Europa and Enceladus; two generated systems get one or two each', () => {
+    expect(all[0].sites.map((s) => s.body)).toEqual(['mars', 'ceres', 'callisto', 'earth', 'earth', 'titan', 'titan', 'europa', 'enceladus']);
     expect(SYSTEMS.length).toBe(2);
     for (const s of SYSTEMS) expect(s.sites.length).toBeGreaterThanOrEqual(1);
     expect(SYSTEMS.some((s) => s.sites.length === 2)).toBe(true);
@@ -479,8 +479,8 @@ describe('generated surface bases', () => {
       const names = new Set(sys.defs.map((d) => d.name));
       for (const s of sys.sites) {
         const def = sys.defs.find((d) => d.id === s.body)!;
-        // Chosen bases near the equator; one put by hand may be anywhere (Foreshore Staithe, by Ligeia Mare at 74 N).
-        if (s.id !== 'titan-b2') expect(Math.abs(s.lat)).toBeLessThanOrEqual(SITE_MAX_LAT);
+        // Chosen bases near the equator; one put by hand may be anywhere (Foreshore Staithe, by Ligeia Mare at 74 N; Enceladus's well head at 80 S).
+        if (s.id !== 'titan-b2' && s.id !== 'enceladus-b1') expect(Math.abs(s.lat)).toBeLessThanOrEqual(SITE_MAX_LAT);
         expect(names.has(s.name)).toBe(false);
         names.add(s.name);
         for (const bad of ['High Dock', 'Port Tranquil', 'Mars Roads', 'Midbay Hard']) expect(s.name).not.toBe(bad);

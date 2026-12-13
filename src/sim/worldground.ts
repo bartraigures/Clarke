@@ -48,7 +48,9 @@ import { BASE_KEEPOUT } from './baseworks';
 import { SOL_SURFACE, cellEdge, clamp01, craterScales, fbm, hash4, makeNoise, quantile, remix, ridged, rng, seedOf, smooth, surfaceTypeFor, type Noise, type SurfaceType } from './paintcore';
 import type { StationSite } from './trade';
 import { LIQUIDS, SHORE_W, liquidFor, unitAt, type Liquid, type UnitMap, type UnitSample } from './liquid';
-import { isBottomless } from './aero'; // (aero.ts imports this file too: used only inside functions)
+import { isBottomless } from './aero';
+import { oceanOf, wellRefusal, wellSpot } from './ocean'; // (ocean.ts imports this file too: used only inside functions)
+import { WELL_HEAD_BIAS } from './well'; // (aero.ts imports this file too: used only inside functions)
 
 const D = Math.PI / 180;
 const TAU = 2 * Math.PI;
@@ -1244,7 +1246,8 @@ export function judgeTouchdown(c: Contact, bodyId: string, ground: SurfaceInfo, 
 // 5. Generated surface bases
 // =====================================================================
 
-export type SiteKind = 'mine' | 'iceworks' | 'port' | 'outpost';
+/** 'well': a well head over a shaft through an ocean world's ice (docs/oceans.md; sim/well.ts). */
+export type SiteKind = 'mine' | 'iceworks' | 'port' | 'outpost' | 'well';
 export type PadLayout = 'square' | 'line' | 'arc' | 'ring' | 'pair';
 
 /** A generated surface base: a SurfaceSite (use it wherever surface.ts takes one) plus what the base model and the market need. */
@@ -1356,6 +1359,12 @@ const SOL_BASES: { id: string; kind: SiteKind; size: 1 | 2 | 3; n?: number; rati
     id: 'titan', n: 2, kind: 'port', size: 2, rating: 'mild',
     at: { lat: 74.4, lon: 90.4, setting: 'coast', groundRadius: 2574700 - 1086, name: 'Foreshore Staithe', bias: { water: 0.8, caloric: 0.6, food: -0.3, machinery: -0.2, medicines: -0.1 } },
   },
+  // Well heads (docs/oceans.md; owner agreed 2026-12-13: Europa and Enceladus's south pole first): shafts through the ice
+  // to an under-ice station (sim/well.ts). Europa's on level ground near the equator, chosen by the generator as any
+  // base is; Enceladus's on the south polar terrain, 80 S, where the shell is about 3 km (sol.ts OCEANS.enceladus),
+  // between the fractures (CHECK: the longitude is not placed against a map of the tiger stripes).
+  { id: 'europa', kind: 'well', size: 2 },
+  { id: 'enceladus', kind: 'well', size: 2, at: { lat: -80, lon: 30, setting: 'south polar terrain' } },
 ];
 
 /**
@@ -1406,6 +1415,14 @@ export function systemSites(ctx: SystemContext): GeneratedSite[] {
       const size: 1 | 2 | 3 = kind === 'port' ? 3 : kind === 'outpost' ? 1 : dev > 0.4 ? 3 : 2;
       const s = makeSite(d, 1, kind, size, taken, accel);
       if (s) out.push(s);
+    }
+    // A well head on the first landable world (by id) whose ocean a well can reach (ocean.ts wellRefusal): over its thin spot if it has one.
+    for (const d of [...ctx.defs].sort((a, b) => (a.id < b.id ? -1 : 1))) {
+      const rec = oceanOf(d, ctx.defs);
+      if (!rec || wellRefusal(d, rec) || !landability(d, { accel }).landable) continue;
+      const spot = wellSpot(rec);
+      const s = makeSite(d, 2, 'well', 2, taken, accel, undefined, spot ? { ...spot, setting: 'thin ice' } : undefined);
+      if (s) { out.push(s); break; }
     }
   }
   siteCache.set(key, out);
@@ -1603,24 +1620,29 @@ function makeSite(
   const groundRadius = at?.groundRadius ?? worldVertexRadius(w, [], true)(i / Lt.N, j / Lt.M);
   const seed = (w.seed ^ Math.imul(n, 0x9e3779b1)) >>> 0;
   const { layout, pads } = padLayout(seed, size, kind);
-  const name = at?.name ?? siteName(seed, taken);
+  const drawn = at?.name ?? siteName(seed, taken);
+  // A well head is "X Well", and its under-ice station "X Under" (sim/well.ts).
+  const name = kind === 'well' && !at?.name ? `${drawn.split(' ')[0]} Well` : drawn;
   taken.add(name);
+  if (kind === 'well') taken.add(`${name.split(' ')[0]} Under`);
   // Level far enough that the globe's own vertices under the base are levelled too.
   const globeStep = (TAU * R) / 1536;
   const reach = Math.min(30e3, Math.max(4000, 1.2 * globeStep)), fade = 2.5 * reach;
   const kindWords: Record<SiteKind, string> = {
     mine: 'Mine and smelter', iceworks: 'Ice works and propellant plant', port: 'Landing port and depot', outpost: 'Survey outpost',
+    well: 'Well head over a shaft through the ice to the ocean below,',
   };
   const where: Record<string, string> = {
     'crater floor': 'on a crater floor', 'volcano foot': 'under the shoulder of a great volcano', 'canyon rim': 'above a canyon',
     'ice plain edge': 'at the edge of a bright ice plain', mare: 'on a dark lava plain', 'dark plain': 'on a dark plain', coast: 'by the shore', plain: 'on level ground',
-    plateau: 'on a high inland plateau',
+    plateau: 'on a high inland plateau', 'south polar terrain': 'on the fractured south polar terrain', 'thin ice': 'where the ice is thinnest',
   };
   const bias: Record<SiteKind, MarketHint['bias']> = {
     mine: { alloys: 0.4, rareearths: 0.4, structural: 0.3, fissiles: 0.2, machinery: -0.2 },
     iceworks: { water: 0.6, caloric: 0.5, structural: 0.1, food: -0.2 },
     port: { caloric: 0.2, structural: 0.2, machinery: -0.1 },
     outpost: { specimens: 0.6, food: -0.3, medicines: -0.2 },
+    well: WELL_HEAD_BIAS,
   };
   return {
     id: `${def.id}-b${n}`,
@@ -1653,6 +1675,8 @@ export function siteMarket(site: GeneratedSite, defs: readonly BodyDef[], star?:
     bias: site.market.bias,
     devScale: site.market.devScale,
     surface: true,
+    // A well head's leanings count (sim/well.ts); other bases' bias waits for trade.ts to take it (see above).
+    ...(site.kind === 'well' ? { affinity: site.market.bias } : {}),
   };
 }
 

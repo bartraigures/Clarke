@@ -275,6 +275,12 @@ export interface StationSite {
   parent?: BodyDef;
   /** An interstellar carrier (an Indiaman). */
   carrier: boolean;
+  /**
+   * Leanings added to what its world gives, -1..1 by good id (sim/well.ts:
+   * a well head's cheap water, an under-ice station's specimens). Only these
+   * sites set it so far (worldground.ts siteMarket's bias is not used yet).
+   */
+  affinity?: Partial<Record<string, number>>;
 }
 
 export type Environment = 'earth' | 'luna' | 'mars' | 'garden' | 'hot' | 'barren' | 'icy' | 'gasgiant' | 'icegiant' | 'deep' | 'carrier';
@@ -496,6 +502,9 @@ function buildProfile(site: StationSite): StationProfile {
       a[i] = (e[g.id] ?? 0) + (FRONTIER_IMPORTS[g.id] ?? 0) + dev * (FRONTIER_MAKES[g.id] ?? 0) + 0.4 * (unit(seed, i, 7) - 0.5);
     });
   }
+
+  // A site's own leanings (sim/well.ts: well heads and under-ice stations).
+  if (site.affinity && kind !== 'carrier') GOODS.forEach((g, i) => { a[i] += site.affinity![g.id] ?? 0; });
 
   // Ore: traded only at a refinery, which always consumes it.
   const refines = kind === 'carrier' ? [] : kind === 'sol' ? SOL_REFINERIES[site.id] ?? [] : ENV_REFINERIES[env] ?? [];
