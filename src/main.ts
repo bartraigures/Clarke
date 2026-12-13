@@ -121,7 +121,8 @@ import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type T
 import { releaseGeometryAfterUpload, releaseTextureAfterUpload, released } from './render/release';
 import { MemBudget, budgetBytes, geometryBytes, memOverride, objectBytes, pixelsSoon, poolCaps, sphereBytes, textureBytes, type PoolCaps } from './render/membudget';
 // Close-range ground: detail on the patch and rocks on it (render/grounddetail.ts, sim/rockfield.ts, render/rockfield.ts).
-import { DETAIL_ALBEDO, DETAIL_PERIOD, GROUND_FLOOR, RIM, detailAnchor, groundMaterial, groundStyle, type DetailQuality } from './render/grounddetail';
+import { DETAIL_ALBEDO, DETAIL_PERIOD, GROUND_FLOOR, RIM, detailAnchor, groundMaterial, groundStyle } from './render/grounddetail';
+import { FrameGovernor, LAYER_NAMES, TIERS, benchRows, benchStat, defaultTier, type BenchSample, type SurfaceLayer, type SurfaceTier } from './render/surfacebudget';
 import { ShipShadows, airFill, shadowSwitch, sunAngle, type ShadowInput } from './render/shadows';
 import { TerrainShadows, type TerrainInput } from './render/terrainshadow';
 import { CasterShadows, type CasterInput } from './render/castershadows';
@@ -225,6 +226,8 @@ const MAX_TEXTURE: number = adapter && !SMALL_DEVICE ? Math.min(16384, adapter.l
 const renderer = new THREE.WebGPURenderer({
   antialias: true,
   logarithmicDepthBuffer: true,
+  // GPU timer queries where the device has them (space.fx.timings.gpuMs; render/fx.ts).
+  trackTimestamp: true,
   ...(MAX_TEXTURE > 8192 ? { requiredLimits: { maxTextureDimension2D: MAX_TEXTURE } } : {}),
 } as ConstructorParameters<typeof THREE.WebGPURenderer>[0]);
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -4400,6 +4403,143 @@ function siteList(S: Sys = here()) {
   }));
 }
 
+// ---------- the surface's tiers, layers, bench and governor (render/surfacebudget.ts; docs/surfacegfx.md S0) ----------
+/** The tier in use: every layer of the close-up ground set from one table. Phones and tablets start on 'phone'. */
+let surfaceTier: SurfaceTier = defaultTier(SMALL_DEVICE);
+/** Steps the render scale down (and back up) to hold the tier's frame rate near the ground ('space.surface.governor'). */
+const governor = new FrameGovernor(TIERS[surfaceTier].frameMs);
+governor.on = localStorage.getItem('space.surface.governor') !== 'off';
+const BASE_PIXEL_RATIO = Math.min(devicePixelRatio, 2);
+let renderScale = 0;
+/** The render scale: the tier's, times the governor's rung. */
+function applyRenderScale(): void {
+  const s = TIERS[surfaceTier].scale * governor.factor;
+  if (Math.abs(s - renderScale) < 1e-3) return;
+  renderScale = s;
+  renderer.setPixelRatio(BASE_PIXEL_RATIO * s);
+}
+function setSurfaceTier(t: SurfaceTier): void {
+  const T = TIERS[t];
+  if (!T) return;
+  surfaceTier = t;
+  patchMat.quality(T.detail);
+  shadows.setQuality(T.ship);
+  terrainShadows.setQuality(T.terrain);
+  casterShadows.setQuality(T.casters);
+  governor.reset(T.frameMs);
+  applyRenderScale();
+}
+setSurfaceTier(surfaceTier);
+/** Each frame after the render: the governor's look at the frame (a HUD note when it steps). */
+function governFrame(dt: number): void {
+  const step = governor.step({ dtMs: dt * 1000, gpuMs: fx.timings.gpuMs, surface: !!closeUp.patch?.mesh.visible });
+  if (!step) return;
+  applyRenderScale();
+  say(`Graphics: render scale ${Math.round(renderScale * 100)}% ${step < 0 ? `to hold ${TIERS[surfaceTier].fps} fps` : '(headroom again)'}. space.surface.governor(false) stops this.`, 5000);
+}
+
+/** The layers' switches (none saved): each off shows what it costs (space.surface.layers, bench). */
+const layerOn = Object.fromEntries(LAYER_NAMES.map((n) => [n, true])) as Record<SurfaceLayer, boolean>;
+function setLayer(name: SurfaceLayer, on: boolean): void {
+  layerOn[name] = on;
+  switch (name) {
+    case 'detail': patchMat.detail(on); break;
+    case 'rocks': rockLayer.enabled = on; rockLayer.group.visible = on; break;
+    case 'blobs': rockLayer.blobsOn = on; break;
+    case 'shipShadow': shadows.enabled = on; break;
+    case 'terrainShadows': terrainShadows.enabled = on; break;
+    case 'casters': casterShadows.enabled = on; break;
+    case 'scrub': scrubLayer.enabled = on; break;
+    case 'macro': TONE.gain.value = on ? 1 : 0; break;
+    case 'bloom': fx.settings.bloom = on; break;
+    case 'haze': break; // read where the haze is set each frame
+  }
+}
+
+/** The sun's elevation (deg) over the ground's horizon at the ship's point (landed, or below her), at time t. */
+function sunAtShip(t = state.t): number | null {
+  const at = ship.landed ?? sread;
+  if (!at || cross.ship) return null;
+  const b = ship.parent;
+  if (t !== state.t) sys.update(t);
+  const fr = pointFrame(b, at.lat, at.lon, b.def.radius, t);
+  const sun = here().root.pos;
+  let sx = sun.x - b.pos.x - fr.origin.x, sy = sun.y - b.pos.y - fr.origin.y, sz = sun.z - b.pos.z - fr.origin.z;
+  const m = Math.hypot(sx, sy, sz) || 1;
+  sx /= m; sy /= m; sz /= m;
+  const e = (Math.asin(Math.max(-1, Math.min(1, sx * fr.up.x + sy * fr.up.y + sz * fr.up.z))) * 180) / Math.PI;
+  if (t !== state.t) sys.update(state.t);
+  return e;
+}
+
+/** Frames for `sec` seconds: each one's wall time, GPU ms (latest resolved) and CPU submit ms. */
+function benchFrames(sec: number): Promise<BenchSample[]> {
+  return new Promise((done) => {
+    const out: BenchSample[] = [];
+    let last = performance.now();
+    const t0 = last;
+    const frame = (now: number) => {
+      out.push({ dt: now - last, gpu: fx.timings.gpuLast, cpu: fx.timings.renderMs });
+      last = now;
+      if (now - t0 < sec * 1000) requestAnimationFrame(frame);
+      else done(out.slice(1));
+    };
+    requestAnimationFrame(frame);
+  });
+}
+let benching = false;
+/**
+ * The bench: at each view (eye height, east, north m from the ship; default the eye in use, or 1.7 m 20 m south of
+ * her), settles, measures with every layer on, then with each layer off in turn: what each costs (GPU ms where the
+ * device has timer queries, else frame time). The governor is held off meanwhile. Kept in localStorage
+ * ('space.bench.last') and compared with the run before. About 2.5 s a layer: the default (one view, every layer)
+ * takes about 35 s.
+ */
+async function surfaceBench(o: { views?: { height: number; east?: number; north?: number }[]; layers?: SurfaceLayer[]; settle?: number; measure?: number } = {}) {
+  if (benching) return 'A bench is running';
+  if (!closeUp.patch?.mesh.visible) return 'Only over drawn ground (landed, or below 25 km over landable ground)';
+  benching = true;
+  const settle = o.settle ?? 0.8, measure = o.measure ?? 1.6;
+  const layers = (o.layers ?? LAYER_NAMES).filter((l) => LAYER_NAMES.includes(l));
+  const eyeWas = closeUp.eye, govWas = governor.on, layersWas = { ...layerOn };
+  const views = o.views ?? [eyeWas ? { height: eyeWas.height, east: eyeWas.east, north: eyeWas.north } : { height: 1.7, east: 0, north: -20 }];
+  governor.on = false;
+  const runs = [];
+  try {
+    for (const v of views) {
+      closeUp.eye = { height: v.height, east: v.east ?? 0, north: v.north ?? 0 };
+      await benchFrames(2 * settle);
+      const all = benchStat(await benchFrames(measure));
+      const off: { layer: string; stat: ReturnType<typeof benchStat> }[] = [];
+      for (const l of layers) {
+        if (!layersWas[l]) continue;
+        setLayer(l, false);
+        await benchFrames(settle);
+        off.push({ layer: l, stat: benchStat(await benchFrames(measure)) });
+        setLayer(l, true);
+      }
+      runs.push({
+        view: v, body: closeUp.body?.def.id ?? ship.parent.def.id, sunDeg: +(sunAtShip() ?? NaN).toFixed(1),
+        tier: surfaceTier, scale: +renderScale.toFixed(2), timer: fx.timings.gpuMs !== null, rows: benchRows(all, off),
+      });
+    }
+  } finally {
+    for (const l of LAYER_NAMES) if (layerOn[l] !== layersWas[l]) setLayer(l, layersWas[l]);
+    closeUp.eye = eyeWas;
+    governor.on = govWas;
+    benching = false;
+  }
+  let previous = null;
+  try {
+    previous = JSON.parse(localStorage.getItem('space.bench.last') ?? 'null');
+    localStorage.setItem('space.bench.last', JSON.stringify({ when: new Date().toISOString(), runs }));
+  } catch {
+    /* private mode */
+  }
+  for (const r of runs) console.table(r.rows);
+  return { runs, previous };
+}
+
 /** window.space.surface: for poking at from the console, and for test scripts. */
 const surfaceApi = {
   toLunarOrbit,
@@ -4417,7 +4557,7 @@ const surfaceApi = {
   /**
    * The close-up ground: patch, detail and rocks, with their costs. Draw calls
    * added: 1 for the patch, up to 19 for the rocks (6 shapes x 3 levels of
-   * detail; empty ones are skipped).
+   * detail and the contact shadows; empty ones are skipped).
    */
   ground: () => {
     const p = closeUp.patch, g = p?.mesh.geometry;
@@ -4433,8 +4573,58 @@ const surfaceApi = {
   },
   /** Close-range detail on the ground on or off (off: the globe's colours and the patch's own shading). */
   detail: (on = true) => (patchMat.detail(on), on),
-  /** Detail quality: 'low' | 'medium' (default) | 'high' (render/grounddetail.ts QUALITY; fetches per pixel in ground().detail). */
-  quality: (q: DetailQuality = 'medium') => (patchMat.quality(q), shadows.setQuality(q), terrainShadows.setQuality(q), casterShadows.setQuality(q), patchMat.info()),
+  /**
+   * The surface tier: 'phone' (phones' default: 60 fps at render scale 0.75) | 'low' | 'medium' (desktop default,
+   * 120 fps) | 'high' (close-ups, about 90 fps): ground detail, shadows and render scale from one table
+   * (render/surfacebudget.ts TIERS). No argument: the tier in use.
+   */
+  quality: (q?: SurfaceTier) => {
+    if (q) setSurfaceTier(q);
+    return { tier: surfaceTier, ...TIERS[surfaceTier], renderScale: +renderScale.toFixed(2), detail: patchMat.info() };
+  },
+  /** The frame governor on or off (kept); no argument: its state. It steps the render scale down when the GPU cannot hold the tier's frame rate near the ground, and back up with headroom. */
+  governor: (on?: boolean) => {
+    if (on !== undefined) {
+      governor.on = on;
+      if (!on) governor.reset();
+      applyRenderScale();
+      try {
+        localStorage.setItem('space.surface.governor', on ? 'on' : 'off');
+      } catch {
+        /* private mode */
+      }
+    }
+    return { on: governor.on, rung: governor.rung, renderScale: +renderScale.toFixed(2), targetMs: +governor.targetMs.toFixed(2), frameMs: +governor.frameMs.toFixed(2), displayMs: +governor.displayMs.toFixed(2), gpuMs: fx.timings.gpuMs };
+  },
+  /** The layers on or off (none saved), e.g. layers({ rocks: false }); returns them all. Names: render/surfacebudget.ts SURFACE_LAYERS. */
+  layers: (o: Partial<Record<SurfaceLayer, boolean>> = {}) => {
+    for (const [k, v] of Object.entries(o)) if (LAYER_NAMES.includes(k as SurfaceLayer)) setLayer(k as SurfaceLayer, !!v);
+    return { ...layerOn };
+  },
+  /** Measure what each layer costs here (see surfaceBench); resolves with the table (also console.table). */
+  bench: surfaceBench,
+  /** The sun's elevation over the horizon at the ship's point, deg. */
+  sun: () => sunAtShip(),
+  /** Move time on (while she stands landed) to the next time the sun is `deg` over the horizon at her point; rising (morning) or setting. */
+  daylight: (deg = 15, rising = true): string => {
+    if (!ship.landed || cross.ship) return 'Only while landed';
+    const t0 = state.t;
+    let prev = sunAtShip(t0)!;
+    const day = Math.max(3600, Math.abs(ship.parent.def.dayHours ?? 24 * 29.5) * 3600);
+    const step = Math.min(1800, day / 300);
+    // A solar day can be twice a sidereal one (Mercury) or a month (tidally locked moons, which have no dayHours).
+    for (let t = t0 + step; t < t0 + 4.5 * day; t += step) {
+      const e = sunAtShip(t)!;
+      if (rising ? prev < deg && e >= deg : prev > deg && e <= deg) {
+        state.t = t;
+        sys.update(t);
+        ship.advance(t);
+        return `Time moved on ${((t - t0) / 86400).toFixed(2)} days: sun ${sunAtShip()!.toFixed(1)}°`;
+      }
+      prev = e;
+    }
+    return 'No such sun found';
+  },
   /** Grey ground: the detail's own shading and albedo without the globe's colours (to judge the detail). */
   grey: (on = true) => (patchMat.grey(on), on),
   /**
@@ -8191,7 +8381,7 @@ renderer.setAnimationLoop(() => {
     sunLight.color.setRGB(airSky.sunTint[0], airSky.sunTint[1], airSky.sunTint[2], THREE.LinearSRGBColorSpace); // reddened by the air it crosses
     // The air's haze on the ground under a thick air (render/groundcover.ts): from the sky's own figures.
     const a = airSky.last;
-    setHaze(airBody && a.drawn && groundCover(airBody.def) ? hazeFigures(airBody.def, a.heightKm * 1e3, a.muSun, a.gain, starK) : null, sunLight.position);
+    setHaze(layerOn.haze && airBody && a.drawn && groundCover(airBody.def) ? hazeFigures(airBody.def, a.heightKm * 1e3, a.muSun, a.gain, starK) : null, sunLight.position);
     veilSky(cx, cy, cz, cross.ship ? null : airBody, starK);
   }
   {
@@ -8277,6 +8467,7 @@ renderer.setAnimationLoop(() => {
     updateShadows(); // the ship's shadow map, while she is low over drawn ground (render/shadows.ts)
     fx.render(); // render/fx.ts: through the HDR pipeline, or plain renderer.render if that is off or failed
     shadows.renderDebug(renderer);
+    governFrame(dt); // render scale stepped down (or up) to hold the tier's frame rate near the ground
   }
   insetFrame.style.display = reticle.style.display = flight.portView ? '' : 'none';
   if (flight.portView && !starMap.open) {

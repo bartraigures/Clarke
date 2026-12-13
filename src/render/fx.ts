@@ -145,7 +145,29 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
   let gain = 1;
 
   // ---------- timings ----------
-  const timings = { renderMs: 0, frameMs: 0, fps: 0, mode: 'post' as 'post' | 'plain' };
+  /**
+   * renderMs: CPU ms submitting the main view (smoothed); frameMs, fps: wall frame time; gpuMs: the GPU's time for a
+   * whole frame (every pass: shadow maps, the scene, post), from timer queries (WebGPU timestamp-query, WebGL2
+   * EXT_disjoint_timer_query_webgl2), resolved every GPU_EVERY frames and smoothed; null where the device has none
+   * (likely Safari): then frame time is the measure. gpuLast: the latest frame's, unsmoothed.
+   */
+  const timings = { renderMs: 0, frameMs: 0, fps: 0, gpuMs: null as number | null, gpuLast: null as number | null, mode: 'post' as 'post' | 'plain' };
+  const GPU_EVERY = 10;
+  let gpuFrames = 0, gpuPending = false;
+  const backend = (renderer as unknown as { backend?: { trackTimestamp?: boolean } }).backend;
+  function readGpu() {
+    if (++gpuFrames < GPU_EVERY || gpuPending || !backend?.trackTimestamp) return;
+    gpuFrames = 0;
+    gpuPending = true;
+    renderer.resolveTimestampsAsync('render').then((ms) => {
+      gpuPending = false;
+      if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return;
+      timings.gpuLast = ms;
+      timings.gpuMs = timings.gpuMs === null ? ms : timings.gpuMs + (ms - timings.gpuMs) * 0.3;
+    }, () => {
+      gpuPending = false;
+    });
+  }
 
   // ---------- glows ----------
   const glows: Glow[] = [];
@@ -420,6 +442,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
       timings.mode = 'plain';
     }
     timings.renderMs += (performance.now() - t0 - timings.renderMs) * 0.1;
+    readGpu();
   }
 
   /** Before drawing something else entirely (the star map): plain exposure. */
@@ -434,7 +457,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     high: { post: true, bloom: true, bloomWidth: 1280, beams: true, atmospheres: true, sunGlare: true, glows: true, steps: 20 },
   } as const;
   const debug: Record<string, unknown> = {
-    /** Live readings: CPU ms spent submitting the main view, frame time, fps, and whether post is in use. */
+    /** Live readings: CPU ms spent submitting the main view, frame time, fps, GPU ms a frame (null without timer queries), and whether post is in use. */
     timings,
     get exposure() {
       return exposure;
@@ -479,7 +502,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     });
   }
 
-  return { settings, update, render, plain, addGlow, markBeacon, dressStar, dressAtmosphere, addBeam, floods, sunVeil, debug, get gain() { return gain; } };
+  return { settings, timings, update, render, plain, addGlow, markBeacon, dressStar, dressAtmosphere, addBeam, floods, sunVeil, debug, get gain() { return gain; } };
 }
 
 export type Fx = ReturnType<typeof createFx>;

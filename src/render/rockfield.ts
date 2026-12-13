@@ -26,9 +26,9 @@ import { rng } from '../sim/paintcore';
 
 /** Instances each mesh can hold. */
 /** Levels of detail: icosphere subdivision, most instances a mesh holds. Beyond NEAR_LOD the middle one, beyond 3 x NEAR_LOD the coarsest. */
-const LODS = [{ detail: 2, max: 2048, name: 'near' }, { detail: 1, max: 4096, name: 'mid' }, { detail: 0, max: 8192, name: 'far' }] as const;
+export const LODS = [{ detail: 2, max: 2048, name: 'near' }, { detail: 1, max: 4096, name: 'mid' }, { detail: 0, max: 8192, name: 'far' }] as const;
 /** Beyond this distance (m, scaled by the rock's size) the coarse shape is used. */
-const NEAR_LOD = (size: number) => 30 + 25 * size;
+export const NEAR_LOD = (size: number) => 30 + 25 * size;
 /** Soft contact shadows are laid under rocks within this distance (m, scaled by size), at most SHADOW_MAX_N of them. */
 const BLOB_RANGE = (size: number) => 40 + 60 * size;
 const SHADOW_MAX_N = 4096;
@@ -166,6 +166,13 @@ export class RockLayer {
     }
   }
   private nBlobs = 0;
+  /** The soft contact shadows drawn or not (space.surface.layers). */
+  get blobsOn(): boolean {
+    return this.blobs.visible;
+  }
+  set blobsOn(v: boolean) {
+    this.blobs.visible = v;
+  }
   readonly stats: RockLayerStats = { near: 0, far: 0, uploads: 0, rebuildsPerSecond: 0, uploadsPerSecond: 0, scanned: 0, cells: 0, pending: 0, rebuildMs: 0, worstMs: 0 };
 
   constructor() {

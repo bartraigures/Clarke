@@ -66,7 +66,7 @@ describe('airless ground: shaders unchanged', () => {
   // Fingerprints of the airless ground shaders as they were before the ground cover (2026-12-12; checked then against
   // the code on main by a full diff of the shader text). If the airless ground is changed on purpose, these change.
   const BEFORE: Record<string, string> = {};
-  const qs = ['off', 'low', 'medium', 'high'] as const;
+  const qs = ['off', 'phone', 'low', 'medium', 'high'] as const;
   for (const webgl of [false, true]) {
     const tag = webgl ? 'glsl' : 'wgsl';
     it(`${tag}: the Moon, Mars and Ceres build the same shaders, with or without a covered world before`, () => {
@@ -188,10 +188,13 @@ const AIRLESS_FINGERPRINTS: Record<string, string> = {
   'glsl-low': '9138ebbaf935127a:29364',
   'glsl-medium': '2c65936dbc415c0b:43028',
   'glsl-off': '58259e1b5bdf86f9:20837',
+  // Added 2026-12-13 (docs/surfacegfx.md S0): the phones' tier, low plus 2-tap shadows in the 32 m layer.
+  'glsl-phone': '07fc96cc3385f8d4:31254',
   'wgsl-high': 'c328d20b88cb2285:50042',
   'wgsl-low': 'b508943b3d1fbdd5:30686',
   'wgsl-medium': '42ada529f6a49fd7:42691',
   'wgsl-off': 'dfdb3d08e8e3eca4:22660',
+  'wgsl-phone': 'e2d660728a1fa152:32084',
 };
 const ROCK_FINGERPRINTS: Record<string, string> = { wgsl: '82c0cb5797cb95bd:13953', glsl: '2a067379b93d899f:12623' };
 

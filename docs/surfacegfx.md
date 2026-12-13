@@ -4,7 +4,7 @@ Owner, 2026-12-13: "I want a plan for some procedural generation of much, much b
 artifacts to show in the view when we are on the surface. But not so much it will slow everything
 down. You need to be clever about it."
 
-This is a plan only. Nothing here is built yet.
+Stage S0 is built (2026-12-13); see section 14. The rest is still a plan.
 
 ## Summary
 
@@ -519,6 +519,17 @@ metered exposure; planetshine and bounce fill; rock draws 18 → 3.
 
 ## 12. Questions for the owner (only those that change the build)
 
+**Owner's answers (2026-12-13):**
+- Q1: yes. Desktop default `medium`, holding 120 fps; `high` for close-ups; the governor on.
+- Q2: yes. A `phone` tier (60 fps, render scale 0.75) as the default on iPhone (`SMALL_DEVICE`: phones and tablets).
+- Q7: yes. Generated worlds get a thin air by rule, as a separate small change before S8 (not yet done).
+- Q3: yes, real LOLA (Moon) and MOLA (Mars) elevation tiles. The owner will handle the download himself later, with
+  exact files: agents fetch nothing.
+- Q5: yes. Pebbles, clutter and debris are visual only; berms become solid.
+- Q4: yes. Traces last for ever on airless worlds, fade by the world's weather elsewhere.
+- Not yet answered: Q6 (workers), Q8 (opposition surge on the globes too).
+
+
 - **Q1. Desktop default tier.**
   - Choice: should `medium` be the default and hold 120 fps everywhere, with `high` for close-ups
     (allowed down to about 90-100 fps)?
@@ -580,3 +591,60 @@ For `tools/concept.mjs` (uses the owner's OpenAI credit; not run yet).
    glinting. A small surface base far off: a pad with a blast berm, floodlight pools on the ice,
    blinking red beacons, cables lying across the ground. Long exposure look, realistic engineering,
    no text, no logos."
+
+## 14. Built
+
+### S0 Measure and tiers (2026-12-13)
+
+- **GPU timings.** The renderer is made with `trackTimestamp: true`. `space.fx.timings.gpuMs` is the GPU time of a
+  whole frame (every pass: shadow maps, scene, bloom, output), resolved every 10 frames and smoothed; `gpuLast` the
+  latest unsmoothed. `null` where the device has no timer queries (WebGPU `timestamp-query`, WebGL2
+  `EXT_disjoint_timer_query_webgl2`; Chrome quantises to 0.1 ms).
+- **Tiers** (`render/surfacebudget.ts TIERS`): `phone` (detail `phone` = low plus 2-tap shadows in the 32 m layer;
+  ship map 1024; terrain low; no casters' map; 60 fps; render scale 0.75), `low`, `medium` (desktop default, 120 fps),
+  `high` (90 fps). `space.surface.quality(tier)` sets detail, ship, terrain and caster shadows and the render scale from
+  the table; no argument returns the tier. Phones and tablets (`SMALL_DEVICE`) start on `phone`.
+- **Governor** (`FrameGovernor`): over the tier's frame time for 3 s near the ground (GPU time over 92% of it; without
+  timer queries the frame time over 1.15 times the larger of the target and the display's own interval), the render
+  scale steps down a rung (1, 0.9, 0.8 of the tier's); back up after 10 s of headroom (a failed step up waits twice as
+  long next time). A HUD note says when it steps. `space.surface.governor(false)` stops it (kept in localStorage).
+  Render scale only (tiers stay the player's choice).
+- **Layer switches**: `space.surface.layers({ detail, rocks, blobs, shipShadow, terrainShadows, casters, scrub, haze,
+  macro, bloom })`, none saved.
+- **Bench**: `await space.surface.bench({ views: [{ height, east, north }], layers, settle, measure })` measures with
+  every layer on, then each layer off in turn, at each view (default: the eye in use, else 1.7 m, 20 m south of the
+  ship): a table (also `console.table`) of median frame ms, fps, p95, GPU ms, CPU submit ms and each layer's cost (GPU
+  ms saved where measured, else frame ms). About 2.5 s a layer, about 30 s for one view. The last run is kept in
+  localStorage (`space.bench.last`) and returned as `previous`.
+- **Sun**: `space.surface.sun()` (elevation at her point, deg) and `space.surface.daylight(deg, rising = true)` (move
+  time on, landed, to that sun on any body).
+- **Headless budgets** (`render/surfacebudget.test.ts`): per tier, fetches per ground pixel (`FETCHES`), draws (patch
+  plus rock layer meshes), texture bytes (detail atlases, ship map, terrain grids, casters' map: phone and low 10.8 MB,
+  medium 43.3 MB, high 70.6 MB), expected rock instances by the size law at three grounds and three eye heights against
+  each level of detail's capacity; the governor; the bench's arithmetic.
+- **Fingerprints**: the airless ones are unchanged; `phone` ones added.
+
+**Browser checks for S0** (dev server 5183; Moon, Midbay Hard: `space.surface.landAtPad()` from lunar orbit, then wait
+for touchdown):
+1. `space.fx.timings` shows `gpuMs` a number on Chrome/WebGPU (null in Safari). Expect medium near the ground about 8-9 ms
+   at a low sun.
+2. `space.surface.daylight(4)` then `await space.surface.bench({ views: [{ height: 1.7, north: -20 }] })`; repeat with
+   `{ height: 30, north: -100 }` and `{ height: 300, north: -1500 }`; then `space.surface.daylight(40)` and the three
+   again. Paste the six tables into the baseline below. The question to answer: where the 1.1 ms near the ground goes
+   (`terrainShadows`, `casters`, `rocks`, `blobs`).
+3. `space.surface.quality('phone')`: the picture softer (render scale 0.75), no rock shadows from the casters' map;
+   `space.surface.quality('medium')` back. Expect no other visual change anywhere.
+4. Governor: `space.surface.quality('high')` then `space.fx.set({ bloomWidth: 2560 })` near the ground at a low sun; if the
+   GPU cannot hold 90 fps a HUD note within about 3 s, `space.surface.governor()` shows `rung` 1. Undo with
+   `space.fx.reset()` and `space.surface.quality('medium')`.
+
+**Baseline** (to be filled from the browser runs above):
+
+| View | Sun | All on: frame ms / GPU ms | detail | rocks | blobs | shipShadow | terrainShadows | casters | macro | bloom |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1.7 m | 4° | | | | | | | | | |
+| 30 m | 4° | | | | | | | | | |
+| 300 m | 4° | | | | | | | | | |
+| 1.7 m | 40° | | | | | | | | | |
+| 30 m | 40° | | | | | | | | | |
+| 300 m | 40° | | | | | | | | | |

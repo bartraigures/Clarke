@@ -134,21 +134,25 @@ export const SHADOW_TAN = Math.tan((35 * Math.PI) / 180);
  *           ground), none on the finest layer; first texture only; shadows
  *           2 taps on the copy that dominates, in the 32 m layer near and
  *           the 256 m layer beyond it;
- *   low     one copy, no anti-tiling, no shadows, first texture only.
+ *   low     one copy, no anti-tiling, no shadows, first texture only;
+ *   phone   (the phones' tier, render/surfacebudget.ts) as low, with 2-tap
+ *           shadows in the 32 m layer only (the ground near the eye).
  * Detail off is its own material with no detail fetches at all.
  */
-export type DetailQuality = 'low' | 'medium' | 'high';
+export type DetailQuality = 'phone' | 'low' | 'medium' | 'high';
 export const QUALITY: Record<DetailQuality, { copies: (n: number) => 0 | 1 | 2; second: boolean; taps: readonly number[]; shadowLayers: readonly number[]; bothShadows: boolean }> = {
   // copies: 0 plain tile, 1 two copies only where they blend, 2 two copies always
   high: { copies: () => 2, second: true, taps: [3, 8, 16], shadowLayers: [1, 2], bothShadows: true },
   medium: { copies: (n) => (n < 3 ? 1 : 0), second: false, taps: [4, 12], shadowLayers: [1, 2], bothShadows: false },
   low: { copies: () => 0, second: false, taps: [], shadowLayers: [], bothShadows: false },
+  phone: { copies: () => 0, second: false, taps: [4, 12], shadowLayers: [2], bothShadows: false },
 };
 /** Texture fetches per pixel, worst case and typical (open ground, both shadow layers' bands, half the ground in a blend), by level. */
 export const FETCHES: Record<DetailQuality, { worst: number; typical: number }> = {
   high: { worst: 4 * 2 * 2 + 2 * 2 * 3, typical: 4 * 2 + 2 * 2 * 3 },
   medium: { worst: 3 * 2 + 1 + 2 * 2, typical: 3 * 1.5 + 1 + 2 },
   low: { worst: 4, typical: 4 },
+  phone: { worst: 4 + 2, typical: 4 + 2 },
 };
 
 /** Stochastic tiling: the copy index is a value noise at 1/VARIANT_SPREAD of the layer's tile (no texture fetch), times 2 x VARIANT_GAIN. */
