@@ -1,6 +1,6 @@
 # Winged flight: plan
 
-Status 2026-12-13: **W0 built** (`sim/wing.ts`: wing data, coefficients, trimmed polar, envelope per world; `wing.test.ts`). Owner agreed all five recommendations of section 8 (answers recorded there). Earlier: plan only. Owner's question: "Would our atmosphere physics enable winged flight?" Answer: not yet. The air records, the in-air integrator, heating, loads, Mach and thin-air blends all exist. Wings, aerodynamic moments, control surfaces and an air-breathing engine do not. Owner said yes to a plan.
+Status 2026-12-13: **W0, W1 and W2 built** (headless; not yet seen in a browser). Owner agreed all five recommendations of section 8 (answers recorded there). See "Built so far" below. Earlier: plan only. Owner's question: "Would our atmosphere physics enable winged flight?" Answer: not yet. The air records, the in-air integrator, heating, loads, Mach and thin-air blends all exist. Wings, aerodynamic moments, control surfaces and an air-breathing engine do not. Owner said yes to a plan.
 
 Figures marked *(game)* come from a throwaway script on the game's own air tables (`aero.ts airOf`) and its gravity and spin data. Textbook values are marked CHECK where they should be checked against a source when built.
 
@@ -28,6 +28,25 @@ Figures marked *(game)* come from a throwaway script on the game's own air table
 | **Jupiter** | No: 2.3 g at the clouds; stall 212 m/s at 1 bar |
 
 **The gig is world-bound** in the first build: she never reaches orbit. On Titan a later "orbit pod" (stage W7) makes her a true single-stage spaceplane, needing about 2.2 km/s. Earth and Venus orbit would need a Lighter-sized hydrogen load, so no.
+
+## Built so far (2026-12-13)
+
+- **W0** `sim/wing.ts`: lifting surfaces as class data (`GIG`), Helmbold/Ackeret lift slope, a lift curve rounded to CLmax and falling to the flat plate, Korn/Lock wave drag, strip build-up of forces and moments (`wingAero`), trim (`trimFor`), trimmed polar (`polarOf`), `wingEnvelope(def, cls)` from air record, gravity and spin only (levels by pressure from the ground or the hull's 5 bar rating up, flyable band, reference level, hover T/W, top speed, ceiling, refusal with the number). Gig: trimmed CLmax 1.50 clean, 2.29 full flaps, L/D max 17.0, static margin 9% of the mean chord.
+- **W1** `sim/wingflight.ts`: 13-state RK4 with Euler's equations and per-class inertia (scaled with mass), fixed 1/32 s steps on the grid. Holds (height, speed, heading) fly her free (attitude by dynamic inversion of the surfaces' moments) until settled, then as a trimmed point mass on grid steps up to 2 s. `advanceWing` takes whole steps only, so any frame length gives exactly the same state (tested: 0 m apart at 1/60 s and 1.7 s frames). Warp caps x100 free, x10,000 cruise (`wingWarpRate`). Turn co-ordination on by default for hand flying.
+- **W2** `sim/airbreather.ts`: Brayton cycle from the gas (ram included), momentum-theory fans, tip-speed cap, Mach fade 0.85-1.0, caloric burned (2.5e15 J/kg). Tilting nacelles at 8 deg/s; puffers past 30 deg tilt. Hover reuses `surface.ts guideHoverTo` with the fans' axis as the "nose" (`thrustAttitude`).
+- Console hooks `space.wings` (`src/wingtest.ts`, grey placeholder, not saved): `envelope(body)`, `levels(body)`, `drop(body, km, ms, {heading, hold, lat, lon, flap})`, `state()`, `hold({km, ms, heading})`, `hands({elev, ail, rud, throttle, tilt, flap})`, `kick(degS, axis)`, `hover(east, north, up)`, `coord(on)`, `remove()`, `craft()`.
+
+**Measured against the plan** (tests `wing.test.ts`, `wingflight.test.ts`): stall clean/flaps and best-L/D speeds within 2% of 3.3 on every world listed; hover T/W 1.50, 0.85, 1.33, 18.7, 3.2, 1.64, 0.99 as 3.3; shaft efficiency Earth 35.7%, Venus 27.4%, Titan 39.2%, Uranus 40.9%; holds 10 min on Earth, Titan and Venus within 0.01 m; full back stick stalls her, a wing drops into a spin, centred controls at idle recover in about 10 s for 820 m; hover 60 m across on Earth and Titan ends within 0.3 m. Cost about 13 µs a free step on desktop (plan guessed 2-3): x100 is about 0.7 ms a frame.
+
+**Where the plan was wrong or changed**
+
+- Top speeds (fans forward, full power) come out lower than 3.3 says: Earth 0 km 263 m/s (plan 291), Earth 8 km 262 (282), Venus 54 km 225 (240), Titan 0 km 163 (171), Titan 40 km 151 (170), Uranus 3 bar 367 (369), Saturn 5 bar 420 (423). Power, not drag rise, sets them low down.
+- Jupiter is **not** "past her limit in level flight": 2.3 g is inside the 3.8 g limit (manoeuvre margin 1.65). It is unflyable because the air is too thin for her above her 5 bar rating (stall 212 m/s with flaps at 1 bar; about 120 m/s at 5 bar). The gig needs a hull rating (`crushBar` 5, assumed) or the envelope finds flyable air at 20 bar.
+- Venus: flyable from her 5 bar rating (36.7 km, 460 K) up to 61.5 km; the reference level is 36.7 km with hover T/W 2.2. An inlet air limit of 500 K (`maxAirT`, assumed) keeps her off the hot ground.
+- The nacelle pivot had to come down near the centre of mass (0.4 m above it): at 1.2 m full thrust out-pitched the tail and she could not recover from a spin.
+- The fuselage's cross-flow is spread along its length (6 stations): without it there is no spin damping and she tumbled.
+- Generated thick-air worlds (my sample of 200): 100% flyable, 83% hover at T/W 1.3 (plan: 98% and 63% at 1.15, on a different sample).
+- Not modelled yet: alpha-dot damping (tail downwash lag), ground effect, vortex-ring state (sinking into her own jet takes inflow 0), Mach effect on CLmax.
 
 ## Stages
 

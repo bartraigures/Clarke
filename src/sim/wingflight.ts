@@ -664,6 +664,7 @@ export function wingPlace(c: WingCraft, t: number, out: Vec3 = vec3()): Vec3 {
 // =====================================================================
 
 export interface DropOpts {
+  /** Over this ground point, deg. */
   lat?: number;
   lon?: number;
   /** Height over the mean radius (a giant's 1 bar level), m. */
