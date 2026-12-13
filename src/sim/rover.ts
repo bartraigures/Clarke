@@ -107,7 +107,7 @@ export interface RoverClass {
   cdA: number;
   /** Price new, credits. */
   price: number;
-  /** Her model drawn at this scale of the light rover's (render/ships/rover.ts is built to the light rover's figures). */
+  /** Her model is built in her metres over this and drawn scaled up by it (render/ships/rover.ts: each class has its own design; both share the light rover's wheel layout in model units). */
   modelScale: number;
 }
 

@@ -93,7 +93,7 @@ import {
   GRIP, ROVER_CLASSES, advanceRover, brakingDistance, climbLimit, crestSpeed, driveTo, energyShare, isRoverClass, levelRange, roverMass, speedOf, tipSlope, tripSpeed,
   type RoverClassId, type RoverEnv, type RoverInput, type RoverState,
 } from './sim/rover';
-import { ROVER_WHEELS, buildRover, poseRover, setRoverDetail } from './render/ships/rover';
+import { buildRover, poseRover, roverModelClass, roverWheels, setRoverDetail } from './render/ships/rover';
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
 import { FLAP_MAX, setEngineCovers, setFlap, setLighterLegs } from './render/ships/airlander';
@@ -6306,12 +6306,14 @@ function syncRovers(): void {
     if (!s || !b) continue;
     let rv = roverViews.get(u.id);
     if (!rv) {
-      rv = roverSpare.pop();
+      // A spare model of her class (each class has its own design).
+      const k = roverSpare.findIndex((r) => roverModelClass(r.view.object) === u.cls);
+      rv = k >= 0 ? roverSpare.splice(k, 1)[0] : undefined;
       if (rv) { rv.view.object.visible = true; rv.view.object.scale.setScalar(ROVER_CLASSES[u.cls].modelScale); }
       else {
         const target: Target = { name: u.name, kind: 'ship', radius: 6, pos: vec3(), body: null };
-        const object = buildRover();
-        object.scale.setScalar(ROVER_CLASSES[u.cls].modelScale); // the heavy rover: the light one's design, bigger
+        const object = buildRover(u.cls);
+        object.scale.setScalar(ROVER_CLASSES[u.cls].modelScale); // each model is built in her class's metres over modelScale
         scene.add(object);
         const label = makeLabel(u.name, 'ship');
         label.addEventListener('click', () => setFocus(target));
@@ -6355,11 +6357,11 @@ function placeRover(model: THREE.Object3D, tg: Target, b: Body, s: RoverState): 
   const rise: number[] = [];
   const R = s.r, kN = 180 / (Math.PI * R), kE = kN / Math.max(1e-6, Math.cos((s.lat * Math.PI) / 180));
   const grade = Math.tan(s.pitch), cross = Math.tan(s.roll);
-  for (const w of ROVER_WHEELS) {
+  for (const w of roverWheels(s.cls)) {
     if (!g || !s.onGround || s.tipped) { rise.push(-ROVER_CLASSES[s.cls].travel / ROVER_CLASSES[s.cls].modelScale); continue; }
     const k = ROVER_CLASSES[s.cls].modelScale, wx = w.x * k, wy = w.y * k;
     const e = wx * sh - wy * ch, n = wx * ch + wy * sh;
-    rise.push((g(s.lat + n * kN, s.lon + e * kE, s.r + 2) - (s.r + wx * grade - wy * cross)) / k); // in the model's own (light rover's) units
+    rise.push((g(s.lat + n * kN, s.lon + e * kE, s.r + 2) - (s.r + wx * grade - wy * cross)) / k); // in the model's own units
   }
   poseRover(model, { steer: s.steer, spin: s.spin, rise });
 }
