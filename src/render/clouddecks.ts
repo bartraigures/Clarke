@@ -20,7 +20,7 @@
 // at most half the screen, five octaves of value noise and one table fetch a
 // pixel. About 3 half-screens of overdraw: CHECK in a browser (space.fx.timings).
 import * as THREE from 'three/webgpu';
-import { dot, exp, float, floor, fract, length, mix, mod, positionLocal, positionWorld, smoothstep, uniform, vec2, vec3, vec4 } from 'three/tsl';
+import { clamp, dot, exp, float, floor, fract, length, mix, positionLocal, positionWorld, smoothstep, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import { airOf, zonalWind, type CloudLayer } from '../sim/aero';
 import { enu, fixedToInertial, inertialToFixed, latLon } from '../sim/surface';
 import type { Body } from '../sim/system';
@@ -41,12 +41,18 @@ export const DECK_SHEETS = {
   /** The noise repeats every this many coarse cells (so the offset stays small in single precision). */
   period: 64,
   /** The sheets fade into the sky table between these fractions of their reach. */
-  fade: [0.3, 1] as [number, number],
+  fade: [0.25, 0.95] as [number, number],
   /** Reach: at most this, m, and at most this share of the distance to the horizon (sheets below). */
   reach: 700e3,
   horizonShare: 0.85,
   /** Shade of each sheet: [dark, light] (a mean near 1 keeps the sky table's mean). */
-  shades: [[0.72, 1.22], [0.66, 0.98], [0.56, 0.84]] as [number, number][],
+  shades: [[0.42, 1.45], [0.36, 0.78], [0.26, 0.58]] as [number, number][],
+  /** Gain of the relief term (the noise's slope towards the light). */
+  relief: 7,
+  /** The floor's colour against the sky's own (saturation), the ceiling's (paler) and its brightness. */
+  floorSaturation: 1.35,
+  ceilingSaturation: 0.45,
+  ceilingGain: 1.12,
   /** Cover of the broken face: the noise level where the face starts, and where it is whole. */
   cover: [0.38, 0.6] as [number, number],
   /** Only drawn while the eye is within this far, m, under the top of the highest real deck (above it the globe's own picture shows). */
@@ -91,7 +97,8 @@ const hashN = (p: N2) => {
 };
 const noiseP = (p: N2, per: number) => {
   const i = floor(p), f = fract(p), u = f.mul(f).mul(f.mul(-2).add(3));
-  const w = (q: N2) => hashN(mod(q, float(per)));
+  // (Wrapped by hand: mod of a vector by a scalar is spelled differently by WGSL and GLSL.)
+  const w = (q: N2) => hashN(q.sub(floor(q.div(per)).mul(per)) as N2);
   const a = w(i), b = w(i.add(vec2(1, 0))), c = w(i.add(vec2(0, 1))), d = w(i.add(vec2(1, 1)));
   return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 };
@@ -131,6 +138,8 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
   const sheets: Sheet[] = [];
   // Her local east and north in system axes (shared by every sheet).
   const uE = uniform(new THREE.Vector3(1, 0, 0)), uN = uniform(new THREE.Vector3(0, 1, 0));
+  // The brightest part of the sky's bearing in the east-north plane (unit; zero with the sun down), and debug (0 or 1).
+  const uSunH = uniform(new THREE.Vector2(0, 0)), uDebug = uniform(0);
   const make = (below: boolean, k: number): Sheet => {
     const uOff = uniform(new THREE.Vector2()), uInvR = uniform(0), uReach = uniform(1), uFlash = uniform(new THREE.Vector4(0, 0, 1, 0)), uFlashLight = uniform(0);
     const mat = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, depthTest: true, side: THREE.DoubleSide, fog: false });
@@ -145,20 +154,31 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
     const n = fbm(pat, octaves, S.period);
     const d = length(xy).div(uReach);
     const fade = float(1).sub(smoothstep(S.fade[0], S.fade[1], d));
+    // Billows: sharpened, so tops and hollows read apart. Seen from below, a deck's base is brighter where it is
+    // thinner (less cloud between her and the light): the shade turns over.
+    const tn = smoothstep(0.28, 0.72, n);
+    const t = below ? tn : float(1).sub(tn);
     const [lo, hi] = S.shades[k];
-    // Seen from below a deck's base is brighter where it is thinner (less cloud between her and the light): the shade turns over.
-    const t = below ? n : float(1).sub(n);
-    const shade = mix(float(lo), float(hi), t);
+    // Relief: the slope towards the brightest part of the sky (the sun's bearing; overhead with the sun down) lights
+    // the sides of the billows that face it and shades the others (the noise again a little way towards it, 3 octaves).
+    const n2 = fbm(pat.add(vec2(uSunH).mul(0.05)), 3, S.period);
+    const relief = clamp(n.sub(n2).mul(S.relief).add(0.5), 0, 1);
+    const shade = mix(float(lo), float(hi), t).mul(mix(float(1), relief.mul(0.9).add(0.55), below ? 1 : 0.5));
     // The face: broken by the cover; the deeper sheets whole.
     const cover = k === 0 ? smoothstep(S.cover[0], S.cover[1], n) : float(1);
     const sky = skyAt(pw.normalize() as N3);
-    // Away from the eye the shade melts into the table's own light (its mean), and the sheet into the sky.
-    const col = sky.mul(mix(float(1), shade, fade));
+    // The decks' own colour: the sky's light along the view, the floor's tan deepened, the ceiling's paled to white-grey.
+    const lum = dot(sky, vec3(0.2126, 0.7152, 0.0722));
+    const tint = mix(vec3(lum), sky, below ? S.floorSaturation : S.ceilingSaturation).mul(below ? 1 : S.ceilingGain);
+    // Away from the eye the shade melts into the table's own light, and the sheet into the sky (the haze of the gap).
+    const col = mix(sky, tint.mul(shade), fade);
     // Lightning under the deck: a glow spreading through it, brightest on the deeper sheets.
     const fd = xy.sub(vec2(uFlash.x, uFlash.y));
     const glow = exp(dot(fd, fd).div(uFlash.z.mul(uFlash.z)).negate()).mul(uFlash.w).mul(uFlashLight).mul(k === 0 ? 0.55 : 1);
-    mat.colorNode = vec4(col.add(vec3(0.78, 0.84, 1).mul(glow)), 1);
-    mat.opacityNode = cover.mul(fade);
+    const lit = col.add(vec3(0.78, 0.84, 1).mul(glow));
+    // Debug (space.air.decks('debug')): every sheet solid magenta, so one picture shows where they are drawn.
+    mat.colorNode = vec4(mix(lit, vec3(1.5, 0, 1.5), uDebug), 1);
+    mat.opacityNode = mix(cover.mul(fade), float(1), uDebug);
     const mesh = new THREE.Mesh(geo, mat);
     mesh.name = `cloud-sheet-${below ? 'below' : 'above'}-${k}`;
     mesh.frustumCulled = false;
@@ -176,11 +196,17 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
   const state = {
     enabled: true,
     lightning: true,
-    last: { drawn: 0, below: null as string | null, above: null as string | null, flash: 0, ms: 0 },
+    debugOn: false,
+    /** Paint every drawn sheet solid magenta (true) or as it is (false). */
+    debug(on: boolean) {
+      state.debugOn = on;
+      uDebug.value = on ? 1 : 0;
+    },
+    last: { drawn: 0, below: null as string | null, above: null as string | null, flash: 0, ms: 0, sheets: [] as { name: string; heightKm: number; reachKm: number }[] },
     /** Hide every sheet. */
     off() {
       for (const s of sheets) s.mesh.visible = false;
-      state.last = { drawn: 0, below: null, above: null, flash: 0, ms: state.last.ms };
+      state.last = { drawn: 0, below: null, above: null, flash: 0, ms: state.last.ms, sheets: [] };
     },
     /**
      * Each frame while the air's sky is drawn: the sky `s` (heights over its
@@ -188,7 +214,7 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
      * it, the body (sim) and time `t`, the eye relative to the body's centre
      * (m, system axes), the day sky's level in drawn units (for the lightning).
      */
-    update(s: SkyGas, R: number, h: number, body: Body, t: number, rel: { x: number; y: number; z: number }, dayLevel: number) {
+    update(s: SkyGas, R: number, h: number, body: Body, t: number, rel: { x: number; y: number; z: number }, dayLevel: number, sunDir: { x: number; y: number; z: number } = { x: 0, y: 0, z: 1 }) {
       const t0 = performance.now();
       const dt = Math.min(0.1, (t0 - last) / 1000);
       last = t0;
@@ -233,6 +259,15 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
       // A few strokes a flash: bright pulses with a decaying flicker between.
       const fl = flash.left > 0 ? Math.max(0, Math.sin((flash.t / (flash.t + flash.left)) * Math.PI * flash.pulses)) ** 2 * (0.4 + 0.6 * Math.random()) : 0;
       let drawn = 0;
+      const info: { name: string; heightKm: number; reachKm: number }[] = [];
+      // The light's bearing: the sun's, in her east-north plane (overhead when it is down: no slope lit).
+      {
+        const sd = sunDir;
+        const se = sd.x * E.x + sd.y * E.y + sd.z * E.z, sn = sd.x * Nn.x + sd.y * Nn.y + sd.z * Nn.z, su = sd.x * U.x + sd.y * U.y + sd.z * U.z;
+        const l = Math.hypot(se, sn);
+        if (su > -0.05 && l > 1e-6) uSunH.value.set(se / l, sn / l);
+        else uSunH.value.set(0, 0);
+      }
       for (const sh of sheets) {
         const deck = sh.below ? below : above;
         const frac = S.depths[sh.k];
@@ -256,8 +291,9 @@ export function createDeckSheets(scene: THREE.Scene, skyAt: (dir: N3) => N3) {
         sh.mesh.matrixWorldNeedsUpdate = true;
         sh.mesh.visible = true;
         drawn++;
+        info.push({ name: sh.mesh.name, heightKm: dz / 1e3, reachKm: reach / 1e3 });
       }
-      state.last = { drawn, below: below?.name ?? null, above: above?.name ?? null, flash: fl, ms: performance.now() - t0 };
+      state.last = { drawn, below: below?.name ?? null, above: above?.name ?? null, flash: fl, ms: performance.now() - t0, sheets: info };
     },
   };
   return state;

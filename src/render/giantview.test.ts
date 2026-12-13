@@ -13,6 +13,7 @@ import { airOf } from '../sim/aero';
 import { heightOfBar } from '../sim/giant';
 import { deckGround, eyeFloor, floatsIn, sizeOf } from '../sim/aerostat';
 import { createAirSky, fogSigma, skyOf } from './airsky';
+import { createSkyVeil } from './skyveil';
 
 const floats = floatsIn(SOL, SOL_FLOATS, (rating) => Object.values(SHIP_CLASSES).filter((c) => c.airRating === rating && c.fixedThrust).map((c) => sizeOf(c, c.name)));
 const wf = floats.find((f) => f.def.id === 'weatherfloat')!;
@@ -84,5 +85,19 @@ describe("inside a giant's air: nothing in front of the scene", () => {
       expect(m.depthTest, o.name).toBe(true);
     }
     expect(s.floor).toBeLessThan(0);
+  });
+
+  it('the stars: none through the ammonia deck overhead at 1.2 bar (the veil measured over the spheroid where she is)', () => {
+    const veil = createSkyVeil();
+    const r = jupiter.radius + heightOfBar(airOf(jupiter)!, 1.2);
+    // At the equator (Jupiter is oblate: from the polar radius she was 4,700 km up and saw every star).
+    veil.update({ def: jupiter, rel: { x: -r, y: 0, z: 0 } });
+    const up = veil.transmit({ x: 1, y: 0, z: 0 });
+    console.log(`1.2 bar: stars overhead let through ${up.map((x) => x.toExponential(1)).join(', ')}; eye ${(veil.h / 1e3).toFixed(1)} km over the sky's floor`);
+    expect(Math.max(...up)).toBeLessThan(0.01);
+    expect(veil.h / 1e3).toBeLessThan(100);
+    // From orbit, 2,000 km over the cloud tops: the stars over her show.
+    veil.update({ def: jupiter, rel: { x: -(jupiter.radius + 2e6), y: 0, z: 0 } });
+    expect(Math.min(...veil.transmit({ x: 1, y: 0, z: 0 }))).toBeGreaterThan(0.9);
   });
 });

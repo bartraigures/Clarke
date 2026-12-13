@@ -719,7 +719,7 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
           state.last = { body: body.def.id, heightKm: h / 1e3, zenith: z, stars: starsLeft, drawn, lutMs: state.last.lutMs, muSun: muS, gain: uGain.value, cloud };
           // The decks round her as sheets with depth (a sim Body and the time given: main.ts).
           if (sunLevel > 0) dayRef = state.gain * sunLevel;
-          if (t !== undefined && 'parent' in body && s.clouds.length) sheets.update(s, R, hh, body as unknown as Body, t, { x: dx, y: dy, z: dz }, 0.5 * dayRef);
+          if (t !== undefined && 'parent' in body && s.clouds.length) sheets.update(s, R, hh, body as unknown as Body, t, { x: dx, y: dy, z: dz }, 0.5 * dayRef, uSun.value);
           else sheets.off();
         }
       }
