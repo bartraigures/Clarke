@@ -547,7 +547,9 @@ export class SurfacePilot {
       const exit = deck && lvl ? (body.def.mu / groundRadius ** 2) * ((deck.deckRadius + deck.approach.out) / 10 + 20) : 0;
       const need = exit + (deep ? deepClimbNeed(body, ship.aero.noseSub / (2 * ship.airMass), body.def.radius + h)
         : fliesEntry(body, ship) ? 1.25 * Math.sqrt(body.def.mu / (body.def.radius + h)) + 100 : ascentNeed(body, h));
-      if (ship.dvLeft < need) throw new Error(`Not enough propellant to reach orbit: the climb takes about ${kms(need)}${deep ? ` (${body.def.name}'s deep air: a slow climb through it, drag and gravity both)` : ''}, she has ${kms(ship.dvLeft)}. Refuel here first (b), if there is a base`);
+      // Two places when one would show the same figure twice (9.6 against 9.6 at Venus's deck).
+      const fine = kms(need) === kms(ship.dvLeft) ? (v: number) => `${(v / 1e3).toFixed(2)} km/s` : kms;
+      if (ship.dvLeft < need) throw new Error(`Not enough propellant to reach orbit: the climb takes about ${fine(need)}${deep ? ` (${body.def.name}'s deep air: a slow climb through it, drag and gravity both)` : ''}, she has ${fine(ship.dvLeft)}. Refuel here first (b), if there is a base`);
     } else {
       const ground = ship.groundOf(body);
       const R = body.def.radius;

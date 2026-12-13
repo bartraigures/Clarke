@@ -2330,9 +2330,7 @@ const plan = createPlanPanel(ship, {
   status: () => (cross.ship ? cross.status : surface ? surface.status : pairPilot ? pairPilot.status : ringPilot ? ringPilot.status : auto.status),
   // The landing buttons: from any orbit low enough for the descent autopilot (600 km, sim/surfacepilot.ts), not only
   // once the surface readout comes on at 100 km. If the orbit is too lopsided, the pilot says what it needs.
-  nearSurface: () => !!sread || !!ship.landed
-    || (!cross.ship && !ship.docked && !ship.crashed && !!groundFor(ship.parent)
-      && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - ship.parent.def.radius < 600e3),
+  nearSurface: () => nearGround(),
   landing: (what) => void (what === 'pad' ? landAtPad() : what === 'here' ? landHere() : climbToOrbit()),
   grapple: () => {
     if (ship.clampedTo) return 'release';
@@ -2535,6 +2533,16 @@ const touchUi = touchOn
 // On a phone the autopilot panel would cover most of the view: it starts tucked away (the Autopilot button shows it).
 if (touchOn && innerWidth < 700) document.body.classList.add('planhidden');
 let controlsAt = -Infinity;
+/**
+ * The landing buttons (1 pad, 2 here, 3 climb to orbit), on the plan panel and the touch strip alike: from any
+ * orbit low enough for the descent autopilot (600 km, sim/surfacepilot.ts), not only once the surface readout
+ * comes on at 100 km; so a climb stopped above that height (out of Venus's air, say) can be taken up again.
+ */
+function nearGround(): boolean {
+  return !!sread || !!ship.landed
+    || (!cross.ship && !ship.docked && !ship.crashed && !!groundFor(surfOf(ship.parent))
+      && Math.hypot(ship.r.x, ship.r.y, ship.r.z) - ship.parent.def.radius < 600e3);
+}
 /** What she is doing, for the controls popup's order and the touch buttons (ui/controlsdata.ts). */
 function controlContext(): ControlContext {
   const ap = ship.docked || ship.landed || cross.ship ? null : nearStation();
@@ -2542,7 +2550,7 @@ function controlContext(): ControlContext {
     mapOpen: starMap.open,
     docked: !!ship.docked,
     landed: !!ship.landed || !!ship.habLanded,
-    nearSurface: !!sread || !!ship.habitat,
+    nearSurface: nearGround() || !!ship.habitat,
     surfacePilot: !!surface || !!habPilot,
     nearStation: !!ap && ap.range <= 20e3,
     docking: !!docking,
@@ -4793,7 +4801,9 @@ function airTick(): void {
   // Out of the air again: time warp stops (as on docking), so one aerobraking pass is not followed by more unseen.
   if (ship.airNow && !airWas) airWas = { body: ship.parent.def.name, apo: ship.el.e < 1 ? ship.el.a * (1 + ship.el.e) : Infinity };
   else if (!ship.airNow && airWas) {
-    if (!ship.crashed && !ship.landed && ship.parent.def.name === airWas.body) {
+    // Not while an autopilot is flying her up or down: the climb carries on to its orbit (the owner, at Venus,
+    // took the stop and the aerobraking note for the end of the climb).
+    if (!ship.crashed && !ship.landed && !surface && ship.parent.def.name === airWas.body) {
       state.warp = 0;
       const apo = ship.el.e < 1 ? ship.el.a * (1 + ship.el.e) : Infinity;
       const R = ship.parent.def.radius;
