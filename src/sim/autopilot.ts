@@ -16,12 +16,14 @@ import { lambert } from './lambert';
 import { airTopRadius } from './aero';
 import { airDip, airDipText, airMargin, airSafeRadius } from './airsafe';
 import { lowestHeight } from './spheroid';
+import { lowestOrbit, lowestOrbitRadius } from './loworbit';
 import {
   exitFrame, flyBurn, ignitionTime, nodeFromDeltaV, nodeMagnitude, predictFrom, simulateBurn,
   type FlightState, type ManeuverNode, type Patch, type Ship,
 } from './ship';
 import { isUnbound, isVisitor, VISITOR_STANDOFF } from './rama';
 import type { Body } from './system';
+import type { BodyDef } from './sol';
 
 /**
  * fast: burn continuously, flip half way, brake into orbit (days, heavy on propellant).
@@ -61,6 +63,13 @@ export const parkingRadius = (b: Body) => {
   const base = Math.min(b.def.radius * 1.1 + 100e3, Math.max(0.3 * b.soi, 1.06 * b.def.radius));
   return top > 0 ? Math.max(base, top + Math.max(airMargin(b.def), 50e3, 0.02 * b.def.radius)) : base;
 };
+
+/**
+ * Below this height a path counts as hitting the body: 2% of its radius, or
+ * nine tenths of the lowest safe orbit (loworbit.ts) where that is lower (the
+ * Moon: an arrival asked at its lowest safe 20 km must not count as a hit).
+ */
+const hitHeight = (def: BodyDef) => Math.min(0.02 * def.radius, 0.9 * lowestOrbit(def).height);
 
 /** How the player wants to end up at the destination. */
 export interface Arrival {
@@ -387,7 +396,7 @@ function aimTransfer(
       if (Math.abs(rp / rpWant - 1) < 0.02 && !(rp < safe)) break;
       b *= impactParameter(rpWant, speed, G.def.mu) / impactParameter(rp, speed, G.def.mu);
     }
-    if (!best || lowestHeight(G.def, best.el, G.def.mu) < G.def.radius * 0.02 || Math.abs(periapsis(best.el) / rpWant - 1) > 0.25) return null;
+    if (!best || lowestHeight(G.def, best.el, G.def.mu) < hitHeight(G.def) || Math.abs(periapsis(best.el) / rpWant - 1) > 0.25) return null;
     const nodes = [best.node, circulariseAtPeriapsis(G, best.el, -Infinity)!];
     if (!(safe > 0)) return nodes;
     const dip = airDip(predictFrom(start, nodes, accel).filter((p) => p.parent === G), { margin: 0.5 });
@@ -661,7 +670,7 @@ function planDescent(ship: Ship): LegPlan {
 /** Ship is passing through, or in a lopsided orbit: brake into a circle at periapsis. */
 function planCapture(ship: Ship): LegPlan {
   const P = ship.parent;
-  if (lowestHeight(P.def, ship.el, P.def.mu) < P.def.radius * 0.02) return failed(`Trajectory hits ${P.def.name}`); // over a spheroid for an oblate body (spheroid.ts)
+  if (lowestHeight(P.def, ship.el, P.def.mu) < hitHeight(P.def)) return failed(`Trajectory hits ${P.def.name}`); // over a spheroid for an oblate body (spheroid.ts)
   const node = circulariseAtPeriapsis(P, ship.el, ship.t + 30) ?? brakeIntoCircleNow(P, ship);
   if (!node) return failed(`Already past closest approach to ${P.def.name}`);
   return planned(`Capturing at ${P.def.name}: burn in ${fmtT(node.t - ship.t)}, ${fmtV(nodeMagnitude(node))}`, [node]);
@@ -1067,9 +1076,9 @@ function planLegRaw(ship: Ship, target: Body, mode: PlanMode, arrival?: Arrival)
   timeCost = arrival?.timeCost ?? 1;
   if (arrival?.altitude !== undefined && target.soi > 0) {
     const R = target.def.radius;
-    // Keep the whole orbit above the surface and well inside the body's sphere of influence.
-    // ... and above its air, with the margin (airsafe.ts).
-    const rp = Math.min(Math.max(R + arrival.altitude, R * 1.02, airSafeRadius(target.def)), Math.max(0.4 * target.soi, R * 1.06));
+    // Keep the whole orbit above the peaks and the air (loworbit.ts lowestOrbit: the plan
+    // panel's "lowest" figure) and well inside the body's sphere of influence.
+    const rp = Math.min(Math.max(R + arrival.altitude, lowestOrbitRadius(target.def)), Math.max(0.4 * target.soi, R * 1.06));
     const ra = Math.min(Math.max(R + (arrival.apoapsis ?? 0), rp), Math.max(0.7 * target.soi, rp));
     wanted = { body: target, rp, ra };
   }

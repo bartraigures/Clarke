@@ -380,3 +380,51 @@ describe('a save made on the deck', () => {
   }, 60000);
 });
 
+
+describe('a landing that would hover a world away', () => {
+  it('low in the air thousands of km from the station: refused, not flown (tanks kept)', () => {
+    const { venus, f, deck, ground } = setup();
+    const site = f.levels[0].site;
+    // A pilot as it stands once its entry has ended (the airbrake), taken from a real start.
+    const start = inOrbit();
+    const snap = { ...SurfacePilot.land(start.ship, start.deck, { kind: 'pad', site: site.id, pad: '1' }).snapshot(), phase: 'airbrake' as const };
+    // She, though, is 600 m over Venus 50 degrees from the station, at rest against the ground.
+    const fr = pointFrame(deck, f.site.lat - 50, f.site.lon, venus.def.radius + 600, T0);
+    const r = fr.origin, v = cross(fr.w, r);
+    const ship = new Ship(venus, elementsFromState(r, v, venus.def.mu, T0), T0);
+    fitClass(ship, SHIP_CLASSES.lighter);
+    ship.q = qFromAxes(fr.up, fr.east, fr.north);
+    hook(ship, venus, deck, ground);
+    ship.setFree(true);
+    // Started afresh from there: refused at once.
+    expect(() => SurfacePilot.land(ship, deck, { kind: 'pad', site: site.id, pad: '1' })).toThrow(/too far/);
+    // Carried on from there (a save, or an entry that came down far short): it gives up, saying why, and spends nothing on it.
+    const dv0 = ship.dvLeft;
+    const p = SurfacePilot.restore(ship, deck, snap);
+    for (let k = 0; k < 20 && !p.done; k++) p.flyTo(ship.t + 1);
+    expect(p.done).toBe(true);
+    expect(p.failed).toMatch(/too far to hover there.*Climb to orbit first/);
+    expect(dv0 - ship.dvLeft).toBeLessThan(50);
+  }, 60000);
+
+  it('restored on its side approach (a hover path) far from the stack: the same', () => {
+    const { venus, f, deck, ground } = setup();
+    const site = f.levels[0].site;
+    const start = inOrbit();
+    const snap0 = SurfacePilot.land(start.ship, start.deck, { kind: 'pad', site: site.id, pad: '1' }).snapshot();
+    const snap = { ...snap0, phase: 'slide' as const, path: { pts: [{ x: 300, y: 0, z: 600, tol: 40 }, { x: 300, y: 0, z: 20, tol: 8 }, { x: 0, y: 0, z: 20, tol: 3 }], i: 0, then: 'terminal' as const } };
+    const fr = pointFrame(deck, f.site.lat + 40, f.site.lon + 20, venus.def.radius + 600, T0);
+    const r = fr.origin, v = cross(fr.w, r);
+    const ship = new Ship(venus, elementsFromState(r, v, venus.def.mu, T0), T0);
+    fitClass(ship, SHIP_CLASSES.lighter);
+    ship.q = qFromAxes(fr.up, fr.east, fr.north);
+    hook(ship, venus, deck, ground);
+    ship.setFree(true);
+    const dv0 = ship.dvLeft;
+    const p = SurfacePilot.restore(ship, deck, snap);
+    p.flyTo(ship.t + 1);
+    expect(p.done).toBe(true);
+    expect(p.failed).toMatch(/km from .*too far to hover there/);
+    expect(dv0 - ship.dvLeft).toBeLessThan(50);
+  }, 60000);
+});
