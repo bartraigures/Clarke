@@ -18,11 +18,26 @@
 // or the sky is switched off. The stars are dimmed by the zenith's
 // brightness (render/sky.ts material opacity).
 //
-// Winds, clouds and multiple scattering proper are not modelled. CHECK in a
+// CLOUD DECKS (any world whose air record has them: sim/aero.ts CloudLayer,
+// Venus's from the Pioneer Venus figures, generated hot worlds' by rule):
+// along each view the deck's optical depth (exact chords through its shell,
+// sim/clouds.ts slantDepth) hides what lies beyond it, Beer-Lambert, and puts
+// in its place the deck's own diffuse light (two-stream, sim/clouds.ts
+// columnField): from inside or under a deck an overcast sky lit by the
+// sunlight it lets through, its brightness and tint following the sun's
+// height; from above, the bright cloud tops below. The sunlight reaching the
+// clear air is dimmed by the cloud on the way to the sun. The fog inside a
+// deck (scene fog: everything drawn is mixed into the deck's light by
+// exp(-sigma d)) and the stars' transmission (render/sky.ts, starVeil) come
+// from the same figures. The diffuse light is drawn in the units the scene's
+// lit surfaces are (LIGHT_UNIT), so a white panel in the fog matches the fog.
+//
+// Winds and multiple scattering in the clear air are not modelled. CHECK in a
 // browser: the overall gain against the auto exposure (airSky.gain).
 import * as THREE from 'three/webgpu';
-import { acos, asin, clamp as clampN, dot, float, length, max, min, normalize, positionWorld, sqrt, texture, uniform, vec2, vec3, vec4 } from 'three/tsl';
-import { airOf, density, pressure, type Air, type Gas } from '../sim/aero';
+import { Fn, acos, asin, clamp as clampN, dot, exp, float, length, max, min, mix, normalize, output, positionView, positionWorld, sqrt, texture, uniform, vec2, vec3, vec4 } from 'three/tsl';
+import { airOf, density, pressure, type Air, type CloudLayer, type Gas } from '../sim/aero';
+import { columnField, combine, diffuseRadiance, extinctionAt, horizonMu, slantDepth, type Field, type Part, type RGB } from '../sim/clouds';
 import { worldOf } from '../sim/worldground';
 import { temperatureColour } from '../sim/stars';
 import type { BodyDef } from '../sim/sol';
@@ -44,7 +59,24 @@ export interface SkyGas {
   sun: [number, number, number];
   /** What the haze is ('dust', 'organic', 'cloud', 'aerosol'), for readouts and tests. */
   kind: HazeKind;
+  /** The air record's cloud decks (sim/aero.ts CloudLayer; empty for none). */
+  clouds: CloudLayer[];
+  /** The ground's albedo under the air (for the light thrown back up into a deck). */
+  groundAlbedo: number;
+  /** The air record itself (its pressure gives the gas column over any height). */
+  air?: Air;
 }
+
+/** The scene's sunlight intensity for full sunlight (main.ts sunLight): a white Lambert panel facing the sun draws at LIGHT_UNIT / pi. */
+export const LIGHT_UNIT = 3.2;
+/** The sky's default gain (airSky.gain). */
+export const SKY_GAIN = 1.2;
+/** The decks' diffuse light is drawn in lit-surface units: LIGHT_UNIT over the sky's gain (the table is multiplied by the gain). */
+export const DIFFUSE_GAIN = LIGHT_UNIT / SKY_GAIN;
+/** Residual vertical optical depth of the exponential haze on a world whose clouds are decks (the decks carry the rest). */
+const DECK_HAZE_TAU = 0.3;
+/** The ground's albedo under an air, for light thrown back into its clouds (a typical rocky surface). */
+const GROUND_ALBEDO = 0.15;
 
 /** Earth's Rayleigh coefficients at sea level, /m (680, 550, 440 nm). */
 const EARTH_RAYLEIGH: [number, number, number] = [5.8e-6, 13.5e-6, 33.1e-6];
@@ -72,6 +104,8 @@ const HAZES: Record<HazeKind, { tau: number; h: number; ext: [number, number, nu
  */
 export function hazeOf(def: BodyDef, air: Air): { kind: HazeKind; tau: number } {
   const p = pressure(air, 0), w = worldOf(def), T = w?.temp ?? 250;
+  // Clouds as decks in the air record (sim/aero.ts): only a thin haze besides them.
+  if (air.clouds?.length) return { kind: 'cloud', tau: DECK_HAZE_TAU };
   if (T > 500 && p > 1e6) return { kind: 'cloud', tau: HAZES.cloud.tau * Math.min(1, Math.sqrt(p / 9e6)) };
   if (air.gas === 'n2' && T < 150 && p > 1e4) return { kind: 'organic', tau: HAZES.organic.tau * Math.min(1, p / 1.5e5) };
   if (w?.type === 'desert') return { kind: 'dust', tau: HAZES.dust.tau };
@@ -113,6 +147,7 @@ function makeSky(def: BodyDef, starK: number): SkyGas | null {
   return {
     rayleigh: ray, hR: H, haze: K.ext.map((e) => (e * hz.tau) / hM) as [number, number, number], hM, albedo: K.albedo, g: K.g,
     ozone: air.gas === 'air' ? OZONE : [0, 0, 0], sun: starTint(starK), kind: hz.kind,
+    clouds: air.clouds ?? [], groundAlbedo: GROUND_ALBEDO, air,
   };
 }
 
@@ -158,7 +193,7 @@ function sunlit(s: SkyGas, c: number, R: number, h: number, mu: number, muSun: n
  * cos(zenith) `mu`, with the sun at cos(zenith) `muSun` and `cosTheta` the
  * cosine between the view and the sun. The same sum the shader does.
  */
-export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: number, cosTheta: number): [number, number, number] {
+export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: number, cosTheta: number, o: RadianceOpts = {}): [number, number, number] {
   const mv = Math.max(mu, -0.999);
   const mR = airMass(mv, h, s.hR, R), mM = airMass(mv, h, s.hM, R);
   const pR = 0.75 * (1 + cosTheta * cosTheta);
@@ -173,9 +208,112 @@ export function skyRadiance(s: SkyGas, R: number, h: number, mu: number, muSun: 
     // Light scattered more than once: a soft floor in thick air while the sun is up, lasting into twilight (the blue hour).
     const col = s.rayleigh[c] * s.hR * Math.exp(-h / s.hR) + s.haze[c] * s.hM * Math.exp(-h / s.hM);
     const multi = 0.25 * s.sun[c] * s.albedo[c] * Math.sqrt(Math.max(0, muSun + 0.1) / 1.1) * (1 - Math.exp(-col)) * Math.exp(-0.15 * col);
-    out[c] = sun * single + multi * (1 - Math.exp(-tv));
+    out[c] = (sun * single + multi * (1 - Math.exp(-tv))) * (o.below ?? 1);
+  }
+  if (s.clouds.length) {
+    // The decks: what lies beyond them along the view is hidden (and the clear air's sunlight dimmed by the cloud toward
+    // the sun); their own diffuse light shows in its place.
+    const cs = o.cloud ?? cloudSky(s, R, h, muSun);
+    const tc = slantDepth(s.clouds, R, h, mv, TMP);
+    for (let c = 0; c < 3; c++) {
+      const t = Math.exp(-tc[c]);
+      out[c] = out[c] * cs.sunVeil[c] * t + cs.gain * s.sun[c] * diffuseRadiance(cs.field[c], mv) * (1 - t);
+    }
   }
   return out;
+}
+const TMP: RGB = [0, 0, 0];
+
+/** skyRadiance's options: `below` dims the clear air's light (the LUT's rows under the horizon, drawn over by the ground); `cloud` the decks' figures (cloudSky) if already made. */
+export interface RadianceOpts { below?: number; cloud?: CloudSky }
+
+/** The decks' light round an eye: the diffuse field per channel, the direct sunlight's transmission through the cloud, the gain it is drawn at. */
+export interface CloudSky { field: [Field, Field, Field]; sunVeil: RGB; gain: number }
+
+/**
+ * The column above and below height h, one channel, as slabs cut at the
+ * layers' edges (clouds, Rayleigh gas by the air's own pressure, the
+ * exponential haze), for the two-stream field: above top first, below
+ * bottom first.
+ */
+export function columns(s: SkyGas, h: number, c: number): { above: Part[]; below: Part[] } {
+  const hh = Math.max(0, h);
+  const cuts = new Set<number>([0, hh, Infinity]);
+  for (const l of s.clouds) { cuts.add(l.base); cuts.add(l.top); }
+  const xs = [...cuts].sort((a, b) => a - b);
+  const p0 = s.air ? pressure(s.air, 0) : 1;
+  // Rayleigh column above a height: by the pressure there (column mass), else the sky's own exponential.
+  const rayAbove = (x: number) => (x === Infinity ? 0 : s.air ? (s.rayleigh[c] * s.hR * pressure(s.air, x)) / p0 : s.rayleigh[c] * s.hR * Math.exp(-x / s.hR));
+  const hazeAbove = (x: number) => (x === Infinity ? 0 : s.haze[c] * s.hM * Math.exp(-x / s.hM));
+  const above: Part[] = [], below: Part[] = [];
+  for (let i = 0; i + 1 < xs.length; i++) {
+    const x0 = xs[i], x1 = xs[i + 1];
+    const parts: Part[] = [
+      { tau: Math.max(0, rayAbove(x0) - rayAbove(x1)), omega: 1, g: 0 },
+      { tau: Math.max(0, hazeAbove(x0) - hazeAbove(x1)), omega: s.albedo[c], g: s.g },
+    ];
+    for (const l of s.clouds) {
+      const L = Math.min(x1, l.top) - Math.max(x0, l.base);
+      if (L > 0) parts.push({ tau: ((l.tau * l.ext[c]) / Math.max(1, l.top - l.base)) * L, omega: l.albedo[c], g: l.g });
+    }
+    (x0 >= hh ? above : below).push(combine(parts));
+  }
+  above.reverse();
+  return { above, below };
+}
+
+/** The decks' figures for an eye at height h with the sun at cos(zenith) muSun (sim/clouds.ts columnField per channel). */
+export function cloudSky(s: SkyGas, R: number, h: number, muSun: number, gain = DIFFUSE_GAIN): CloudSky {
+  const hh = Math.max(0, h);
+  const field = [0, 1, 2].map((c) => {
+    const { above, below } = columns(s, hh, c);
+    return columnField(above, below, muSun, s.groundAlbedo);
+  }) as [Field, Field, Field];
+  const t = slantDepth(s.clouds, R, hh, muSun);
+  const sunVeil: RGB = [Math.exp(-t[0]), Math.exp(-t[1]), Math.exp(-t[2])];
+  return { field, sunVeil, gain };
+}
+
+/**
+ * What is left of light from outside the air seen from height h at
+ * cos(zenith) mu (r, g, b): the Rayleigh gas, the haze and the decks along
+ * the line of sight, Beer-Lambert; 0 below the horizon (the ground). Null
+ * sky: an airless world (1 above the horizon). Starlight, the Sun's disc and
+ * the planets are dimmed by it.
+ */
+export function skyTransmission(s: SkyGas | null, R: number, h: number, mu: number, out: RGB = [0, 0, 0]): RGB {
+  const hh = Math.max(0, h);
+  if (mu < horizonMu(R, hh)) {
+    out[0] = out[1] = out[2] = 0;
+    return out;
+  }
+  if (!s) {
+    out[0] = out[1] = out[2] = 1;
+    return out;
+  }
+  const mR = airMass(mu, hh, s.hR, R), mM = airMass(mu, hh, s.hM, R);
+  const tc = slantDepth(s.clouds, R, hh, mu, out);
+  for (let c = 0; c < 3; c++) {
+    const t = s.rayleigh[c] * s.hR * mR + s.haze[c] * s.hM * mM + tc[c];
+    out[c] = Number.isFinite(t) ? Math.exp(-t) : 0;
+  }
+  return out;
+}
+
+/** Rows of the stars' transmission table (render/sky.ts): cos(zenith) from the horizon up, square-spaced so they crowd above the horizon. */
+export const VEIL_N = 128;
+/** Row v (0..1) of the transmission table to cos(zenith), for a horizon at muH. */
+export const veilMu = (v: number, muH: number): number => muH + (1 - muH) * v * v;
+
+/** Fill the transmission table (VEIL_N rows, RGBA) for an eye at height h over a world of radius R (sky null: airless). */
+export function fillVeil(s: SkyGas | null, R: number, h: number, out: Float32Array): void {
+  const muH = horizonMu(R, h), t: RGB = [0, 0, 0];
+  for (let i = 0; i < VEIL_N; i++) {
+    // Just above the horizon at the first row (the horizon itself is the ground).
+    const mu = Math.min(1, veilMu(i / (VEIL_N - 1), muH) + (i === 0 ? 1e-7 : 0));
+    skyTransmission(s, R, h, mu, t);
+    out[4 * i] = t[0]; out[4 * i + 1] = t[1]; out[4 * i + 2] = t[2]; out[4 * i + 3] = 1;
+  }
 }
 
 /**
@@ -199,6 +337,7 @@ export const lutRow = (mu: number): number => { const a = Math.asin(Math.max(-1,
  */
 export function fillSkyLut(s: SkyGas, R: number, h: number, muSun: number, out: Float32Array, rows0 = 0, rows1 = LUT_H): void {
   const sinS = Math.sqrt(Math.max(0, 1 - muSun * muSun));
+  const cloud = s.clouds.length ? cloudSky(s, R, h, muSun) : undefined;
   for (let j = rows0; j < rows1; j++) {
     const mu = Math.max(-0.999, Math.min(1, lutMu(j / (LUT_H - 1))));
     const sinV = Math.sqrt(Math.max(0, 1 - mu * mu));
@@ -207,9 +346,9 @@ export function fillSkyLut(s: SkyGas, R: number, h: number, muSun: number, out: 
     for (let i = 0; i < LUT_W; i++) {
       const phi = (i / (LUT_W - 1)) * Math.PI;
       const c = mu * muSun + sinV * sinS * Math.cos(phi);
-      const L = skyRadiance(s, R, h, mu, muSun, c);
+      const L = skyRadiance(s, R, h, mu, muSun, c, { below, cloud });
       const k = 4 * (j * LUT_W + i);
-      out[k] = L[0] * below; out[k + 1] = L[1] * below; out[k + 2] = L[2] * below; out[k + 3] = 1;
+      out[k] = L[0]; out[k + 1] = L[1]; out[k + 2] = L[2]; out[k + 3] = 1;
     }
   }
 }
@@ -253,6 +392,18 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
   mesh.visible = false;
   scene.add(mesh);
 
+  // Fog inside a cloud deck, on everything drawn with fog on (the scene's fog node, there for good so that no shader
+  // changes on entering a cloud; sigma 0 everywhere else, which leaves every colour as it was). Beer-Lambert over the
+  // distance from the eye, into the deck's own light; additive glows are only dimmed.
+  const uFogSigma = uniform(new THREE.Vector3(0, 0, 0));
+  const uFogColour = uniform(new THREE.Vector3(0, 0, 0));
+  const fogNode = Fn((builder: { material?: THREE.Material }) => {
+    const T = exp(vec3(uFogSigma).mul(length(positionView)).negate());
+    if (builder.material?.blending === THREE.AdditiveBlending) return vec4(output.rgb.mul(T), output.a);
+    return vec4(mix(vec3(uFogColour), output.rgb, T), output.a);
+  })();
+  (scene as unknown as { fogNode: unknown }).fogNode = fogNode;
+
   const starOpacity = stars.opacity;
   let made = { sky: null as SkyGas | null, h: NaN, muS: NaN };
   const spare = new Float32Array(data.length);
@@ -263,7 +414,19 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
     gain: 1.2,
     /** The light the sky sheds on the ground (zenith radiance times pi, per unit sunlight), for the scene's sky light. */
     skylight: [0, 0, 0] as [number, number, number],
-    last: { body: null as string | null, heightKm: 0, zenith: [0, 0, 0] as [number, number, number], stars: 1, drawn: false, lutMs: 0, muSun: 0, gain: 0 },
+    /**
+     * The direct sunlight's share at the eye (0..1): the cloud on the way to
+     * the sun, and the ground when the sun is below the horizon. main.ts
+     * dims the sun's light by it. 1 out of any air.
+     */
+    sunVeil: 1,
+    /** The light at the eye against full sunlight, for the auto exposure (1 where the air has no decks: as before). */
+    light: 1,
+    last: {
+      body: null as string | null, heightKm: 0, zenith: [0, 0, 0] as [number, number, number], stars: 1, drawn: false, lutMs: 0, muSun: 0, gain: 0,
+      /** In or under a deck: the diffuse flux down and up (green, per unit sunlight), the fog's extinction (/m, green) and visibility (m). */
+      cloud: null as null | { down: number; up: number; sunVeil: number; fogSigma: number; visibility: number },
+    },
     /**
      * Each frame: the eye at `eye` (m, system axes, double precision), the
      * world nearest it with air, `sunDir` (unit, from the eye), `sunLevel`
@@ -307,18 +470,44 @@ export function createAirSky(scene: THREE.Scene, stars: THREE.Material) {
             }
           }
           state.last.lutMs = performance.now() - t0;
-          const z = skyRadiance(s, R, hh, 1, muS, muS);
-          state.skylight = [Math.PI * z[0], Math.PI * z[1], Math.PI * z[2]];
+          const cs = s.clouds.length ? cloudSky(s, R, hh, muS) : undefined;
+          const z = skyRadiance(s, R, hh, 1, muS, muS, { cloud: cs });
           const lum = 0.2126 * z[0] + 0.7152 * z[1] + 0.0722 * z[2];
+          // The sun's disc behind the ground (its own width, about half a degree).
+          const shade = Math.max(0, Math.min(1, (muS - horizonMu(R, hh)) / 0.009 + 0.5));
+          let cloud: typeof state.last.cloud = null;
+          if (cs) {
+            // Under or in a deck: the sky's light on everything is the diffuse field's mean ((down + up) / 2 on a
+            // surface of any facing), the sunlight what the cloud lets through directly; the fog the deck's own.
+            state.skylight = [0, 1, 2].map((c) => (s.sun[c] * (cs.field[c].down + cs.field[c].up)) / 2) as [number, number, number];
+            const veil = 0.2126 * cs.sunVeil[0] + 0.7152 * cs.sunVeil[1] + 0.0722 * cs.sunVeil[2];
+            state.sunVeil = veil * shade;
+            const f = cs.field[1];
+            state.light = Math.min(1, state.sunVeil * Math.max(0, muS) + (f.down + f.up) / 2);
+            const sg = extinctionAt(s.clouds, hh);
+            uFogSigma.value.set(sg[0], sg[1], sg[2]);
+            // The fog's colour: the deck's light looking level (the same sum as the sky's), in drawn units.
+            const L = skyRadiance(s, R, hh, 0, muS, 0, { cloud: cs });
+            uFogColour.value.set(L[0] * uGain.value, L[1] * uGain.value, L[2] * uGain.value);
+            cloud = { down: f.down, up: f.up, sunVeil: state.sunVeil, fogSigma: sg[1], visibility: sg[1] > 0 ? 3.912 / sg[1] : Infinity };
+          } else {
+            state.skylight = [Math.PI * z[0], Math.PI * z[1], Math.PI * z[2]];
+            state.sunVeil = shade;
+            state.light = 1;
+            uFogSigma.value.set(0, 0, 0);
+          }
           const starsLeft = Math.max(0, Math.min(1, 1 - lum * sunLevel * 40));
           stars.opacity = starOpacity * starsLeft;
-          state.last = { body: body.def.id, heightKm: h / 1e3, zenith: z, stars: starsLeft, drawn, lutMs: state.last.lutMs, muSun: muS, gain: uGain.value };
+          state.last = { body: body.def.id, heightKm: h / 1e3, zenith: z, stars: starsLeft, drawn, lutMs: state.last.lutMs, muSun: muS, gain: uGain.value, cloud };
         }
       }
       if (!drawn) {
         stars.opacity = starOpacity;
         state.skylight = [0, 0, 0];
-        state.last = { body: body?.def.id ?? null, heightKm: 0, zenith: [0, 0, 0], stars: 1, drawn, lutMs: state.last.lutMs, muSun: 0, gain: 0 };
+        state.sunVeil = 1;
+        state.light = 1;
+        uFogSigma.value.set(0, 0, 0);
+        state.last = { body: body?.def.id ?? null, heightKm: 0, zenith: [0, 0, 0], stars: 1, drawn, lutMs: state.last.lutMs, muSun: 0, gain: 0, cloud: null };
       }
       mesh.visible = drawn;
     },

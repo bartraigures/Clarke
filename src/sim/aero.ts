@@ -98,6 +98,90 @@ export interface Air {
    * still air turning with the ground (every world but Venus so far).
    */
   wind?: { h: number[]; u: number[]; source: string };
+  /**
+   * Cloud decks and haze layers (sim/clouds.ts does their optics), lowest
+   * first; absent or empty: no clouds as data (a world whose clouds are only
+   * in its picture, as Earth's, or none at all). Each is a slab of uniform
+   * extinction between two heights over the mean radius.
+   */
+  clouds?: CloudLayer[];
+}
+
+/**
+ * A cloud deck or haze layer as data: a slab of uniform extinction between
+ * `base` and `top` (m over the mean radius), its vertical optical depth
+ * `tau` at 550 nm, the extinction's colour (r, g, b at 680, 550, 440 nm, g =
+ * 1), the single-scattering albedo per channel, and the asymmetry factor g
+ * of its phase function.
+ */
+export interface CloudLayer {
+  name: string;
+  base: number;
+  top: number;
+  tau: number;
+  ext: [number, number, number];
+  albedo: [number, number, number];
+  g: number;
+}
+
+/**
+ * Venus's clouds (all CHECK: typed in from memory of the published
+ * figures, approximate). Heights and optical depths after the Pioneer
+ * Venus cloud-particle spectrometer (Knollenberg and Hunten 1980) and the
+ * VIRA cloud model (Ragent et al. 1985): lower haze 31-47.5 km (tau about
+ * 0.5), lower cloud 47.5-50.5 km (about 9: the largest droplets), middle
+ * cloud 50.5-56.5 km (about 8), upper cloud 56.5-70 km (about 9), upper
+ * haze 70-90 km (about 0.4): some 27 in all (25-40 quoted at visible
+ * wavelengths). Concentrated sulphuric-acid droplets: nearly grey
+ * extinction, single-scattering albedo about 0.999 in the red and green;
+ * the unknown ultraviolet absorber in the upper cloud takes some blue
+ * (albedo about 0.985 at 440 nm there), which is what makes the planet and
+ * the light under its clouds yellowish. Chosen so that the whole column
+ * reflects about 0.9, 0.85 and 0.65 of red, green and blue light (Venus's
+ * spherical albedo, roughly) and lets about 3 % down to the ground (the
+ * Venera and Pioneer Venus flux measurements: 2-3 %). Asymmetry factor 0.7-0.8 (Mie, 1-4
+ * micron droplets).
+ */
+const VENUS_CLOUDS: CloudLayer[] = [
+  { name: 'lower haze', base: 31e3, top: 47.5e3, tau: 0.5, ext: [0.97, 1, 1.04], albedo: [0.999, 0.999, 0.998], g: 0.72 },
+  { name: 'lower cloud', base: 47.5e3, top: 50.5e3, tau: 9, ext: [0.99, 1, 1.01], albedo: [0.9995, 0.999, 0.997], g: 0.82 },
+  { name: 'middle cloud', base: 50.5e3, top: 56.5e3, tau: 8, ext: [0.98, 1, 1.02], albedo: [0.9995, 0.999, 0.996], g: 0.78 },
+  { name: 'upper cloud', base: 56.5e3, top: 70e3, tau: 9, ext: [0.97, 1, 1.03], albedo: [0.9993, 0.998, 0.985], g: 0.74 },
+  { name: 'upper haze', base: 70e3, top: 90e3, tau: 0.4, ext: [0.9, 1, 1.15], albedo: [0.999, 0.998, 0.99], g: 0.7 },
+];
+
+/** The height (m over the mean radius) where an air's pressure falls to p, or NaN if it never does within the table. */
+export function heightOfPressure(a: Air, p: number): number {
+  let lo = a.h0, hi = a.h0 + (a.lnRho.length - 1) * a.dh;
+  if (pressure(a, lo) < p || pressure(a, hi) > p) return NaN;
+  for (let i = 0; i < 60; i++) {
+    const m = 0.5 * (lo + hi);
+    if (pressure(a, m) > p) lo = m;
+    else hi = m;
+  }
+  return 0.5 * (lo + hi);
+}
+
+/**
+ * A generated world's cloud deck, from its air alone: a hot crushing CO2
+ * air (ground over 500 K and 10 bar, the rule render/airsky.ts hazeOf uses)
+ * carries a sulphuric deck placed by pressure as Venus's is (base near
+ * 1.3 bar, top near 0.04 bar), its optical depth scaled from Venus's 27 by
+ * the square root of the ground pressure over Venus's 92 bar (no more than
+ * 27), with a thin haze above. Other worlds: none (their haze is the sky's
+ * exponential haze, render/airsky.ts; water clouds on temperate worlds are
+ * not modelled as data).
+ */
+export function generatedClouds(a: Air, groundTemp: number): CloudLayer[] {
+  const p0 = pressure(a, 0);
+  if (!(groundTemp > 500 && p0 > 1e6 && a.gas === 'co2')) return [];
+  const base = heightOfPressure(a, 1.3e5), top = heightOfPressure(a, 4e3), hazeTop = heightOfPressure(a, 3e2);
+  if (!(top > base && base > 0)) return [];
+  const k = Math.min(1, Math.sqrt(p0 / 9.2e6));
+  const deck: CloudLayer = { name: 'cloud deck', base, top, tau: 26 * k, ext: [0.98, 1, 1.02], albedo: [0.9995, 0.9985, 0.995], g: 0.77 };
+  const out = [deck];
+  if (hazeTop > top) out.push({ name: 'upper haze', base: top, top: hazeTop, tau: 0.4 * k, ext: [0.9, 1, 1.15], albedo: [0.999, 0.998, 0.99], g: 0.7 });
+  return out;
 }
 
 /**
@@ -215,7 +299,9 @@ const VENUS_WIND = {
 };
 
 /** An air with a zonal wind table (VENUS_WIND's form: km rows) attached. */
-const withWind = (a: Air, w: { h: number[]; u: number[]; source: string }): Air => ({ ...a, wind: { h: w.h.map((x) => x * 1e3), u: [...w.u], source: w.source } });
+const withWind = (a: Air, w: { h: number[]; u: number[]; source: string }, clouds?: CloudLayer[]): Air => ({
+  ...a, wind: { h: w.h.map((x) => x * 1e3), u: [...w.u], source: w.source }, ...(clouds ? { clouds: clouds.map((c) => ({ ...c })) } : {}),
+});
 const SOL_AIRS: Record<string, SolAir> = {
   earth: (d) => tabulated({ id: 'earth', gas: 'air', M: 0.0289644, gamma: 1.4, R: d.radius, mu: d.mu, rows: US76, dh: 250, source: 'US Standard Atmosphere 1976' }),
   mars: (d) => hydrostatic({
@@ -227,7 +313,7 @@ const SOL_AIRS: Record<string, SolAir> = {
     id: 'venus', gas: 'co2', M: 0.04345, gamma: 1.25, R: d.radius, mu: d.mu, p0: 9.21e6, hBase: 0, hLo: -3e3, dh: 250,
     T: profile([[-3, 760], [0, 737], [10, 658], [20, 580], [30, 496], [40, 417], [50, 350], [55, 302], [60, 263], [65, 243], [70, 230], [80, 197], [90, 172], [100, 170], [120, 170], [140, 200], [160, 230], [200, 250], [3000, 250]]),
     source: 'NASA Venus fact sheet; VIRA',
-  }), VENUS_WIND),
+  }), VENUS_WIND, VENUS_CLOUDS),
   titan: (d) => hydrostatic({
     id: 'titan', gas: 'n2', M: 0.0278, gamma: 1.4, R: d.radius, mu: d.mu, p0: 146700, hBase: 0, hLo: -2e3, dh: 500,
     T: profile([[-2, 95], [0, 93.6], [10, 86], [20, 79], [30, 74], [44, 70.4], [60, 76], [80, 100], [100, 125], [150, 155], [200, 172], [250, 186], [300, 180], [400, 170], [500, 160], [600, 150], [5000, 150]]),
@@ -289,7 +375,10 @@ function generatedAir(def: BodyDef): Air | null {
   const gas: Gas = M > 0.04 ? 'co2' : painted.type === 'ice' ? 'n2' : 'air';
   const H0 = (R_GAS * T0) / (M * g), k = H0 / 1e3;
   const T = profile([[-2 * k, 1.1 * T0], [0, T0], [2.3 * k, 0.72 * T0], [9 * k, 0.72 * T0], [11 * k, 2 * T0], [1e6, 2 * T0]]);
-  return hydrostatic({ id: def.id, gas, M, gamma: M > 0.04 ? 1.28 : 1.4, R, mu: def.mu, p0, hBase: 0, hLo: -0.5 * H0, dh: Math.max(100, Math.min(1000, H0 / 40)), T, source: 'generated' });
+  const air = hydrostatic({ id: def.id, gas, M, gamma: M > 0.04 ? 1.28 : 1.4, R, mu: def.mu, p0, hBase: 0, hLo: -0.5 * H0, dh: Math.max(100, Math.min(1000, H0 / 40)), T, source: 'generated' });
+  const clouds = generatedClouds(air, T0);
+  if (clouds.length) air.clouds = clouds;
+  return air;
 }
 
 const AIRS = new Map<string, { def: BodyDef; air: Air | null }>();

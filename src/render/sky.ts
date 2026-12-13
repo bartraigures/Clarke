@@ -2,6 +2,7 @@
 // its temperature and sized by its brightness. The camera always sits at the
 // scene's origin, so quads on a huge sphere facing inward are always face-on.
 import * as THREE from 'three/webgpu';
+import { materialColor, vec4 } from 'three/tsl';
 import { starLook } from './fxmath';
 import { starTemperature, temperatureColour, type Catalogue, type Star, PARSEC } from '../sim/stars';
 
@@ -21,11 +22,18 @@ function dot(): THREE.Texture {
   return new THREE.CanvasTexture(c);
 }
 
-export function createSky(cat: Catalogue, camera: THREE.PerspectiveCamera) {
+/**
+ * The star background. `veil`: the transmission of the air and ground in
+ * front of the sky toward this pixel's direction (render/skyveil.ts), which
+ * dims the stars through an air and cuts them at the horizon.
+ */
+export function createSky(cat: Catalogue, camera: THREE.PerspectiveCamera, veil?: () => THREE.Node<'vec3'>) {
   const n = cat.stars.length;
-  const material = new THREE.MeshBasicMaterial({
-    map: dot(), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false,
+  const material = new THREE.MeshBasicNodeMaterial({
+    map: dot(), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false, fog: false,
   });
+  // materialColor is the colour times the dot's picture (rgba): its alpha kept, its light dimmed.
+  if (veil) material.colorNode = (materialColor as unknown as THREE.Node<'vec4'>).mul(vec4(veil(), 1));
   const mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), material, n);
   mesh.frustumCulled = false;
   mesh.renderOrder = -10;
