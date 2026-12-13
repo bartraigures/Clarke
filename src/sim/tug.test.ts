@@ -293,7 +293,7 @@ describe('planning', () => {
     expect(highdock.planet.id).toBe('earth');
     expect(highdock.chain.map((c) => c.bodyId)).toEqual(['earth']);
     expect(tranquil.chain.map((c) => c.bodyId)).toEqual(['earth', 'moon']);
-    expect(tranquil.chain[0].r).toBeCloseTo(384400e3, -3);
+    expect(Math.abs(tranquil.chain[0].r - 384750e3)).toBeLessThan(1e6); // the Moon's mean a now gives the sidereal month under GM(Earth + Moon): 384,748 km
   });
 
   it('can bring home a 7 m rock but not a 60 m one', () => {

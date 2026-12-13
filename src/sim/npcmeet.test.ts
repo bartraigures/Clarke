@@ -29,15 +29,22 @@ beforeAll(() => {
 });
 
 /** The first ship (in fleet order, from the `skip`th) that at some time from t on, a day at a time, is on an arc of the frame given with `left` s or more of it ahead. */
-function coasting(frame: string, left: number, t = T0, skip = 0): { s: NpcShip; t: number } {
+function coasting(frame: string, left: number, t = T0, skip = 0, clearOf?: string): { s: NpcShip; t: number } {
   for (let k = 0; k < 60; k++) {
     const tk = t + k * DAY;
     for (const s of traffic.ships.slice(skip)) {
       const seg = npcSegAt(traffic, s, tk);
-      if (seg && seg.k === 'arc' && seg.frame.def.id === frame && seg.t1 - tk > left) return { s, t: tk };
+      if (seg && seg.k === 'arc' && seg.frame.def.id === frame && seg.t1 - tk > left && (!clearOf || endsClear(seg, clearOf))) return { s, t: tk };
     }
   }
   throw new Error(`no ship coasting round ${frame}`);
+}
+
+/** Does the arc end well outside the sphere of the body given (not bound into it)? */
+function endsClear(seg: NonNullable<ReturnType<typeof npcSegAt>>, id: string): boolean {
+  const b = sys.get(id), m = vec3();
+  stateAt(b.def.elements!, b.orbitMu, seg.t1, m);
+  return gap(npcStateIn(seg, seg.t1).r, m) > 2 * b.soi;
 }
 
 /** Her true position in her arc's frame at t. */
@@ -70,7 +77,9 @@ describe('the autopilot to another ship', () => {
     const hd = sys.get('highdock');
     let skip = 0, met = 0, failed = 0;
     for (let n = 0; n < 5; n++) {
-      const { s, t } = coasting('earth', 1.5 * DAY, T0, skip);
+      // (Not ships bound into the Moon's sphere: with the real Moon's phase at T0 the first ones found are, and
+      // those are met at their destination instead, as main.ts does.)
+      const { s, t } = coasting('earth', 1.5 * DAY, T0, skip, 'moon');
       skip = s.idx + 1;
       // The Packet in High Dock's orbit, a little behind the station.
       const ship = new Ship(sys.get('earth'), { ...hd.def.elements!, M0: hd.def.elements!.M0 - 0.02 }, t);

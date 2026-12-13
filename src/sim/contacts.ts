@@ -141,7 +141,9 @@ export function contactList(
     if (obs.range !== undefined && d > obs.range * BURN_SEEN * 1.05 + 1e5) continue;
     // Margins: light time can move a fast ship's seen position a little, or her drive on or off.
     if (filter.kind === 'near' && d > filter.range * 1.05 + 1e5) continue;
-    if (filter.kind === 'burning' && !w.burning && !(w.state === 'under way')) continue;
+    // (Not burning and not under way now: still seen burning if her light left her before she stopped; she may have
+    // arrived since. Only ships within a light-minute are left out on what they do now.)
+    if (filter.kind === 'burning' && !w.burning && !(w.state === 'under way') && d < LIGHT * 60) continue;
     cand.push({ s, d });
   }
   cand.sort((a, b) => a.d - b.d || a.s.idx - b.s.idx);

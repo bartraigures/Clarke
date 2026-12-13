@@ -65,8 +65,16 @@ import { emptyUnderSave } from './sim/undersea';
  *      smacks (each one's well, berth or state in the water, controls,
  *      lamps, hire) and the bells. Older saves gain an empty one: the
  *      player aboard her ship, no smacks.
+ *  12: the real sky (src/sim/ephemeris.ts, lunar.ts, orient.ts). Nothing new
+ *      is stored: the Moon, planets and moons are where theories put them on
+ *      the date, not on fixed J2000 elements, so older saves' worlds have
+ *      moved (the Moon by up to half its orbit). An older save whose
+ *      autopilot was flying loses its planned burns (and any burn under way)
+ *      and the autopilot plans again from where she is; nodes laid by hand
+ *      are kept (the player sees them against the new sky). Landed ships
+ *      stand where they stood (body-fixed), orbits are kept as they were.
  */
-export const SAVE_VERSION = 11;
+export const SAVE_VERSION = 12;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -182,6 +190,9 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
   9: (s) => ({ ...s, version: 10 }),
   // Version 10 had nothing under the ice: aboard the ship, no smacks, the bells at their heads.
   10: (s) => ({ ...s, version: 11, sections: { ...(s.sections && typeof s.sections === 'object' ? s.sections : {}), oceans: emptyUnderSave() } }),
+  // Version 11 had the Moon and planets on fixed elements: a course the autopilot planned then aims where they are not
+  // now. Its planned burns (and one under way) go; it plans again from where she is. Hand-made nodes are kept.
+  11: (s) => ({ ...s, version: 12, ship: s.auto && s.ship && typeof s.ship === 'object' ? { ...s.ship, nodes: [], burn: null } : s.ship }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */

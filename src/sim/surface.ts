@@ -17,9 +17,10 @@
 //
 // Units: metres, seconds, radians for rates; latitude and longitude in
 // DEGREES (east positive), as people write them.
-import { elementsFromState, meanMotion, stateAt, vec3, type Vec3 } from './kepler';
+import { elementsFromState, meanMotion, vec3, type Vec3 } from './kepler';
 import { qFromAxes, qmul, qrotate, type Quat } from './quat';
 import type { Body } from './system';
+import { bodyAxes, eulerOf } from './orient';
 
 const D = Math.PI / 180;
 const TAU = 2 * Math.PI;
@@ -41,11 +42,10 @@ const wrap360 = (x: number) => ((x % 360) + 540) % 360 - 180;
 //
 // The renderer (main.ts makeView and the per-frame loop) draws a globe as
 //
-//   object.rotation.x = tilt                      (group, system axes)
+//   object.rotation = Rz(node) Rx(tilt)           (group, system axes)
 //   sphere.rotation.x = PI/2                      (poles along +z)
 //   sphere.rotation.y = spin                      (turn about the axis)
-//   spin = dayHours ? spin0 + t / (dayHours h) * 2PI
-//                   : atan2(-relPos.y, -relPos.x)   (moons: tidally locked)
+//   node, tilt, spin = orient.ts eulerOf(bodyAxes(body, t))
 //
 // and three.js's SphereGeometry, with the map's u = (lon + 180) / 360, puts
 // (lat, lon) at sphere-local (cos lat cos lon, sin lat, -cos lat sin lon).
@@ -54,29 +54,19 @@ const wrap360 = (x: number) => ((x % 360) + 540) % 360 - 180;
 // body-fixed frame is: x towards (lat 0, lon 0), y towards (0, 90 E), z north
 // pole, and it is the frame Rx(tilt) Rz(spin) of the system axes.
 //
-// For a tidally locked moon (no dayHours) spin points body x along -relPos,
-// so LONGITUDE 0 FACES THE PARENT (projected into the body's equator), just as
-// the real Moon's prime meridian faces Earth.
+// Which way the axes point comes from orient.ts: the Earth's real rotation,
+// IAU models (the Moon's with its librations), a generated world's steady
+// turn, or, for a moon with no data, longitude 0 facing its parent.
 
-/** The body's spin angle about its axis at time t: exactly the renderer's sphere.rotation.y, rad. */
+/** The body's spin angle about its axis at time t: exactly the renderer's sphere.rotation.y, rad (orient.ts eulerOf). */
 export function spinAngle(body: Body, t: number): number {
-  const d = body.def;
-  if (d.dayHours) return ((d.spin0 ?? 0) * D + (t / (d.dayHours * 3600)) * TAU) % TAU;
-  if (!body.parent || !d.elements) return 0;
-  const r = vec3();
-  stateAt(d.elements, body.orbitMu, t, r);
-  return Math.atan2(-r.y, -r.x);
+  return eulerOf(bodyAxes(body, t)).spin;
 }
 
 /** How fast the body turns about its own axis, rad/s (positive: eastward ground motion, as for nearly everything). */
 export function spinRate(body: Body, t: number): number {
-  const d = body.def;
-  if (d.dayHours) return TAU / (d.dayHours * 3600);
-  if (!body.parent || !d.elements) return 0;
-  const r = vec3(), v = vec3();
-  stateAt(d.elements, body.orbitMu, t, r, v);
-  // d/dt atan2(-ry, -rx)
-  return (r.x * v.y - r.y * v.x) / (r.x * r.x + r.y * r.y);
+  const a = bodyAxes(body, t);
+  return dot(a.w, a.z);
 }
 
 /** A body's own axes at an instant, in system axes, and its angular velocity. */
@@ -93,22 +83,10 @@ export interface BodyFrame {
   spin: number;
 }
 
+/** The body's axes at t (orient.ts bodyAxes: the Earth's true rotation, IAU models, generated worlds' steady turn, moons' locked faces). */
 export function bodyFrame(body: Body, t: number): BodyFrame {
-  const tilt = (body.def.tilt ?? 0) * D;
-  const s = spinAngle(body, t), rate = spinRate(body, t);
-  const ct = Math.cos(tilt), st = Math.sin(tilt), cs = Math.cos(s), ss = Math.sin(s);
-  // Columns of Rx(tilt) Rz(spin)...
-  let x = vec3(cs, ct * ss, st * ss);
-  let y = vec3(-ss, ct * cs, st * cs);
-  let z = vec3(0, -st, ct);
-  const node = (body.def.node ?? 0) * D;
-  if (node) {
-    // ...then Rz(node) for a pole that does not lean along -y (sol.ts `node`; Saturn's real pole).
-    const cn = Math.cos(node), sn = Math.sin(node);
-    const turn = (a: Vec3) => vec3(cn * a.x - sn * a.y, sn * a.x + cn * a.y, a.z);
-    x = turn(x); y = turn(y); z = turn(z);
-  }
-  return { x, y, z, w: mul(z, rate), spin: s };
+  const a = bodyAxes(body, t);
+  return { x: a.x, y: a.y, z: a.z, w: a.w, spin: eulerOf(a).spin };
 }
 
 /** System-axes vector to body-fixed axes (no translation). */

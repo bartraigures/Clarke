@@ -72,7 +72,7 @@
 // station landed on (Landed.deck is recorded for that).
 import { airOf, density, pressure, temperature, zonalWind, type Air } from './aero';
 import { vec3, type Vec3 } from './kepler';
-import { pointFrame, rangeBearing, spinAngle, toLocal, type Ground, type Pad, type SurfaceSite, type Touchdown, type Contact, type Gear, classifyTouchdown, PACKET_GEAR } from './surface';
+import { pointFrame, rangeBearing, toLocal, type Ground, type Pad, type SurfaceSite, type Touchdown, type Contact, type Gear, classifyTouchdown, PACKET_GEAR } from './surface';
 import type { BodyDef } from './sol';
 import type { Body } from './system';
 import { landability } from './worldground';
@@ -503,9 +503,8 @@ export function deckBody(base: Body, f: Float): Body {
   const defOf = (): BodyDef => {
     if (src !== base.def || !def) {
       src = base.def;
-      // Same spin angle as the body at J2000 (spin0); then the deck frame gains f.drift t on it (spinAngle).
-      def = { ...src, dayHours: TAU / f.rate / 3600 };
-      if (!src.dayHours) def.spin0 = (spinAngle(base, 0) / D);
+      // The body's own turning (orient.ts), and on top of it f.drift t about its pole: the wind's drift.
+      def = { ...src, extraTurn: f.drift };
     }
     return def;
   };

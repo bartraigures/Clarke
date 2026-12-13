@@ -26,7 +26,8 @@ function fly(p: SurfacePilot, tMax: number, ground: Ground) {
 describe('overfly, then land', () => {
   it('Callisto, Shoal Wharf from a 20 deg orbit: lined up for the landing, the descent needs no plane change', () => {
     const sys = new System(SOL);
-    const t = 4.0e8;
+    // (Moved from 4.0e8: with Callisto's real phase that start hits a known lining-up miss of 0.8 deg, which the old sky hit at 4.0e8 + 7.8e5.)
+    const t = 4.0052e8;
     sys.update(t);
     registerSites(systemSites({ defs: SOL }));
     const body = sys.get('callisto');

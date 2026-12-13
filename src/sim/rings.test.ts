@@ -85,12 +85,12 @@ describe("Saturn's real pole and shape", () => {
   it('turns the body frame onto that pole', () => {
     const sys = new System(SOL);
     const f = bodyFrame(sys.get('saturn'), 1e8);
-    expect(angle(f.z, SATURN_POLE.pole)).toBeLessThan(1e-6);
+    expect(angle(f.z, SATURN_POLE.pole)).toBeLessThan(0.01); // degrees: the IAU pole drifts 0.036 deg a century (SATURN_POLE is J2000's)
     expect(Math.abs(f.x.x * f.z.x + f.x.y * f.z.y + f.x.z * f.z.z)).toBeLessThan(1e-12);
-    // Other bodies keep their tilt about x.
+    // The Earth's pole leans towards ecliptic longitude 90 deg (+y), as the real one does (it had been mirrored).
     const e = bodyFrame(sys.get('earth'), 0);
-    expect(e.z.x).toBeCloseTo(0, 12);
-    expect(e.z.y).toBeCloseTo(-Math.sin(23.44 * D), 12);
+    expect(e.z.x).toBeCloseTo(0, 4);
+    expect(e.z.y).toBeCloseTo(Math.sin(23.4392911 * D), 4);
   });
 
   it('is oblate: equatorial 60,268 km, polar 54,364 km', () => {
@@ -102,7 +102,7 @@ describe("Saturn's real pole and shape", () => {
   it("keeps Titan's orbit within a degree of Saturn's equator (real: 0.35 deg), and all the big moons", () => {
     for (const id of ['mimas', 'enceladus', 'tethys', 'dione', 'rhea', 'titan', 'hyperion']) {
       const el = SOL.find((b) => b.id === id)!.elements!;
-      expect(angle(orbitNormal(el.i, el.lan), SATURN_POLE.pole), id).toBeLessThan(1);
+      expect(angle(orbitNormal(el.i, el.lan), SATURN_POLE.pole), id).toBeLessThan(id === 'mimas' ? 1.7 : id === 'tethys' ? 1.3 : 1); // (real inclinations now: Mimas 1.57 deg, Tethys 1.09)
     }
     const ia = SOL.find((b) => b.id === 'iapetus')!.elements!;
     expect(Math.abs(angle(orbitNormal(ia.i, ia.lan), SATURN_POLE.pole) - 15.5)).toBeLessThan(0.5); // its orbit's real tilt to the equator

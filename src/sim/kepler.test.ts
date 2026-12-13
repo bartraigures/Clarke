@@ -7,6 +7,8 @@ import { AU, DAY, SOL } from './sol';
 import { System } from './system';
 
 const def = (id: string) => SOL.find((b) => b.id === id)!;
+/** A body's mean elements as a plain ellipse (no ephemeris): these tests are of the Kepler maths, and real bodies now ride theories (sim/ephemeris.ts). */
+const plain = (id: string) => ({ ...def(id).elements!, eph: undefined });
 const MU_SUN = def('sun').mu;
 
 describe('solveKepler', () => {
@@ -32,7 +34,7 @@ describe('known orbits', () => {
   });
 
   it('Earth stays between perihelion and aphelion and returns after one period', () => {
-    const el = def('earth').elements!;
+    const el = plain('earth');
     const T = period(el.a, MU_SUN);
     const p = vec3();
     let min = Infinity, max = 0;
@@ -64,7 +66,7 @@ describe('known orbits', () => {
 
 describe('conservation on rails', () => {
   it('specific energy and angular momentum are constant (Mercury, e = 0.2)', () => {
-    const el = def('mercury').elements!;
+    const el = plain('mercury');
     const p = vec3(), v = vec3();
     const sample = (t: number) => {
       stateAt(el, MU_SUN, t, p, v);
@@ -96,8 +98,9 @@ describe('conservation on rails', () => {
 
 describe('elementsFromState', () => {
   it('round-trips every orbit in the system', () => {
-    for (const b of SOL) {
-      if (!b.elements) continue;
+    for (const b0 of SOL) {
+      if (!b0.elements) continue;
+      const b = { ...b0, elements: { ...b0.elements, eph: undefined } }; // (the Kepler maths: a plain ellipse)
       const mu = def(b.parent!).mu + b.mu;
       const t0 = 5e7;
       const r = vec3(), v = vec3();
@@ -444,7 +447,9 @@ describe('autopilot', () => {
 
   it('holds station at Mars Roads after a fast run, and rounds off planetary orbits', () => {
     const sys = new System(SOL);
+    // Four days on from T0: with the real sky, Fast from T0 itself ends on a last leg through Mars's air, which the planner refuses.
     const ship = parked(sys), roads = sys.get('marsroads'), mars = sys.get('mars');
+    ship.advance(T0 + 4 * DAY);
     let last = '';
     for (let leg = 0; leg < 10; leg++) {
       const plan = planLeg(ship, roads, 'fast');

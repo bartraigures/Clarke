@@ -9,6 +9,7 @@ import { elementsFromState, vec3, type Vec3 } from './kepler';
 import { qFromAxes, type Quat } from './quat';
 import { SOL } from './sol';
 import { System, type Body } from './system';
+import { bodyAxes, eulerOf } from './orient';
 import {
   levelled, MIDBAY, MOON_TERRAIN, PACKET_GEAR, SITES, TOUCHDOWN, UPRIGHT, aimAt, aimAtPad, bodyFrame, classifyTouchdown, contactState,
   fixedDir, fixedToInertial, guideAscent, guideDescent, heightMapRadius, inertialToFixed, landedState, latLon, levelledFor,
@@ -163,10 +164,10 @@ describe('body-fixed frames', () => {
         sphere.rotation.x = Math.PI / 2;
         sphere.scale.setScalar(d.radius);
         object.add(sphere);
-        object.rotation.x = ((d.tilt ?? 0) * Math.PI) / 180;
-        sphere.rotation.y = d.dayHours
-          ? (((d.spin0 ?? 0) * Math.PI) / 180 + (t / (d.dayHours * 3600)) * 2 * Math.PI) % (2 * Math.PI)
-          : b.parent ? Math.atan2(-b.relPos.y, -b.relPos.x) : 0;
+        // (main.ts now takes node, tilt and spin from sim/orient.ts each frame.)
+        const e = eulerOf(bodyAxes(b, t));
+        object.rotation.set(e.tilt, 0, e.node, 'ZXY');
+        sphere.rotation.y = e.spin;
         object.updateMatrixWorld(true);
         for (const [lat, lon] of [[0, 0], [10, 45], [-33, -120], [80, 170]]) {
           // A vertex of THREE.SphereGeometry at the map's (u, v): u = (lon + 180) / 360, v = (90 - lat) / 180.
@@ -185,8 +186,8 @@ describe('body-fixed frames', () => {
       sys.update(t);
       const toEarth = unit(mul(moon.relPos, -1));
       const lon0 = fixedToInertial(moon, t, fixedDir(0, 0)).r;
-      // Within the Moon's 5.1 deg orbital inclination (the renderer turns it in the equator).
-      expect(dot(lon0, toEarth)).toBeGreaterThan(Math.cos(5.2 * Math.PI / 180));
+      // Within the librations (about 8 deg in longitude, 7 in latitude: the IAU model and her real orbit).
+      expect(dot(lon0, toEarth)).toBeGreaterThan(Math.cos(10 * Math.PI / 180));
     }
   });
 
@@ -200,9 +201,10 @@ describe('body-fixed frames', () => {
     // A point on the equator, at rest on the ground, moves at w R in space: 4.6 m/s for the Moon.
     const g = fixedToInertial(moon, t, mul(fixedDir(0, 30), R), vec3());
     expect(len(g.v)).toBeCloseTo((2 * Math.PI / (27.32 * 86400)) * R, 0);
-    // Rate of the spin angle agrees with its numerical derivative.
-    const ds = (spinAngle(moon, t + 10) - spinAngle(moon, t - 10)) / 20;
-    expect(len(bodyFrame(moon, t).w)).toBeCloseTo(Math.abs(ds), 12);
+    // The angular velocity turns the axes as they really turn (the spin angle alone no longer says it: her pole moves).
+    const f0 = bodyFrame(moon, t), dx = mul(sub(bodyFrame(moon, t + 10).x, bodyFrame(moon, t - 10).x), 1 / 20);
+    expect(len(sub(dx, cross(f0.w, f0.x)))).toBeLessThan(1e-3 * len(f0.w));
+    expect(spinAngle(moon, t)).toBeCloseTo(f0.spin, 12);
   });
 
   it('give orthonormal east/north/up at a site', () => {

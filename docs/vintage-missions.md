@@ -231,21 +231,14 @@ These do not move with the date and make the physics test (section 8):
 Found while reading; they matter for a 1969 start (section 9) and for realism in general, not for the
 present-day mission (which plans with the game's own Moon):
 
-- **The Moon is on fixed J2000 Kepler elements** (`sol.ts`, `moon(384400, 0.0549, 5.145, ...)`)
-  propagated with `orbitMu` = Earth + Moon, so its period is 27.28 d (real sidereal 27.32 d), its
-  node does not regress (18.6 years) and its perigee does not advance (8.85 years); the Sun's large
-  perturbations (evection, variation) are absent. A probe (a throwaway vitest, not committed) put the
-  game's Moon at an elongation of 182 deg from the Sun at the real launch (real: a crescent, about
-  25-30 deg) and 231 deg at the real landing (real: about 80 deg); on 2026-12-13 the game has 227 deg
-  where the real Moon is a young crescent. Fix later with a lunar ephemeris (Meeus/ELP series, or a
-  JPL Horizons table blended like the comets in `comets.ts`; download needs permission).
-- **No lunar libration**: `surface.ts spinAngle` keeps longitude 0 facing Earth at every instant; the
-  real Moon turns uniformly and librates up to about 7.9 deg in longitude, 6.7 deg in latitude.
-- **Earth's rotation**: `dayHours: 23.9345` with `spin0: 280.46` drifts about 5 deg of longitude over
-  30 years (GMST rate is 360.98564736629 deg/day, i.e. 23.93446959 h). A one-line fix; worth doing
-  anyway since launch sites and Earth bases depend on it.
-- **Planets held fixed at J2000 elements** (no secular rates): fine for 2026, but a Voyager mission
-  (1977-1989) would want the JPL rates or a table.
+- **Fixed (2026-12-13): the sky is real on the date.** The Moon follows ELP-2000/82 as truncated by
+  Meeus ch. 47 (`sim/lunar.ts`; node regression, perigee advance, evection, variation and the rest;
+  about 10" against the full theory: eclipses 2024, 2026, 2027 come out within a minute and their
+  gamma within 0.001); the Earth turns by the IERS Earth Rotation Angle with IAU 2006 precession and
+  nutation (`sim/astro.ts`, `sim/orient.ts`; its pole had been mirrored, seasons reversed); the Moon
+  turns by the IAU model with physical librations (Apollo 11's Sun at the landing comes out 10.7
+  deg); planets carry JPL's element rates; the Galilean moons follow Lieske's E5. The game clock is
+  UTC; the ephemerides take TT (`sim/timescale.ts`). A 1969 start now sees the real 1969 sky.
 - **Patched conics** everywhere: the real cislunar flight is a three-body problem. Each burn's target
   (perilune, orbit) is reachable in both, with slightly different Δv; tolerances in section 8 allow
   for it. An optional restricted n-body coast would be a later physics stage (section 7, V9).

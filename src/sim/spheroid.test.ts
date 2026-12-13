@@ -31,7 +31,7 @@ describe('Saturn as a spheroid', () => {
     expect(def.polar).toBe(5.4364e7);
     expect(surfaceRadius(def, along(pole, 1e8))).toBeCloseTo(5.4364e7, -1);
     expect(surfaceRadius(def, along(eqDir, 1e8))).toBeCloseTo(6.0268e7, -1);
-    expect(Math.hypot(pole.x - f.z.x, pole.y - f.z.y, pole.z - f.z.z)).toBeLessThan(1e-12);
+    expect(Math.hypot(pole.x - f.z.x, pole.y - f.z.y, pole.z - f.z.z)).toBeLessThan(4e-4); // the frame's IAU pole drifts 0.036 deg a century from the fixed J2000 one
   });
 
   it('is below the surface over the pole only under 54,364 km, over the equator under 60,268 km', () => {
