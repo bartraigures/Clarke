@@ -306,8 +306,9 @@ const LIGHTER_NOW = lighterDrive();
 //    go down on full tanks, but not come back up on what is left. Honestly,
 //    then: she lands on Mars only where she can refuel (a base), and the
 //    autopilots refuse a landing or a climb her tanks cannot finish
-//    (surfacepilot.ts). Once Mars's air brakes her on the way down (stage A),
-//    the descent costs under 1 km/s and the round trip from orbit fits.
+//    (surfacepilot.ts). Her bare tail cannot take an aerobraking entry, so
+//    Mars's air barely helps: the powered descent from 220 km, braking high
+//    over the air, takes about 3.9 km/s (sim/marspinnace.test.ts).
 //  - Thrust 1.5 MN: full and laden (102 t) that is 14.7 m/s^2, 9 times her
 //    weight on the Moon and 4 times on Mars; nearly dry and empty, 33 m/s^2.
 export const PINNACE = {
