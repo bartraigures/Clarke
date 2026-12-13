@@ -78,6 +78,7 @@ export const CONTROL_GROUPS: ControlGroup[] = [
       { keys: ['h', 'n'], text: 'thrusters forward / back' },
       { keys: ['shift'], text: 'hold for fine control' },
       { keys: ['t'], text: 'attitude hold' },
+      { keys: [';'], text: 'a tender: drive mode, torch or wet (hydrogen; the torch is held within 30 km of a floating station)' },
     ],
   },
   {

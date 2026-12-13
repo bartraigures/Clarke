@@ -101,6 +101,7 @@ import {
 import { buildRover, poseRover, roverModelClass, roverWheels, setRoverDetail } from './render/ships/rover';
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
+import { torchKeepOut } from './sim/tender';
 import { FLAP_MAX, setEngineCovers, setFlap, setLighterLegs } from './render/ships/airlander';
 import { createFleetPanel, type FleetRow, type RoverRow, type RoverShop, type YardView } from './ui/fleet';
 import { createTradeUi } from './ui/trade';
@@ -893,6 +894,8 @@ function groundFor(b: Body): Ground | null {
 // Each world with one has its ground in that station's deck frame (Ship.frameOf): the deck is a pad there.
 // Their decks are sized for the landers that may use them: every class built for thick air on a reaction drive.
 const floats: Float[] = floatsIn(SOL, SOL_FLOATS, Object.values(SHIP_CLASSES).filter((c) => c.airRating === 'thick' && c.fixedThrust).map((c) => sizeOf(c, c.name)));
+// A tender's torch is held within 30 km of any of them (sim/tender.ts): she flies on hydrogen there.
+ship.torchGuard = (r, b) => torchKeepOut(floats, b, r, ship.t);
 const deckGrounds = new Map<string, Ground>();
 function deckGroundOf(f: Float, R: number): Ground {
   let g = deckGrounds.get(f.def.id);
@@ -3813,6 +3816,13 @@ function inertialLatLon(): { lat: number; lon: number } {
 
 /** The surface keys. Returns true if the key was one of them. */
 function surfaceKey(key: string, shift: boolean): boolean {
+  if (key === ';') {
+    // A tender's two drives (sim/shipclass.ts TENDER, ship.ts DualDrive): the torch, or hydrogen near a floating station.
+    if (!ship.dual) return say('One drive only: drive modes are a tender\'s'), true;
+    const want = ship.dual.mode === 'torch' ? 'wet' : 'torch';
+    const why = ship.setDriveMode(want);
+    return say(why ?? driveModeLine(), why ? 6000 : 4000), true;
+  }
   if (key === 'y') {
     if (ship.legs && ship.legsLost) return say('No landing legs: the air tore them off (a yard\'s full repair fits new ones). She lands on her base', 7000), true;
     if (ship.landed) return say(ship.landed.clamped ? 'Clamped nose-first: the legs are not in use' : 'Standing on her legs: they stay down until she lifts off'), true;
@@ -5354,6 +5364,16 @@ function airHud(lines: string[]): void {
 }
 
 /** HUD lines in a giant's deep air (sim/giant.ts): pressure, temperature, the deck she is in, her crush rating, whether she can climb back out. */
+/** A tender's drive: the mode, both tanks, and the torch held near a floating station. */
+function driveModeLine(): string {
+  const t = ship.tanks;
+  if (!ship.dual || !t) return '';
+  const tonnes = (kg: number) => `${(kg / 1000).toFixed(kg < 10e3 ? 2 : 1)} t`;
+  const mode = ship.dual.mode === 'torch' ? '<b>TORCH</b> (water, 10,000 km/s)' : '<b>WET</b> (hydrogen, 10 km/s)';
+  const held = ship.torchHeld ? `   <b>${ship.torchHeld}</b>` : '';
+  return `drive ${mode}   water ${tonnes(t.torch.kg)} / ${tonnes(t.torch.fullKg)}   hydrogen ${tonnes(t.wet.kg)} / ${tonnes(t.wet.fullKg)}   ; switches${held}`;
+}
+
 function giantHud(lines: string[]): void {
   if (!ship.airNow || ship.crashed) return;
   const g = giantReadout(ship.parent, ship.r, ship.t, ship);
@@ -5613,6 +5633,25 @@ const giantApi = {
     const g = giantReadout(ship.parent, ship.r, ship.t, ship);
     const air = airOf(ship.parent.def);
     return g ? { ...g, crushBar: ship.crushBar, collapseKm: air ? collapseHeight(air, ship.crushBar) / 1e3 : null, hull: ship.hull, crashed: ship.crashed, wreck: ship.wreckedOn } : null;
+  },
+};
+
+// ---------- the tender (docs/jupiter.md J2; sim/shipclass.ts TENDER, ship.ts DualDrive, sim/tender.ts) ----------
+const tenderApi = {
+  /** The flown ship's two-mode drive: mode, both tanks (kg), delta-v left on the active one, the torch held (why) or not. Null: not a tender. */
+  state: () => {
+    const t = ship.tanks;
+    if (!ship.dual || !t) return null;
+    return {
+      mode: ship.dual.mode, water: t.torch, hydrogen: t.wet, dvLeft: ship.dvLeft, accel: ship.accelNow, g: ship.accelNow / 9.80665,
+      torchHeld: ship.torchHeld, keepOut: ship.torchGuard ? ship.torchGuard(ship.r, ship.parent) : null, line: driveModeLine().replace(/<[^>]+>/g, ''),
+    };
+  },
+  /** Switch the drive: 'torch' or 'wet' (no argument: the other one). Returns why not, or the new state. */
+  mode: (m?: 'torch' | 'wet') => {
+    if (!ship.dual) return 'Not a tender';
+    const why = ship.setDriveMode(m ?? (ship.dual.mode === 'torch' ? 'wet' : 'torch'));
+    return why ?? tenderApi.state();
   },
 };
 
@@ -8434,6 +8473,7 @@ renderer.setAnimationLoop(() => {
     );
     const ev = ship.nextEvent;
     lines.push(`fuel    ${(ship.propellant * 100).toFixed(1)}%   Δv left ${fmtSpeed(ship.dvLeft)}`);
+    if (ship.dual) lines.push(`        ${driveModeLine()}`); // a tender: which drive, both tanks
     damageHud(lines); // heat and damaged parts, only when they matter
     if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
     surfaceHud(lines); // landed, or low over the ground
@@ -8973,7 +9013,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 /** window.space.shiphit: ship against ship (sim/shiphit.ts), for the console and test scripts. */
 (window as unknown as { space: Record<string, unknown> }).space.shiphit = {
   /**

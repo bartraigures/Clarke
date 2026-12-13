@@ -51,8 +51,12 @@ import type { RoverParkSnap } from './sim/rovers';
  *      owned, in a fleet ship's hold (`aboard`, her id) or out on the ground
  *      (`st`, her state: place, heading, speeds, power, condition, any drive-to
  *      order). Older saves have none.
+ *  10: two-mode drives (the tender: src/sim/ship.ts DualDrive, docs/jupiter.md
+ *      J2). A stored ship with one gains `dual`: the mode flown ('wet' or
+ *      'torch') and the idle tank's propellant, kg (the active tank's is her
+ *      dvSpent as before). Older saves have no tenders: nothing to add.
  */
-export const SAVE_VERSION = 9;
+export const SAVE_VERSION = 10;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -164,6 +168,8 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
   }),
   // Version 8 had no rovers.
   8: (s) => ({ ...s, version: 9, rovers: { seq: 1, rovers: [] } }),
+  // Version 9 had no two-mode drives (no tenders).
+  9: (s) => ({ ...s, version: 10 }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */

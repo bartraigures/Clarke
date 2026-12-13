@@ -118,6 +118,8 @@ export const HEAT_PANELS: Record<string, { radArea: number; radTemp: number; sun
   barque: { radArea: 280, radTemp: 900, sunArea: 180 * 30, waste: WASTE.torch },
   privateer: { radArea: 250, radTemp: 1100, sunArea: 96 * 17, waste: WASTE.torch },
   lugger: { radArea: 100, radTemp: 1000, sunArea: 60 * 14, waste: WASTE.torch },
+  // The tender: torch-class radiators (her torch is the Packet's power); the drive's waste is set per mode (ship.ts retank).
+  tender: { radArea: 240, radTemp: 1000, sunArea: 44 * 30, waste: WASTE.torch },
 };
 
 /** A class's heat figures from her panels and her drive. Unknown classes get the Packet's panels. */
