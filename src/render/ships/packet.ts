@@ -66,6 +66,30 @@ function sectionAt(x: number): Station {
   return STATIONS[STATIONS.length - 1];
 }
 
+/**
+ * Whether a point (design units) lies inside the hull's loft, and by how much:
+ * the distance outside the section's octagon (negative inside), design units.
+ * Coarse (the facets are straight between stations); for clearance checks.
+ */
+export function hullClearance(x: number, y: number, z: number): number {
+  if (x > STATIONS[0].x || x < STATIONS[STATIONS.length - 1].x) return Infinity;
+  const c = corners(sectionAt(x));
+  let d = -Infinity;
+  for (let k = 0; k < 8; k++) {
+    const a = c[k], b = c[(k + 1) % 8];
+    // Outward normal of edge a->b (the corners go round clockwise seen from ahead: port roof, down the port side, up the starboard).
+    let nx = b[1] - a[1], ny = -(b[0] - a[0]);
+    const m = Math.hypot(nx, ny);
+    if (m < 1e-9) continue;
+    nx /= m; ny /= m;
+    const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    const cz = c.reduce((s, p) => s + p[1], 0) / 8;
+    if (nx * (mid[0] - 0) + ny * (mid[1] - cz) < 0) { nx = -nx; ny = -ny; }
+    d = Math.max(d, nx * (y - a[0]) + ny * (z - a[1]));
+  }
+  return d;
+}
+
 /** Height of the middle of the hull's section at x (design units): the axis its faces look away from. */
 export const hullCentreZ = (x: number) => {
   const s = sectionAt(x);

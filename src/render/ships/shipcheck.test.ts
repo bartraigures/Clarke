@@ -389,21 +389,69 @@ describe('mining rig', () => {
 });
 
 describe('rock grapple', () => {
-  test('builds whole; its pads stand 6 m forward of the nose tip on an 8 m circle, as the sim has them', async () => {
-    const { buildGrapple, PAD_X } = await import('./grapple');
-    const { SCALE } = await import('./packet');
-    const g = new THREE.Group().add(buildGrapple()); // design units, as on the ship
-    g.children[0].visible = true;
+  test('builds whole; deployed, its pads stand 6 m forward of the nose tip on an 8 m circle round the port, as the sim has them', async () => {
+    const { buildGrapple, setGrappleDeploy } = await import('./grapple');
+    const grapple = buildGrapple();
+    const g = new THREE.Group().add(grapple); // design units, as on the ship
+    grapple.visible = true;
+    setGrappleDeploy(grapple, 1);
     const r = inspect(g);
-    sane(r, 8);
+    sane(r, 120);
     const box = r.box;
-    expect(PAD_X * SCALE).toBeCloseTo(63, 6);
     // The pads' faces at 63 m, only the ground screws' points beyond them.
-    expect(box.max.x).toBeGreaterThan(PAD_X);
-    expect(box.max.x).toBeLessThan(PAD_X + 0.6);
-    // Out to the pads' circle (8 m) plus the pads' own radius (2 m): 10 m from the port's axis.
-    expect(box.max.y * SCALE).toBeGreaterThan(7);
-    expect(box.max.y * SCALE).toBeLessThan(10.5);
-    expect(box.min.x).toBeGreaterThan(12);
+    expect(box.max.x * SCALE).toBeGreaterThan(63);
+    expect(box.max.x * SCALE).toBeLessThan(63 + 0.6);
+    // Out to the pads' circle (8 m) plus the pads' own radius (2 m) round the port's axis, and the pedestals on her shoulders.
+    expect(box.max.y * SCALE).toBeGreaterThan(9.5);
+    expect(box.max.y * SCALE).toBeLessThan(12);
+    // The pads' mid-planes, from the model's own meshes, where the sim puts them.
+    const { grapplePose } = await import('../../sim/grapple');
+    const pads: THREE.Object3D[] = [];
+    grapple.traverse((o) => { if (o.name === 'grapple-pad') pads.push(o); });
+    expect(pads.length).toBe(4);
+    g.updateMatrixWorld(true);
+    grapplePose(1).forEach((a, i) => {
+      const w = pads[i].getWorldPosition(new THREE.Vector3()).multiplyScalar(SCALE); // the wrist pin, m
+      expect(w.distanceTo(new THREE.Vector3(a.wrist.x, a.wrist.y, a.wrist.z))).toBeLessThan(1e-6);
+      expect(a.face.x).toBeCloseTo(63, 6);
+      expect(Math.hypot(a.face.y, a.face.z - SHIP_PORT.pos.z)).toBeCloseTo(8, 6);
+    });
+  });
+
+  test('stowed, it lies along her shoulders well aft of the docking collar: nothing forward of 25 m', async () => {
+    const { buildGrapple, setGrappleDeploy } = await import('./grapple');
+    const grapple = buildGrapple();
+    const g = new THREE.Group().add(grapple);
+    grapple.visible = true;
+    setGrappleDeploy(grapple, 0);
+    const box = inspect(g).box;
+    expect(box.max.x * SCALE).toBeLessThan(25);
+    expect(SHIP_PORT.pos.x - box.max.x * SCALE).toBeGreaterThan(30);
+    // Close against the hull: no more than about 2.5 m proud of her widest (11.5 m half-width, 8.5 m roof).
+    expect(box.max.y * SCALE).toBeLessThan(14);
+    expect(box.max.z * SCALE).toBeLessThan(10);
+  });
+
+  test('clear of her hull at every point of deploying and stowing: booms, pads and ground screws', async () => {
+    const { GRAPPLE_RIG, grapplePose } = await import('../../sim/grapple');
+    const { hullClearance } = await import('./packet');
+    const clear = (x: number, y: number, z: number) => hullClearance(x / SCALE, y / SCALE, z / SCALE) * SCALE;
+    let worstBoom = Infinity, worstPad = Infinity;
+    for (let k = 0; k <= 100; k++) {
+      for (const a of grapplePose(k / 100)) {
+        // The boom's underside (half its depth below its axis) all along it.
+        for (let s = 0; s <= a.length; s += 0.25) worstBoom = Math.min(worstBoom, clear(a.root.x + a.x.x * s - a.z.x * 0.35, a.root.y + a.x.y * s - a.z.y * 0.35, a.root.z + a.x.z * s - a.z.z * 0.35));
+        // The pad's rim, both faces, and the screw's point.
+        for (let j = 0; j < 36; j++) {
+          const th = (j * Math.PI) / 18, c = Math.cos(th) * GRAPPLE_RIG.padRadius, sn = Math.sin(th) * GRAPPLE_RIG.padRadius;
+          for (const off of [-GRAPPLE_RIG.padThick / 2, GRAPPLE_RIG.padThick / 2]) {
+            worstPad = Math.min(worstPad, clear(a.centre.x + a.p.x * off + a.q.x * c + a.r.x * sn, a.centre.y + a.p.y * off + a.q.y * c + a.r.y * sn, a.centre.z + a.p.z * off + a.q.z * c + a.r.z * sn));
+          }
+        }
+        worstPad = Math.min(worstPad, clear(a.face.x + a.p.x * 0.35, a.face.y + a.p.y * 0.35, a.face.z + a.p.z * 0.35));
+      }
+    }
+    expect(worstBoom).toBeGreaterThan(0.5);
+    expect(worstPad).toBeGreaterThan(0.05);
   });
 });

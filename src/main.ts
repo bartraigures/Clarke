@@ -85,14 +85,14 @@ import { MINING_GEAR, gradeAt, rockOf, bestRefinery, gearById, gearSoldAt, holdS
 import { createMiningPanel } from './ui/mining';
 import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
 import {
-  GRAPPLE, clampRefusal, equatorPoint, grappleById, isPushDirName, movedRocks, polePoint, pushPhase, pushWindow, rockMass,
+  GRAPPLE, GRAPPLE_RIG, clampRefusal, equatorPoint, grappleDockRefusal, grappleById, isPushDirName, movedRocks, polePoint, pushPhase, pushWindow, rockMass,
   G as GRAV, type PushDirName,
 } from './sim/grapple';
 import {
   Captures, HAUL_ROCK_NAME, cappedStores, deliveryRefusal, dugKg, haulBuyer, haulBuyers, haulValue, isGone, massNow, newLedger, oreLeftT, recordTaken, wholeSaleRefusal,
   restoreLedger, rockGrade, rockSite, snapshotLedger, type Haul, type HaulRock,
 } from './sim/capture';
-import { buildGrapple } from './render/ships/grapple';
+import { buildGrapple, setGrappleDeploy } from './render/ships/grapple';
 import { PAIR_MODES, PairPilot, planPair, type PairMode, type PairOptions, type PairPlan } from './sim/pairpilot';
 import { BoulderCatalogue, berthGap, oreValue, planHop, spinRefusal } from './sim/boulderfield';
 import { Fleet, cradleOrigin, type FleetShip } from './sim/fleet';
@@ -3180,7 +3180,9 @@ addEventListener('keyup', (e) => held.delete(e.key.toLowerCase()));
 addEventListener('blur', () => held.clear());
 addEventListener('keydown', (e) => {
   if ((e.target as HTMLElement).tagName === 'INPUT') return; // typing a number
-  if (pressKey(e.key, e.shiftKey, e.repeat) === PREVENT) e.preventDefault();
+  // Shift with a digit: the digit, shifted (shift+5 is '%' on most layouts; the grapple's out/stow key).
+  const k = e.shiftKey && /^Digit\d$/.test(e.code) ? e.code.slice(5) : e.key;
+  if (pressKey(k, e.shiftKey, e.repeat) === PREVENT) e.preventDefault();
 });
 /** pressKey's answer when the browser's own use of the key is to be stopped. */
 const PREVENT = Symbol('prevent');
@@ -3957,6 +3959,7 @@ function surfaceKey(key: string, shift: boolean): boolean {
   }
   if (key === 'u' && ship.clampedTo) return void releaseRock(), true;
   if (key === 'u' && ship.landed) return liftOffByHand(), true;
+  if (key === '5' && shift) return void grappleToggle(), true; // run the grapple out, or stow it
   if (key === '5') {
     if (surface?.mode === 'clamp') return stopSurface(), setFlight(true), say('Clamping autopilot off: you have control'), true;
     return void clampAtPole(), true;
@@ -5547,6 +5550,7 @@ function clampedRockKg(): number {
 function grappleTick(): void {
   ship.grapple = grappleById(econ.account.grapple);
   grappleModel.visible = !!ship.grapple;
+  setGrappleDeploy(grappleModel, ship.grappleDeployed); // stowed along her shoulders, or out on its booms (sim/grapple.ts grapplePose)
   const id = ship.clampedTo?.def.id ?? '';
   if (id !== lastClamp) {
     lastClamp = id;
@@ -5614,10 +5618,21 @@ function releaseRock(): string {
   stopSurface();
   ship.release();
   if (isBoulder(rock) || isRingPiece(rock)) ship.changeFrame(rock.parent!); // its pull is nothing: count her round the Sun (or Saturn) again
+  ship.stowGrapple(); // the booms run in and fold back along her shoulders
   grappleTick();
   setFlight(true);
-  say(`Let go of ${rock.def.name}: drifting off at 0.25 m/s. Hand control`, 7000);
+  say(`Let go of ${rock.def.name}: drifting off at 0.25 m/s, the grapple stowing. Hand control`, 7000);
   return 'Released';
+}
+/** Run the grapple out, or stow it (shift+5; space.grapple.deploy / stow). */
+function grappleToggle(want?: 0 | 1): string {
+  if (!ship.grapple) return say('No rock grapple fitted (b: station services at a yard)'), 'No grapple';
+  const out = want ?? (ship.grappleWant ? 0 : 1);
+  const no = out ? ship.deployGrapple() : ship.stowGrapple();
+  if (no) return say(no, 6000), no;
+  const line = out ? `Grapple running out: booms slewing forward, ${GRAPPLE_RIG.seconds} s` : `Grapple stowing along her shoulders, ${GRAPPLE_RIG.seconds} s`;
+  say(line, 5000);
+  return line;
 }
 /** A captured rock's line: what it is, what it would fetch and where, and how it stands against the nearest station. */
 function rockLine(rock: Body): string | null {
@@ -6337,7 +6352,9 @@ const grappleApi = {
   state: () => {
     const rep = ship.pushReport();
     return {
-      fitted: econ.account.grapple ?? null, clamped: ship.clampedTo?.def.id ?? null, landed: ship.landed ? { ...ship.landed } : null,
+      fitted: econ.account.grapple ?? null, clamped: ship.clampedTo?.def.id ?? null,
+      // deployed: 0 stowed .. 1 out; moving: 'out', 'in' or null; reachM: her foremost point now, m forward of her origin
+      deployed: +ship.grappleDeployed.toFixed(4), moving: ship.grappleWant && ship.grappleDeployed < 1 ? 'out' : !ship.grappleWant && ship.grappleDeployed > 0 ? 'in' : null, reachM: +ship.noseReach.toFixed(2), landed: ship.landed ? { ...ship.landed } : null,
       rockMassT: clampedRockKg() / 1000, accel: ship.accel, dvLeft: ship.dvLeft, propellant: ship.propellant,
       push: rep ? { ok: rep.ok, reason: rep.reason, missM: +rep.miss.toFixed(2), missMaxM: +rep.missMax.toFixed(1), offAxisDeg: +(rep.offAxis * 180 / Math.PI).toFixed(2), axis: rep.axis,
         // reach: the half-angle of the cone her nose sweeps round the spin axis (90 at the equator, 0 at a pole)
@@ -6356,6 +6373,19 @@ const grappleApi = {
       rockOrbit: ship.clampedTo ? { ...ship.clampedTo.def.elements!, moved: !!ship.clampedTo.def.elements0 } : null,
       moved: movedRocks(sys.bodies).map((m) => m.id),
     };
+  },
+  /** Run the grapple out (it takes GRAPPLE_RIG.seconds of game time). */
+  deploy: () => grappleToggle(1),
+  /** Stow it along her shoulders. */
+  stow: () => grappleToggle(0),
+  /** Put it at once at d (0..1) of the way out, for screenshots: it then carries on to the nearer end (pause first, space, to hold it there). */
+  pose: (d: number) => {
+    if (!ship.grapple) return 'No grapple';
+    if (ship.clampedTo) return 'Clamped: it stays out';
+    ship.grappleDeployed = Math.max(0, Math.min(1, d));
+    ship.grappleWant = ship.grappleDeployed >= 0.5 ? 1 : 0;
+    setGrappleDeploy(grappleModel, ship.grappleDeployed);
+    return `Grapple ${Math.round(ship.grappleDeployed * 100)}% out`;
   },
   /** Fit the grapple for nothing (testing). */
   fit: () => ((econ.account.grapple = GRAPPLE.id), (ship.grapple = GRAPPLE), cargoChanged(), `${GRAPPLE.name} fitted (${GRAPPLE.mass} t)`),
@@ -7846,7 +7876,7 @@ function rockAtHand(take = false): Body {
 /** Into a boulder's (or ring piece's) frame to clamp on (her state re-expressed, nothing else changed); why not, or null. */
 function enterRock(body: Body): string | null {
   if (ship.parent === body || !(isBoulder(body) || isRingPiece(body))) return null;
-  const spin = spinRefusal(body.def, ship.rcsAccel, ship.noseReach);
+  const spin = spinRefusal(body.def, ship.rcsAccel, ship.grappleReach);
   if (spin) return spin;
   return ship.changeFrame(body) ? null : `Cannot close on ${body.def.name} now`;
 }
@@ -7904,7 +7934,7 @@ const boulderApi = {
       km: +(Math.hypot(p.x - shipTarget.pos.x, p.y - shipTarget.pos.y, p.z - shipTarget.pos.z) / 1e3).toFixed(2),
       moved: !!b?.def.elements0, live: !!b, round: b?.parent?.def.id ?? 'sun', gone: rockLedger.gone.find((g) => g.id === fb.def.id) ?? null,
       tonnesNow: +(massNow(rockLedger, fb.def.id, fb.boulder.mass) / 1000).toFixed(1), grade: +rockGrade(fb.def).toFixed(3),
-      spin: spinRefusal(fb.def, ship.rcsAccel, ship.noseReach) ?? 'she can follow its turn',
+      spin: spinRefusal(fb.def, ship.rcsAccel, ship.grappleReach) ?? 'she can follow its turn',
       // The flown ship clamped to it, on full tanks: the rocket equation on the pair.
       pair: { ship: c.name, dvFullTanksMs: Math.round(f.dvCapacity), accelMs2: +f.accel.toFixed(3), pushMN: +(f.push / 1e6).toFixed(2) },
       going: bgo.target?.def.id === fb.def.id ? bgo.status : null,
@@ -8631,7 +8661,8 @@ renderer.setAnimationLoop(() => {
   const near = ship.free || ship.docked ? nearStation() : null;
   if (near && ship.free && !docking && near.range < 50) {
     const hit = contact(ship, near.station);
-    if (hit === 'docked') say(dockedNote()); else if (hit === 'bumped') say(near.turnError > 0.5 ? 'HARD CONTACT: not turning with it (t: attitude hold matches its roll)' : 'HARD CONTACT');
+    const pads = grappleDockRefusal(ship);
+    if (hit === 'docked') say(dockedNote()); else if (hit === 'bumped') say(pads ? `HARD CONTACT: ${pads}` : near.turnError > 0.5 ? 'HARD CONTACT: not turning with it (t: attitude hold matches its roll)' : 'HARD CONTACT');
   }
   // Attitude hold near a spinning body matches its roll (hold attitude in its turning frame), so the ports stay lined up.
   // Into Rama's air through the passage: from here she flies in its frame, with its air (sim/spinhab.ts).
@@ -9006,6 +9037,10 @@ renderer.setAnimationLoop(() => {
     if (ship.dual) lines.push(`        ${driveModeLine()}`); // a tender: which drive, both tanks
     damageHud(lines); // heat and damaged parts, only when they matter
     if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
+    if (ship.grapple && !ship.clampedTo && (ship.grappleDeployed > 0 || ship.grappleWant)) {
+      const d = ship.grappleDeployed;
+      lines.push(`<b>GRAPPLE</b> ${d >= 1 ? 'out' : d <= 0 ? 'stowed' : `${Math.round(d * 100)}% ${ship.grappleWant ? 'running out' : 'stowing'}`}   ${d > 0 ? 'no docking until stowed   ' : ''}shift+5: ${ship.grappleWant ? 'stow' : 'run out'}`);
+    }
     surfaceHud(lines); // landed, or low over the ground
     airHud(lines); // in air: pressure, heating, skin, loads
     giantHud(lines); // in a giant's deep air: pressure, deck, crush, climb

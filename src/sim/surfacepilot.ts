@@ -714,6 +714,9 @@ export class SurfacePilot {
     if (no) throw new Error(no);
     const ground = ship.groundOf(body);
     if (!ground) throw new Error(`No ground model for ${body.def.name}`);
+    // The grapple runs out first (grapple.ts GRAPPLE_RIG: seconds, against the minutes of the approach); she clamps on only with it fully out.
+    const out = ship.deployGrapple();
+    if (out) throw new Error(out);
     const t: SurfaceTarget = { kind: 'point', lat: target.lat, lon: target.lon };
     const p = new SurfacePilot(ship, body, 'clamp', t, 'approach');
     p.aim = aimAt(target.lat, target.lon, ground);
@@ -1635,7 +1638,7 @@ function hoverPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, climbing: b
  */
 function clampPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, line: 'radial' | 'axis'): HoverPlan {
   const p = hoverPlan(ship, body, aim, ground, false);
-  return { ...p, gear: { foot: ship.noseReach, span: ship.grapple?.padRadius ?? ship.landingGear.span }, noseDown: true, line };
+  return { ...p, gear: { foot: ship.grappleReach, span: ship.grapple?.padRadius ?? ship.landingGear.span }, noseDown: true, line };
 }
 
 const fmtKm = (m: number) => (m >= 2000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);
