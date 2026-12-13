@@ -1,0 +1,784 @@
+// Winged flight (docs/wings.md stages W1-W2): six degrees of freedom in air,
+// on the same warp-invariant time grid as sim/airflight.ts, a point-mass
+// trimmed cruise when a hold is engaged and settled, and hover on the
+// tilting fans with the existing hover guidance (surface.ts guideHoverTo).
+//
+// State: position and velocity relative to the body's centre (system axes),
+// attitude quaternion (her axes into the system's), body rates. Forces and
+// moments from wing.ts (strip build-up), thrust from airbreather.ts along
+// the nacelles' axis at their pivot, the bleed-air puffers as a torque,
+// gravity from the body's GM. Euler's equations with her principal moments
+// (scaled with mass).
+//
+// Time: steps never straddle the grid. Free flight (hand flying, take-off,
+// manoeuvres, hover) steps 1/32 s; cruise steps up to 2 s (ladder values),
+// each ending on a whole multiple of its size. advanceWing only takes whole
+// steps up to the frame's time, so whatever the frame length (the warp) she
+// takes exactly the same steps and ends in exactly the same state; her
+// drawn place is her state run on by the part of a step still to come. The
+// switch between free flight and cruise depends on her state only. Free
+// flight's warp is capped at x100 (wingWarpRate), cruise's at x10,000.
+import { vec3, type Vec3 } from './kepler';
+import { qmul, qnormalize, qFromAxes, qrotate, type Quat } from './quat';
+import { addWind, airHere, G0, type Air } from './aero';
+import { surfaceRadius } from './spheroid';
+import { bodyFrame, guideHoverTo, inertialToFixed, fixedToInertial, pointFrame, type Aim, type Gear } from './surface';
+import { gridEnd } from './airflight';
+import type { BodyDef } from './sol';
+import type { Body } from './system';
+import { GIG, newAeroOut, polarOf, trimFor, wingAero, type AeroIn, type AeroOut, type WingClass } from './wing';
+import { fanThrust, newFanOut, thrustAxis, throttleFor, type FanOut } from './airbreather';
+
+const D = Math.PI / 180;
+
+/** Step sizes, s: free flight; cruise, straight; cruise, turning or low. */
+export const WING_STEP = { free: 1 / 32, cruise: 2, turning: 0.5, low: 0.25 };
+/** Warp caps (docs/wings.md 2.5). */
+export const WING_WARP = { free: 100, cruise: 10000 };
+
+/** Autopilot holds (docs/wings.md 4.5; W5 adds routes and approaches). */
+export interface WingHold {
+  /** Height over the ground (the mean radius, or a giant's 1 bar level), m. */
+  alt: number;
+  /** Speed through the air, m/s. */
+  speed: number;
+  /** Heading, rad clockwise from north. */
+  heading: number;
+}
+
+/** Hover to a point: the aim (a ground point) and the point, m east, north of it and her wheels' height over its ground. */
+export interface WingHover {
+  aim: Aim;
+  to: Vec3;
+  tol: number;
+}
+
+/** Her control positions (or, as `cmd`, what the hands ask): -1..1, throttle 0..1, nacelle tilt rad, flap notch. */
+export interface WingControls {
+  elev: number;
+  ail: number;
+  rud: number;
+  throttle: number;
+  tilt: number;
+  flap: number;
+}
+
+export interface WingCraft {
+  cls: WingClass;
+  mass: number;
+  /** Time of her state, s (on the grid; the game's clock may be up to a step ahead). */
+  t: number;
+  r: Vec3;
+  v: Vec3;
+  q: Quat;
+  /** Body rates, rad/s. */
+  w: Vec3;
+  /** Where her controls are, and where the hands put them. */
+  ctl: WingControls;
+  cmd: WingControls;
+  /** Rudder follows the ailerons and the sideslip (owner, 2026-12-13: on by default). */
+  coord: boolean;
+  /** Free flight (6-DOF) or the trimmed point-mass cruise. */
+  mode: 'free' | 'cruise';
+  hold: WingHold | null;
+  hover: WingHover | null;
+  /** The puffers' torque now, body axes, N m. */
+  puff: Vec3;
+  status: 'flying' | 'down' | 'crashed';
+  why: string;
+  /** Where she rests when down (body-fixed axes). */
+  rest: Vec3 | null;
+  /** Caloric burned, kg; time flown, s. */
+  caloric: number;
+  flown: number;
+  /** The holds' integral of the height error, m s. */
+  hInt: number;
+  /** The last trim found (guess for the next). */
+  trim: { alpha: number; elev: number; bank: number; throttle: number; ok: boolean };
+  /** Readout of the last step's start. */
+  last: { alpha: number; beta: number; V: number; mach: number; h: number; thrust: number; nz: number; stalled: number; rho: number };
+}
+
+/** The world she flies in: fixed through a flight. */
+export interface WingCtx {
+  body: Body;
+  mu: number;
+  R: number;
+  oblate?: BodyDef;
+  air: Air;
+  /** The body's angular velocity, system axes. */
+  w: Vec3;
+  /** Its north pole (the body frame's z: latitudes are measured from it, whichever way it spins). */
+  pole: Vec3;
+  /** Ground radius under a point (system axes, from the body's centre) at time t; default the mean radius (or a giant's 1 bar level: no ground). */
+  ground?: (r: Vec3, t: number) => number;
+}
+
+export function wingCtx(body: Body, air: Air, t: number, ground?: (r: Vec3, t: number) => number): WingCtx {
+  const d = body.def;
+  const f = bodyFrame(body, t);
+  return { body, mu: d.mu, R: d.radius, oblate: d.polar ? d : undefined, air, w: f.w, pole: f.z, ground };
+}
+
+// ---------- small vector helpers ----------
+const conj = (q: Quat): Quat => [-q[0], -q[1], -q[2], q[3]];
+const dot = (a: Vec3, b: Vec3) => a.x * b.x + a.y * b.y + a.z * b.z;
+const norm = (a: Vec3) => Math.hypot(a.x, a.y, a.z);
+const unit = (a: Vec3) => { const m = norm(a) || 1; return vec3(a.x / m, a.y / m, a.z / m); };
+const crs = (a: Vec3, b: Vec3) => vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+const clamp = (x: number, lo: number, hi: number) => (x < lo ? lo : x > hi ? hi : x);
+const wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+
+/** Height over the surface (a giant's 1 bar level) at r. */
+function heightOf(ctx: WingCtx, r: Vec3): number {
+  const rm = norm(r);
+  return rm - (ctx.oblate ? surfaceRadius(ctx.oblate, r) : ctx.R);
+}
+
+/** Height over the ground under her (the mean surface if no ground is given). */
+export function clearance(ctx: WingCtx, c: { r: Vec3; t: number }): number {
+  const rm = norm(c.r);
+  if (ctx.air.bottomless) return Infinity;
+  const g = ctx.ground ? ctx.ground(c.r, c.t) : ctx.oblate ? surfaceRadius(ctx.oblate, c.r) : ctx.R;
+  return rm - g;
+}
+
+const windS = vec3();
+/** Velocity through the air, system axes. */
+function airRel(ctx: WingCtx, r: Vec3, v: Vec3, out: Vec3): Vec3 {
+  const w = ctx.w;
+  out.x = v.x - (w.y * r.z - w.z * r.y);
+  out.y = v.y - (w.z * r.x - w.x * r.z);
+  out.z = v.z - (w.x * r.y - w.y * r.x);
+  if (ctx.air.wind) {
+    windS.x = windS.y = windS.z = 0;
+    addWind(ctx.air, w, r, windS);
+    out.x -= windS.x; out.y -= windS.y; out.z -= windS.z;
+  }
+  return out;
+}
+
+/** Local east, north (from the body's north pole) and up at r. */
+function localAxes(ctx: WingCtx, r: Vec3): { east: Vec3; north: Vec3; up: Vec3 } {
+  const up = unit(r);
+  let east = crs(ctx.pole, up);
+  if (norm(east) < 1e-9) east = crs(vec3(1, 0, 0), up);
+  east = unit(east);
+  return { east, north: crs(up, east), up };
+}
+
+/** Principal moments now (scaled with mass). */
+const inertiaOf = (c: WingCraft) => {
+  const k = c.mass / c.cls.mass;
+  return vec3(c.cls.inertia.x * k, c.cls.inertia.y * k, c.cls.inertia.z * k);
+};
+
+// =====================================================================
+// 1. The forces at a state
+// =====================================================================
+
+const aIn: AeroIn = { rho: 0, a: 0, u: vec3(), w: vec3(), elev: 0, ail: 0, rud: 0, flap: 0 };
+const vrelS = vec3(), tmpS = vec3();
+
+/** The air's force and moment (body axes) at a state with her present controls; fills `out` and returns the air's density. */
+function airLoads(ctx: WingCtx, c: WingCraft, r: Vec3, v: Vec3, q: Quat, w: Vec3, ctl: WingControls, out: AeroOut): number {
+  const h = heightOf(ctx, r);
+  const here = airHere(ctx.air, h);
+  airRel(ctx, r, v, vrelS);
+  qrotate(conj(q), vrelS, aIn.u);
+  aIn.rho = here.rho; aIn.a = here.a;
+  aIn.w.x = w.x; aIn.w.y = w.y; aIn.w.z = w.z;
+  aIn.elev = ctl.elev; aIn.ail = ctl.ail; aIn.rud = ctl.rud; aIn.flap = ctl.flap;
+  wingAero(c.cls, aIn, out);
+  return here.rho;
+}
+
+/** Her thrust now (held over a step): magnitude along the nacelles at the pivot. */
+function thrustNow(ctx: WingCtx, c: WingCraft, out: FanOut): FanOut {
+  const h = heightOf(ctx, c.r);
+  const here = airHere(ctx.air, h);
+  airRel(ctx, c.r, c.v, vrelS);
+  qrotate(conj(c.q), vrelS, tmpS);
+  const ax = thrustAxis(c.ctl.tilt);
+  const Vin = dot(tmpS, ax), V = norm(tmpS);
+  return fanThrust(c.cls.engine, ctx.air.gamma, here.rho, here.T, here.a, Vin, here.a > 0 ? V / here.a : 0, c.ctl.throttle, out);
+}
+
+// =====================================================================
+// 2. Six degrees of freedom: RK4 over 13 numbers
+// =====================================================================
+
+const S0 = new Float64Array(13), K1 = new Float64Array(13), K2 = new Float64Array(13), K3 = new Float64Array(13), K4 = new Float64Array(13), ST = new Float64Array(13);
+const dOut = newAeroOut();
+const rS = vec3(), vS = vec3(), wS = vec3(), fS = vec3();
+
+/** Derivative of the state s into ds. Thrust (body force and moment) and the puffers' torque are held. */
+function deriv(ctx: WingCtx, c: WingCraft, I: Vec3, tB: Vec3, tM: Vec3, s: Float64Array, ds: Float64Array): void {
+  rS.x = s[0]; rS.y = s[1]; rS.z = s[2];
+  vS.x = s[3]; vS.y = s[4]; vS.z = s[5];
+  const qm = Math.hypot(s[6], s[7], s[8], s[9]) || 1;
+  const q: Quat = [s[6] / qm, s[7] / qm, s[8] / qm, s[9] / qm];
+  wS.x = s[10]; wS.y = s[11]; wS.z = s[12];
+  airLoads(ctx, c, rS, vS, q, wS, c.ctl, dOut);
+  const F = dOut.F, M = dOut.M;
+  fS.x = F.x + tB.x; fS.y = F.y + tB.y; fS.z = F.z + tB.z;
+  qrotate(q, fS, fS);
+  const rm = Math.hypot(rS.x, rS.y, rS.z), k = -ctx.mu / (rm * rm * rm), im = 1 / c.mass;
+  ds[0] = vS.x; ds[1] = vS.y; ds[2] = vS.z;
+  ds[3] = fS.x * im + k * rS.x;
+  ds[4] = fS.y * im + k * rS.y;
+  ds[5] = fS.z * im + k * rS.z;
+  // q' = q (x) (w, 0) / 2
+  const [qx, qy, qz, qw] = q;
+  ds[6] = 0.5 * (qw * wS.x + qy * wS.z - qz * wS.y);
+  ds[7] = 0.5 * (qw * wS.y + qz * wS.x - qx * wS.z);
+  ds[8] = 0.5 * (qw * wS.z + qx * wS.y - qy * wS.x);
+  ds[9] = -0.5 * (qx * wS.x + qy * wS.y + qz * wS.z);
+  // Euler: I w' = M - w x I w
+  const Mx = M.x + tM.x + c.puff.x, My = M.y + tM.y + c.puff.y, Mz = M.z + tM.z + c.puff.z;
+  const Ix = I.x, Iy = I.y, Iz = I.z;
+  ds[10] = (Mx - (wS.y * Iz * wS.z - wS.z * Iy * wS.y)) / Ix;
+  ds[11] = (My - (wS.z * Ix * wS.x - wS.x * Iz * wS.z)) / Iy;
+  ds[12] = (Mz - (wS.x * Iy * wS.y - wS.y * Ix * wS.x)) / Iz;
+}
+
+function pack(c: WingCraft, s: Float64Array): void {
+  s[0] = c.r.x; s[1] = c.r.y; s[2] = c.r.z; s[3] = c.v.x; s[4] = c.v.y; s[5] = c.v.z;
+  s[6] = c.q[0]; s[7] = c.q[1]; s[8] = c.q[2]; s[9] = c.q[3]; s[10] = c.w.x; s[11] = c.w.y; s[12] = c.w.z;
+}
+
+function rk4Free(ctx: WingCtx, c: WingCraft, dt: number, tB: Vec3, tM: Vec3): void {
+  const I = inertiaOf(c);
+  pack(c, S0);
+  deriv(ctx, c, I, tB, tM, S0, K1);
+  for (let i = 0; i < 13; i++) ST[i] = S0[i] + 0.5 * dt * K1[i];
+  deriv(ctx, c, I, tB, tM, ST, K2);
+  for (let i = 0; i < 13; i++) ST[i] = S0[i] + 0.5 * dt * K2[i];
+  deriv(ctx, c, I, tB, tM, ST, K3);
+  for (let i = 0; i < 13; i++) ST[i] = S0[i] + dt * K3[i];
+  deriv(ctx, c, I, tB, tM, ST, K4);
+  for (let i = 0; i < 13; i++) ST[i] = S0[i] + (dt / 6) * (K1[i] + 2 * K2[i] + 2 * K3[i] + K4[i]);
+  c.r.x = ST[0]; c.r.y = ST[1]; c.r.z = ST[2]; c.v.x = ST[3]; c.v.y = ST[4]; c.v.z = ST[5];
+  c.q = qnormalize([ST[6], ST[7], ST[8], ST[9]]);
+  c.w.x = ST[10]; c.w.y = ST[11]; c.w.z = ST[12];
+}
+
+// =====================================================================
+// 3. Trimmed flight: the attitude for an angle of attack and bank
+// =====================================================================
+
+/**
+ * Her attitude flying through the air along `vrel` (system axes) at angle of
+ * attack alpha and bank phi (positive: right wing down), no sideslip.
+ */
+export function trimAttitude(vrel: Vec3, up: Vec3, alpha: number, bank: number): Quat {
+  const u = unit(vrel);
+  let y0 = crs(up, u);
+  if (norm(y0) < 1e-9) y0 = crs(vec3(1, 0, 0), u);
+  if (norm(y0) < 1e-9) y0 = crs(vec3(0, 1, 0), u);
+  y0 = unit(y0);
+  const z0 = crs(u, y0);
+  const cb = Math.cos(bank), sb = Math.sin(bank);
+  const zb = vec3(cb * z0.x - sb * y0.x, cb * z0.y - sb * y0.y, cb * z0.z - sb * y0.z);
+  const yb = vec3(cb * y0.x + sb * z0.x, cb * y0.y + sb * z0.y, cb * y0.z + sb * z0.z);
+  const ca = Math.cos(alpha), sa = Math.sin(alpha);
+  const x = vec3(ca * u.x + sa * zb.x, ca * u.y + sa * zb.y, ca * u.z + sa * zb.z);
+  const z = vec3(-sa * u.x + ca * zb.x, -sa * u.y + ca * zb.y, -sa * u.z + ca * zb.z);
+  return qFromAxes(x, yb, z);
+}
+
+/** The thrust's body force and moment for a magnitude and tilt. */
+function thrustLoads(c: WingCraft, T: number, tilt: number, tB: Vec3, tM: Vec3): void {
+  const ax = thrustAxis(tilt);
+  tB.x = T * ax.x; tB.y = 0; tB.z = T * ax.z;
+  const p = c.cls.engine.pivot;
+  tM.x = p.y * tB.z - p.z * tB.y;
+  tM.y = p.z * tB.x - p.x * tB.z;
+  tM.z = p.x * tB.y - p.y * tB.x;
+}
+
+/** What the holds ask now: lift, bank, the along-path force wanted. */
+interface HoldAsk { L: number; bank: number; along: number; vz: number }
+
+function holdAsk(ctx: WingCtx, c: WingCraft, hold: WingHold, dt: number): HoldAsk {
+  const rm = norm(c.r);
+  const ax = localAxes(ctx, c.r);
+  const vg = airRel(ctx, c.r, c.v, vec3()); // through the air
+  const vzI = dot(c.v, ax.up);
+  const V = norm(vg);
+  const h = heightOf(ctx, c.r);
+  const vzMax = Math.min(10, 0.08 * V);
+  const err = hold.alt - h;
+  c.hInt = clamp(c.hInt + err * dt, -2000, 2000);
+  const vzWant = clamp(err / 20 + c.hInt / 2000, -vzMax, vzMax);
+  const aUp = (vzWant - vzI) / 4;
+  const vh2 = Math.max(0, dot(c.v, c.v) - vzI * vzI);
+  const geff = ctx.mu / (rm * rm) - vh2 / rm;
+  // Heading over the ground (the air moves with it, bar the wind).
+  const psi = Math.atan2(dot(vg, ax.east), dot(vg, ax.north));
+  const bank = clamp(1.5 * wrapPi(hold.heading - psi), -25 * D, 25 * D);
+  const gam = Math.asin(clamp(vzI / Math.max(1, V), -1, 1));
+  const L = (c.mass * (geff + aUp) * Math.cos(gam)) / Math.cos(bank);
+  const along = c.mass * ((hold.speed - V) / 15 + geff * Math.sin(gam));
+  return { L, bank, along, vz: vzWant };
+}
+
+const trimFan = newFanOut();
+/**
+ * The trim for the holds: alpha and elevator for the lift asked (her thrust
+ * included), the throttle that gives the along-path force, the bank. Starts
+ * from the last trim.
+ */
+function solveHoldTrim(ctx: WingCtx, c: WingCraft, ask: HoldAsk): void {
+  const h = heightOf(ctx, c.r);
+  const here = airHere(ctx.air, h);
+  const vrel = airRel(ctx, c.r, c.v, vec3());
+  const V = norm(vrel);
+  const tr = c.trim;
+  const tilt = c.ctl.tilt;
+  const fan = fanThrust(c.cls.engine, ctx.air.gamma, here.rho, here.T, here.a, V * Math.cos(tr.alpha + tilt), V / here.a, tr.throttle, trimFan);
+  const T = fan.thrust;
+  const tB = vec3(), tM = vec3();
+  const extra = (al: number, o: { F: Vec3; M: Vec3 }) => {
+    thrustLoads(c, T, tilt, tB, tM);
+    o.F.x += tB.x; o.F.z += tB.z; o.M.y += tM.y;
+    void al;
+  };
+  const t = trimFor(c.cls, here.rho, here.a, V, ask.L, c.cmd.flap, extra, { alpha: tr.alpha, elev: tr.elev });
+  // Net force along the path now (thrust less drag), and the thrust that would give the force asked.
+  const net = -t.D;
+  const cosT = Math.max(0.2, Math.cos(t.alpha + tilt));
+  const want = Math.max(0, T + (ask.along - net) / cosT);
+  const th = throttleFor(c.cls.engine, ctx.air.gamma, here.rho, here.T, here.a, V * Math.cos(t.alpha + tilt), V / here.a, want);
+  c.trim = { alpha: t.alpha, elev: t.elev, bank: ask.bank, throttle: th, ok: t.ok };
+}
+
+const pmS = newAeroOut();
+/** Point-mass acceleration in cruise: forces at the trimmed attitude for the velocity there, no rates. */
+function cruiseAccel(ctx: WingCtx, c: WingCraft, T: number, r: Vec3, v: Vec3, out: Vec3): void {
+  const vrel = airRel(ctx, r, v, vec3());
+  const q = trimAttitude(vrel, unit(r), c.trim.alpha, c.trim.bank);
+  const ctl = c.ctl;
+  airLoads(ctx, c, r, v, q, vec3(), ctl, pmS);
+  const tB = vec3(), tM = vec3();
+  thrustLoads(c, T, ctl.tilt, tB, tM);
+  const F = vec3(pmS.F.x + tB.x, pmS.F.y + tB.y, pmS.F.z + tB.z);
+  qrotate(q, F, F);
+  const rm = norm(r), k = -ctx.mu / (rm * rm * rm);
+  out.x = F.x / c.mass + k * r.x;
+  out.y = F.y / c.mass + k * r.y;
+  out.z = F.z / c.mass + k * r.z;
+}
+
+function rk4Cruise(ctx: WingCtx, c: WingCraft, dt: number, T: number): void {
+  const r0 = { ...c.r }, v0 = { ...c.v };
+  const a1 = vec3(), a2 = vec3(), a3 = vec3(), a4 = vec3();
+  const add = (a: Vec3, b: Vec3, k: number) => vec3(a.x + b.x * k, a.y + b.y * k, a.z + b.z * k);
+  cruiseAccel(ctx, c, T, r0, v0, a1);
+  const r2 = add(r0, v0, dt / 2), v2 = add(v0, a1, dt / 2);
+  cruiseAccel(ctx, c, T, r2, v2, a2);
+  const r3 = add(r0, v2, dt / 2), v3 = add(v0, a2, dt / 2);
+  cruiseAccel(ctx, c, T, r3, v3, a3);
+  const r4 = add(r0, v3, dt), v4 = add(v0, a3, dt);
+  cruiseAccel(ctx, c, T, r4, v4, a4);
+  c.r.x += (dt / 6) * (v0.x + 2 * v2.x + 2 * v3.x + v4.x);
+  c.r.y += (dt / 6) * (v0.y + 2 * v2.y + 2 * v3.y + v4.y);
+  c.r.z += (dt / 6) * (v0.z + 2 * v2.z + 2 * v3.z + v4.z);
+  c.v.x += (dt / 6) * (a1.x + 2 * a2.x + 2 * a3.x + a4.x);
+  c.v.y += (dt / 6) * (a1.y + 2 * a2.y + 2 * a3.y + a4.y);
+  c.v.z += (dt / 6) * (a1.z + 2 * a2.z + 2 * a3.z + a4.z);
+  const vrel = airRel(ctx, c.r, c.v, vec3());
+  c.q = trimAttitude(vrel, unit(c.r), c.trim.alpha, c.trim.bank);
+  c.w.x = c.w.y = c.w.z = 0;
+}
+
+// =====================================================================
+// 4. Attitude control: surfaces (dynamic inversion) and puffers
+// =====================================================================
+
+/** Attitude loop: natural frequency (rad/s) and damping, per axis (roll, pitch, yaw). */
+export const ATT_LOOP = { wn: vec3(1.4, 1.4, 1.0), zeta: 0.9 };
+
+const ctlOut = newAeroOut(), ctlOut2 = newAeroOut();
+/**
+ * Fly her towards attitude qT: the angular acceleration a PD loop asks,
+ * the surfaces set by inverting their moment at this flight condition
+ * (feed-forward of the trim included), the puffers taking what the
+ * surfaces cannot (when the nacelles are tilted past 30 deg: their valves
+ * are fed from the engines, as in jump-jets). Writes c.cmd.elev/ail/rud and
+ * c.puff.
+ */
+function steerTo(ctx: WingCtx, c: WingCraft, qT: Quat, thrustM: Vec3): void {
+  const I = inertiaOf(c);
+  const qe = qmul(conj(c.q), qT);
+  const sg = qe[3] < 0 ? -1 : 1;
+  const e = vec3(2 * sg * qe[0], 2 * sg * qe[1], 2 * sg * qe[2]);
+  const { wn, zeta } = ATT_LOOP;
+  const want = vec3(
+    I.x * (wn.x * wn.x * e.x - 2 * zeta * wn.x * c.w.x),
+    I.y * (wn.y * wn.y * e.y - 2 * zeta * wn.y * c.w.y),
+    I.z * (wn.z * wn.z * e.z - 2 * zeta * wn.z * c.w.z),
+  );
+  // Gyroscopic terms.
+  want.x += c.w.y * I.z * c.w.z - c.w.z * I.y * c.w.y;
+  want.y += c.w.z * I.x * c.w.x - c.w.x * I.z * c.w.z;
+  want.z += c.w.x * I.y * c.w.y - c.w.y * I.x * c.w.x;
+  const ctl = { ...c.ctl };
+  airLoads(ctx, c, c.r, c.v, c.q, c.w, ctl, ctlOut);
+  const M0 = vec3(ctlOut.M.x + thrustM.x, ctlOut.M.y + thrustM.y, ctlOut.M.z + thrustM.z);
+  const power = (key: 'ail' | 'elev' | 'rud', axis: 'x' | 'y' | 'z') => {
+    const d = 0.05;
+    const p = { ...ctl, [key]: ctl[key] + d };
+    airLoads(ctx, c, c.r, c.v, c.q, c.w, p, ctlOut2);
+    return (ctlOut2.M[axis] - ctlOut.M[axis]) / d;
+  };
+  const Bx = power('ail', 'x'), By = power('elev', 'y'), Bz = power('rud', 'z');
+  const set = (now: number, B: number, need: number) => (Math.abs(B) > 1e-6 ? clamp(now + need / B, -1, 1) : now);
+  c.cmd.ail = set(ctl.ail, Bx, want.x - M0.x);
+  c.cmd.elev = set(ctl.elev, By, want.y - M0.y);
+  c.cmd.rud = set(ctl.rud, Bz, want.z - M0.z);
+  // What the surfaces give at those settings (linear), and the puffers for the rest.
+  const left = vec3(
+    want.x - (M0.x + Bx * (c.cmd.ail - ctl.ail)),
+    want.y - (M0.y + By * (c.cmd.elev - ctl.elev)),
+    want.z - (M0.z + Bz * (c.cmd.rud - ctl.rud)),
+  );
+  if (c.ctl.tilt > 30 * D) {
+    const P = c.cls.puff;
+    c.puff = vec3(clamp(left.x, -P * I.x, P * I.x), clamp(left.y, -P * I.y, P * I.y), clamp(left.z, -P * I.z, P * I.z));
+  } else c.puff = vec3();
+}
+
+/** The attitude that points the thrust axis (for her tilt) along `dir`, keeping her nose's heading. */
+export function thrustAttitude(dir: Vec3, tilt: number, nose: Vec3): Quat {
+  const d = unit(dir);
+  let h = vec3(nose.x - dot(nose, d) * d.x, nose.y - dot(nose, d) * d.y, nose.z - dot(nose, d) * d.z);
+  if (norm(h) < 1e-6) h = crs(d, vec3(0, 0, 1));
+  if (norm(h) < 1e-6) h = crs(d, vec3(1, 0, 0));
+  h = unit(h);
+  // t = cos(tilt) x + sin(tilt) z = d; the other axis in their plane: -sin x + cos z = -h.
+  const ct = Math.cos(tilt), st = Math.sin(tilt);
+  const x = vec3(ct * d.x + st * h.x, ct * d.y + st * h.y, ct * d.z + st * h.z);
+  const z = vec3(st * d.x - ct * h.x, st * d.y - ct * h.y, st * d.z - ct * h.z);
+  return qFromAxes(unit(x), unit(crs(z, x)), unit(z));
+}
+
+// =====================================================================
+// 5. A step, and advancing to a time
+// =====================================================================
+
+/** Free flight, cruise or resting, and the step's size, from her state only. */
+function chooseStep(ctx: WingCtx, c: WingCraft): { mode: 'free' | 'cruise'; h: number } {
+  if (!c.hold || c.hover) return { mode: 'free', h: WING_STEP.free };
+  const settled = c.mode === 'cruise' || (norm(c.w) < 0.02 && attitudeOff(ctx, c) < 1.5 * D);
+  const clear = clearance(ctx, c);
+  const here = airHere(ctx.air, heightOf(ctx, c.r));
+  const V = norm(airRel(ctx, c.r, c.v, vec3()));
+  const stall = Math.sqrt((2 * c.mass * (ctx.mu / dot(c.r, c.r))) / (Math.max(1e-30, here.rho) * c.cls.sref * polarOf(c.cls, c.cmd.flap, 0.2).clMax));
+  const inside = c.trim.ok && V > 1.25 * stall && V / here.a < 0.8 && clear > 300;
+  if (!settled || !inside) return { mode: 'free', h: WING_STEP.free };
+  const turning = Math.abs(c.trim.bank) > 2 * D || Math.abs(c.hold.heading - headingOf(ctx, c)) > 2 * D;
+  const h = clear < 1500 ? WING_STEP.low : turning || Math.abs(c.hold.alt - heightOf(ctx, c.r)) > 30 ? WING_STEP.turning : WING_STEP.cruise;
+  return { mode: 'cruise', h };
+}
+
+/** How far her attitude is off the holds' trim attitude, rad. */
+function attitudeOff(ctx: WingCtx, c: WingCraft): number {
+  const vrel = airRel(ctx, c.r, c.v, vec3());
+  const qT = trimAttitude(vrel, unit(c.r), c.trim.alpha, c.trim.bank);
+  const qe = qmul(conj(c.q), qT);
+  return 2 * Math.acos(Math.min(1, Math.abs(qe[3])));
+}
+
+/** Her heading over the ground, rad clockwise from north. */
+export function headingOf(ctx: WingCtx, c: { r: Vec3; v: Vec3 }): number {
+  const ax = localAxes(ctx, c.r);
+  const vg = airRel(ctx, c.r, c.v, vec3());
+  return Math.atan2(dot(vg, ax.east), dot(vg, ax.north));
+}
+
+/** Move a control towards its command at a rate (per second), over dt. */
+const toward = (now: number, want: number, rate: number, dt: number) => (want > now ? Math.min(want, now + rate * dt) : Math.max(want, now - rate * dt));
+
+const stepFan = newFanOut();
+/** One step of `dt` (already on the grid). */
+function wingStep(ctx: WingCtx, c: WingCraft, mode: 'free' | 'cruise', dt: number): void {
+  const e = c.cls.engine;
+  c.mode = mode;
+  // The autopilot's asks.
+  if (c.hover) {
+    // Hover (surface.ts guideHoverTo, as the landers fly it) with the thrust axis of her tilt as the "nose".
+    const here = airHere(ctx.air, heightOf(ctx, c.r));
+    const full = fanThrust(e, ctx.air.gamma, here.rho, here.T, here.a, 0, 0, 1, newFanOut()).thrust;
+    const A = full / c.mass;
+    const ax = qrotate(c.q, thrustAxis(c.ctl.tilt), vec3());
+    airLoads(ctx, c, c.r, c.v, c.q, c.w, c.ctl, ctlOut);
+    const drag = qrotate(c.q, vec3(ctlOut.F.x / c.mass, ctlOut.F.y / c.mass, ctlOut.F.z / c.mass), vec3());
+    const gear: Gear = { foot: c.cls.gearHeight, span: 4 };
+    const g = guideHoverTo(ctx.body, c.hover.aim, c.hover.to, gear, A, { t: c.t, r: c.r, v: c.v, nose: ax, drag }, c.hover.tol);
+    c.cmd.tilt = Math.PI / 2;
+    c.cmd.throttle = throttleFor(e, ctx.air.gamma, here.rho, here.T, here.a, 0, 0, g.throttle * full);
+    const nose = qrotate(c.q, vec3(1, 0, 0), vec3());
+    const qT = thrustAttitude(g.dir, c.ctl.tilt, nose);
+    const tB = vec3(), tM = vec3();
+    thrustLoads(c, thrustNow(ctx, c, stepFan).thrust, c.ctl.tilt, tB, tM);
+    steerTo(ctx, c, qT, tM);
+  } else if (c.hold) {
+    const ask = holdAsk(ctx, c, c.hold, dt);
+    solveHoldTrim(ctx, c, ask);
+    c.cmd.throttle = c.trim.throttle;
+    if (mode === 'free') {
+      const vrel = airRel(ctx, c.r, c.v, vec3());
+      const qT = trimAttitude(vrel, unit(c.r), c.trim.alpha, c.trim.bank);
+      const tB = vec3(), tM = vec3();
+      thrustLoads(c, thrustNow(ctx, c, stepFan).thrust, c.ctl.tilt, tB, tM);
+      steerTo(ctx, c, qT, tM);
+    } else {
+      c.cmd.elev = c.trim.elev; c.cmd.ail = 0; c.cmd.rud = 0;
+      c.puff = vec3();
+    }
+  } else {
+    c.puff = vec3();
+  }
+  // Controls move at their rates (cruise: they are the trim's).
+  const ctl = c.ctl, cmd = c.cmd, rate = c.cls.ctrlRate / (20 * D); // full travel of a 20 deg surface: 0.5 s
+  let rud = cmd.rud;
+  if (c.coord && !c.hold && !c.hover) rud = clamp(cmd.rud + 0.3 * cmd.ail + 3 * c.last.beta, -1, 1);
+  if (mode === 'cruise') {
+    ctl.elev = cmd.elev; ctl.ail = 0; ctl.rud = 0; ctl.throttle = cmd.throttle;
+  } else {
+    ctl.elev = toward(ctl.elev, clamp(cmd.elev, -1, 1), rate, dt);
+    ctl.ail = toward(ctl.ail, clamp(cmd.ail, -1, 1), rate, dt);
+    ctl.rud = toward(ctl.rud, rud, rate, dt);
+    ctl.throttle = toward(ctl.throttle, clamp(cmd.throttle, 0, 1), 0.5, dt); // the core's heat: 2 s from idle to full
+  }
+  ctl.tilt = toward(ctl.tilt, clamp(cmd.tilt, 0, e.tiltMax), e.tiltRate, dt);
+  ctl.flap = Math.round(clamp(cmd.flap, 0, c.cls.flaps.deg.length - 1));
+  // The thrust held over the step.
+  const fan = thrustNow(ctx, c, stepFan);
+  const rho = airLoads(ctx, c, c.r, c.v, c.q, c.w, ctl, ctlOut);
+  c.last = {
+    alpha: ctlOut.alpha, beta: ctlOut.beta, V: ctlOut.V, mach: ctlOut.mach, h: heightOf(ctx, c.r), thrust: fan.thrust,
+    nz: (ctlOut.F.z + fan.thrust * Math.sin(ctl.tilt)) / (c.mass * G0), stalled: ctlOut.stalled, rho,
+  };
+  c.caloric += fan.caloric * dt;
+  const tB = vec3(), tM = vec3();
+  thrustLoads(c, fan.thrust, ctl.tilt, tB, tM);
+  if (mode === 'cruise') rk4Cruise(ctx, c, dt, fan.thrust);
+  else rk4Free(ctx, c, dt, tB, tM);
+  c.t += dt;
+  c.flown += dt;
+  // Sanity: never NaN.
+  if (![c.r.x, c.r.y, c.r.z, c.v.x, c.v.y, c.v.z, c.q[0], c.q[3], c.w.x, c.w.y, c.w.z].every(Number.isFinite)) {
+    c.status = 'crashed';
+    c.why = 'lost (numerical)';
+  }
+}
+
+/** Touching the ground (stage W3 brings wheels): gentle and slow, she is down; otherwise she crashes. */
+function groundCheck(ctx: WingCtx, c: WingCraft): void {
+  if (c.status !== 'flying') return;
+  const clear = clearance(ctx, c) - c.cls.gearHeight;
+  if (clear > 0) return;
+  const ax = localAxes(ctx, c.r);
+  const vg = airRel(ctx, c.r, c.v, vec3());
+  const vz = dot(c.v, ax.up), across = Math.hypot(dot(vg, ax.east), dot(vg, ax.north));
+  const zb = qrotate(c.q, vec3(0, 0, 1), vec3());
+  const tilt = Math.acos(clamp(dot(zb, ax.up), -1, 1));
+  if (vz > -3 && across < 3 && tilt < 10 * D) {
+    c.status = 'down';
+    c.why = `down at ${(-vz).toFixed(1)} m/s`;
+  } else {
+    c.status = 'crashed';
+    c.why = `struck the ground at ${(-vz).toFixed(1)} m/s down, ${across.toFixed(1)} m/s across, ${(tilt / D).toFixed(0)} deg tilt`;
+  }
+  // Rest on the ground, turning with it.
+  const g = ctx.ground ? ctx.ground(c.r, c.t) : ctx.R;
+  const up = unit(c.r);
+  const rr = vec3(up.x * (g + c.cls.gearHeight), up.y * (g + c.cls.gearHeight), up.z * (g + c.cls.gearHeight));
+  c.rest = inertialToFixed(ctx.body, c.t, rr).r;
+  c.w = vec3();
+  c.mode = 'free';
+}
+
+/** Held on the ground (down or wrecked): placed at its spot at time t. */
+function rest(ctx: WingCtx, c: WingCraft, t: number): void {
+  if (!c.rest) return;
+  const s = fixedToInertial(ctx.body, t, c.rest, vec3());
+  c.r = s.r; c.v = s.v;
+  c.t = t;
+}
+
+/** Lift-off from rest: her thrust's upward part beats her weight. */
+function liftOff(ctx: WingCtx, c: WingCraft): boolean {
+  if (c.status !== 'down') return false;
+  const here = airHere(ctx.air, heightOf(ctx, c.r));
+  const up = unit(c.r);
+  const ax = qrotate(c.q, thrustAxis(c.cmd.tilt), vec3());
+  const T = fanThrust(c.cls.engine, ctx.air.gamma, here.rho, here.T, here.a, 0, 0, c.cmd.throttle, newFanOut()).thrust;
+  return T * dot(ax, up) > c.mass * (ctx.mu / dot(c.r, c.r));
+}
+
+/**
+ * Fly her on to time tEnd in whole grid steps (the last part of a step is
+ * left for the next call). At most maxSteps steps (the cap on the work per
+ * frame: past it she falls behind the clock, which the warp cap prevents).
+ * Returns the steps taken.
+ */
+export function advanceWing(ctx: WingCtx, c: WingCraft, tEnd: number, maxSteps = 20000): number {
+  let n = 0;
+  if (c.status === 'crashed') { rest(ctx, c, tEnd); return 0; }
+  if (c.status === 'down') {
+    if (c.hover || liftOff(ctx, c)) {
+      c.status = 'flying'; c.why = ''; c.rest = null;
+      c.t = Math.floor(c.t / WING_STEP.free) * WING_STEP.free;
+    } else { rest(ctx, c, Math.floor(tEnd / WING_STEP.free) * WING_STEP.free); return 0; }
+  }
+  while (n < maxSteps && c.status === 'flying') {
+    const { mode, h } = chooseStep(ctx, c);
+    const end = gridEnd(c.t, h);
+    if (end > tEnd + 1e-9) break;
+    wingStep(ctx, c, mode, end - c.t);
+    c.t = end; // exact grid time (no rounding drift)
+    groundCheck(ctx, c);
+    n++;
+  }
+  return n;
+}
+
+/** The warp she allows now (x100 in free flight, x10,000 in cruise; down: no limit). */
+export function wingWarpRate(c: WingCraft): number {
+  if (c.status !== 'flying') return Infinity;
+  return c.mode === 'cruise' ? WING_WARP.cruise : WING_WARP.free;
+}
+
+/** Her place at time t (for drawing): her state run on by the part of a step not yet flown. */
+export function wingPlace(c: WingCraft, t: number, out: Vec3 = vec3()): Vec3 {
+  const dt = c.status === 'flying' ? Math.max(0, t - c.t) : 0;
+  out.x = c.r.x + c.v.x * dt; out.y = c.r.y + c.v.y * dt; out.z = c.r.z + c.v.z * dt;
+  return out;
+}
+
+// =====================================================================
+// 6. Making a craft, and reading her
+// =====================================================================
+
+export interface DropOpts {
+  lat?: number;
+  lon?: number;
+  /** Height over the mean radius (a giant's 1 bar level), m. */
+  h: number;
+  /** Speed through the air, m/s (0: at rest in the air). */
+  V: number;
+  /** Heading, rad clockwise from north. */
+  heading?: number;
+  flap?: number;
+  mass?: number;
+  /** Engage the holds (height, speed, heading as dropped): she then flies trimmed, in cruise once settled. */
+  hold?: boolean;
+  cls?: WingClass;
+}
+
+/**
+ * A craft in level flight at a height and speed over a point, trimmed:
+ * angle of attack and elevator for her weight, throttle for her drag,
+ * nacelles forward. V = 0: at rest in the air, nacelles up, throttle for a hover.
+ */
+export function dropWing(ctx: WingCtx, t: number, o: DropOpts): WingCraft {
+  const cls = o.cls ?? GIG;
+  const mass = o.mass ?? cls.mass;
+  const lat = o.lat ?? 0, lon = o.lon ?? 0, hd = o.heading ?? 0;
+  const groundR = ctx.R + o.h;
+  const fr = pointFrame(ctx.body, lat, lon, groundR, t);
+  const r = fr.origin;
+  const dir = vec3(Math.sin(hd) * fr.east.x + Math.cos(hd) * fr.north.x, Math.sin(hd) * fr.east.y + Math.cos(hd) * fr.north.y, Math.sin(hd) * fr.east.z + Math.cos(hd) * fr.north.z);
+  // Moving with the air (the ground's turning and any wind), plus her speed through it.
+  const still = airRel(ctx, r, vec3(), vec3());
+  const v = vec3(dir.x * o.V - still.x, dir.y * o.V - still.y, dir.z * o.V - still.z);
+  const ctl: WingControls = { elev: 0, ail: 0, rud: 0, throttle: 0, tilt: 0, flap: o.flap ?? 0 };
+  const c: WingCraft = {
+    cls, mass, t, r: { ...r }, v, q: [0, 0, 0, 1], w: vec3(), ctl, cmd: { ...ctl }, coord: true, mode: 'free',
+    hold: null, hover: null, puff: vec3(), status: 'flying', why: '', rest: null, caloric: 0, flown: 0, hInt: 0,
+    trim: { alpha: 0.05, elev: 0, bank: 0, throttle: 0.3, ok: true },
+    last: { alpha: 0, beta: 0, V: o.V, mach: 0, h: o.h, thrust: 0, nz: 1, stalled: 0, rho: 0 },
+  };
+  if (o.V <= 0) {
+    // At rest in the air: nacelles up, level, the throttle that holds her weight.
+    c.q = qFromAxes(unit(dir), unit(crs(fr.up, dir)), fr.up);
+    ctl.tilt = c.cmd.tilt = Math.PI / 2;
+    const here = airHere(ctx.air, o.h);
+    ctl.throttle = c.cmd.throttle = throttleFor(cls.engine, ctx.air.gamma, here.rho, here.T, here.a, 0, 0, (mass * ctx.mu) / dot(r, r));
+    return c;
+  }
+  // Trim for level flight: a few passes of the holds' trim (lift for her weight less what her speed across carries).
+  const hold: WingHold = { alt: o.h, speed: o.V, heading: hd };
+  for (let i = 0; i < 8; i++) {
+    const ask = holdAsk(ctx, c, hold, 0);
+    ask.along = 0;
+    solveHoldTrim(ctx, c, ask);
+  }
+  c.hInt = 0;
+  const vrel = airRel(ctx, c.r, c.v, vec3());
+  c.q = trimAttitude(vrel, unit(c.r), c.trim.alpha, 0);
+  ctl.elev = c.cmd.elev = c.trim.elev;
+  ctl.throttle = c.cmd.throttle = c.trim.throttle;
+  if (o.hold) c.hold = hold;
+  return c;
+}
+
+/** Her readout (the HUD's figures, docs/wings.md 4.3). */
+export interface WingReadout {
+  status: WingCraft['status'];
+  why: string;
+  mode: WingCraft['mode'];
+  /** Height over the mean surface and over the ground, m; climb rate, m/s. */
+  h: number;
+  clear: number;
+  vz: number;
+  /** True air speed, m/s; Mach; angle of attack, sideslip, pitch, bank (right wing down positive), heading, deg. */
+  V: number;
+  mach: number;
+  alpha: number;
+  beta: number;
+  pitch: number;
+  bank: number;
+  heading: number;
+  /** Load factor (lift and thrust over weight in Earth g), throttle, nacelle tilt (deg), flap notch, thrust (kN). */
+  nz: number;
+  throttle: number;
+  tilt: number;
+  flap: number;
+  thrust: number;
+  /** Share of the wing stalled, 0-1; caloric burned, g; time flown, h. */
+  stalled: number;
+  caloricG: number;
+  hours: number;
+}
+
+export function wingReadout(ctx: WingCtx, c: WingCraft): WingReadout {
+  const ax = localAxes(ctx, c.r);
+  const xb = qrotate(c.q, vec3(1, 0, 0), vec3()), yb = qrotate(c.q, vec3(0, 1, 0), vec3()), zb = qrotate(c.q, vec3(0, 0, 1), vec3());
+  const vrel = airRel(ctx, c.r, c.v, vec3());
+  const here = airHere(ctx.air, heightOf(ctx, c.r));
+  const V = norm(vrel);
+  const u = qrotate(conj(c.q), vrel, vec3());
+  return {
+    status: c.status, why: c.why, mode: c.mode,
+    h: heightOf(ctx, c.r), clear: clearance(ctx, c) - c.cls.gearHeight, vz: dot(c.v, ax.up),
+    V, mach: here.a > 0 ? V / here.a : 0,
+    alpha: V > 1e-6 ? Math.atan2(-u.z, u.x) / D : 0, beta: V > 1e-6 ? Math.asin(clamp(-u.y / V, -1, 1)) / D : 0,
+    pitch: Math.asin(clamp(dot(xb, ax.up), -1, 1)) / D, bank: Math.atan2(dot(yb, ax.up), dot(zb, ax.up)) / D,
+    heading: ((Math.atan2(dot(xb, ax.east), dot(xb, ax.north)) / D) + 360) % 360,
+    nz: c.last.nz, throttle: c.ctl.throttle, tilt: c.ctl.tilt / D, flap: c.ctl.flap, thrust: c.last.thrust / 1e3,
+    stalled: c.last.stalled, caloricG: c.caloric * 1e3, hours: c.flown / 3600,
+  };
+}
+
+/** Hands on the controls (any of them): the holds and hover let go, she flies free. */
+export function handsOn(c: WingCraft, cmd: Partial<WingControls>): void {
+  c.hold = null;
+  c.hover = null;
+  c.puff = vec3();
+  Object.assign(c.cmd, cmd);
+  if (c.mode === 'cruise') c.mode = 'free';
+}

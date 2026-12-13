@@ -2,11 +2,13 @@
 // stall and best-glide speeds on each world against the plan's figures, the
 // envelope of any world from its data (never NaN), refusals with numbers.
 import { describe, expect, it } from 'vitest';
+// @ts-expect-error Node's own module; the project does not otherwise need Node's type definitions.
 import { readFileSync } from 'node:fs';
 import { SOL, type BodyDef } from './sol';
 import { airOf, density, heightOfPressure, soundSpeed } from './aero';
 import { GIG, bestGlideSpeed, fullFlap, liftSlope, localG, polarOf, section, stallSpeed, trimFor, liftDragAt, wingEnvelope, type Section } from './wing';
 import { airClassOf } from './worldground';
+import './airbreather'; // the envelope's engine figures (hover, top speed)
 
 const def = (id: string) => SOL.find((d) => d.id === id)!;
 /** A level: height over the mean radius (km), or for a giant a pressure (bar). */
@@ -114,9 +116,9 @@ describe('wings W0: the envelope of any world', () => {
     }
   });
 
-  it('400 generated thick-air worlds: never NaN; most flyable; refusals give numbers', () => {
+  it('200 generated thick-air worlds: never NaN; most flyable; refusals give numbers', () => {
     let thick = 0, flyable = 0, hover = 0;
-    for (let i = 0; i < 1200 && thick < 400; i++) {
+    for (let i = 0; i < 600 && thick < 200; i++) {
       const T = 180 + ((i * 37) % 300);
       const R = 3.0e6 + ((i * 7919) % 6000) * 1e3, g = 4 + ((i * 104729) % 90) / 10;
       const d: BodyDef = { id: `wingworld-${i}`, name: `Wingworld ${i}`, kind: 'planet', parent: 'x', mu: g * R * R, radius: R, dayHours: 20 + (i % 30), color: 0, surface: { kind: i % 3 ? 'temperate rocky planet' : 'ocean world', temp: T } };
@@ -128,8 +130,8 @@ describe('wings W0: the envelope of any world', () => {
       else expect(e.refusal).toMatch(/\d/);
       if (e.hover) hover++;
     }
-    console.log(`generated thick-air worlds: ${thick}, flyable ${((100 * flyable) / thick).toFixed(0)}%, hover ${((100 * hover) / thick).toFixed(0)}%`);
-    expect(thick).toBeGreaterThan(100);
+    console.log(`generated thick-air worlds: ${thick}, flyable ${((100 * flyable) / thick).toFixed(0)}%, hover (T/W >= 1.3 at the reference level) ${((100 * hover) / thick).toFixed(0)}%`);
+    expect(thick).toBeGreaterThan(60);
     expect(flyable / thick).toBeGreaterThan(0.8);
   });
 

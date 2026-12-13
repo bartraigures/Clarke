@@ -76,13 +76,20 @@ export interface Flaps {
   cm: number[];
 }
 
-/** The fuselage: axial drag area (m^2, everything not a lifting surface: hull, nacelles, gear fairings), cross-flow areas (side and plan, m^2) at a point, and the Munk moment's effective volume, m^3. */
+/**
+ * The fuselage: axial drag area (m^2, everything not a lifting surface: hull,
+ * nacelles, gear fairings), cross-flow areas (side and plan, m^2) spread
+ * evenly along `length` about the centroid `at` (each station sees its own
+ * cross-flow, rates included: the hull's own pitch and yaw damping, which
+ * matters in a spin), and the Munk moment's effective volume, m^3.
+ */
 export interface Fuselage {
   cdA: number;
   side: number;
   plan: number;
   cdc: number;
   at: Vec3;
+  length: number;
   munk: number;
   /** Its wave drag sets in past this Mach. */
   mcrit: number;
@@ -177,7 +184,7 @@ export const GIG: WingClass = {
     },
   ],
   // CD0 0.022 on 70 m^2 (1.54 m^2 in all): 0.56 wing, 0.10 tailplane, 0.09 fin, the rest hull, nacelles, gear pods.
-  fuselage: { cdA: 0.79, side: 75, plan: 60, cdc: 1.0, at: { x: -1, y: 0, z: 0 }, munk: 38, mcrit: 0.72 },
+  fuselage: { cdA: 0.79, side: 75, plan: 60, cdc: 1.0, at: { x: -1, y: 0, z: 0 }, length: 20, munk: 38, mcrit: 0.72 },
   flaps: {
     deg: [0, 10, 25, 40],
     shift: [0, 2.2 * D, 4.6 * D, 6.5 * D],
@@ -189,7 +196,7 @@ export const GIG: WingClass = {
   crushBar: 5,
   engine: {
     heat: 100e6, pr: 8, T4: 1600, etaC: 0.85, etaT: 0.9, fanEff: 0.85, area: 4 * Math.PI * 1.4 * 1.4,
-    tip: 260, tipMach: 0.9, capK: 0.25, fade: [0.85, 1.0], tiltMax: 95 * D, tiltRate: 8 * D, pivot: { x: 0, y: 0, z: 1.2 }, maxAirT: 500,
+    tip: 260, tipMach: 0.9, capK: 0.25, fade: [0.85, 1.0], tiltMax: 95 * D, tiltRate: 8 * D, pivot: { x: 0, y: 0, z: 0.4 }, maxAirT: 500,
   },
   puff: 0.6,
   ctrlRate: 40 * D,
@@ -374,6 +381,8 @@ export interface AeroOut {
 export const newAeroOut = (): AeroOut => ({ F: { x: 0, y: 0, z: 0 }, M: { x: 0, y: 0, z: 0 }, V: 0, mach: 0, q: 0, alpha: 0, beta: 0, wingCL: 0, stalled: 0 });
 
 const secS: Section = { CL: 0, CD: 0, sep: 0 };
+/** Stations along the fuselage for its cross-flow. */
+const FUSE_STATIONS = 6;
 const slopeS = new Float64Array(8), kS = new Float64Array(8), mcS = new Float64Array(8);
 
 /**
@@ -467,19 +476,23 @@ export function wingAero(cls: WingClass, inp: AeroIn, out: AeroOut = newAeroOut(
   }
   if (!epsDone) out.wingCL = 0;
   out.stalled = wingStrips ? sepSpan / wingStrips : 0;
-  // The fuselage: axial drag at the centre of mass (with its own wave drag), cross-flow drag at its centroid, Munk moment.
+  // The fuselage: axial drag at the centre of mass (with its own wave drag), cross-flow drag station by station, Munk moment.
   const fu = cls.fuselage;
   if (V > 1e-9) {
     const cdA = fu.cdA * (1 + waveDrag(mach, fu.mcrit) / 0.02);
     const kd = 0.5 * rho * V * cdA;
-    const ax = -kd * u.x;
-    F.x += ax;
-    const cy = -0.5 * rho * fu.cdc * fu.side * Math.abs(u.y) * u.y;
-    const cz = -0.5 * rho * fu.cdc * fu.plan * Math.abs(u.z) * u.z;
-    F.y += cy; F.z += cz;
-    M.x += fu.at.y * cz - fu.at.z * cy;
-    M.y += -fu.at.x * cz;
-    M.z += fu.at.x * cy;
+    F.x += -kd * u.x;
+    const n = FUSE_STATIONS;
+    const ky = (0.5 * rho * fu.cdc * fu.side) / n, kz = (0.5 * rho * fu.cdc * fu.plan) / n;
+    for (let i = 0; i < n; i++) {
+      const px = fu.at.x + fu.length * (0.5 - (i + 0.5) / n), py = fu.at.y, pz = fu.at.z;
+      const sy = u.y + (w.z * px - w.x * pz), sz = u.z + (w.x * py - w.y * px);
+      const cy = -ky * Math.abs(sy) * sy, cz = -kz * Math.abs(sz) * sz;
+      F.y += cy; F.z += cz;
+      M.x += py * cz - pz * cy;
+      M.y += -px * cz;
+      M.z += px * cy;
+    }
     // Munk: rho V_eff u_x (0, u_z, -u_y), turning her broadside to the flow.
     M.y += rho * fu.munk * u.x * u.z;
     M.z += -rho * fu.munk * u.x * u.y;
@@ -702,7 +715,7 @@ export interface Envelope {
   levels: Level[];
   /** The flyable band (heights), or null. */
   band: [number, number] | null;
-  /** The level quoted: the ground, or for a world without one the flyable level with the most hover thrust (else its 1 bar level). */
+  /** The level quoted: the ground if she can fly there, else (no ground, or a ground too hot or crushing) the flyable level with the most hover thrust; else the 1 bar level. */
   ref: Level | null;
   /** Hover thrust over weight at the reference level. */
   hoverTW: number;
@@ -764,7 +777,7 @@ export function wingEnvelope(def: BodyDef, cls: WingClass = GIG, mass = cls.mass
   const okL = levels.filter((l) => l.ok);
   const band: [number, number] | null = okL.length ? [okL[0].h, okL[okL.length - 1].h] : null;
   let ref: Level;
-  if (!air.bottomless) ref = levels[0];
+  if (!air.bottomless && levels[0].ok) ref = levels[0];
   else if (okL.length) ref = okL.reduce((b, l) => (l.hoverTW > b.hoverTW ? l : b), okL[0]);
   else ref = levels.reduce((b, l) => (Math.abs(l.p - 1e5) < Math.abs(b.p - 1e5) ? l : b), levels[0]);
   const flying = levels.filter((l) => l.top > l.stallClean);
