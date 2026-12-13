@@ -2799,7 +2799,9 @@ function warpLimit(): number {
   // In air (sim/airflight.ts): steps of 1/32 to 8 s on a fixed grid, the same at any warp; capped only for the work per frame.
   const airRate = airWarpRate(ship, state.t);
   const airMax = () => { let i = WARPS.length - 1; while (i > 0 && WARPS[i] > airRate) i--; return i; };
-  if (ship.airNow) return airMax();
+  // In air the air's own limit, and never more than the ground's (Mars: air down to the ground, and her touchdown
+  // was flown at x100 and struck at 17 m/s; surfaceWarpLimit eases to x10 within 2 km and x1 when needed).
+  if (ship.airNow) { const sw = surfaceWarpLimit(); return sw === null ? airMax() : Math.min(airMax(), sw); }
   if (ship.burn || (ship.clampedTo && ship.controls.main > 0)) return BURN_MAX_WARP; // (or pushing a rock by hand)
   const sw = surfaceWarpLimit(); // low over the ground, or the landing autopilot waiting
   if (sw !== null) return sw;
