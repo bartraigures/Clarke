@@ -72,6 +72,7 @@ import { createSaveUi } from './ui/saves';
 import { idbBackend, kvBackend, NamedSaves } from './savefile';
 import { buildStarSystem, estimateStar, parkingOrbit } from './sim/starsystem';
 import type { Elements } from './sim/kepler';
+import { bodyAxes, eulerOf } from './sim/orient';
 import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type Star } from './sim/stars';
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
@@ -9807,16 +9808,18 @@ renderer.setAnimationLoop(() => {
     v.object.position.set(p.x - cx, p.y - cy, p.z - cz);
     const b = v.target.body;
     if (v.spin && b) {
-      const d = b.def;
-      // Planets turn at their own rate; moons keep longitude 0 towards their parent.
-      v.spin.rotation.y = d.dayHours
-        ? (((d.spin0 ?? 0) * Math.PI) / 180 + (state.t / (d.dayHours * 3600)) * 2 * Math.PI) % (2 * Math.PI)
-        : b.parent ? Math.atan2(-b.relPos.y, -b.relPos.x) : 0;
+      // Which way it faces (sim/orient.ts: the Earth's true turning, IAU models, moons' locked faces), drawn as
+      // Rz(node) Rx(tilt) on the group and the spin on the globe, the same axes the physics uses (sim/surface.ts bodyFrame).
+      const e = eulerOf(bodyAxes(b, state.t));
+      v.object.rotation.set(e.tilt, 0, e.node, 'ZXY');
+      v.spin.rotation.y = e.spin;
     }
-    // A comet's orbit changes (Jupiter, its own outgassing; sim/comets.ts): redraw its line from its current elements now and then.
-    if (b?.def.kind === 'comet' && state.orbits && !(Math.abs(state.t - (cometLineAt.get(b) ?? -Infinity)) < 30 * 86400)) {
-      cometLineAt.set(b, state.t);
-      remakeOrbit(b);
+    // A comet's orbit changes (Jupiter, its own outgassing; sim/comets.ts), and so does a body's on a theory (the Moon's
+    // node and perigee turn, sim/ephemeris.ts): redraw its line from its current elements now and then.
+    const lineEvery = b?.def.kind === 'comet' ? 30 * 86400 : b?.def.elements?.eph ? Math.max(b.def.elements.eph.refresh, 86400) : 0;
+    if (lineEvery && state.orbits && !(Math.abs(state.t - (cometLineAt.get(b!) ?? -Infinity)) < lineEvery)) {
+      cometLineAt.set(b!, state.t);
+      remakeOrbit(b!);
     }
     if (v.orbit) v.orbit.visible = state.orbits;
     if (b?.def.kind === 'station') {
