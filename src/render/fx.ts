@@ -255,16 +255,22 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     glares.push({ object, radius, sprite });
   }
   let sunBoostSet = '';
+  /** What the air in front of the sun leaves of its disc (r, g, b; render/skyveil.ts): 1s outside any air. */
+  const veil = new THREE.Color(1, 1, 1);
   function applySunBoost() {
-    const key = `${settings.sunBoost}/${settings.post && !failed}`;
+    const key = `${settings.sunBoost}/${settings.post && !failed}/${veil.r.toPrecision(3)}/${veil.g.toPrecision(3)}/${veil.b.toPrecision(3)}`;
     if (sunBoostSet === key) return;
     sunBoostSet = key;
     for (const g of glares) {
       g.object.traverse((o) => {
         const m = (o as THREE.Mesh).material as THREE.MeshBasicMaterial | undefined;
-        if (m?.userData?.baseColour) m.color.copy(m.userData.baseColour).multiplyScalar(settings.post && !failed ? settings.sunBoost : 1);
+        if (m?.userData?.baseColour) m.color.copy(m.userData.baseColour).multiplyScalar(settings.post && !failed ? settings.sunBoost : 1).multiply(veil);
       });
     }
+  }
+  /** Dim the stars' discs and glare by the air in front of them (r, g, b transmission; 1s for none). */
+  function sunVeil(r: number, g: number, b: number) {
+    veil.setRGB(r, g, b, THREE.LinearSRGBColorSpace);
   }
 
   // ---------- atmospheres ----------
@@ -389,7 +395,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
       g.sprite.position.copy(g.object.worldToLocal(ws));
       g.sprite.scale.setScalar(size);
     }
-    uGlare.value = Math.min(1.5, 0.6 + 0.9 / Math.max(1, gain));
+    uGlare.value = Math.min(1.5, 0.6 + 0.9 / Math.max(1, gain)) * (0.2126 * veil.r + 0.7152 * veil.g + 0.0722 * veil.b);
 
     reentryFx.on = settings.reentry;
     uSun.value.copy(sun.position);
@@ -480,7 +486,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     });
   }
 
-  return { settings, update, render, plain, addGlow, markBeacon, dressStar, dressAtmosphere, addBeam, floods, debug, get gain() { return gain; } };
+  return { settings, update, render, plain, addGlow, markBeacon, dressStar, dressAtmosphere, addBeam, floods, sunVeil, debug, get gain() { return gain; } };
 }
 
 export type Fx = ReturnType<typeof createFx>;

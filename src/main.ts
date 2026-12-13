@@ -32,6 +32,7 @@ import { createReentry, type ReentryInput } from './render/reentry';
 import { createPlanPanel, shipDestinations, type ArrivalChoice, type Destination, type LowestChoice } from './ui/plan';
 import { lowestOrbit, lowestOrbitKm, ringCrossing } from './sim/loworbit';
 import { createSky } from './render/sky';
+import { createSkyVeil } from './render/skyveil';
 import { buildStation, spinStation } from './render/station';
 import { createDockingDisplay } from './ui/docking';
 import { SHIP_PORT, approach, contact, portOf, stationPorts, undock, type Approach } from './sim/docking';
@@ -250,7 +251,9 @@ function ringWorld(): typeof ringShared {
   ringShared = { field, record: new RingRecord(field), hitter: new RingHitter(field, def) };
   return ringShared;
 }
-const sky = createSky(catalogue, camera);
+/** The air and ground in front of the sky (render/skyveil.ts): stars dimmed through an air, none below a world's horizon. */
+const skyVeil = createSkyVeil();
+const sky = createSky(catalogue, camera, () => skyVeil.node());
 scene.add(sky.mesh);
 /** The sky from inside an air (render/airsky.ts): blue over Earth by day, dark above the air; the stars dimmed under it. */
 const airSky = createAirSky(scene, sky.mesh.material as THREE.Material);
@@ -268,7 +271,54 @@ function airAround(cx: number, cy: number, cz: number): Body | null {
   return null;
 }
 
+/** Worlds that hide the sky behind them for the stars' cut (render/skyveil.ts): round enough to be spheres. */
+const OCCLUDERS = new Set(['planet', 'moon', 'dwarf']);
+/** Meshes of distant worlds hidden this frame because the air in front of them leaves nothing (restored next frame). */
+const veiled: THREE.Object3D[] = [];
+const veilRGB: [number, number, number] = [1, 1, 1];
+const veilDir = new THREE.Vector3();
+/**
+ * After placeWorld: choose the world in front of the sky (the one whose air
+ * the eye is in, else the one filling most of the view) for the stars'
+ * transmission, and from inside an air dim the Sun's disc and hide distant
+ * worlds whose light the air leaves almost nothing of (labels stay).
+ */
+function veilSky(cx: number, cy: number, cz: number, airBody: Body | null, starK: number) {
+  for (const o of veiled) o.visible = true;
+  veiled.length = 0;
+  let occ: Body | null = airBody, best = 0;
+  if (!occ && !cross.ship) {
+    for (const v of views) {
+      const b = v.target.body;
+      if (!b || !OCCLUDERS.has(b.def.kind) || !v.object.visible || isRock(b.def.id, b.def.kind, b.def.radius)) continue;
+      const d = Math.hypot(b.pos.x - cx, b.pos.y - cy, b.pos.z - cz);
+      const k = b.def.radius / Math.max(d, b.def.radius);
+      if (k > best) { best = k; occ = b; }
+    }
+    if (best < 1e-3) occ = null; // under about a tenth of a degree across: its own globe hides what little it covers
+  }
+  skyVeil.update(occ ? { def: occ.def, rel: { x: occ.pos.x - cx, y: occ.pos.y - cy, z: occ.pos.z - cz } } : null, starK);
+  let sunT: [number, number, number] = [1, 1, 1];
+  if (airBody && skyVeil.sky) {
+    for (const v of views) {
+      const b = v.target.body;
+      if (!b || b === airBody || !v.object.visible || !(b.def.kind === 'star' || OCCLUDERS.has(b.def.kind) || b.def.kind === 'asteroid' || b.def.kind === 'comet')) continue;
+      veilDir.copy(v.object.position).normalize();
+      skyVeil.transmit(veilDir, veilRGB);
+      if (b.def.kind === 'star' && b === here().root) sunT = [veilRGB[0], veilRGB[1], veilRGB[2]];
+      if (Math.max(...veilRGB) < 0.01) {
+        for (const c of v.object.children) {
+          if (c.visible) { c.visible = false; veiled.push(c); }
+        }
+      }
+    }
+  }
+  fx.sunVeil(sunT[0], sunT[1], sunT[2]);
+}
+
 const sunLight = new THREE.PointLight(0xffffff, 3.2, 0, 0); // decay 0: constant with distance
+/** The sunlight before the air: sunLight.intensity is this times sunVeil (airSky.sunVeil: cloud toward the sun, the ground at night). */
+let sunRaw = 3.2, sunVeil = 1;
 scene.add(sunLight, new THREE.AmbientLight(0xffffff, 0.02));
 /** The sky's light on everything under it (airSky.skylight: its colour and strength from the same scattering), 0 outside an air. */
 const skyLight = new THREE.AmbientLight(0xffffff, 0);
@@ -341,7 +391,7 @@ function makeLabel(text: string, kind: string): HTMLDivElement {
 function makeLine(points: Float32Array, color: number, opacity: number): THREE.Line {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(points, 3));
-  const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
+  const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color, transparent: true, opacity, fog: false })); // guides: never lost in a cloud's fog
   line.frustumCulled = false;
   return line;
 }
@@ -1939,7 +1989,8 @@ function placeWorld(cx: number, cy: number, cz: number, aboard = rides(state.foc
     if (turned) sky.setTurn(qNone);
     turned = false;
     sunLight.position.copy(viewOfBody.get(H.root)!.object.position);
-    sunLight.intensity = 3.2;
+    sunRaw = 3.2;
+    sunLight.intensity = sunRaw * sunVeil;
     destStar.visible = false;
     return;
   }
@@ -1995,6 +2046,8 @@ function placeWorld(cx: number, cy: number, cz: number, aboard = rides(state.foc
       sunLight.position.copy(at);
     }
   }
+  sunRaw = sunLight.intensity;
+  sunLight.intensity = sunRaw * sunVeil;
 }
 const nodeLabel = makeLabel('burn', 'node');
 
@@ -5017,10 +5070,18 @@ const airApi = {
   land: (siteId?: string) => landAtPad(siteId),
   /** The entry guidance now: phase, bank (deg, flown and commanded), predicted miss (km down and across range), load and heating now and at peak. */
   entryState: () => surface?.entryReport() ?? null,
-  /** The sky seen from inside an air (render/airsky.ts): on or off, or (no argument) its figures now. */
+  /**
+   * The sky seen from inside an air (render/airsky.ts): on or off, or (no argument) its figures now: also the
+   * direct sunlight's share (sunVeil), the light for the exposure, in a cloud deck its fluxes and fog
+   * visibility, and the world in front of the stars (render/skyveil.ts) with the stars' transmission overhead.
+   */
   sky: (on?: boolean) => {
     if (on !== undefined) airSky.enabled = on;
-    return { on: airSky.enabled, ...airSky.last };
+    const up = skyVeil.def ? skyVeil.transmit(skyVeil.up) : null;
+    return {
+      on: airSky.enabled, ...airSky.last, sunVeil: airSky.sunVeil, light: airSky.light,
+      starsBehind: skyVeil.def ? { body: skyVeil.def.id, heightKm: skyVeil.h / 1e3, zenith: up } : null,
+    };
   },
   /** An entry from just above the air, the periapsis lowered to periKm. Default: Earth, 20 km, tail-first (she burns up without a shield). */
   entry: (bodyId = 'earth', periKm = 20, mode: AirTrim['mode'] | null = 'tail') => {
@@ -7127,14 +7188,18 @@ renderer.setAnimationLoop(() => {
   placeWorld(cx, cy, cz);
   {
     const airBody = cross.ship ? null : airAround(cx, cy, cz), starK = here().star ? starTemperature(here().star!) ?? 5772 : 5772;
-    airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunLight.intensity / 3.2, starK);
+    airSky.update({ x: cx, y: cy, z: cz }, airBody, sunLight.position, sunRaw / 3.2, starK);
+    // The direct sunlight left at the eye (the cloud toward the sun; the ground once the sun has set).
+    sunVeil = airSky.sunVeil;
+    sunLight.intensity = sunRaw * sunVeil;
     // The air's haze on the ground under a thick air (render/groundcover.ts): from the sky's own figures.
     const a = airSky.last;
     setHaze(airBody && a.drawn && groundCover(airBody.def) ? hazeFigures(airBody.def, a.heightKm * 1e3, a.muSun, a.gain, starK) : null, sunLight.position);
+    veilSky(cx, cy, cz, cross.ship ? null : airBody, starK);
   }
   {
     const [r, g, bl] = airSky.skylight, m = Math.max(r, g, bl);
-    skyLight.intensity = m > 0 ? sunLight.intensity * m : 0;
+    skyLight.intensity = m > 0 ? sunRaw * m : 0;
     if (m > 0) skyLight.color.setRGB(r / m, g / m, bl / m, THREE.LinearSRGBColorSpace);
   }
   trafficView.update(state.t, { x: cx, y: cy, z: cz }, f.pos, state.dist, inSol() && !starMap.open, camera); // other ships: glints, and who is labelled
@@ -7211,7 +7276,7 @@ renderer.setAnimationLoop(() => {
     starMap.render(dt);
   } else {
     starUi.update();
-    fx.update(dt, sunLight.intensity / 3.2); // exposure, glows, glare
+    fx.update(dt, (sunRaw / 3.2) * airSky.light); // exposure, glows, glare (in or under a cloud deck: the light it lets through)
     updateShadows(); // the ship's shadow map, while she is low over drawn ground (render/shadows.ts)
     fx.render(); // render/fx.ts: through the HDR pipeline, or plain renderer.render if that is off or failed
     shadows.renderDebug(renderer);

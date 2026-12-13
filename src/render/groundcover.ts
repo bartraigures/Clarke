@@ -17,12 +17,20 @@
 //   from height h through a scale height H sees (H / h)(1 - exp(-h / H)) of
 //   the ground's density). Per frame on the CPU (setHaze); per pixel one exp
 //   and a blend.
+//   Cloud decks (sim/aero.ts CloudLayer) between the eye and the ground add
+//   their vertical optical depth spread over the eye's height (a straight
+//   path down to ground d away crosses tau d / h of it), and their own light
+//   (the decks' diffuse light looking down, airsky.ts) in place of the
+//   ground: from above or inside a deck the ground is hidden. The hand-over
+//   to the globe's own picture seen from orbit starts above the highest
+//   deck.
 import * as THREE from 'three/webgpu';
 import {
   cameraPosition, dot, exp, materialColor, materialEmissive, vec4, float, floor, fract, length, max, mix, normalize, positionWorld, saturate, smoothstep, uniform, vec2, vec3,
 } from 'three/tsl';
 import { APRON_DRY, APRON_THIN, COVER_SCALES, HASH_FOLD, PALETTE_BARE, PALETTE_LUSH, SNOW_LAPSE, detailCells, uvCells, type GroundCover } from '../sim/groundcover';
-import { skyOf, skyRadiance } from './airsky';
+import { cloudSky, skyOf, skyRadiance } from './airsky';
+import { deckTop, verticalDepth } from '../sim/clouds';
 import type { BodyDef } from '../sim/sol';
 
 type F = THREE.Node<'float'>;
@@ -69,9 +77,25 @@ export function hazeFigures(def: BodyDef, h: number, muSun: number, gain: number
   // The horizon a little above level (the ground's far edge), towards the sun's bearing and away from it.
   const mu = 0.03, sinV = Math.sqrt(1 - mu * mu), sinS = Math.sqrt(Math.max(0, 1 - muSun * muSun));
   const at = (cphi: number) => skyRadiance(s, R, hh, mu, muSun, mu * muSun + sinV * sinS * cphi).map((x) => x * gain) as [number, number, number];
-  // Handed over to the limb glow seen from orbit (render/fx.ts) between 30 and 60 km.
-  const on = 1 - Math.max(0, Math.min(1, (hh - 30e3) / 30e3));
-  return { beta, toSun: at(1), away: at(-1), on };
+  // Handed over to the limb glow seen from orbit (render/fx.ts) over 30 km, from 30 km up or the top of the highest deck.
+  const start = Math.max(30e3, deckTop(s.clouds));
+  const on = 1 - Math.max(0, Math.min(1, (hh - start) / 30e3));
+  const toSun = at(1), away = at(-1);
+  if (s.clouds.length) {
+    // The decks under the eye: their depth over her height, and their light looking down (both bearings alike).
+    const tv = verticalDepth(s.clouds, 0, hh);
+    if (tv[1] > 0) {
+      const cs = cloudSky(s, R, hh, muSun);
+      const look = skyRadiance(s, R, hh, -0.3, muSun, -0.3 * muSun, { cloud: cs }).map((x) => x * gain);
+      for (let c = 0; c < 3; c++) {
+        const bc = tv[c] / Math.max(hh, 100), b = beta[c] + bc;
+        toSun[c] = (beta[c] * toSun[c] + bc * look[c]) / b;
+        away[c] = (beta[c] * away[c] + bc * look[c]) / b;
+        beta[c] = b;
+      }
+    }
+  }
+  return { beta, toSun, away, on };
 }
 
 /** Set the shared haze (null: none). */

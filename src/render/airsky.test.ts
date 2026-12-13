@@ -9,7 +9,9 @@ import { buildStarSystem, estimateStar } from '../sim/starsystem';
 import type { Catalogue } from '../sim/stars';
 import { airSeverity, landability, seaAt, seaColour, worldOf } from '../sim/worldground';
 import { airOf } from '../sim/aero';
-import { LUT_H, LUT_W, fillSkyLut, lutRow, skyOf, skyRadiance, starTint, type SkyGas } from './airsky';
+import { LUT_H, LUT_W, VEIL_N, cloudSky, fillSkyLut, fillVeil, lutRow, skyOf, skyRadiance, skyTransmission, starTint, veilMu, type SkyGas } from './airsky';
+import { hazeFigures } from './groundcover';
+import { horizonMu } from '../sim/clouds';
 import { GROUND_FLOOR, groundStyle, liftGround } from './grounddetail';
 
 const sol = (id: string) => SOL.find((d) => d.id === id)!;
@@ -168,5 +170,124 @@ describe('ground under an air', () => {
     expect(liftGround(sand)).toEqual(sand);
     // Never more than the cap: black stays dark.
     expect(lum(liftGround([0.005, 0.005, 0.005]))).toBeLessThan(0.02);
+  });
+});
+
+describe('what the air leaves of the sky: stars, the Sun, the planets', () => {
+  const T = (id: string, h: number, mu: number) => lum(skyTransmission(skyOf(sol(id)), sol(id).radius, h, mu));
+
+  it('Venus: nothing from outside shows inside or below the cloud deck; above it, the sky clears', () => {
+    for (const h of [0, 20e3, 47e3, 54e3, 60e3]) for (const mu of [1, 0.5, 0.1]) expect(T('venus', h, mu)).toBeLessThan(0.01);
+    expect(T('venus', 54e3, 1)).toBeLessThan(1e-5); // Leeway Float's level
+    expect(T('venus', 0, 1)).toBeLessThan(1e-12);
+    expect(T('venus', 100e3, 1)).toBeGreaterThan(0.8);
+    expect(T('venus', 400e3, 1)).toBeGreaterThan(0.99);
+    // The sun's disc: none at the float, a dim one at the cloud tops.
+    const v = skyOf(sol('venus'))!, R = sol('venus').radius;
+    expect(lum(cloudSky(v, R, 54e3, 0.9).sunVeil)).toBeLessThan(1e-5);
+    expect(lum(cloudSky(v, R, 75e3, 0.9).sunVeil)).toBeGreaterThan(0.3);
+  });
+
+  it("Titan's haze: stars all but gone from the ground (more than 4 magnitudes at the zenith), none low down", () => {
+    expect(T('titan', 0, 1)).toBeLessThan(0.02);
+    expect(T('titan', 0, 0.3)).toBeLessThan(1e-3);
+    expect(T('titan', 2000e3, 1)).toBeGreaterThan(0.99);
+  });
+
+  it('Earth and Mars: stars dimmed a little overhead, much more low down; airless worlds not at all', () => {
+    expect(T('earth', 0, 1)).toBeGreaterThan(0.7);
+    expect(T('earth', 0, 1)).toBeLessThan(0.95);
+    expect(T('earth', 0, 0.09)).toBeLessThan(0.5 * T('earth', 0, 1));
+    expect(T('mars', 0, 1)).toBeGreaterThan(0.4);
+    expect(T('mars', 0, 1)).toBeLessThan(0.9);
+    expect(skyOf(sol('moon'))).toBeNull();
+    for (const mu of [1, 0.3, 0.01]) expect(lum(skyTransmission(null, sol('moon').radius, 0, mu))).toBe(1);
+  });
+
+  it('never shows anything below the horizon: on the ground, in a deck, or in orbit over the night side, air or none', () => {
+    for (const id of ['venus', 'earth', 'mars', 'titan', 'moon']) {
+      const d = sol(id), s = skyOf(d);
+      for (const h of [0, 54e3, 400e3, 20000e3]) {
+        const muH = horizonMu(d.radius, h);
+        expect(lum(skyTransmission(s, d.radius, h, muH - 1e-4))).toBe(0);
+        expect(lum(skyTransmission(s, d.radius, h, -1))).toBe(0);
+      }
+    }
+    // Grazing the limb from orbit the air dims the stars (they set through it); just above it none is left.
+    expect(T('earth', 400e3, horizonMu(sol('earth').radius, 400e3) + 1e-4)).toBeLessThan(0.05);
+    expect(T('earth', 400e3, 0)).toBeGreaterThan(0.99);
+  });
+
+  it("the stars' table follows the sum, crowding its rows above the horizon", () => {
+    const t = new Float32Array(VEIL_N * 4);
+    for (const [id, h] of [['venus', 54e3], ['earth', 0], ['earth', 400e3], ['titan', 0], ['moon', 0]] as const) {
+      const d = sol(id), s = skyOf(d);
+      fillVeil(s, d.radius, h, t);
+      const muH = horizonMu(d.radius, h);
+      for (const i of [5, 40, 90, VEIL_N - 1]) {
+        const mu = veilMu(i / (VEIL_N - 1), muH);
+        expect(t[4 * i + 1]).toBeCloseTo(skyTransmission(s, d.radius, h, mu)[1], 5);
+      }
+      expect(t[4 * (VEIL_N - 1) + 1]).toBeCloseTo(skyTransmission(s, d.radius, h, 1)[1], 5);
+    }
+  });
+});
+
+describe('under and in a cloud deck', () => {
+  const v = skyOf(sol('venus'))!, R = sol('venus').radius;
+  const sky = (h: number, mu: number, muSun: number) => skyRadiance(v, R, h, mu, muSun, mu * muSun);
+
+  it('at Leeway Float (54 km) by day: overcast all round, bright, yellow-white; pitch dark at night', () => {
+    const z = sky(54e3, 1, 0.8), hz = sky(54e3, 0, 0.8), dn = sky(54e3, -0.6, 0.8);
+    expect(lum(z)).toBeGreaterThan(0.2);
+    expect(lum(z) / lum(hz)).toBeLessThan(2);
+    expect(lum(dn) / lum(z)).toBeGreaterThan(0.5); // looking down: cloud, as bright as above
+    expect(z[0]).toBeGreaterThan(z[2]);
+    expect(z[1]).toBeGreaterThan(z[2]);
+    expect(z[2]).toBeGreaterThan(0.25 * z[1]); // yellow-white, not orange
+    for (const mu of [1, 0, -0.6]) expect(lum(sky(54e3, mu, -0.3))).toBe(0);
+    // Dimmer as the sun gets lower.
+    expect(lum(sky(54e3, 1, 0.2))).toBeLessThan(0.5 * lum(z));
+  });
+
+  it('on the ground under it: dim, orange, a few % of the sunlight getting through', () => {
+    const f = cloudSky(v, R, 0, 0.9).field[1];
+    expect(f.down / 0.9).toBeGreaterThan(0.01);
+    expect(f.down / 0.9).toBeLessThan(0.08);
+    const z = sky(0, 1, 0.9);
+    expect(z[0]).toBeGreaterThan(z[1]);
+    expect(z[1]).toBeGreaterThan(z[2]);
+  });
+
+  it('seen from above, the cloud tops reflect most of the light (Venus: about 0.9 red, 0.85 green, 0.65 blue)', () => {
+    const f = cloudSky(v, R, 120e3, 0.8).field;
+    expect(f[1].up / 0.8).toBeGreaterThan(0.75);
+    expect(f[1].up / 0.8).toBeLessThan(0.95);
+    expect(f[2].up).toBeLessThan(f[0].up);
+  });
+
+  it('hides the ground from inside or above the deck (fog a few km deep), and hands over to the globe above it', () => {
+    const at = hazeFigures(sol('venus'), 54e3, 0.7, 1.2)!;
+    expect(at.on).toBe(1);
+    expect(at.beta[1] * 54e3).toBeGreaterThan(10); // the ground at least 54 km off: tau over 10
+    const above = hazeFigures(sol('venus'), 80e3, 0.7, 1.2)!;
+    expect(above.beta[1] * 80e3).toBeGreaterThan(20);
+    expect(above.on).toBeGreaterThan(0.5);
+    expect(hazeFigures(sol('venus'), 110e3, 0.7, 1.2)!.on).toBe(0);
+    expect(hazeFigures(sol('venus'), 54e3, -0.4, 0)!.toSun).toEqual([0, 0, 0]);
+  });
+
+  it('its sky table matches the full sum', () => {
+    const t = new Float32Array(LUT_W * LUT_H * 4);
+    for (const [h, muSun] of [[54e3, 0.7], [20e3, 0.4], [80e3, 0.5], [0, 0.9]] as const) {
+      fillSkyLut(v, R, h, muSun, t);
+      const sinS = Math.sqrt(1 - muSun * muSun);
+      for (let j = 34; j < LUT_H; j += 5) {
+        const mu = Math.sin((((j / (LUT_H - 1)) * 2 - 1) ** 2 * Math.PI) / 2);
+        const want = skyRadiance(v, R, h, mu, muSun, mu * muSun - Math.sqrt(1 - mu * mu) * sinS);
+        const k = 4 * (j * LUT_W + LUT_W - 1);
+        expect(Math.abs(lum([t[k], t[k + 1], t[k + 2]]) - lum(want))).toBeLessThan(1e-4 + 1e-3 * lum(want));
+      }
+    }
   });
 });
