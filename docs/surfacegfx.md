@@ -721,3 +721,39 @@ from `space.fx.timings`; `space.surface.bench()` as in S0, its rows now include 
    limb nearly as bright as the centre, brighter near full phase (Q8). `surge: false` to compare.
 8. fps: medium at least S0's baseline near the ground (the draws saved should give back some CPU submit time; the
    meter costs about 0.05 ms).
+
+### S1 fixes after the first browser look (2026-12-13)
+
+Seen at Tranquility Base at a 30° sun: sunlit regolith near-black, `space.fx.metered` = {meanLog 0, lit 0.53}; GPU
+36-50 ms at 120 fps; at Apophis "pulls 0.00 g, too much for the landing autopilot".
+
+- **The meter read nothing**: a node material's lit output is clamped at 0 (three NodeMaterial: `max(0)` before the
+  output), so every negative log (any luminance under 1, i.e. all of it) came back 0. Now the reduction writes its own
+  `outputNode` (no lighting, no clamp) and stores the logs above a floor (never negative). The floor is a tenth of the
+  key's level at the day's base exposure, so only sunlit pixels count (shadows and black sky do not).
+  `space.fx.metered` now has `meanL` (geometric mean scene luminance of the sunlit pixels, before exposure), `shownL`
+  (that times the exposure; the key 0.164 is a middle grey through ACES), `base`, `want`, `exposure`, `reads`, `age`.
+  Readback failure turns metering off with a console warning.
+- **Too dark by design**: S1 only corrected the light-level prior by at most 1.2, and its key (0.09) sat near sRGB 60.
+  Now by day near the ground the exposure starts from the sunlight on the ground (`fxmath.ts dayBase`, a "sunny 16"):
+  regolith (albedo 0.12) lit at the sun's elevation (no less than sin 17°: at a low sun one exposes for the slopes
+  facing it) is put at the key, at most 6 times the prior. So a dark world stays darker than an icy one. The screen
+  then corrects by (key / shown)^0.5 within 0.6-1.4. Tested: sunlit regolith sRGB 100-140 at 10-60° sun, level ground
+  over sRGB 60 at 10°, ambient-lit shadow under sRGB 25. Expected at Tranquility Base, 30° sun: exposure about 2.7
+  (S1: 1), so `meanL` about 0.06 and `shownL` about 0.16. The stars and the 0.02 ambient are scaled back by the opening
+  past the prior, so shadows and the sky stay black. Bright white hardware in the sun now runs to white (as in
+  photographs from the Moon).
+- **GPU timing**: three's `resolveTimestampsAsync` returns the sum of every pass's span in the last frame; on Apple's
+  tiled GPUs those spans overlap. A sum over 1.25 frame times while the frame rate holds is now refused: `gpuMs` is null,
+  `gpuNote` says why, `gpuSumMs`, `gpuPasses` and `gpuTopPass` show the raw figures. The governor then works from frame
+  time. (It was reading 36-50 ms against an 8.3 ms target, so with the governor on it would have stepped the render
+  scale down to 0.8 for nothing.)
+- **Apophis**: the refusal blamed gravity whenever the autopilot declined, even with no thrust (`accel` 0 or unknown).
+  Now it says she has no thrust; gravity refusals print the pull and her thrust in readable figures (0.38 g, more than
+  half her thrust (0.71 g)). With the Packet's thrust, Apophis (9.5e-6 g) is accepted. If the message comes back, her
+  `space.ship.accel` at the time is the thing to read.
+
+Browser checks: Tranquility Base, `space.apollo.view('eagle-east')` and `'blast'` at a 30° sun: lit ground mid-grey,
+shadows black; `space.fx.metered`: `reads` rising, `meanL` about 0.03-0.1, `shownL` within 0.1-0.25, `exposure` about
+2-4. Repeat at `space.surface.daylight(10)` and `(60)`. `space.fx.timings`: `gpuMs` null with a `gpuNote` on Apple
+GPUs; `space.surface.governor()` should stay on rung 0 at 120 fps.

@@ -8712,7 +8712,7 @@ renderer.setAnimationLoop(() => {
     starUi.update();
     // Exposure (by day metered from the screen near the ground; by night on airless ground opened for planetshine), glows, glare (in or under a cloud deck: the light it lets through).
     const onGround = !!closeUp.patch?.mesh.visible;
-    fx.update(dt, (sunRaw / 3.2) * airSky.light, { surface: onGround, night: onGround && patchSunZ < -0.01 && !airSky.last.drawn, planetshine: planetShare });
+    fx.update(dt, (sunRaw / 3.2) * airSky.light, { surface: onGround, night: onGround && patchSunZ < -0.01 && !airSky.last.drawn, planetshine: planetShare, sunFlat: sunLight.intensity / Math.PI, sunSine: patchSunZ });
     // What the night's opening would blow out: the ambient, the stars.
     ambientLight.intensity = AMBIENT / fx.nightExtra;
     (sky.mesh.material as THREE.Material).opacity /= fx.nightExtra;

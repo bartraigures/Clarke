@@ -13,7 +13,7 @@ import {
   smoothstep, texture, uniform, uv, vec2, vec3, vec4,
 } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
-import { NIGHT, adaptExposure, apparentSize, beaconFlash, exposureFor, floodIntensity, meteredExposure, nightGain, spool } from './fxmath';
+import { METER, NIGHT, adaptExposure, apparentSize, beaconFlash, dayBase, exposureFor, floodIntensity, meteredExposure, nightGain, spool } from './fxmath';
 import { colourUniform, exhausts, plumeFx } from './plume';
 import { reentryFx } from './reentry';
 
@@ -50,8 +50,9 @@ export interface FxSettings {
   /** Re-entry heating: hot skin, shock layer, wake (render/reentry.ts). */
   reentry: boolean;
   /**
-   * Near the ground: the exposure metered from the screen by day (fxmath.ts meteredExposure), and opened up for
-   * planetshine by night on airless ground, up to nightCap times (fxmath.ts nightGain).
+   * Near the ground: by day the exposure set from the sunlight on the ground (fxmath.ts dayBase: sunlit regolith a
+   * middle grey) and corrected a little from the screen (meteredExposure); by night on airless ground opened up for
+   * planetshine, up to nightCap times (fxmath.ts nightGain).
    */
   meter: boolean;
   nightCap: number;
@@ -65,6 +66,9 @@ export interface ExposureContext {
   night: boolean;
   /** Planetshine's share of the sunlight here (render/lightmath.ts). */
   planetshine: number;
+  /** By day: the sunlight on level ground with the sun overhead, as three shades it (sun intensity / pi), and the sine of the sun's elevation there. */
+  sunFlat?: number;
+  sunSine?: number;
 }
 
 const DEFAULTS: FxSettings = {
@@ -162,14 +166,22 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
   let exposure = settings.exposure;
   /** How much the exposure is opened up beyond the sunlit setting (1 in sunlight). */
   let gain = 1;
-  /** The night's opening beyond the prior (1 by day): stars, the ambient and the bloom are scaled back by it (main.ts). */
+  /** The exposure's opening beyond the light-level prior (on the ground, day or night): the stars and the ambient are scaled back by it (main.ts). */
   let nightExtra = 1;
+  /** The same, by night only (the bloom is tamed by it; by day the bloom is left alone). */
+  let nightOnly = 1;
+  /** The day's figures last frame (space.fx.metered). */
+  const day = { base: NaN, want: NaN };
 
   // ---------- the meter ----------
-  // A 1/16-size reduction of the HDR scene (before exposure): each texel the mean log luminance of the lit pixels
-  // among a 4 x 4 grid of taps over its part of the screen, and how many were lit; read back every METER_EVERY frames
-  // (a few kB, asynchronously) and averaged on the CPU.
-  const METER_W = 64, METER_H = 36, METER_TAPS = 4, METER_EVERY = 8, LIT_MIN = 1e-7;
+  // A 1/16-size reduction of the HDR scene (before exposure): each texel the summed log luminance of the sunlit pixels
+  // among a 4 x 4 grid of taps over its part of the screen (those over meterFloor: a tenth of the key's level at the
+  // day's base exposure, so shadows and black sky do not count), and how many there were; read back every METER_EVERY
+  // frames (a few kB, asynchronously) and averaged on the CPU. The logs are stored over the floor (never negative)
+  // and the material's own output is replaced (outputNode): a node material's lit output is clamped at 0, which read
+  // every negative log (all luminance under 1) back as 0 (S1's meter: meanLog 0 at Tranquility Base).
+  const METER_W = 64, METER_H = 36, METER_TAPS = 4, METER_EVERY = 8;
+  const meterFloor = uniform(1e-3);
   const meterTarget = new THREE.RenderTarget(METER_W, METER_H, { type: THREE.FloatType, depthBuffer: false, generateMipmaps: false });
   const meterTex = texture(new THREE.Texture());
   const meterMat = new THREE.MeshBasicNodeMaterial({ fog: false, depthTest: false, depthWrite: false });
@@ -179,17 +191,21 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
       for (let j = 0; j < METER_TAPS; j++) {
         const off = vec2(((i + 0.5) / METER_TAPS - 0.5) / METER_W, ((j + 0.5) / METER_TAPS - 0.5) / METER_H);
         const L = dot(meterTex.sample(uv().add(off)).rgb, vec3(0.2126, 0.7152, 0.0722));
-        const lit = select(L.greaterThan(LIT_MIN), float(1), float(0));
-        sum = sum.add(log(max(L, LIT_MIN)).mul(lit)) as unknown as THREE.Node<'float'>;
+        const lit = select(L.greaterThan(meterFloor), float(1), float(0));
+        sum = sum.add(log(max(L, meterFloor).div(meterFloor)).mul(lit)) as unknown as THREE.Node<'float'>;
         n = n.add(lit) as unknown as THREE.Node<'float'>;
       }
     }
-    meterMat.colorNode = vec4(sum, n, 0, 1);
+    meterMat.outputNode = vec4(sum, n, 0, 1);
   }
   const meterQuad = new THREE.QuadMesh(meterMat);
   let meterFrames = 0, meterPending = false;
-  /** The latest reading: mean log luminance of the lit pixels, their share of the screen; null for none yet. */
-  const meterReading = { meanLog: NaN, lit: 0, at: -Infinity };
+  /**
+   * The latest reading: meanLog, the mean natural log of the scene-linear luminance (before exposure) of the sunlit
+   * pixels; meanL its exponential (their geometric mean luminance); lit, their share of the screen; floor, the
+   * threshold they were counted over; at, when (fx clock, s); reads, how many readings so far.
+   */
+  const meterReading = { meanLog: NaN, meanL: NaN, lit: 0, floor: NaN, at: -Infinity, reads: 0 };
   function meterRead() {
     if (++meterFrames < METER_EVERY || meterPending || !meterTex.value || !(meterTex.value as THREE.Texture).isRenderTargetTexture) return;
     meterFrames = 0;
@@ -204,6 +220,7 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
       return;
     }
     meterPending = true;
+    const floor = meterFloor.value as number;
     (renderer.readRenderTargetPixelsAsync(meterTarget, 0, 0, METER_W, METER_H) as Promise<ArrayLike<number>>).then((px) => {
       meterPending = false;
       let sum = 0, n = 0;
@@ -211,25 +228,40 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
         sum += px[4 * k];
         n += px[4 * k + 1];
       }
-      meterReading.meanLog = n > 0 ? sum / n : NaN;
+      meterReading.meanLog = n > 0 ? sum / n + Math.log(floor) : NaN;
+      meterReading.meanL = Math.exp(meterReading.meanLog);
       meterReading.lit = n / (METER_W * METER_H * METER_TAPS * METER_TAPS);
+      meterReading.floor = floor;
       meterReading.at = clock;
-    }, () => {
+      meterReading.reads++;
+    }, (e) => {
       meterPending = false;
+      console.warn('fx: the exposure meter could not read the frame back; metering off (space.fx.meter).', e);
+      settings.meter = false;
     });
   }
 
   // ---------- timings ----------
   /**
-   * renderMs: CPU ms submitting the main view (smoothed); frameMs, fps: wall frame time; gpuMs: the GPU's time for a
-   * whole frame (every pass: shadow maps, the scene, post), from timer queries (WebGPU timestamp-query, WebGL2
-   * EXT_disjoint_timer_query_webgl2), resolved every GPU_EVERY frames and smoothed; null where the device has none
-   * (likely Safari): then frame time is the measure. gpuLast: the latest frame's, unsmoothed.
+   * renderMs: CPU ms submitting the main view (smoothed); frameMs, fps: wall frame time.
+   * GPU, from timer queries (WebGPU timestamp-query, WebGL2 EXT_disjoint_timer_query_webgl2), resolved every
+   * GPU_EVERY frames: gpuSumMs, the latest frame's sum of every pass's span (three's resolveTimestampsAsync: shadow
+   * maps, the scene, each post pass; gpuPasses of them, the longest gpuTopPass); smoothed into gpuMs only while it is
+   * believable, else gpuMs is null and gpuNote says why. On Apple's tiled GPUs (Chrome over Metal) each pass's span
+   * runs from its start to its end, waits for the passes before it included, so the spans overlap and their sum ran
+   * to 36-50 ms at a steady 120 fps (2026-12-13): no GPU can be busy for longer than the wall time between frames, so a
+   * sum over 1.25 frame times while the frame rate holds is not GPU time. Then frame time is the measure (as where
+   * there are no timer queries: likely Safari), which the frame governor falls back to (surfacebudget.ts).
+   * gpuLast: gpuSumMs when believable, else null.
    */
-  const timings = { renderMs: 0, frameMs: 0, fps: 0, gpuMs: null as number | null, gpuLast: null as number | null, mode: 'post' as 'post' | 'plain' };
-  const GPU_EVERY = 10;
+  const timings = {
+    renderMs: 0, frameMs: 0, fps: 0, gpuMs: null as number | null, gpuLast: null as number | null, mode: 'post' as 'post' | 'plain',
+    gpuSumMs: null as number | null, gpuPasses: 0, gpuTopPass: '' as string, gpuNote: 'no timer queries' as string,
+  };
+  const GPU_EVERY = 10, GPU_BELIEVABLE = 1.25;
   let gpuFrames = 0, gpuPending = false;
-  const backend = (renderer as unknown as { backend?: { trackTimestamp?: boolean } }).backend;
+  type Pool = { timestamps?: Map<string, number> };
+  const backend = (renderer as unknown as { backend?: { trackTimestamp?: boolean; timestampQueryPool?: Record<string, Pool | null> } }).backend;
   function readGpu() {
     if (++gpuFrames < GPU_EVERY || gpuPending || !backend?.trackTimestamp) return;
     gpuFrames = 0;
@@ -237,6 +269,28 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     renderer.resolveTimestampsAsync('render').then((ms) => {
       gpuPending = false;
       if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return;
+      timings.gpuSumMs = ms;
+      // The passes of the frame the sum is for (three keys them '<call>:<context>:f<frame>').
+      const stamps = backend.timestampQueryPool?.render?.timestamps;
+      if (stamps && stamps.size) {
+        let last = -1;
+        for (const uid of stamps.keys()) last = Math.max(last, +(uid.match(/:f(\d+)$/)?.[1] ?? -1));
+        let n = 0, top = 0, topUid = '';
+        for (const [uid, d] of stamps) {
+          if (!uid.endsWith(`:f${last}`)) continue;
+          n++;
+          if (d > top) { top = d; topUid = uid; }
+        }
+        timings.gpuPasses = n;
+        timings.gpuTopPass = topUid ? `${topUid.replace(/:f\d+$/, '')} ${top.toFixed(2)} ms` : '';
+      }
+      if (ms > GPU_BELIEVABLE * timings.frameMs && timings.frameMs > 0) {
+        timings.gpuNote = `pass spans sum to ${ms.toFixed(1)} ms in a ${timings.frameMs.toFixed(1)} ms frame: overlapping (tiled GPU), not GPU time; frame time is the measure`;
+        timings.gpuLast = null;
+        timings.gpuMs = null;
+        return;
+      }
+      timings.gpuNote = 'sum of pass spans';
       timings.gpuLast = ms;
       timings.gpuMs = timings.gpuMs === null ? ms : timings.gpuMs + (ms - timings.gpuMs) * 0.3;
     }, () => {
@@ -443,19 +497,29 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     timings.fps = timings.frameMs > 0 ? 1000 / timings.frameMs : 0;
     const prior = settings.autoExposure ? exposureFor(light, settings.exposure, settings.maxGain) : settings.exposure;
     let want = prior, extra = 1;
+    day.base = day.want = NaN;
     if (settings.autoExposure && settings.meter && ctx.surface) {
-      // By night the planetshine's opening; by day the screen's reading (if fresh).
-      if (ctx.night) extra = nightGain(ctx.planetshine, settings.nightCap);
-      else if (clock - meterReading.at < 1) want = meteredExposure(prior, meterReading.meanLog, meterReading.lit);
+      if (ctx.night) {
+        // By night the planetshine's opening.
+        extra = nightGain(ctx.planetshine, settings.nightCap);
+      } else {
+        // By day: from the sunlight on the ground (sunlit regolith a middle grey), then the screen's reading if fresh.
+        const base = dayBase(prior, ctx.sunFlat ?? 0, ctx.sunSine ?? 0);
+        meterFloor.value = (METER.floor * METER.key) / base;
+        want = clock - meterReading.at < 1 ? meteredExposure(base, meterReading.meanLog, meterReading.lit) : base;
+        day.base = base;
+        day.want = want;
+      }
     }
     want *= extra;
     exposure = adaptExposure(exposure, want, dt);
     gain = exposure / settings.exposure;
-    // How far past the prior the exposure stands now (follows the adaptation): what the stars and the bloom are scaled back by.
+    // How far past the prior the exposure stands now (follows the adaptation): what the stars and the ambient are scaled back by.
     nightExtra = Math.max(1, exposure / Math.max(1e-9, prior));
+    nightOnly = ctx.night ? nightExtra : 1;
     renderer.toneMappingExposure = exposure;
     renderer.toneMapping = TONE[settings.toneMapping] ?? THREE.ACESFilmicToneMapping;
-    bStrength.value = settings.bloomStrength / Math.pow(nightExtra, 0.75);
+    bStrength.value = settings.bloomStrength / Math.pow(nightOnly, 0.75);
     bRadius.value = settings.bloomRadius;
     bThreshold.value = settings.bloomThreshold;
     applySunBoost();
@@ -549,9 +613,13 @@ export function createFx(renderer: THREE.WebGPURenderer, scene: THREE.Scene, cam
     get exposure() {
       return exposure;
     },
-    /** The meter's last reading (mean log luminance of the lit pixels, their share of the screen) and the night's opening. */
+    /**
+     * The meter: its last reading (meanL: geometric mean scene luminance of the sunlit pixels, before exposure; lit:
+     * their share of the screen), the day's base and wanted exposure, the exposure now, what the sunlit pixels show
+     * at it (shownL; the key is METER.key, a middle grey through ACES), and the opening past the prior.
+     */
     get metered() {
-      return { ...meterReading, nightExtra };
+      return { ...meterReading, age: clock - meterReading.at, base: day.base, want: day.want, exposure, shownL: meterReading.meanL * exposure, key: METER.key, nightExtra };
     },
     get failed() {
       return failed;
