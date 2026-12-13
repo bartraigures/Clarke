@@ -291,6 +291,8 @@ const MAX_TURN = 0.05;
 const EQUATORIAL = 0.2 * Math.PI / 180;
 /** A site off the equator: the ground track may pass this far from it at the braking start, m (the braking takes out the rest). */
 export const TRACK_MISS = 2000;
+/** Starting a landing from inside a world's air (below its top), the most her track may miss the site at the deorbit's end, m: the entry's bank steers out that much, no plane change is flown. */
+export const IN_AIR_REACH = 20e3;
 /** Not lined up by the autopilot (SurfacePilot.lineUp): a later orbit over the site is waited for only within this many orbits or this long, s, whichever is longer. */
 export const LATER_PASS_WAIT = { orbits: 2, time: 3 * 3600 };
 /** The largest plane change the autopilot will plan to bring a ground track over a point (not a base: any for those), rad. */
@@ -449,6 +451,9 @@ export class SurfacePilot {
    * LATER_PASS_WAIT.
    */
   private lineUp = false;
+  /** dvSpent when the last plane change over the site was planned (null: none yet), and how many in a row went unflown. */
+  private alignDv: number | null = null;
+  private unflown = 0;
   /** On a small rock (landings.ts anchorsHold): the hover guidance's plan (rockpilot.ts) instead of a descent orbit. */
   private hover: HoverPlan | null = null;
   /** A hover path (Aim.side: in under a floating station's deck, or out from it). */
@@ -656,7 +661,11 @@ export class SurfacePilot {
       const equatorial = Math.abs(aim.lat) < 0.05, tilted = Math.acos(Math.min(1, Math.abs(dot(n, z)))) > EQUATORIAL;
       if (!equatorial || tilted) {
         const off = p.offTrack(ship.t, ship.r, ship.v);
-        if (off.miss > TRACK_MISS) {
+        // Already in the air (below its top): no orbit to turn on rails; drag would carry her down meanwhile.
+        // The entry's bank takes out a little; more, and she must climb out first.
+        if (len(ship.r) < R + (airOf(body.def)?.top ?? 0)) {
+          if (off.miss > IN_AIR_REACH) throw new Error(`${name} is ${Math.round(off.miss / 1e3).toLocaleString('en')} km off her track: too far to reach through the air. Climb to orbit first (3)`);
+        } else if (off.miss > TRACK_MISS) {
           // Lined up for a later orbit (sim/overfly.ts)? Wait for it; else a plane change.
           p.lineUp = lineUp;
           const hold = p.laterPass(ship.t, ship.r, ship.v, off.angle, 16);
@@ -1421,6 +1430,12 @@ export class SurfacePilot {
       ship.advance(t);
       return;
     }
+    // Sunk into the air while waiting or turning (a plane change is for an orbit): give up rather than sink on.
+    const airTop = airOf(this.body.def)?.top ?? 0;
+    if (airTop > 0 && len(ship.r) < this.body.def.radius + airTop && !ship.burn) {
+      ship.nodes = [];
+      return this.giveUp(`${this.name}: in ${this.body.def.name}'s air, too far off her track to reach it through the air. Climb to orbit first (3)`);
+    }
     if (this.holdUntil > -Infinity) {
       // Waiting for the orbit she is lined up for (sim/overfly.ts).
       if (ship.t < this.holdUntil) {
@@ -1502,9 +1517,19 @@ export class SurfacePilot {
         return;
       }
     }
+    // A plane change planned but gone without being flown (the drive held off: heat, damage, or the plan dropped):
+    // not counted as a try; said plainly after a few.
+    if (this.alignDv !== null && ship.dvSpent - this.alignDv < 0.01) this.unflown++;
+    else if (this.alignDv !== null) this.unflown = 0;
+    if (this.unflown >= 3) return this.giveUp(`${this.name}: the plane-change burn to pass over the site was not flown (${(now.miss / 1e3).toFixed(1)} km off). Try again, or fly it by hand`);
     if (this.aligns >= 3) {
+      // Through air the entry's bank takes out a little: go on down if she is that close.
+      if (this.entry && now.miss <= IN_AIR_REACH) {
+        this.phase = 'entry-plan';
+        return;
+      }
       this.done = true;
-      this.failed = 'could not bring the ground track over the site';
+      this.failed = `could not bring the ground track over the site (still ${(now.miss / 1e3).toFixed(1)} km off after ${this.aligns} plane changes)`;
       this.status = `${this.name}: ${this.failed}`;
       return;
     }
@@ -1550,7 +1575,8 @@ export class SurfacePilot {
     const dv = vec3(vNew.x - vn.x, vNew.y - vn.y, vNew.z - vn.z);
     ship.nodes = [nodeFromDeltaV(rn, vn, dv, tn)];
     ship.armed = true;
-    this.aligns++;
+    if (this.unflown === 0) this.aligns++;
+    this.alignDv = ship.dvSpent;
     this.status = `${this.name}: plane change to pass over the site planned, ${len(dv).toFixed(0)} m/s`;
   }
 
