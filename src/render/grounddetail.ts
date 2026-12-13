@@ -54,6 +54,19 @@
 //   and the fine grain kept (graded, compacted ground).
 //   The material is fully matte (no specular glint at grazing views), as the
 //   landable globes are.
+//   Over the map, before the detail: the globe's tiles where it shows them,
+//   and the broad tone (render/groundtone.ts: patchy brightness at 6 km, 1.8
+//   km and 550 m on the body-fixed point), worked out exactly as the globe's
+//   own material does, so the two agree where they meet. The detail's albedo
+//   is DETAIL_ALBEDO times cpuDetail's.
+//
+// THE RIM
+//   From RIM[0] to RIM[1] of the mask radius the patch hands over to the
+//   globe's look: its normals to the globe's (the sphere's turned by the
+//   globe's normal map), a ground cover to the plain lifted map, the detail
+//   out; terrain shadows fade over the same band (terrainshadow.ts fadeOut).
+//   So the circle where globe and patch meet has the same colour, sharpness
+//   and lighting on both sides.
 //
 // ANCHORING (no swimming, no popping)
 //   The detail coordinates are metres east and north in a tangent frame at a
@@ -68,7 +81,7 @@
 // Units: metres.
 import * as THREE from 'three/webgpu';
 import {
-  Fn, If, attribute, clamp as clampN, dFdx, dFdy, dot, float, floor, fract, length, max, mix, normalize, normalLocal, normalWorld, positionLocal, saturate, select, sin, smoothstep,
+  Fn, If, attribute, cross, dFdx, dFdy, dot, float, floor, fract, length, max, mix, normalize, normalLocal, normalWorld, positionLocal, saturate, select, sin, smoothstep,
   texture, transformNormalToView, uniform, uv, vec2, vec3, vec4,
 } from 'three/tsl';
 import type { BodyDef } from '../sim/sol';
@@ -78,6 +91,8 @@ import { SHORE_W, normalReflectance, type Liquid } from '../sim/liquid';
 import { rng } from '../sim/paintcore';
 import { groundCover, snowLine, type GroundCover } from '../sim/groundcover';
 import { coverColourNode, coverUniforms, hazeNodes, seaSkyNode } from './groundcover';
+import { LIFT_LEVEL, TONE, liftNode, macroNode, patchFrame, toneColour } from './groundtone';
+import type { TiledMap } from './planettiles';
 
 /** Texels a side of each detail texture. */
 export const DETAIL_SIZE = 512;
@@ -718,9 +733,9 @@ export interface GroundMaterial {
   readonly material: THREE.MeshStandardMaterial;
   /** Follow the globe's map and tint. */
   /** The map and its tint; `floor` lifts dark ground to at least that linear luminance (at most 3 times), 0 for none. */
-  set(tex: THREE.Texture | null, colour: THREE.Color, floor?: number): void;
+  set(tex: THREE.Texture | null, colour: THREE.Color, floor?: number, more?: { tiles?: TiledMap | null; normal?: THREE.Texture | null }): void;
   /** A new patch: its centre radius, mask, and detail axes (and its latitude, deg, for the cover's snow line). */
-  patch(p: { r0: number; maskRadius: number; R: number; detailAxes: readonly number[]; lat?: number }): void;
+  patch(p: { r0: number; maskRadius: number; R: number; detailAxes: readonly number[]; lat?: number; lon?: number }): void;
   /**
    * A finely drawn site (render/apollo11.ts) in the patch: the patch is not
    * drawn within `radius` of (x, y), patch axes, m; the site's own ground (its
@@ -740,6 +755,8 @@ export interface GroundMaterial {
   quality(q: DetailQuality): void;
   /** Debug: show only the detail's albedo and shading (grey ground). */
   grey(on: boolean): void;
+  /** The detail's albedo variation, times this (DETAIL_ALBEDO the default). */
+  albedoGain(g: number): void;
   /** Try other figures for the present body's ground cover (sim/groundcover.ts; uniforms only, until the next body). Null: none here. */
   tuneCover(o: Partial<GroundCover>): GroundCover | null;
   /** What it is doing. */
@@ -805,15 +822,25 @@ const noiseN = (p: THREE.Node<'vec2'>) => {
  * textures, so every change is a uniform or a texture's contents.
  */
 /**
- * The ground's albedo floor under an air (linear luminance). A colour map made
- * from orbit is darkened by what the air takes out and is built for the globe
- * seen whole; land seen from beside the ship reads as 0.1-0.25 (soil, scrub,
- * sand). Dark map colours are lifted to this, by at most GROUND_LIFT_MAX.
+ * The ground's albedo floor under a THICK air (linear luminance; worlds with a
+ * ground cover). A colour map made from orbit is darkened by what the air takes
+ * out and is built for the globe seen whole; land seen from beside the ship
+ * reads as 0.1-0.25 (soil, scrub, sand). The map is lifted towards this by its
+ * local mean (render/groundtone.ts liftNode, the globe alike), by at most
+ * GROUND_LIFT_MAX. (Until 2026-12-13 it was per pixel, for every world with
+ * any air: on Mars that made the ground round a base one flat colour, and
+ * brighter than the globe beyond the patch. liftGround is that old rule.)
  */
 export const GROUND_FLOOR = 0.16;
 /** Half the width a shore of open liquid is blended over in the patch's shader, m. */
 export const SEA_EDGE = 12;
 export const GROUND_LIFT_MAX = 3;
+/**
+ * The detail's albedo variation in the shader, times the layers' own (cpuDetail
+ * is at 1): from a few hundred metres up under a high sun the ground's look is
+ * nearly all albedo (slopes shade by their square there), and 10% read as flat.
+ */
+export const DETAIL_ALBEDO = 1.5;
 /** The lift the patch shader gives a map colour (linear rgb), for tests. */
 export function liftGround(c: [number, number, number], floor = GROUND_FLOOR): [number, number, number] {
   const lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
@@ -821,9 +848,30 @@ export function liftGround(c: [number, number, number], floor = GROUND_FLOOR): [
   return [c[0] * k, c[1] * k, c[2] * k];
 }
 
+/** A 1 x 1 flat normal map (straight up), linear, filtered: the patch's stand-in for a globe with none. */
+function flatNormalMap(): THREE.DataTexture {
+  const t = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
+  t.colorSpace = THREE.NoColorSpace;
+  t.magFilter = THREE.LinearFilter;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = false;
+  t.needsUpdate = true;
+  return t;
+}
+
+/**
+ * The rim of the patch, as shares of its mask radius: from RIM[0] out to
+ * RIM[1] the patch hands its look over to the globe's (its normals to the
+ * globe's own: the sphere's turned by the globe's normal map; the ground
+ * cover to the plain toned map; the detail out), the band the heights ease to
+ * the globe's in (sim/worldground.ts: 0.45 to 0.93 of the inner extent).
+ */
+export const RIM = [0.55, 0.92] as const;
+
 export function groundMaterial(initial: DetailQuality = 'medium'): GroundMaterial {
   const blank = blankMap();
-  const mapNode = texture(blank, vec2(fract(uv().x), uv().y));
+  const uvW = vec2(fract(uv().x), uv().y);
+  const mapNode = texture(blank, uvW);
   const tint = uniform(new THREE.Color(0xffffff));
   const albFloor = uniform(0);
   const texP = atlasTexture(), texS = atlasTexture();
@@ -834,11 +882,24 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
   const r0 = uniform(1), tanMask = uniform(1);
   const holeAt = uniform(new THREE.Vector2(0, 0)), holeR = uniform(-1);
   const on = uniform(0), greyOn = uniform(0);
+  // The detail's albedo variation, times this (DETAIL_ALBEDO; space.surface.look).
+  const albGain = uniform(DETAIL_ALBEDO);
   // Where the second texture is used: the secondary ground's share (bodies with one), else bare rock's on steep slopes.
   const secondByMaterial = uniform(0);
   // The ground cover under a thick air (render/groundcover.ts): its own materials, so nothing else changes.
   const coverU = coverUniforms();
-  const mapBlur = texture(blank, vec2(fract(uv().x), uv().y)).level(float(3));
+  const mapBlur = texture(blank, uvW).level(float(3));
+  // The map's local mean (the lift's, as the globe's: render/groundtone.ts), the globe's normal map (the rim's hand-over).
+  const mapMean = texture(blank, uvW).level(float(LIFT_LEVEL));
+  const flatNormal = flatNormalMap();
+  const normNode = texture(flatNormal, uvW);
+  // The patch in its globe's sphere-local axes (groundtone.ts patchFrame) and the mean radius: the ground's body-fixed points.
+  const fC = uniform(new THREE.Vector3()), fE = uniform(new THREE.Vector3(1, 0, 0)), fN = uniform(new THREE.Vector3(0, 1, 0)), fU = uniform(new THREE.Vector3(0, 0, 1));
+  const fR = uniform(1), maskR = uniform(1e9);
+  // The globe's tiled photograph (render/planettiles.ts), if it has one: the patch shows the same tiles.
+  let tiles: TiledMap | null = null;
+  const tileIds = new WeakMap<TiledMap, number>();
+  let nextTileId = 1;
   // Open liquid (GroundStyle.liquid): its colour and roughness.
   const seaCol = uniform(new THREE.Vector3(0, 0, 0)), seaRough = uniform(0.1), seaF0 = uniform(0.02);
   let cover: GroundCover | null = null, coverR = 1, coverSnow = false;
@@ -859,19 +920,25 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     material.maskNode = isSite.and(siteIn).and(inPrint).or(isSite.not().and(patchIn));
     // The site's albedo (blast zone, trodden ground); 1 elsewhere.
     const siteAlb = select(isSite.and(isPrint.not()), gnd.x, float(1));
-    const mapped = mapNode.rgb.mul(tint);
-    const lifted = mapped.mul(clampN(albFloor.div(max(dot(mapped, vec3(0.2126, 0.7152, 0.0722)), 1e-3)), 1, GROUND_LIFT_MAX));
-    let ground: THREE.Node<'vec3'> = lifted;
+    // The globe's map, with its tiles where the globe shows them (the same texels as the globe round the patch).
+    const tileMap = tiles;
+    const mapRgb = tileMap ? tileMap.overAt(vec4(mapNode.rgb, 1), (t) => vec4(t.rgb, 1), uvW).rgb : mapNode.rgb;
+    const mapped = mapRgb.mul(tint);
+    // The rim: where the patch's look hands over to the globe's (RIM).
+    const rimW = smoothstep(RIM[0], RIM[1], across.div(maskR)).mul(TONE.rim).toVar();
+    let ground: THREE.Node<'vec3'> = mapped;
     if (covered) {
+      // Thick air: lifted by the map's local mean, as the globe is (render/groundtone.ts liftNode), keeping its contrast.
+      const lift = liftNode(mapMean.rgb.mul(tint), albFloor).toVar();
+      const lifted = mapped.mul(lift);
       // Vegetation, soil, rock and snow in patches from km to cm, the map's own hue and variation, saturation capped.
-      const blurMapped = mapBlur.rgb.mul(tint);
-      const blurred = blurMapped.mul(clampN(albFloor.div(max(dot(blurMapped, vec3(0.2126, 0.7152, 0.0722)), 1e-3)), 1, GROUND_LIFT_MAX));
+      const blurred = mapBlur.rgb.mul(tint).mul(lift);
       const dxyC = attribute('detail', 'vec2');
       const fpC = max(length(dFdx(dxyC)), length(dFdy(dxyC)));
       const alt = length(positionLocal.add(vec3(0, 0, r0))).sub(coverU.u.R);
-      ground = coverColourNode(coverU.u, lifted, blurred, uv(), dxyC, fpC, gnd.y, alt, gnd.x, gnd.z, DETAIL_PERIOD);
+      // Out at the rim, the plain lifted map, as the globe beyond.
+      ground = mix(coverColourNode(coverU.u, lifted, blurred, uv(), dxyC, fpC, gnd.y, alt, gnd.x, gnd.z, DETAIL_PERIOD), lifted, rimW);
     }
-    const base = mix(ground.mul(siteAlb), vec3(0.5), greyOn);
     // The air's haze over the ground (render/groundcover.ts): what reaches the eye of its light, and the air's own.
     const haze = covered ? hazeNodes() : null;
     // Open liquid, only under an air: near a shore the patch's ground w carries the distance to it (sim/liquid.ts SHORE_W,
@@ -882,11 +949,27 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       ? select(gnd.w.lessThan(SHORE_W.base + SHORE_W.reach / 1000 + 0.5), float(1).sub(smoothstep(-SEA_EDGE, SEA_EDGE, coastD)), float(0)).mul(float(1).sub(greyOn)).toVar()
       : null;
     const seaSky = sea && haze ? seaSkyNode(normalWorld as unknown as THREE.Node<'vec3'>, seaF0).mul(sea).mul(haze.T) : null;
+    // The broad tone (render/groundtone.ts), on the ground's body-fixed point exactly as the globe works it out: none on
+    // open liquid; on a base's apron less of it, and the ground graded and compacted (a little darker, greyer).
+    const pB = normalize(fC.add(fE.mul(positionLocal.x)).add(fN.mul(positionLocal.y)).add(fU.mul(positionLocal.z))).mul(fR);
+    const apronW = gnd.z.mul(TONE.apron).mul(select(isSite, float(0), float(1)));
+    const toneW = float(1).sub(apronW.mul(0.6)).mul(sea ? float(1).sub(sea) : float(1));
+    const graded = mix(ground, vec3(dot(ground, vec3(0.2126, 0.7152, 0.0722))), apronW.mul(0.15)).mul(float(1).sub(apronW.mul(0.08)));
+    const toned = toneColour(graded, macroNode(pB as unknown as THREE.Node<'vec3'>), toneW);
+    const base = mix(toned.mul(siteAlb), vec3(0.5), greyOn);
+    // The globe's own shading normal here (the sphere's, turned by its normal map), for the rim.
+    const upR = normalize(positionLocal.add(vec3(0, 0, r0)));
+    const eastR = normalize(vec3(1, 0, 0).sub(upR.mul(upR.x)));
+    const northR = cross(upR, eastR);
+    const nm = normNode.xyz.mul(2).sub(1);
+    const nGlobe = normalize(eastR.mul(nm.x).add(northR.mul(nm.y)).add(upR.mul(nm.z)));
+    const nBase = normalize(mix(normalLocal, nGlobe, rimW)).toVar();
     if (sea) {
       material.roughnessNode = mix(float(1), seaRough, sea);
       material.specularIntensityNode = sea;
     }
     if (q === 'off') {
+      material.normalNode = transformNormalToView(sea ? normalize(mix(nBase, normalLocal, sea)) : nBase);
       const col = sea ? mix(base, seaCol, sea) : base;
       material.colorNode = vec4(haze ? col.mul(haze.T) : col, float(1));
       if (haze) material.emissiveNode = seaSky ? haze.add.add(seaSky) : haze.add;
@@ -905,7 +988,7 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       const acc = vec4(0, 0, 0, 0).toVar();
       const shadow = float(0).toVar();
       const fp = max(length(dFdx(dxy)), length(dFdy(dxy))).toVar();
-      const fades = DETAIL_LAYERS.map((L, n) => float(1).sub(smoothstep(L.T / 128, L.T / 24, fp.mul(0.5))).mul(float(1).sub(apron.mul(n < 2 ? 0.9 : 0.4))).toVar());
+      const fades = DETAIL_LAYERS.map((L, n) => float(1).sub(smoothstep(L.T / 128, L.T / 24, fp.mul(0.5))).mul(float(1).sub(apron.mul(n < 2 ? 0.9 : 0.4))).mul(float(1).sub(rimW)).toVar());
       // Derivatives outside the branches (sampling inside them uses these explicit gradients).
       const qs = DETAIL_LAYERS.map((L) => {
         const q0 = dxy.div(L.T);
@@ -992,11 +1075,11 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       });
       return v;
     })().toVar();
-    const nDetail = normalize(normalLocal.add(vec3(gxL0.mul(soft).add(pr.x).negate(), gyL0.mul(soft).add(pr.y).negate(), 0)));
+    const nDetail = normalize(nBase.add(vec3(gxL0.mul(soft).add(pr.x).negate(), gyL0.mul(soft).add(pr.y).negate(), 0)));
     // On open liquid no detail: its surface is the patch's own (flat at its level).
     const nLocal = (sea ? normalize(mix(nDetail, normalLocal, sea)) : nDetail).toVar();
     material.normalNode = transformNormalToView(nLocal);
-    const albF = float(1).add(albedo.mul(on)).clamp(0.35, 1.9).mul(pr.z);
+    const albF = float(1).add(albedo.mul(on).mul(albGain)).clamp(0.35, 1.9).mul(pr.z);
     // Ice and snow: bluish where they turn from the sun.
     const blueW = Q.second ? mix(blueP, blueS, wS) : blueP;
     const away = saturate(float(1).sub(dot(nLocal, sunDir).mul(3))).mul(blueW).mul(on);
@@ -1004,7 +1087,7 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     const shadowed = shadow.mul(SHADOW_MAX).mul(sunUp).mul(on);
     material.colorNode = vec4(base.mul(albF).mul(blue).mul(float(1).sub(shadowed)), float(1));
     // The light the sunlit ground round about scatters back: fills what the detail darkens (never black), adds nothing to flat lit ground.
-    const flatL = max(dot(normalLocal, sunDir), 0);
+    const flatL = max(dot(nBase, sunDir), 0);
     const ratio = max(dot(nLocal, sunDir), 0).mul(float(1).sub(shadowed)).div(flatL.max(0.02));
     material.emissiveNode = base.mul(albF).mul(sunLight).mul(flatL).mul(FILL).mul(saturate(float(1).sub(ratio))).mul(on);
     if (haze) {
@@ -1020,7 +1103,11 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
 
   const materials = new Map<string, THREE.MeshStandardMaterial>();
   const get = (q: DetailQuality | 'off') => {
-    const key = cover ? `${q}+cover` : q;
+    let key = cover ? `${q}+cover` : q;
+    if (tiles) {
+      if (!tileIds.has(tiles)) tileIds.set(tiles, nextTileId++);
+      key += `+tiles${tileIds.get(tiles)}`;
+    }
     let m = materials.get(key);
     if (!m) materials.set(key, (m = build(q, !!cover)));
     return m;
@@ -1052,9 +1139,12 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     get material() {
       return get(wanted ? quality : 'off');
     },
-    set(tex, colour, fl = 0) {
+    set(tex, colour, fl = 0, more = {}) {
       mapNode.value = tex ?? blank;
       mapBlur.value = tex ?? blank;
+      mapMean.value = tex ?? blank;
+      normNode.value = more.normal ?? flatNormal;
+      tiles = more.tiles ?? null;
       tint.value.copy(colour);
       albFloor.value = fl;
     },
@@ -1062,6 +1152,10 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
       r0.value = p.r0;
       if (cover && p.lat !== undefined) coverU.u.snowLine.value = snowLine(cover, p.lat);
       tanMask.value = Math.tan(p.maskRadius / p.R);
+      maskR.value = p.maskRadius;
+      fR.value = p.R;
+      const f = patchFrame(p.lat ?? 0, p.lon ?? 0, p.r0);
+      fC.value.set(...f.c); fE.value.set(...f.e); fN.value.set(...f.n); fU.value.set(...f.u);
       axes.value.set(p.detailAxes[0], p.detailAxes[1], p.detailAxes[2], p.detailAxes[3]);
     },
     hole(x, y, radius) {
@@ -1137,6 +1231,9 @@ export function groundMaterial(initial: DetailQuality = 'medium'): GroundMateria
     },
     grey(v) {
       greyOn.value = v ? 1 : 0;
+    },
+    albedoGain(g) {
+      albGain.value = g;
     },
     tuneCover(o) {
       if (!cover) return null;

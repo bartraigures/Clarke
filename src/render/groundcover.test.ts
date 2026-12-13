@@ -181,15 +181,17 @@ describe('bushes', () => {
   });
 });
 
+// Remade 2026-12-13 on purpose: the broad tone, the rim's hand-over to the globe and the detail's albedo gain
+// (render/groundtone.ts, grounddetail.ts RIM, DETAIL_ALBEDO) are in every ground shader.
 const AIRLESS_FINGERPRINTS: Record<string, string> = {
-  'glsl-high': '2ebe530256f4ce4a:47558',
-  'glsl-low': 'a9021b5dc3c9aeb7:21601',
-  'glsl-medium': '810321e033bb18ae:35141',
-  'glsl-off': '93b28133b3b64919:13157',
-  'wgsl-high': '176d91743634ac96:41149',
-  'wgsl-low': '7c5e1a54587409be:22011',
-  'wgsl-medium': '0906ab42b8a24804:33953',
-  'wgsl-off': 'd02061c29ba05ab4:13937',
+  'glsl-high': '2a94b36661841866:55462',
+  'glsl-low': '9138ebbaf935127a:29364',
+  'glsl-medium': '2c65936dbc415c0b:43028',
+  'glsl-off': '58259e1b5bdf86f9:20837',
+  'wgsl-high': 'c328d20b88cb2285:50042',
+  'wgsl-low': 'b508943b3d1fbdd5:30686',
+  'wgsl-medium': '42ada529f6a49fd7:42691',
+  'wgsl-off': 'dfdb3d08e8e3eca4:22660',
 };
 const ROCK_FINGERPRINTS: Record<string, string> = { wgsl: '82c0cb5797cb95bd:13953', glsl: '2a067379b93d899f:12623' };
 

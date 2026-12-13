@@ -138,15 +138,32 @@ export class TiledMap {
    * quantity (e.g. times the material's colour, or opacity times green).
    */
   over<T extends THREE.Node>(base: T, tile: (texel: V4) => T): T {
+    return this.mixOver(this.layers, base, tile);
+  }
+
+  /**
+   * As `over`, at other texture coordinates `st` (the globe's own uv on another mesh: the close-up terrain
+   * patch, render/grounddetail.ts), with its own nodes on the same atlas and table: the patch then shows
+   * the very tiles the globe round it shows.
+   */
+  overAt<T extends THREE.Node>(base: T, tile: (texel: V4) => T, st: THREE.Node<'vec2'>): T {
+    return this.mixOver(this.layersAt(st), base, tile);
+  }
+
+  private mixOver<T extends THREE.Node>(layers: Layer[], base: T, tile: (texel: V4) => T): T {
     let v = base as unknown as THREE.Node;
-    for (const L of this.layers) v = mix(v as never, tile(L.node) as never, L.w) as unknown as THREE.Node;
+    for (const L of layers) v = mix(v as never, tile(L.node) as never, L.w) as unknown as THREE.Node;
     return v as unknown as T;
   }
 
   /** Each level's tile texel and weight. */
   private build(): void {
+    this.layers = this.layersAt(uv());
+  }
+
+  private layersAt(st: THREE.Node<'vec2'>): Layer[] {
     const info = this.info, T = info.tile, S = this.S, A = this.A, N = info.levels.length;
-    const st = uv();
+    const layers: Layer[] = [];
     const full = info.levels[N - 1];
     const g = st.mul(vec2(full.w, full.h));
     const lodFull = log2(max(max(length(dFdx(g)), length(dFdy(g))), float(1e-6)));
@@ -157,12 +174,13 @@ export class TiledMap {
       const sx = round(e.r.mul(255)), sy = round(e.g.mul(255));
       const lx = X.sub(tx.mul(T)).add(info.pad), ly = Y.sub(ty.mul(T)).add(info.pad);
       const at = vec2(sx.mul(S).add(lx), sy.mul(S).add(S).sub(ly)).div(A);
-      const node = texture(this.placeholder, at).level(int(0)) as unknown as THREE.TextureNode;
+      const node = texture(this.atlas ?? this.placeholder, at).level(int(0)) as unknown as THREE.TextureNode;
       this.atlasNodes.push(node);
       const lod = lodFull.sub(N - 1 - i);
       const w = e.b.mul(e.a).mul(clamp(float(1.25).sub(lod), 0, 1));
-      this.layers.push({ node: node as unknown as V4, w: w as unknown as THREE.Node<'float'> });
+      layers.push({ node: node as unknown as V4, w: w as unknown as THREE.Node<'float'> });
     });
+    return layers;
   }
 
   /** Has the budget said yes to an atlas (it is made with the first tile, in that tile's format). */
