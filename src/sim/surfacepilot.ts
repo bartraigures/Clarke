@@ -181,6 +181,79 @@ export interface SurfacePilotSnap {
   path?: HoverPath;
 }
 
+/** The climb flown ahead (climbAhead): how it ended, what it took, and how high she got. */
+export interface ClimbAhead {
+  ok: boolean;
+  /** Delta-v used, and left at the end, m/s. */
+  used: number;
+  left: number;
+  /** Her tanks ran dry on the way. */
+  dry: boolean;
+  /** How it ended: 'orbit', or why not. */
+  end: string;
+  /** The highest she got over the mean radius, m. */
+  top: number;
+}
+
+/** A climb flown ahead stops after this long, s (an air climb takes minutes; a deep one an hour or two). */
+const AHEAD_MAX = 6 * 3600;
+/** A climb is flown only with this share of what it takes to spare, at least (and CLIMB_SPARE_MIN m/s). */
+export const CLIMB_SPARE = 0.01;
+const CLIMB_SPARE_MIN = 30;
+
+/**
+ * Fly the climb to orbit through a world's air ahead of time on a copy of her
+ * (Ship.twin), with the guidance and physics the real one will have: what it
+ * takes from her tanks and whether she gets there (`full`: on full tanks). No
+ * formula has to guess at an air it was not made for.
+ */
+export function climbAhead(ship: Ship, body: Body, height = ASCENT_HEIGHT, full = false): ClimbAhead {
+  const twin = ship.twin();
+  if (full) twin.refuel();
+  const dv0 = twin.dvLeft, R = body.def.radius;
+  let p: SurfacePilot;
+  try {
+    p = SurfacePilot.ascend(twin, body, height, false);
+  } catch (e) {
+    return { ok: false, used: 0, left: dv0, dry: false, end: (e as Error).message, top: 0 };
+  }
+  const t0 = twin.t;
+  let top = 0;
+  while (!p.done && !twin.crashed && twin.t - t0 < AHEAD_MAX) {
+    p.flyTo(twin.t + 30);
+    top = Math.max(top, len(twin.r) - R);
+  }
+  const ok = p.done && !p.failed && !twin.crashed;
+  const dry = !ok && twin.dvLeft <= 1;
+  const end = ok ? 'orbit' : twin.crashed ? (twin.wreckedOn ?? twin.touchdown?.reason ?? 'lost') : p.done ? p.failed || p.status : 'still not in orbit after hours';
+  return { ok, used: dv0 - twin.dvLeft, left: twin.dvLeft, dry, end, top };
+}
+
+/**
+ * Why the climb through air should not start (climbAhead flown first), with
+ * the figures; null: go. `deep`: say it is the world's deep air.
+ */
+export function climbRefusal(ship: Ship, body: Body, height = ASCENT_HEIGHT, deep = false): string | null {
+  const name = body.def.name;
+  const air = deep ? ` (${name}'s deep air: a slow climb through it, drag and gravity both)` : ` through ${name}'s air`;
+  const refuel = 'Refuel here first (b), if there is a base';
+  const a = climbAhead(ship, body, height);
+  const km = (m: number) => `${(m / 1e3).toFixed(m < 10e3 ? 1 : 0)} km`;
+  if (a.ok) {
+    if (a.left >= Math.max(CLIMB_SPARE * a.used, CLIMB_SPARE_MIN)) return null;
+    return `Not enough propellant to reach orbit with any to spare: flown ahead, the climb${air} takes ${(a.used / 1e3).toFixed(2)} km/s, she has ${(ship.dvLeft / 1e3).toFixed(2)} km/s. ${refuel}`;
+  }
+  if (a.dry) {
+    const f = ship.dvLeft < ship.dvCapacity - 1 ? climbAhead(ship, body, height, true) : a;
+    if (f.ok) return `Not enough propellant to reach orbit: the climb${air} takes about ${kms(f.used)}, she has ${kms(ship.dvLeft)}. ${refuel}`;
+    return `Not enough propellant to reach orbit, even on full tanks: flown ahead, the climb${air} runs her dry ${km(f.top)} up (she holds ${kms(ship.dvCapacity)}${ship.loadKg > 0 ? `, laden ${(ship.loadKg / 1e3).toFixed(0)} t: lighter, she might` : ''}). Fly her up by hand (r) at your own risk`;
+  }
+  return `The climbing autopilot cannot take her up${air}: flown ahead, it ends ${km(a.top)} up (${a.end}). Fly her up by hand (r) at your own risk`;
+}
+
+/** An orbit to climb to must lie inside this share of the body's sphere of influence. */
+const SOI_SHARE = 0.8;
+
 /** Seconds between control decisions under power. */
 export const SURFACE_TICK = 0.1;
 /** Fastest the nose is swung, rad/s (as the docking autopilot, and as surface.test.ts assumes). */
@@ -551,7 +624,7 @@ export class SurfacePilot {
   }
 
   /** Climb to a round orbit `height` above the mean radius (from the ground, or as an abort from low flight). */
-  static ascend(ship: Ship, body: Body, height = ASCENT_HEIGHT): SurfacePilot {
+  static ascend(ship: Ship, body: Body, height = ASCENT_HEIGHT, ahead = true): SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
     if (ship.parent !== baseOf(body)) throw new Error(`Not near ${body.def.name}`);
     if (ship.docked) throw new Error('Undock first');
@@ -580,6 +653,14 @@ export class SurfacePilot {
     }
     // Up above the peaks, and above any air (landings.ts airLimits: an orbit inside it decays).
     const h = Math.max(height, minSafeOrbitHeight(body, terrainOf(body)) + 10e3, airLimits(body.def)?.orbit ?? 0);
+    // No orbit to climb to where the parent's pull rules (a world hugging its star): said before lift-off.
+    const soi = body.soi;
+    if (Number.isFinite(soi) && body.def.radius + h > SOI_SHARE * soi) {
+      const by = body.parent?.def.name ?? 'its star';
+      throw new Error(soi > 0
+        ? `No orbit round ${body.def.name} to climb to: ${by}'s pull takes over ${fmtKm(Math.max(0, soi - body.def.radius))} up, below the ${fmtKm(h)} an orbit there needs (above its peaks and air)`
+        : `No orbit round ${body.def.name} to climb to: it lies so close to ${by} that ${by}'s pull rules right down to its ground`);
+    }
     let lat: number, lon: number, groundRadius: number, azimuth = 90, phase: SurfacePhase = 'rise';
     if (ship.landed) {
       ({ lat, lon, groundRadius } = ship.landed);
@@ -593,7 +674,14 @@ export class SurfacePilot {
         : fliesEntry(body, ship) ? 1.25 * Math.sqrt(body.def.mu / (body.def.radius + h)) + 100 : ascentNeed(body, h));
       // Two places when one would show the same figure twice (9.6 against 9.6 at Venus's deck).
       const fine = kms(need) === kms(ship.dvLeft) ? (v: number) => `${(v / 1e3).toFixed(2)} km/s` : kms;
-      if (ship.dvLeft < need) throw new Error(`Not enough propellant to reach orbit: the climb takes about ${fine(need)}${deep ? ` (${body.def.name}'s deep air: a slow climb through it, drag and gravity both)` : ''}, she has ${fine(ship.dvLeft)}. Refuel here first (b), if there is a base`);
+      // Through air, the climb is flown ahead on a copy of her (climbAhead): what it takes on this world's air,
+      // and whether she gets there, said now rather than part way up.
+      if (climbsThroughAir(body, ship)) {
+        if (ahead) {
+          const why = climbRefusal(ship, body, height, deep);
+          if (why) throw new Error(why);
+        }
+      } else if (ship.dvLeft < need) throw new Error(`Not enough propellant to reach orbit: the climb takes about ${fine(need)}${deep ? ` (${body.def.name}'s deep air: a slow climb through it, drag and gravity both)` : ''}, she has ${fine(ship.dvLeft)}. Refuel here first (b), if there is a base`);
     } else {
       const ground = ship.groundOf(body);
       const R = body.def.radius;
@@ -613,7 +701,7 @@ export class SurfacePilot {
       const air = airOf(body.def)!;
       const mat = MATERIALS[ship.skinOf('nose')];
       const heat = { air, k: SUTTON_GRAVES[air.gas], rn: ship.aero.rn.nose, qMax: ENTRY.climbHeat * mat.eps * STEFAN * Math.pow(Math.min(mat.Tmax, 1800), 4) };
-      p.airAscent = { body, normal: pa.normal, radius: pa.radius, groundRadius, rise: 400, kick: AIR_KICK, gMax: ENTRY.gLimit, heat };
+      p.airAscent = { body, normal: pa.normal, radius: pa.radius, groundRadius, rise: 400, kick: AIR_KICK, gMax: ENTRY.gLimit, heat, drag: ship.aero.noseSub / (2 * ship.airMass) };
       // From a floating station's deck: out from under the deck above to beside the stack (a hover path), then
       // straight up clear above the envelopes, before pitching over.
       const lv = deck && ship.landed ? deck.levels.find((l) => Math.abs(l.site.groundRadius - groundRadius) < 0.5) : undefined;
@@ -1100,12 +1188,23 @@ export class SurfacePilot {
     this.idle = 0;
   }
 
-  /** Give up (the pilot takes over): hand the controls back, drive cut. */
+  /**
+   * Give up (the pilot takes over): hand the controls back, drive cut; but
+   * not part way up a climb through air the thrusters cannot hold her
+   * against (AIR_RULES.holdQ): unlit there she would swing tail first and
+   * fall, so the drive is left burning as it was (x cuts it).
+   */
   letGo(): void {
-    const c = this.ship.controls;
+    const ship = this.ship, c = ship.controls;
     c.thrust.x = c.thrust.y = c.thrust.z = 0;
     c.torque.x = c.torque.y = c.torque.z = 0;
-    c.main = 0;
+    if (!this.drivingUp()) c.main = 0;
+  }
+
+  /** Part way up through thick air under power: letting go leaves the drive lit (letGo). */
+  drivingUp(): boolean {
+    const ship = this.ship;
+    return this.mode === 'ascend' && !this.done && !ship.crashed && !ship.landed && ship.free && ship.controls.main > 0 && (ship.airNow?.q ?? 0) > AIR_RULES.holdQ;
   }
 
   /**

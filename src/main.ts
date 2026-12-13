@@ -3512,10 +3512,11 @@ function surfaceKey(key: string, shift: boolean): boolean {
   }
   if (key === '1' || key === '2' || key === '3') {
     if (surface) {
-      // Any of them again: the autopilot lets go, and the pilot has her.
+      // Any of them again: the autopilot lets go, and the pilot has her (part way up through thick air, with the drive still lit).
+      const lit = surface.drivingUp();
       stopSurface();
       setFlight(true);
-      return say('Landing autopilot off: you have control'), true;
+      return say(lit ? `Climbing autopilot off: you have control, the drive left at ${(ship.controls.main * 100).toFixed(0)}% (in air this thick she swings tail first if it is cut). = - throttle, x cut` : 'Landing autopilot off: you have control', 9000), true;
     }
     if (key === '1') landAtPad();
     else if (key === '2') landHere();
