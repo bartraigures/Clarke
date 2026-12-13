@@ -2001,8 +2001,46 @@ function comeInTo(b: Body, mode: typeof auto.mode, arrival: typeof auto.arrival)
   cross.cruise = cruise;
   s2.setGoal(berthGoal(s2, b.def.name, berth, cruise));
   afterArrival = { target: b, mode, arrival };
-  say(`Packet: making for ${b.def.name}`);
+  say(`${fleet.current.name}: making for ${b.def.name}`);
   void ss;
+}
+
+/**
+ * Drop out of star flight inside a system (no carrier): her position and velocity become an ordinary orbit
+ * round whatever body's sphere of influence she is in, so the ordinary autopilot can plan from there.
+ */
+function leaveStarFlight(): boolean {
+  const ss = cross.ship, T = cross.frame;
+  if (!ss || cross.carrier || !T) return false;
+  const o = T.origin, g = ss.gamma;
+  const P = { x: o.x + ss.pos.x, y: o.y + ss.pos.y, z: o.z + ss.pos.z };
+  const V = { x: ss.u.x / g, y: ss.u.y / g, z: ss.u.z / g };
+  let parent = sys.bodies.find((b) => b.def.kind === 'star' && sysOf(b) === T);
+  if (!parent) return false;
+  // Down the tree into the smallest sphere of influence that holds her.
+  for (let deeper = true; deeper; ) {
+    deeper = false;
+    for (const c of sys.bodies) {
+      if (c.parent !== parent || !(c.soi > 0) || c.def.frame || c.def.kind === 'station') continue;
+      if (Math.hypot(P.x - c.pos.x, P.y - c.pos.y, P.z - c.pos.z) < c.soi) { parent = c; deeper = true; break; }
+    }
+  }
+  ship.parent = parent;
+  ship.r.x = P.x - parent.pos.x; ship.r.y = P.y - parent.pos.y; ship.r.z = P.z - parent.pos.z;
+  ship.v.x = V.x - parent.vel.x; ship.v.y = V.y - parent.vel.y; ship.v.z = V.z - parent.vel.z;
+  ship.setOrbitFromState();
+  ship.advance(state.t);
+  placeShip();
+  cross.ship = null;
+  cross.off = { x: 0, y: 0, z: 0 };
+  cross.phase = 0;
+  cross.dest = null;
+  cross.berth = null;
+  afterArrival = null;
+  cross.status = `Out of star flight: on her own orbit round ${parent.def.name}`;
+  setStar(null);
+  listDestinations();
+  return true;
 }
 
 /** The last leg's goal: at rest in her berth's orbit, bow as it was when she left. */
@@ -2511,7 +2549,8 @@ const plan = createPlanPanel(ship, {
       // Aboard a carrier she goes where the carrier goes. Alone, the ship flies in to a parking orbit by the
       // place asked for, under the same guidance as any arrival, and the ordinary autopilot takes over there.
       if (cross.carrier) return void say('Berthed on a carrier under way: choose a star, Sol, or stop');
-      return comeInTo(destinations[index], mode, arrival);
+      // A place in the system she is in: back to ordinary orbits, and the ordinary autopilot plans from there.
+      if (sysOf(destinations[index]) !== cross.frame || !leaveStarFlight()) return comeInTo(destinations[index], mode, arrival);
     }
     if (ship.burn) return;
     if (arrival.ring !== undefined) return void ringCourse(destinations[index], mode, arrival.ring); // into the rings (sim/ringorbit.ts)
