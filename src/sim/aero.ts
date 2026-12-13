@@ -882,6 +882,8 @@ export const AIR_RULES = {
   gWarn: 3,
   /** Deployed legs, the mining gear under her keel, and the grapple at her nose (when it leads) are torn off above this, Pa. */
   tearQ: 1000,
+  /** Legs down by hand, the HUD warns from this share of tearQ (Ship.gearAtRisk). */
+  gearWarn: 0.5,
   /** Above this, Pa, the thrusters cannot hold her against the air: untrimmed and with the drive unlit (its gimbal can), she swings tail-first (her stable attitude). */
   holdQ: 2500,
   /** The drive firing into the flow at this share of full thrust or more pushes the shock off her tail: no convective heating there. */
