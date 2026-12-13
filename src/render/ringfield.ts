@@ -8,7 +8,7 @@
 //
 //   Meshes:  pieces of 32 cm and up within kMesh x s (by quality; at most
 //            ~10,000 at medium), as clumped aggregates of icy regolith in 6
-//            shapes x 5 levels of detail (up to 30 draw calls), with frost,
+//            shapes x 4 levels of detail (up to 24 draw calls), with frost,
 //            grain, glints and a tholin-stained dust in the shader. The
 //            CPU lists them (cells cached; rebuilt when the field has moved a
 //            few metres); the GPU moves them along their orbits.
@@ -69,7 +69,7 @@ const PLANET_ALBEDO: Record<string, number> = { saturn: 0.47 };
 
 /** Mesh levels of detail: icosphere subdivision, instances each of the 6 shapes holds, out to this many radii. */
 const LODS = [
-  { detail: 5, max: 32, upTo: 5 }, { detail: 4, max: 256, upTo: 12 }, { detail: 3, max: 512, upTo: 30 }, { detail: 2, max: 2048, upTo: 90 },
+  { detail: 4, max: 256, upTo: 12 }, { detail: 3, max: 512, upTo: 30 }, { detail: 2, max: 2048, upTo: 90 },
   { detail: 1, max: 8192, upTo: Infinity },
 ] as const;
 const SHAPES = 6;
@@ -223,7 +223,7 @@ export interface RingNearStats {
   quality: RingQuality;
   kRes: number;
   kMesh: number;
-  /** Sprite instance slots (one draw call), meshes drawn (up to 30 draw calls), pieces cached on the CPU. */
+  /** Sprite instance slots (one draw call), meshes drawn (up to 24 draw calls), pieces cached on the CPU. */
   spriteSlots: number;
   meshes: number;
   cachedCells: number;
@@ -674,12 +674,11 @@ export class RingNear {
       const n0 = normalize(normalWorld).toVar();
       const view = normalize(positionWorld).negate().toVar(); // the eye is at the origin
       const fw = max(length(fwidth(p)), 1e-6).toVar(); // a pixel, in radii
-      // Clods and frost: a height field over the lump (in radii), each octave faded out once a pixel spans it.
+      // Clods and frost: a height field over the lump (in radii), faded out once a pixel spans it (two octaves: they cost).
       const q = p.add(off);
       const n1 = mx_noise_float(q.mul(2.2)).toVar();
       const n2 = mx_noise_float(q.mul(6.5)).mul(float(1).sub(smoothstep(0.08, 0.3, fw.mul(6.5)))).toVar();
-      const n3 = mx_noise_float(q.mul(19)).mul(float(1).sub(smoothstep(0.08, 0.3, fw.mul(19))));
-      const hgt = n2.mul(0.03).add(n3.mul(0.01)).toVar();
+      const hgt = n2.mul(0.035).toVar();
       // ...bent into the normal by its slope across the pixel (Mikkelsen's surface gradient), in metres.
       const H = hgt.mul(vS);
       const dpx = dFdx(positionWorld), dpy = dFdy(positionWorld);
@@ -711,7 +710,7 @@ export class RingNear {
       const c = lit.mul(albMod).add(vFill.mul(albMod)).mul(attribute('color', 'vec3')).add(vSun.mul(glint).mul(vT)).add(vFog);
       return vec4(c, 1);
     })();
-    // Two banks of the 30 meshes: one drawn while the other's lists are made, over as many frames as that takes.
+    // Two banks of the 24 meshes: one drawn while the other's lists are made, over as many frames as that takes.
     const geos = LODS.map((l) => Array.from({ length: SHAPES }, (_, sh) => iceGeometry(sh, l.detail)));
     for (let bank = 0; bank < 2; bank++) {
       const list: Bank = [];
