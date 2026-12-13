@@ -1,6 +1,6 @@
 # Winged flight: plan
 
-Status 2026-12-13: **plan only, nothing built.** Owner's question: "Would our atmosphere physics enable winged flight?" Answer: not yet. The air records, the in-air integrator, heating, loads, Mach and thin-air blends all exist. Wings, aerodynamic moments, control surfaces and an air-breathing engine do not. Owner said yes to a plan.
+Status 2026-12-13: **W0 built** (`sim/wing.ts`: wing data, coefficients, trimmed polar, envelope per world; `wing.test.ts`). Owner agreed all five recommendations of section 8 (answers recorded there). Earlier: plan only. Owner's question: "Would our atmosphere physics enable winged flight?" Answer: not yet. The air records, the in-air integrator, heating, loads, Mach and thin-air blends all exist. Wings, aerodynamic moments, control surfaces and an air-breathing engine do not. Owner said yes to a plan.
 
 Figures marked *(game)* come from a throwaway script on the game's own air tables (`aero.ts airOf`) and its gravity and spin data. Textbook values are marked CHECK where they should be checked against a source when built.
 
@@ -407,6 +407,16 @@ The same keys as hand flying everywhere else, with winged meanings where the old
 - **Phones**: touch stick, compact HUD, the surface tier `phone` and the 450 MB memory budget (`membudget.ts`). The gig adds no large textures.
 
 ## 8. Open questions (only those that change the build)
+
+**Answered by the owner, 2026-12-13: all five recommendations agreed.**
+
+1. World-bound gig first; the Titan orbit pod later (W7).
+2. Tilting fans for vertical take-off, plus strips.
+3. Keep the current keys (A/D yaw, Q/E roll), with turn co-ordination on.
+4. Strips at every base on a flyable world.
+5. A service charge of about 40 cr per flight hour, hours since service kept in the save.
+
+The questions as they were put:
 
 1. **World-bound gig first, or a spaceplane?** Recommend **world-bound** (W0-W6), with a Titan orbit pod as W7. Earth and Venus spaceplanes would be Lighter-sized vehicles with wings (section 6).
 2. **Vertical take-off (tilting fans) or strips only?** Recommend **tilting fans**. Floats and "land anywhere" need them. Strips still pay through heavier loads.
