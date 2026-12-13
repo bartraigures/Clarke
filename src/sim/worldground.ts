@@ -1213,6 +1213,7 @@ export function landability(def: BodyDef, opts: { accel?: number; rating?: AirRa
     const who = severity === 'mild' ? 'a lander or a ship whose hull and drive take a slow entry (the Packet does)' : 'an entry vehicle with a heat shield (the lighter)';
     return { ...b, ground: true, landable: false, reason: `${air} air: coming down through it takes ${who}`, type };
   }
+  if (!(accel > 0.01)) return { ...b, ground: true, landable: false, reason: 'no thrust: her drive has nothing left in the tank it burns', type };
   if (g > 0.7 * accel) return { ...b, ground: true, landable: false, reason: `gravity ${(g / 9.81).toFixed(2)} g: no margin to hover`, type };
   // Through thick air the guidance meets the ground from the air's terminal speed, not from orbit: it flies to 0.75 of full thrust.
   return {
