@@ -199,6 +199,7 @@ describe.each([
   ['outpost, small', { kind: 'outpost' as const, size: 1 as const, ground: 0x8a6a50 }],
   ['mine, middling', { kind: 'mine' as const, size: 2 as const, ground: 0xb4bec6 }],
   ['port, big', { kind: 'port' as const, size: 3 as const, ground: 0x45403c }],
+  ['well head, middling', { kind: 'well' as const, size: 2 as const, ground: 0xb4bec6 }],
 ])('base: %s', (name, opts) => {
   const base = buildBase(MIDBAY, { lights: true, ...opts });
   test('builds clean and keeps to its footprint', () => {

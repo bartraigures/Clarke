@@ -37,7 +37,8 @@ import {
   CROSSTALK, FLOODS, LAMP_GAIN, LUMA, lampAt, LED, PHASE, SMACK_LAMPS, FILL, ICE_TILE, FLOOR_TILE, bakeFloor, bakeIce, cameraFor, chooseFor, chooseLamps, floorRelief, iceRelief, icicles,
   opticsOf, shaftLamps, stationLamps, type Lamp, type LampSite, type Optics, type V3,
 } from './watermath';
-import { buildBellStub, buildSmackStub, buildStationStub, type WaterMats } from './oceanmodels';
+import { buildBellStub, buildSmackStub, buildStationStub, poseSmack, type SmackPose, type WaterMats } from './oceanmodels';
+import { hullSurface } from './ocean/paint';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type N = any;
@@ -89,7 +90,7 @@ export interface WaterFrame {
   forward: THREE.Vector3;
   up: THREE.Vector3;
   /** The smack's pose in the frame (null: none in the water), the bell's height in the frame (null: none). */
-  smack: { p: V3; q: [number, number, number, number] } | null;
+  smack: { p: V3; q: [number, number, number, number]; pose?: Partial<SmackPose> } | null;
   bell: number | null;
   /** Home time, s; the eye's velocity through the water (m/s, frame axes); the subject's distance (white balance, exposure). */
   t: number;
@@ -211,7 +212,7 @@ export function createUnderwater(small: boolean) {
   const rot2 = (q: N, a: number) => vec2(q.x.mul(Math.cos(a)).sub(q.y.mul(Math.sin(a))), q.x.mul(Math.sin(a)).add(q.y.mul(Math.cos(a))));
 
   type Kind = 'ice' | 'wall' | 'icicle' | 'rock' | 'paint' | 'plain';
-  interface MatOpts { colour?: number | [number, number, number]; spec?: number; emissive?: [number, number, number]; vertexColours?: boolean; side?: THREE.Side }
+  interface MatOpts { colour?: number | [number, number, number]; spec?: number; emissive?: [number, number, number]; vertexColours?: boolean; side?: THREE.Side; surface?: () => { alb: N; H: N; spec: N } }
   const built: THREE.Material[] = [];
 
   /** One surface's material: its lamps and the water to the eye. */
@@ -271,6 +272,8 @@ export function createUnderwater(small: boolean) {
         specPow = 20; specK = float(0.05);
       } else if (kind === 'paint') {
         specPow = 30; specK = float(o.spec ?? 0.18);
+        // The models' paint (render/ocean/paint.ts): albedo, panel and rivet relief, specular per pixel.
+        if (o.surface) { const sf = o.surface(); alb = sf.alb; N_ = bump(nf, sf.H); specK = sf.spec; specPow = 40; }
       } else {
         specPow = o.spec ? 40 : 0; specK = float(o.spec ?? 0);
       }
@@ -330,6 +333,7 @@ export function createUnderwater(small: boolean) {
     viewport: glowMaterial([0.6, 0.4, 0.24]),
     strip: glowMaterial([5, 4.2, 3.4]),
     throat: glowMaterial([2.6, 2.5, 2.3]),
+    hull: waterMaterial('paint', { surface: hullSurface }),
   };
 
   // ---------- the water round the eye: black (what the beams do not light), at 600 m for the distance target ----------
@@ -813,6 +817,7 @@ export function createUnderwater(small: boolean) {
     if (f.smack) {
       smackModel.position.set(f.smack.p.x, f.smack.p.y, f.smack.p.z);
       smackModel.quaternion.set(f.smack.q[0], f.smack.q[1], f.smack.q[2], f.smack.q[3]);
+      if (f.smack.pose) poseSmack(smackModel, f.smack.pose);
     }
     bellModel.visible = f.bell !== null;
     if (f.bell !== null) bellModel.position.set(0, 0, f.bell);

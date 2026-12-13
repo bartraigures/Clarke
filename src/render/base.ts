@@ -36,6 +36,7 @@ import {
   sphereG, torusG, windowMat,
 } from './structkit';
 import { padPixels } from './basetex';
+import { buildWellHead } from './ocean/wellhead';
 
 function rng(seed: number) {
   return () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
@@ -490,6 +491,9 @@ function buildBaseModel(site: SurfaceSite, opts: BaseOptions = {}): THREE.Group 
     part(AMBER_LAMP, boxG(0.3, 0.3, 0.3), -1, 0, 3.2);
     for (const de of [-2.5, 2.5]) for (const dn of [-1.8, 1.8]) part(M.DARK, cylG(0.8, 0.8, 0.5, 12).rotateX(Math.PI / 2), de, dn, 0.8);
   }
+
+  // ---- a well head's headframe tower over the shaft, its mains and tunnels (render/ocean/wellhead.ts)
+  if (opts.kind === 'well') buildWellHead(k, { ...M, MOUND, WHITE_LAMP, DOOR, RED_LAMP, WIN });
 
   // ---- surface shuttles on their stand, between the north pads
   if (opts.shuttles !== false && has('shuttles')) {
