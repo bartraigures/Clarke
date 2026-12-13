@@ -4,13 +4,13 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SOL } from './sol';
 import { System, type Body } from './system';
-import { MIDBAY, PACKET_GEAR, TOUCHDOWN, bodyFrame, padAt, pointFrame, type Ground, type SurfaceSite } from './surface';
+import { MIDBAY, PACKET_GEAR, TOUCHDOWN, baseAt, offsetLatLon, bodyFrame, padAt, pointFrame, type Ground, type SurfaceSite } from './surface';
 import { systemSites, siteMarket, type GeneratedSite } from './worldground';
 import { addSites, createEconomy } from './trade';
 import { Traffic, solPorts } from './traffic';
-import { CLAIM_CLEAR, type Harbour } from './harbour';
+import { CLAIM_CLEAR, WORK, padReserve, type Harbour, type Stay } from './harbour';
 import { NearField, PAD_SPAN } from './nearfield';
-import { groundSpot } from './porttrack';
+import { groundSpot, stepAt } from './porttrack';
 import { PAD_USE, PARKED, SurfacePilot, choosePad, noFreePad, padFor, padTaken, parkedAt } from './surfacepilot';
 import { elementsFromState, vec3, type Vec3 } from './kepler';
 import { qFromAxes } from './quat';
@@ -69,14 +69,17 @@ function packetOver(body: Body, lat: number, lon: number, height: number, short:
   return ship;
 }
 
-/** Times over `days` (every 10 min) at which some pad of Fairlead is held by an NPC ship now or within PAD_SPAN. */
-function busyTimes(h: Harbour, near: NearField, from: number, days: number): number[] {
-  const out: number[] = [];
+/**
+ * The first time (every 10 min over `days`, the harbour active as while she is at Mars) at which some pad of
+ * Fairlead is held by an NPC ship now or within PAD_SPAN, and `also` holds; the harbour is left at that time
+ * (asking about an earlier time later would read stays it has since let go). -1 if none.
+ */
+function firstBusy(h: Harbour, near: NearField, from: number, days: number, also: (t: number) => boolean = () => true): number {
   for (let t = from; t < from + days * DAY; t += 600) {
-    near.harbours.setActive([h.port.id], t); // active, as while she is at Mars
-    if (site.pads.some((_p, k) => near.padHolder(FAIRLEAD, k, t))) out.push(t);
+    near.harbours.setActive([h.port.id], t);
+    if (site.pads.some((_p, k) => near.padHolder(FAIRLEAD, k, t)) && also(t)) return t;
   }
-  return out;
+  return -1;
 }
 
 describe('pads at a base with NPC traffic', () => {
@@ -106,28 +109,31 @@ describe('pads at a base with NPC traffic', () => {
     const h = near.harbours.harbour(FAIRLEAD);
     near.harbours.setActive([FAIRLEAD], T0);
     // A time when pad k is free now but an NPC is due on it within the day.
-    let tc = -1, k = -1, due: number | null = null;
+    let tc = -1, k = -1, due: Stay | null = null;
     for (let t = T0; t < T0 + 10 * DAY && tc < 0; t += 600) {
       near.harbours.setActive([FAIRLEAD], t);
       site.pads.forEach((_p, j) => {
         if (tc >= 0 || h.usedBy(j, t - 600, t + 600)) return;
         const later = h.usedBy(j, t + 2 * HOUR, t + DAY);
-        if (later) { tc = t; k = j; due = later.ship.idx; }
+        if (later) { tc = t; k = j; due = later; }
       });
     }
     expect(tc).toBeGreaterThan(0);
     near.setPadClaim({ portId: FAIRLEAD, pad: k }, tc);
     expect(h.claims.some((c) => c.berth === k)).toBe(true);
-    const moved = h.stays.find((st) => st.ship.idx === due && st.A > tc)!;
-    expect(moved.spot).not.toBe(k);
+    expect(due!.spot).not.toBe(k);
     // Over the next days, as the harbour looks ahead (and restarts after a big warp), nobody is given pad k or a spot near it.
     const pk = groundSpot(site.pads, k);
     const clean = () => {
       for (const st of h.stays) {
         if (st.D <= tc || st.spot < 0) continue;
-        const sp = groundSpot(site.pads, st.spot);
-        expect(st.spot).not.toBe(k);
-        expect(Math.hypot(sp.east - pk.east, sp.north - pk.north)).toBeGreaterThanOrEqual(CLAIM_CLEAR);
+        // Where she is from the claim on: her first spot (while it is hers), and her place on the hard standing.
+        const held = [...(st.spotUntil > tc ? [st.spot] : []), ...(st.rest >= 0 ? [st.rest] : [])];
+        for (const j of held) {
+          const sp = groundSpot(site.pads, j);
+          expect(j).not.toBe(k);
+          expect(Math.hypot(sp.east - pk.east, sp.north - pk.north)).toBeGreaterThanOrEqual(CLAIM_CLEAR);
+        }
       }
     };
     for (let t = tc; t < tc + 3 * DAY; t += 1800) { near.harbours.setActive([FAIRLEAD], t); clean(); }
@@ -156,15 +162,11 @@ describe('pads at a base with NPC traffic', () => {
   it('every pad taken: no pad, and a refusal naming what holds each', () => {
     const { sys, near, at } = world();
     const h = near.harbours.harbour(FAIRLEAD);
-    const t = busyTimes(h, near, T0, 10)[0];
-    at(t);
-    // Every pad held by an NPC ship (they often are): the refusal says when one frees.
-    const full = busyTimes(h, near, T0, 30).find((x) => site.pads.every((_p, k) => near.padHolder(FAIRLEAD, k, x)))!;
-    at(full);
-    expect(noFreePad(site)).toMatch(/a pad frees in about \d+ (min|h)$/);
+    const t = firstBusy(h, near, T0, 10);
     at(t);
     // The pads the NPCs leave free: parked shuttles there for the test.
     PARKED[FAIRLEAD] = {};
+    try {
     for (const [k, p] of site.pads.entries()) if (!near.padHolder(FAIRLEAD, k, t)) PARKED[FAIRLEAD][p.id] = 'a test shuttle';
     const mars = sys.get('mars');
     const ship = packetOver(mars, site.lat, site.lon, 400e3, 1.5, t, null);
@@ -175,13 +177,14 @@ describe('pads at a base with NPC traffic', () => {
     expect(msg).toMatch(/^No free pad at /);
     const npc = site.pads.findIndex((_p, k) => near.padHolder(FAIRLEAD, k, t));
     expect(msg).toContain(near.padHolder(FAIRLEAD, npc, t)!.name);
-    delete PARKED[FAIRLEAD];
+    expect(msg).toMatch(/a pad frees in about \d+ (min|h)$/); // the NPC's pad, when she has done her work
+    } finally { delete PARKED[FAIRLEAD]; }
   });
 
   it('asked for a pad an NPC holds: another free pad, saying why', () => {
     const { sys, near, at } = world();
     const h = near.harbours.harbour(FAIRLEAD);
-    const t = busyTimes(h, near, T0, 10).find((x) => site.pads.some((_p, k) => !near.padHolder(FAIRLEAD, k, x)))!;
+    const t = firstBusy(h, near, T0, 10);
     at(t);
     const mars = sys.get('mars');
     const ship = packetOver(mars, site.lat, site.lon, 400e3, 1.5, t, null);
@@ -211,29 +214,89 @@ describe('pads at a base with NPC traffic', () => {
   });
 });
 
+describe('NPC ships at a base: pads only for their work, and a reserve for the player', () => {
+  it('over 30 days at every base, NPCs never use the reserved pads, so all pads are never full', () => {
+    const { near } = world();
+    for (const b of bases.filter((x) => near.traffic.ports.some((p) => p.id === x.id))) {
+      const h = near.harbours.harbour(b.id);
+      const P = b.pads.length, R = padReserve(P);
+      let samples = 0, full = 0, onPad = 0;
+      for (let t = T0; t < T0 + 30 * DAY; t += 1800) {
+        near.harbours.setActive([b.id], t);
+        samples++;
+        const held = b.pads.filter((_p, k) => near.padHolder(b.id, k, t)).length;
+        if (held === P) full++;
+        onPad += held;
+        for (let k = P - R; k < P; k++) expect(h.usedBy(k, t - DAY, t + DAY), `${b.id} pad ${k + 1}`).toBeNull();
+      }
+      if (b.id === FAIRLEAD) console.log(`Fairlead, 30 days: all ${P} pads full ${full} of ${samples} samples (was ~40% before the reserve); mean pads in NPC use ${(onPad / samples).toFixed(2)}`);
+      expect(full).toBe(0);
+    }
+  });
+
+  it('a long stay lands on a pad, works there, hops to the hard standing and sails from it; a pad never holds her longer than her work', () => {
+    const { near } = world();
+    const h = near.harbours.harbour(FAIRLEAD);
+    const P = site.pads.length;
+    const hopped = new Set<Stay>(), straightS = new Set<Stay>();
+    for (let t = T0; t < T0 + 20 * DAY; t += 1800) {
+      near.harbours.setActive([FAIRLEAD], t);
+      for (const st of h.stays) {
+        if (st.spot < 0) continue;
+        if (st.rest >= 0) {
+          expect(st.spot).toBeLessThan(P);
+          expect(st.rest).toBeGreaterThanOrEqual(P);
+          expect(st.spotUntil - st.A).toBeLessThan(WORK[st.ship.cls] + 1800);
+          const plan = h.planOf(st);
+          // Continuous: each step starts where the last ended.
+          const r = vec3(), v = vec3(), a = vec3(), r2 = vec3();
+          for (let i = 1; i < plan.length; i++) {
+            stepAt(plan[i - 1], plan[i - 1].t1, r, v, a);
+            stepAt(plan[i], plan[i].t0, r2, v, a);
+            expect(Math.hypot(r.x - r2.x, r.y - r2.y, r.z - r2.z)).toBeLessThan(1e-6);
+            expect(plan[i].t0).toBeCloseTo(plan[i - 1].t1, 6);
+          }
+          expect(plan.some((s) => s.what === 'to the hard standing')).toBe(true);
+          const sp = groundSpot(site.pads, st.rest);
+          const last = plan[plan.length - 1];
+          expect(Math.hypot(last.a.x - sp.east, last.a.y - sp.north)).toBeLessThan(1e-6); // sails from the hard standing
+          expect(h.spotAt(st, st.hop - 1)).toBe(st.spot);
+          expect(h.spotAt(st, st.hop + 1)).toBe(st.rest);
+          hopped.add(st);
+        } else if (st.spot >= P) straightS.add(st);
+      }
+    }
+    expect(hopped.size).toBeGreaterThan(10);
+    console.log(`Fairlead, 20 days: ${hopped.size} stays hopped pad to hard standing, ${straightS.size} came straight down on the hard standing`);
+  });
+});
+
+describe('at a base off its pads', () => {
+  it('her hard standing counts as at the base (its services), open ground beyond does not', () => {
+    const P = site.pads, n = site.pads.length;
+    const at = (east: number, north: number) => { const ll = offsetLatLon(site.lat, site.lon, east, north, site.groundRadius); return baseAt(ll.lat, ll.lon, 'mars', [site]); };
+    for (const k of [0, n, n + 20, n + 40, n + 80]) { const sp = groundSpot(P, k); expect(at(sp.east, sp.north)?.id, `spot ${k}`).toBe(FAIRLEAD); }
+    expect(at(0, 3000)).toBeNull();
+  });
+});
+
 describe('flown: the Packet comes down at Fairlead among the lighters', () => {
   it('takes a pad no NPC holds, holds it, and lands softly, never near an NPC ship', () => {
     const { sys, near, at } = world();
     const h = near.harbours.harbour(FAIRLEAD);
     const mars = sys.get('mars');
     const ground = heightMapGround(mars.def, installedHeightMap('mars'));
-    // A time when the pad the old choice (her first pad, NPCs ignored) would take is held by an NPC: the owner's crash.
-    const naive = (ship: Ship) => { const o = PAD_USE.others; PAD_USE.others = () => null; const p = choosePad(site, ship, mars); PAD_USE.others = o; return p; };
-    let t = -1;
-    for (const x of busyTimes(h, near, T0, 30)) {
-      at(x);
-      const s = packetOver(mars, site.lat, site.lon, 400e3, 2.4, x, ground);
-      const p = naive(s)!;
-      if (near.padHolder(FAIRLEAD, site.pads.indexOf(p), x) && choosePad(site, s, mars)) { t = x; break; }
-    }
+    // A time when NPC ships stand on (or are due at) two or more pads.
+    const held = (x: number) => site.pads.map((p, k) => (near.padHolder(FAIRLEAD, k, x) ? p.id : null)).filter(Boolean);
+    const t = firstBusy(h, near, T0, 30, (x) => held(x).length >= 2);
     expect(t).toBeGreaterThan(0);
+    const npcPads = held(t);
     at(t);
-    near.harbours.setActive([FAIRLEAD], t);
     expect(sitesOn('mars').some((s) => s.id === FAIRLEAD)).toBe(true);
     const ship = packetOver(mars, site.lat, site.lon, 400e3, 2.4, t, ground);
     const pick = padFor(site, ship, mars);
     if ('refusal' in pick) throw new Error(pick.refusal);
-    expect(pick.pad.id).not.toBe(naive(ship)!.id);
+    expect(npcPads).not.toContain(pick.pad.id);
     const k = site.pads.indexOf(pick.pad);
     const p = SurfacePilot.land(ship, mars, { kind: 'pad', site: site.id, pad: pick.pad.id });
     near.setPadClaim({ portId: FAIRLEAD, pad: k }, t);
@@ -254,7 +317,7 @@ describe('flown: the Packet comes down at Fairlead among the lighters', () => {
       }
     }
     const td = ship.touchdown;
-    console.log('Fairlead among lighters:', JSON.stringify({ pad: pick.pad.id, avoided: naive(ship)?.id, kind: td?.kind, down: td?.down.toFixed(2), hours: ((ship.t - t) / 3600).toFixed(2), closestM: closest.toFixed(0) }));
+    console.log('Fairlead among lighters:', JSON.stringify({ pad: pick.pad.id, npcPads, kind: td?.kind, down: td?.down.toFixed(2), hours: ((ship.t - t) / 3600).toFixed(2), closestM: closest.toFixed(0) }));
     expect(p.failed).toBe('');
     expect(ship.crashed).toBe(false);
     expect(td?.kind).toBe('pad');

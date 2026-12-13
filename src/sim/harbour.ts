@@ -34,7 +34,7 @@ import { SHIP_CLASSES } from './shipclass';
 import { hullFor, type HullSphere } from './hulls';
 import { DOCK_CLEAR, dockedAttitude, dockedOrigin, hullGap, rollSwept, type Lying } from './shiphit';
 import {
-  PAD_HOVER, TURN_TIME, UPRIGHT, ZONE, berthPoints, groundPlan, groundSpot, joinAt, joinAttitude, joinThrust, joinRecord, lookAlong, mooring,
+  PAD_HOVER, TURN_TIME, UPRIGHT, ZONE, berthPoints, descentTime, groundPlan, groundSpot, hopTime, joinAt, joinAttitude, joinThrust, joinRecord, lookAlong, mooring,
   stationGeo, stationLegs, stationPlan, stepAt, stepIndex,
   type Join, type ShipGeo, type StationAlloc, type StationGeo, type Step,
 } from './porttrack';
@@ -52,6 +52,14 @@ export const JOIN_MOST = 8 * HOUR;
 const MIN_WORK = HOUR;
 /** Kept clear round the player's ship when giving out pads and spots, m. */
 export const PLAYER_CLEAR = 300;
+/**
+ * Ground: pads never given to NPC ships, kept for the player (the last ones
+ * by index): a third of them, at least one. So a landing autopilot always
+ * finds a pad, unless her own fleet stands on them.
+ */
+export const padReserve = (pads: number): number => (pads > 0 ? Math.max(1, Math.ceil(pads / 3)) : 0);
+/** Ground: a stay this much longer than her landing and work on a pad goes to the hard standing for the rest, s. */
+export const HOP_AFTER = HOUR;
 /** Ground: kept clear round a pad the player has claimed (her landing footprint and blast), m. */
 export const CLAIM_CLEAR = 150;
 
@@ -65,8 +73,13 @@ export interface Stay {
   vout: Voyage | null;
   /** Station: port and mooring indexes (-1 none), when she is called in from her mooring (null: straight in), time at the port. */
   alloc: StationAlloc | null;
-  /** Ground: pad or spot index. */
+  /** Ground: the pad or spot index she lands on. */
   spot: number;
+  /** Ground: the hard standing spot she hops to off her pad when her work there is done (-1: none, she stays put). */
+  rest: number;
+  /** Ground: when she lifts off her pad for the hard standing (NaN: never), and until when her first spot is hers. */
+  hop: number;
+  spotUntil: number;
   /** Built when first asked for. */
   plan: Step[] | null;
   arr: Join | null;
@@ -223,7 +236,7 @@ export class Harbour {
         const st = stayFrom(this.traffic, s, c);
         if (!st || st.A > H) break;
         if (st.pi === this.pi && st.D > this.start) {
-          fresh.push({ ship: s, port: this.port, A: st.A, D: st.D, vin: st.vin, vout: st.vout, alloc: null, spot: -1, plan: null, arr: null, dep: null, joined: false });
+          fresh.push({ ship: s, port: this.port, A: st.A, D: st.D, vin: st.vin, vout: st.vout, alloc: null, spot: -1, rest: -1, hop: NaN, spotUntil: -Infinity, plan: null, arr: null, dep: null, joined: false });
         }
         if (!Number.isFinite(st.D)) { c = Infinity; break; }
         c = st.D + 1;
@@ -349,16 +362,59 @@ export class Harbour {
     return false;
   }
 
+  /**
+   * Ground: a pad (not one of the player's reserve, padReserve) for her
+   * landing and her work (WORK by class), then a hop to a spot on the hard
+   * standing for the rest of a long stay, where she lifts off from when she
+   * sails; a short stay keeps the pad throughout. No pad free: straight down
+   * on the hard standing.
+   */
   private allocGround(st: Stay): void {
-    for (let k = 0; k < 4096; k++) {
-      const sp = groundSpot(this.port.pads, k);
-      if (this.avoid && Math.hypot(sp.east - this.avoid.east, sp.north - this.avoid.north) < PLAYER_CLEAR + 60) continue;
-      if (this.claimed(k, st.D)) continue;
-      if (!free(this.uses[k], st.A, st.D + 60)) continue;
-      st.spot = k;
+    st.rest = -1; st.hop = NaN; st.spot = -1; st.spotUntil = -Infinity;
+    const pads = this.port.pads ?? [];
+    const P = pads.length, npcPads = P - padReserve(P);
+    const ok = (k: number, t0: number, t1: number) => {
+      const sp = groundSpot(pads, k);
+      if (this.avoid && Math.hypot(sp.east - this.avoid.east, sp.north - this.avoid.north) < PLAYER_CLEAR + 60) return false;
+      return !this.claimed(k, t1) && free(this.uses[k], t0, t1);
+    };
+    const standing = (t0: number, t1: number) => {
+      for (let j = P; j < P + 4096; j++) if (ok(j, t0, t1)) return j;
+      return -1;
+    };
+    const workEnd = st.A + Math.min(30, 0.25 * (st.D - st.A)) + descentTime() + WORK[st.ship.cls];
+    const long = st.D > workEnd + HOP_AFTER;
+    const j = long ? standing(workEnd, st.D + 60) : -1;
+    for (let k = 0; k < npcPads; k++) {
+      if (j >= 0) {
+        const until = workEnd + hopTime(groundSpot(pads, k), groundSpot(pads, j)) + 60;
+        if (!ok(k, st.A, until)) continue;
+        st.spot = k; st.rest = j; st.hop = workEnd; st.spotUntil = until;
+        this.useFor(k).push({ t0: st.A, t1: until, stay: st });
+        this.useFor(j).push({ t0: workEnd, t1: st.D + 60, stay: st });
+        return;
+      }
+      if (!ok(k, st.A, st.D + 60)) continue;
+      st.spot = k; st.spotUntil = st.D + 60;
       this.useFor(k).push({ t0: st.A, t1: st.D + 60, stay: st });
       return;
     }
+    const k = standing(st.A, st.D + 60);
+    if (k < 0) return;
+    st.spot = k; st.spotUntil = st.D + 60;
+    this.useFor(k).push({ t0: st.A, t1: st.D + 60, stay: st });
+  }
+
+  /** Ground: the spot she is on (or bound for) at t. */
+  spotAt(st: Stay, t: number): number {
+    return st.rest >= 0 && t >= st.hop ? st.rest : st.spot;
+  }
+
+  /** Ground: does the stay hold spot k, or a spot within CLAIM_CLEAR (or `clear` m) of it, at any time after t? */
+  private holdsNear(st: Stay, t: number, at: { east: number; north: number }, clear: number): boolean {
+    const pads = this.port.pads;
+    const hit = (j: number) => { const sp = groundSpot(pads, j); return Math.hypot(sp.east - at.east, sp.north - at.north) < clear; };
+    return (st.spot >= 0 && st.spotUntil > t && hit(st.spot)) || (st.rest >= 0 && hit(st.rest));
   }
 
   /** Take back everything a stay holds. */
@@ -373,7 +429,7 @@ export class Harbour {
     this.useFor(k).push({ t0, t1: Infinity, stay: null });
     // Anyone given it moves, and at a station anyone given a port too close to her for the time she holds it.
     // On the ground: anyone given it, or a spot inside her footprint round it.
-    this.reshuffle((st) => st.alloc ? st.alloc.berth === k || (st.alloc.berth >= 0 && !!this.geo && berthsClash(this.geo, k, PLAYER, st.alloc.berth, st.ship.cls)) : st.spot >= 0 && (st.spot === k || this.near(k, st.spot)), t0);
+    this.reshuffle((st) => st.alloc ? st.alloc.berth === k || (st.alloc.berth >= 0 && !!this.geo && berthsClash(this.geo, k, PLAYER, st.alloc.berth, st.ship.cls)) : this.holdsNear(st, t0, groundSpot(this.port.pads, k), CLAIM_CLEAR), t0);
   }
 
   /** The player has let go of her claims (all, or only that on port or spot k), at t. */
@@ -392,11 +448,7 @@ export class Harbour {
     if (same(p, this.avoid)) return;
     this.avoid = p;
     if (!p) return;
-    this.reshuffle((st) => {
-      if (st.spot < 0) return false;
-      const sp = groundSpot(this.port.pads, st.spot);
-      return Math.hypot(sp.east - p.east, sp.north - p.north) < PLAYER_CLEAR + 60;
-    }, t);
+    this.reshuffle((st) => this.holdsNear(st, t, p, PLAYER_CLEAR + 60), t);
   }
 
   private reshuffle(hit: (st: Stay) => boolean, t: number): void {
@@ -438,9 +490,9 @@ export class Harbour {
       const zout = mo ? mo.Z : L.zIn!;
       return { zin, zout };
     }
-    const sp = groundSpot(this.port.pads, Math.max(0, st.spot));
-    const H = vec3(sp.east, sp.north, PAD_HOVER + NPC_CLASSES[st.ship.cls].foot);
-    return { zin: H, zout: H };
+    const foot = NPC_CLASSES[st.ship.cls].foot;
+    const a = groundSpot(this.port.pads, Math.max(0, st.spot)), b = st.rest >= 0 ? groundSpot(this.port.pads, st.rest) : a;
+    return { zin: vec3(a.east, a.north, PAD_HOVER + foot), zout: vec3(b.east, b.north, PAD_HOVER + foot) };
   }
 
   /** A point of the plan's frame, at t, in the frame of the port's world (where the joins are made): position and velocity. */
@@ -518,7 +570,8 @@ export class Harbour {
     }
     st.plan = this.isStation
       ? stationPlan(this.geo!, sgOf(st.ship.cls), st.alloc!, st.A, st.D, qIn, qOut)
-      : groundPlan(groundSpot(this.port.pads, Math.max(0, st.spot)), NPC_CLASSES[st.ship.cls].foot, st.A, st.D, qIn, qOut);
+      : groundPlan(groundSpot(this.port.pads, Math.max(0, st.spot)), NPC_CLASSES[st.ship.cls].foot, st.A, st.D, qIn, qOut,
+        st.rest >= 0 ? { spot: groundSpot(this.port.pads, st.rest), t: st.hop } : undefined);
     return st.plan;
   }
 }
@@ -703,7 +756,7 @@ export class Harbours {
     o.still = step.still;
     o.drive = step.drive;
     o.src = 'port';
-    o.place = this.placeName(h, st);
+    o.place = this.placeName(h, st, t);
     if (h.isStation) {
       o.frame = h.port.body;
       o.r.x = sr.x; o.r.y = sr.y; o.r.z = sr.z;
@@ -735,14 +788,15 @@ export class Harbours {
     return o;
   }
 
-  private placeName(h: Harbour, st: Stay): string {
+  private placeName(h: Harbour, st: Stay, t: number): string {
     if (h.isStation) {
       const al = st.alloc!;
       const geo = h.geo!;
       return al.berth >= 0 ? `port ${geo.berths[al.berth].name}${al.mooring >= 0 ? `, mooring ${al.mooring + 1}` : ''}` : `mooring ${al.mooring + 1}`;
     }
     const pads = h.port.pads?.length ?? 0;
-    return st.spot < pads ? `pad ${st.spot + 1}` : `hard standing ${st.spot - pads + 1}`;
+    const k = h.spotAt(st, t);
+    return k < pads ? `pad ${k + 1}` : `hard standing ${k - pads + 1}`;
   }
 }
 

@@ -37,6 +37,7 @@ import type { Body } from './system';
 import { stationPorts } from './docking';
 import { layout, stationClearance } from './collision';
 import { isCarrier } from './carrier';
+import { hardStandingR0 } from './surface';
 
 /** Control zone: the main drive is never lit within this of a station, m. */
 export const ZONE = 20e3;
@@ -125,7 +126,7 @@ export function along(p: Profile, tau: number): { s: number; v: number; acc: num
 export type Phase =
   | 'arriving' | 'turning' | 'approach' | 'lining up' | 'final approach' | 'docked' | 'undocking' | 'backing out'
   | 'to moorings' | 'moored' | 'to a port' | 'leaving' | 'sailing'
-  | 'descent' | 'landed' | 'lift-off' | 'hover';
+  | 'descent' | 'landed' | 'lift-off' | 'hover' | 'to the hard standing';
 
 /**
  * One piece of a port track, in the plan's frame (a station's, or the
@@ -476,7 +477,7 @@ export function groundSpot(pads: { east: number; north: number }[] | undefined, 
   const P = pads ?? [];
   if (k < P.length) return { ...P[k], pad: true };
   let j = k - P.length;
-  const r0 = Math.max(300, ...P.map((p) => Math.hypot(p.east, p.north) + 250));
+  const r0 = hardStandingR0(P);
   // Rings of spots 160 m apart round the pads.
   for (let ring = 0; ; ring++) {
     const r = r0 + 200 * ring, n = Math.floor((2 * Math.PI * r) / 160);
@@ -495,8 +496,25 @@ export const UPRIGHT: Quat = qFromAxes(vec3(0, 0, 1), vec3(1, 0, 0), vec3(0, 1, 
 export const descentTime = () => profile(PAD_HOVER, DESCENT.a, DESCENT.v, DESCENT.touch).T;
 export const climbTime = () => profile(PAD_HOVER, DESCENT.a, DESCENT.v).T;
 
-/** Her steps at a base or workings, in east-north-up metres from the port's point: hover, descend, stand, climb. */
-export function groundPlan(spot: { east: number; north: number }, foot: number, A: number, D: number, qIn: Quat, qOut: Quat): Step[] {
+/** A hop from a pad to the hard standing: up to this height, across, and down, m; across at this acceleration and speed. */
+export const HOP = { height: 60, a: 0.5, v: 20 };
+
+/** How long a hop from `a` to `b` (east, north) takes: up, across, down, s. */
+export function hopTime(a: { east: number; north: number }, b: { east: number; north: number }): number {
+  const up = profile(HOP.height, DESCENT.a, DESCENT.v), dn = profile(HOP.height, DESCENT.a, DESCENT.v, DESCENT.touch);
+  return up.T + profile(Math.hypot(b.east - a.east, b.north - a.north), HOP.a, HOP.v).T + dn.T;
+}
+
+/**
+ * Her steps at a base or workings, in east-north-up metres from the port's
+ * point: hover, descend, stand, climb. With `rest`, she stands on the first
+ * spot (a pad) only until rest.t, then hops to the hard standing spot
+ * rest.spot and stands there until she climbs away from it.
+ */
+export function groundPlan(
+  spot: { east: number; north: number }, foot: number, A: number, D: number, qIn: Quat, qOut: Quat,
+  rest?: { spot: { east: number; north: number }; t: number },
+): Step[] {
   const H = vec3(spot.east, spot.north, PAD_HOVER + foot), G = vec3(spot.east, spot.north, foot);
   const dp = profile(PAD_HOVER, DESCENT.a, DESCENT.v, DESCENT.touch), cp = profile(PAD_HOVER, DESCENT.a, DESCENT.v);
   const turn = Math.min(30, 0.25 * (D - A));
@@ -506,10 +524,29 @@ export function groundPlan(spot: { east: number; north: number }, foot: number, 
   t += turn;
   steps.push({ k: 'move', t0: t, t1: t + dp.T, a: H, b: G, prof: dp, qa: UPRIGHT, qb: UPRIGHT, what: 'descent', still: false, drive: true });
   t += dp.T;
+  let at = G, over = H;
+  if (rest) {
+    // Off the pad: up a little, across, and down on the hard standing.
+    const tHop = Math.max(t, rest.t);
+    steps.push(hold(t, tHop, G, UPRIGHT, UPRIGHT, 'landed', true));
+    t = tHop;
+    const up = profile(HOP.height, DESCENT.a, DESCENT.v), dn = profile(HOP.height, DESCENT.a, DESCENT.v, DESCENT.touch);
+    const P1 = vec3(G.x, G.y, foot + HOP.height), P2 = vec3(rest.spot.east, rest.spot.north, foot + HOP.height);
+    const G2 = vec3(rest.spot.east, rest.spot.north, foot);
+    const mv = profile(Math.hypot(P2.x - P1.x, P2.y - P1.y), HOP.a, HOP.v);
+    steps.push({ k: 'move', t0: t, t1: t + up.T, a: G, b: P1, prof: up, qa: UPRIGHT, qb: UPRIGHT, what: 'lift-off', still: false, drive: true });
+    t += up.T;
+    steps.push({ k: 'move', t0: t, t1: t + mv.T, a: P1, b: P2, prof: mv, qa: UPRIGHT, qb: UPRIGHT, what: 'to the hard standing', still: false, drive: true });
+    t += mv.T;
+    steps.push({ k: 'move', t0: t, t1: t + dn.T, a: P2, b: G2, prof: dn, qa: UPRIGHT, qb: UPRIGHT, what: 'descent', still: false, drive: true });
+    t += dn.T;
+    at = G2;
+    over = vec3(rest.spot.east, rest.spot.north, PAD_HOVER + foot);
+  }
   const tUp = Math.max(t, D - turn - cp.T);
-  steps.push(hold(t, tUp, G, UPRIGHT, UPRIGHT, 'landed', true));
-  steps.push({ k: 'move', t0: tUp, t1: tUp + cp.T, a: G, b: H, prof: cp, qa: UPRIGHT, qb: UPRIGHT, what: 'lift-off', still: false, drive: true });
-  steps.push(hold(tUp + cp.T, Math.max(tUp + cp.T, D), H, UPRIGHT, qOut, 'hover', false, true));
+  steps.push(hold(t, tUp, at, UPRIGHT, UPRIGHT, 'landed', true));
+  steps.push({ k: 'move', t0: tUp, t1: tUp + cp.T, a: at, b: over, prof: cp, qa: UPRIGHT, qb: UPRIGHT, what: 'lift-off', still: false, drive: true });
+  steps.push(hold(tUp + cp.T, Math.max(tUp + cp.T, D), over, UPRIGHT, qOut, 'hover', false, true));
   return steps;
 }
 

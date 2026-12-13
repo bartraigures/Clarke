@@ -610,6 +610,23 @@ export function padAt(lat: number, lon: number, bodyId: string, span: number, si
   return null;
 }
 
+/** Radius of a base's first ring of hard standing round its pads, m (sim/porttrack.ts groundSpot). */
+export const hardStandingR0 = (pads: readonly { east: number; north: number }[]): number =>
+  Math.max(300, ...pads.map((p) => Math.hypot(p.east, p.north) + 250));
+/** How far from a base's point she still counts as at the base (pads, apron and three rings of hard standing), m. */
+export const baseReach = (site: SurfaceSite): number => hardStandingR0(site.pads) + 500;
+
+/** The base whose ground (pads or hard standing) (lat, lon) is on, if any. */
+export function baseAt(lat: number, lon: number, bodyId: string, sites: readonly SurfaceSite[] = SITES): SurfaceSite | null {
+  let best: SurfaceSite | null = null, bd = Infinity;
+  for (const site of sites) {
+    if (site.body !== bodyId) continue;
+    const { range } = rangeBearing(site.lat, site.lon, lat, lon, site.groundRadius);
+    if (range <= baseReach(site) && range < bd) { bd = range; best = site; }
+  }
+  return best;
+}
+
 /** Judge a touchdown anywhere. Pads are a bonus: the same rules hold on open ground. */
 export function classifyTouchdown(c: Contact, bodyId: string, gear: Gear = PACKET_GEAR, sites: readonly SurfaceSite[] = SITES): Touchdown {
   const T = TOUCHDOWN;

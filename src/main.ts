@@ -105,7 +105,7 @@ import {
   RELIEF_SEGMENTS, bodyFrame, enu, levelledFor, noseOf, offsetLatLon, padAt, padLatLon, pointFrame, rangeBearing, siteFrame,
   UPRIGHT, smoothGround, surfaceReadout, toFixedAxes,
   type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
-  inertialToFixed, latLon,
+  inertialToFixed, latLon, baseAt,
 } from './sim/surface';
 import { PAD_USE, PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, noFreePad, padFor, parkedAt, type SurfaceTarget } from './sim/surfacepilot';
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
@@ -2555,7 +2555,7 @@ function goToSite(site: SurfaceSite, mode: PlanMode) {
     return void say(`To a low orbit over ${site.name} on ${body.def.name}; ${then}`, 9000);
   }
   if (ship.landed) {
-    return void say(landedPad()?.site.id === site.id ? `Already down at ${site.name}` : 'Standing on the ground: lift off first (3: climb to orbit)');
+    return void say(landedBase()?.site.id === site.id ? `Already down at ${site.name}` : 'Standing on the ground: lift off first (3: climb to orbit)');
   }
   if (ship.docked) undock(ship);
   stopDocking();
@@ -3428,14 +3428,26 @@ function landedPad(): { site: SurfaceSite; pad: Pad } | null {
   if (lv) return { site: lv.site, pad: lv.site.pads[0] };
   return null;
 }
-/** Landed on a pad of a base: its market and yard, as tradeUi's dockedAt sees a station. */
-function landedMarket() {
+/**
+ * The base she stands at: on one of its pads, or anywhere on its apron or
+ * hard standing (surface.ts baseAt), where its services are hers too (pad null).
+ */
+function landedBase(): { site: SurfaceSite; pad: Pad | null } | null {
   const lp = landedPad();
+  if (lp) return lp;
+  const L = ship.landed;
+  if (!L || L.deck || L.clamped) return null;
+  const site = baseAt(L.lat, L.lon, L.body, sitesOn(L.body));
+  return site ? { site, pad: null } : null;
+}
+/** Landed at a base (on a pad, or its hard standing): its market and yard, as tradeUi's dockedAt sees a station. */
+function landedMarket() {
+  const lp = landedBase();
   if (!lp || away()) return null;
   // A floating station's decks share its market (its id).
   const deck = ship.landed?.deck ? floats.find((f) => f.def.id === ship.landed!.deck) : null;
-  if (deck) return { id: deck.def.id, name: deck.def.name, body: `in ${ship.parent.def.name}'s air, ${lp.site.name.replace(`${deck.def.name} `, '')}, spot ${lp.pad.id}`, system: here().name };
-  return { id: lp.site.id, name: lp.site.name, body: `on the ${ship.parent.def.name}, pad ${lp.pad.id}`, system: here().name };
+  if (deck) return { id: deck.def.id, name: deck.def.name, body: `in ${ship.parent.def.name}'s air, ${lp.site.name.replace(`${deck.def.name} `, '')}, spot ${lp.pad?.id ?? 1}`, system: here().name };
+  return { id: lp.site.id, name: lp.site.name, body: `on the ${ship.parent.def.name}, ${lp.pad ? `pad ${lp.pad.id}` : 'hard standing'}`, system: here().name };
 }
 
 function stopSurface() {
@@ -3681,7 +3693,7 @@ function updateSurface(dt: number): void {
     } else if (td.clamped) {
       say(`CLAMPED to ${ship.parent.def.name}: ${td.reason}. n: plan a push   u: let go`, 9000);
     } else {
-      const lp = landedPad();
+      const lp = landedBase();
       say(`${td.kind === 'hard' ? 'HARD LANDING' : 'Touchdown'}: ${td.reason} (${td.down.toFixed(1)} m/s down, ${td.side.toFixed(1)} across)` +
         `${td.damage > 0 ? `, hull ${(ship.hull * 100).toFixed(0)}%` : ''}${lp ? '. Station services: b' : '. Open ground: no services'}`, 9000);
     }
@@ -4022,12 +4034,12 @@ function drawLanding(showDock: boolean): boolean {
   const nose = toFixedAxes(bodyFrame(b, ship.t), noseOf(ship.q)), l = enu(h.lat, h.lon);
   const deg = (x: number) => (Math.asin(Math.max(-1, Math.min(1, x))) * 180) / Math.PI;
   const rm = Math.hypot(ship.r.x, ship.r.y, ship.r.z), g = b.def.mu / (rm * rm);
-  const lp = landedPad(), L = ship.landed;
+  const lp = landedBase(), L = ship.landed;
   landDisplay.draw(h, marks, {
     throttle: ship.controls.main, accel: ship.accelNow, g, gear: ship.gear, hold: ship.controls.hold,
     leanEast: deg(nose.x * l.east.x + nose.y * l.east.y + nose.z * l.east.z),
     leanNorth: deg(nose.x * l.north.x + nose.y * l.north.y + nose.z * l.north.z),
-    landed: L ? (L.clamped ? `clamped nose-first, ${fmtLatLon(L.lat, L.lon)}  u: let go` : L.deck && lp ? `on the deck of ${lp.site.name}  b: services` : lp ? `on ${lp.site.name} pad ${lp.pad.id}  b: services` : `on open ground, ${fmtLatLon(L.lat, L.lon)}`) : null,
+    landed: L ? (L.clamped ? `clamped nose-first, ${fmtLatLon(L.lat, L.lon)}  u: let go` : L.deck && lp ? `on the deck of ${lp.site.name}  b: services` : lp ? `on ${lp.site.name} ${lp.pad ? `pad ${lp.pad.id}` : 'hard standing'}  b: services` : `on open ground, ${fmtLatLon(L.lat, L.lon)}`) : null,
     auto: surface?.status ?? null,
     note: performance.now() < flight.noteUntil ? flight.note : '',
     bodyRadius: b.def.radius,
@@ -4062,8 +4074,8 @@ function surfaceHud(lines: string[]): void {
   if (pairPilot) pairHud(lines);
   if (L?.clamped) grappleHud(lines);
   else if (L) {
-    const lp = landedPad();
-    lines.push(`<b>LANDED</b> ${lp ? `on ${lp.site.name}, pad ${lp.pad.id}` : 'on open ground'}, ${ship.parent.def.name}   ${fmtLatLon(L.lat, L.lon)}   ${lp ? 'b: station services   ' : ''}u: lift off   3: climb to orbit`);
+    const lp = landedBase();
+    lines.push(`<b>LANDED</b> ${lp ? `on ${lp.site.name}, ${lp.pad ? `pad ${lp.pad.id}` : 'hard standing'}` : 'on open ground'}, ${ship.parent.def.name}   ${fmtLatLon(L.lat, L.lon)}   ${lp ? 'b: station services   ' : ''}u: lift off   3: climb to orbit`);
   } else if (h) {
     lines.push(`surface alt <b>${fmtDist(h.altitude)}</b>   vertical ${fmtSpeed(h.vVert)}   across ${fmtSpeed(h.vHoriz)} to ${h.track.toFixed(0).padStart(3, '0')}°   tilt ${h.tilt.toFixed(1)}°`);
     lines.push(`        impact ${fmtDuration(h.timeToImpact)}   full-thrust burn ${h.burnIn <= 0 ? '<b>NOW</b>' : `in ${fmtDuration(h.burnIn)}`} at ${fmtDist(h.burnHeight)}   drive ${(ship.controls.main * 100).toFixed(0)}%   legs ${ship.gear ? 'down' : '<b>up</b>'}`);
@@ -4257,7 +4269,7 @@ const surfaceApi = {
   cancel: () => (stopSurface(), 'Landing autopilot off'),
   pilot: () => (surface ? { mode: surface.mode, phase: surface.phase, status: surface.status, idle: surface.idle, aim: surface.aim, name: surface.name } : null),
   readout: () => (sread ? { ...sread, nearest: sread.nearest ? { site: sread.nearest.site.id, pad: sread.nearest.pad?.id ?? null, range: sread.nearest.range, bearing: sread.nearest.bearing } : null } : null),
-  landed: () => (ship.landed ? { ...ship.landed, site: landedPad()?.site.id ?? null, pad: landedPad()?.pad.id ?? null } : null),
+  landed: () => (ship.landed ? { ...ship.landed, site: landedBase()?.site.id ?? null, pad: landedPad()?.pad.id ?? null } : null),
   touchdown: () => (ship.touchdown ? { ...ship.touchdown, site: ship.touchdown.site?.id ?? null, pad: ship.touchdown.pad?.id ?? null } : null),
   gear: (on?: boolean) => (on === undefined || ship.landed ? ship.gear : (ship.gear = on)),
   throttle: (x?: number) => (x === undefined ? ship.controls.main : (ship.controls.main = Math.min(1, Math.max(0, x)))),

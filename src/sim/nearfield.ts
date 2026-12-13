@@ -429,9 +429,9 @@ export class NearField {
       if (!(st.A <= t && st.D > t)) continue;
       const plan = h.planOf(st);
       const step = plan[stepIndex(plan, t)];
-      const atPort = h.geo ? st.alloc!.berth >= 0 && ['approach', 'lining up', 'final approach', 'docked', 'undocking', 'to a port'].includes(step.what) : st.spot < n;
+      const atPort = h.geo ? st.alloc!.berth >= 0 && ['approach', 'lining up', 'final approach', 'docked', 'undocking', 'to a port'].includes(step.what) : h.spotAt(st, t) < n;
       if (atPort) continue;
-      const place = h.geo ? `mooring ${st.alloc!.mooring + 1}` : `hard standing ${st.spot - n + 1}`;
+      const place = h.geo ? `mooring ${st.alloc!.mooring + 1}` : `hard standing ${h.spotAt(st, t) - n + 1}`;
       const wait = h.geo && st.alloc!.callIn !== null && t < st.alloc!.callIn ? `waiting for port ${h.geo.berths[st.alloc!.berth].name}` : step.what;
       out.push({ place, ship: name(st.ship), state: wait, until: st.D });
     }
