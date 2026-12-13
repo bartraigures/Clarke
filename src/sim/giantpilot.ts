@@ -49,7 +49,8 @@ import type { Body } from './system';
 import type { BodyDef } from './sol';
 import type { Ship } from './ship';
 import { AIR_RULES, airOf, airVelocity as airVel, pressure, zonalWind, type Air } from './aero';
-import { bodyFrame } from './surface';
+import { bodyFrame, pointFrame } from './surface';
+import { deckBody, floatLatLon, type Float } from './aerostat';
 import { heightOfBar, stillAir } from './giant';
 import { qFromAxes } from './quat';
 import { airSafeRadius } from './airsafe';
@@ -99,6 +100,38 @@ export const GIANT_PILOT = {
   phaseBelow: 600e3,
 };
 
+/**
+ * Down onto a floating station's deck (docs/jupiter.md 2, "Flying her"): on
+ * the torch to a gate straight over her landing spot, outside the torch's
+ * keep-out; torch off, wet mode, and a fall base-first through the air
+ * (no propellant); the landing burn on wet, as late as she can stop (her
+ * structure's load, not her crew's comfort: it is short); a short hover and
+ * touchdown on her legs. Off the deck: a wet burn straight up, then a coast,
+ * until the torch may be lit (out of the keep-out), then the climb as from
+ * anywhere in the air.
+ */
+export const DECK = {
+  /** The gate: this far over her spot, m, beyond the keep-out. */
+  gate: TORCH_KEEP_OUT + 5e3,
+  /** The landing burn: a share of her spare thrust (over the weight) she plans to stop with, and the margin she lights it early by, m. */
+  brakeShare: 0.75,
+  margin: 300,
+  /** The landing burn and the lift-off: no more load than this, g (short: under a minute), nor 0.9 of her structure's rating. */
+  gMax: 5,
+  /** Hover with her feet this high over the deck, m, then down at this rate, m/s (the touchdown rule is 2). */
+  hover: 30,
+  sink: 1.2,
+  /** Arrived over the spot: within this, m, and this, m/s. */
+  arrive: 4,
+  still: 1,
+  /** Waiting in orbit: decide every this many seconds (her line-up moves about 0.02 deg a second at Jupiter), s. */
+  waitStep: 10,
+  /** Waiting in orbit: go down when the station is within this of the descent's own point, degrees of longitude. */
+  lineUp: 0.5,
+  /** Lift-off: rise until the coast would carry her this far above the deck, m (beyond the keep-out). */
+  rise: TORCH_KEEP_OUT + 3e3,
+};
+
 /** Clearing a station before the descent. */
 export const CLEAR = {
   /** Clear when this far from any station's centre, m: a two-mode drive, past the torch's keep-out; any other ship, this. */
@@ -131,7 +164,7 @@ export function lowPortRadius(def: BodyDef): number {
   return def.radius + 1.5 * (airSafeRadius(def) - def.radius);
 }
 
-export type GiantPhase = 'clear' | 'descent' | 'deorbit' | 'entry' | 'hover' | 'lift' | 'ascent' | 'circularize' | 'orbit' | 'failed';
+export type GiantPhase = 'clear' | 'wait' | 'descent' | 'deorbit' | 'entry' | 'hover' | 'fall' | 'final' | 'settle' | 'landed' | 'boost' | 'coast' | 'lift' | 'ascent' | 'circularize' | 'orbit' | 'failed';
 
 /** A free-air autopilot's progress in a save. */
 export interface GiantPilotSnap {
@@ -152,6 +185,8 @@ export interface GiantPilotSnap {
   next: number;
   lastG: number;
   vPrev: Vec3 | null;
+  /** A deck landing: the station's id, the level, the spot. Absent before J4 saves. */
+  deck?: { id: string; level: number; east: number; north: number; name: string } | null;
 }
 
 /** Where she is going in the air: a pressure level (bar) over (lat, lon), degrees. */
@@ -187,6 +222,8 @@ export class GiantPilot {
   orbitR = 0;
   /** Aero entry rather than the torch. */
   aero = false;
+  /** A landing on a floating station's deck: the station, its deck-frame view of the body, the deck level and the spot (east and north from the deck's centre, m). */
+  deck: { f: Float; view: Body; level: number; east: number; north: number; name: string } | null = null;
   /** The point was given (else it is chosen downrange, again after clearing a station). */
   fixedPoint = false;
   /** Clear of stations at this distance, m (CLEAR.to; past the torch's keep-out for a two-mode drive). */
@@ -216,7 +253,42 @@ export class GiantPilot {
   }
 
   get done(): boolean {
-    return this.phase === 'orbit' || this.phase === 'failed';
+    return this.phase === 'orbit' || this.phase === 'failed' || this.phase === 'landed';
+  }
+
+  /**
+   * Down onto a floating station's deck at a landing spot (pad id; default the
+   * first): the torch to the gate over it, the fall, the landing burn on wet,
+   * touchdown. Throws if she cannot use that station's decks (the caller
+   * checks aerostat.ts deckRefusal).
+   */
+  static land(ship: Ship, body: Body, f: Float, level = 1, padId?: string): GiantPilot {
+    const p = new GiantPilot(ship, body, 'descent');
+    const lv = f.levels[Math.max(0, Math.min(f.levels.length - 1, level - 1))];
+    const pad = lv.site.pads.find((x) => x.id === padId) ?? lv.site.pads[0];
+    p.deck = { f, view: deckBody(body, f), level: lv.n, east: pad.east, north: pad.north, name: `${lv.site.name}, spot ${pad.id}` };
+    p.point = { lat: lv.site.lat, lon: lv.site.lon, bar: lv.pressure / 1e5 };
+    p.fixedPoint = true;
+    p.tPoint = ship.t;
+    ship.setFree(true);
+    ship.setTrim(null);
+    // Out of the air she waits on her orbit until the station comes round to where her descent would take her.
+    const outside = len(ship.r) > body.def.radius + p.air.top;
+    if (nearestStation(body, ship.r, ship.t, p.clearTo)) p.phase = 'clear';
+    else if (outside) p.phase = 'wait';
+    p.torchOrWet();
+    return p;
+  }
+
+  /** Her landing spot on the deck at t (its top, where her feet stand), relative to the body's centre, and its velocity and up. */
+  spotAt(t: number): { r: Vec3; v: Vec3; up: Vec3 } {
+    const d = this.deck!, lv = d.f.levels[d.level - 1];
+    const at = (tt: number) => {
+      const fr = pointFrame(d.view, lv.site.lat, lv.site.lon, lv.site.groundRadius, tt);
+      return { r: add(add(fr.origin, mul(fr.east, d.east)), mul(fr.north, d.north)), up: fr.up };
+    };
+    const a = at(t - 0.5), b = at(t + 0.5), c = at(t);
+    return { r: c.r, v: sub(b.r, a.r), up: c.up };
   }
 
   /** Down to `point` (default: 1.2 bar wherever her track meets the air ahead), on the torch or by aero entry. */
@@ -240,9 +312,10 @@ export class GiantPilot {
 
   /** From where she is in the air (or hovering) up to a circular orbit of radius orbitR (default: the phasing orbit under the low port's, lowPortRadius). */
   static climb(ship: Ship, body: Body, orbitR?: number): GiantPilot {
-    const p = new GiantPilot(ship, body, 'lift');
+    const p = new GiantPilot(ship, body, ship.landed ? 'boost' : 'lift');
     p.orbitR = orbitR ?? lowPortRadius(body.def) - GIANT_PILOT.phaseBelow;
     p.h0 = len(ship.r);
+    if (ship.landed) ship.liftOffNow(2);
     // The climb's plane: her place and the planet's turning (east).
     const w = bodyFrame(body, ship.t).w;
     const east = unit(cross(w, ship.r));
@@ -259,12 +332,18 @@ export class GiantPilot {
       body: this.body.def.id, phase: this.phase, why: this.why, point: this.point ? { ...this.point } : null, orbitR: this.orbitR,
       aero: this.aero, fixedPoint: this.fixedPoint, tPoint: this.tPoint, n: { ...this.n }, h0: this.h0, fig: { ...this.fig },
       abl0: this.abl0, t0: this.t0, tanks0: { ...this.tanks0 }, next: this.next, lastG: this.lastG, vPrev: this.vPrev ? { ...this.vPrev } : null,
+      deck: this.deck ? { id: this.deck.f.def.id, level: this.deck.level, east: this.deck.east, north: this.deck.north, name: this.deck.name } : null,
     };
   }
 
   /** Carry on from a save: she must be round the same body (the caller checks). Throws if the body has no deep air. */
-  static restore(ship: Ship, body: Body, x: GiantPilotSnap): GiantPilot {
+  static restore(ship: Ship, body: Body, x: GiantPilotSnap, floatById: (id: string) => Float | null = () => null): GiantPilot {
     const p = new GiantPilot(ship, body, x.phase);
+    if (x.deck) {
+      const f = floatById(x.deck.id);
+      if (!f) throw new Error(`no floating station ${x.deck.id}`);
+      p.deck = { f, view: deckBody(body, f), level: x.deck.level, east: x.deck.east, north: x.deck.north, name: x.deck.name };
+    }
     p.why = x.why;
     p.point = x.point ? { ...x.point } : null;
     p.orbitR = x.orbitR;
@@ -281,7 +360,7 @@ export class GiantPilot {
     p.next = Math.max(x.next, Math.ceil(ship.t / GIANT_PILOT.step) * GIANT_PILOT.step);
     p.lastG = x.lastG;
     p.vPrev = x.vPrev ? vec3(x.vPrev.x, x.vPrev.y, x.vPrev.z) : null;
-    ship.setFree(true);
+    if (x.phase !== 'wait') ship.setFree(true);
     return p;
   }
 
@@ -306,7 +385,7 @@ export class GiantPilot {
       const tank0 = s.tanks, dv0 = s.dvSpent, mode = s.dual?.mode;
       s.advance(this.next);
       this.account(tank0, dv0, mode);
-      this.next += GIANT_PILOT.step;
+      this.next += this.phase === 'wait' ? DECK.waitStep : GIANT_PILOT.step; // (waiting on rails: a coarser grid, still fixed)
     }
     if (!this.done && s.t < t) s.advance(t);
   }
@@ -325,6 +404,17 @@ export class GiantPilot {
       case 'hover':
         this.torchOrWet();
         return this.toPoint();
+      case 'wait':
+        return this.waitForStation();
+      case 'fall':
+      case 'final':
+      case 'settle':
+        this.torchOrWet();
+        return this.onDeck();
+      case 'boost':
+      case 'coast':
+        this.torchOrWet();
+        return this.offDeck();
       case 'deorbit':
         return this.deorbit();
       case 'entry':
@@ -369,14 +459,137 @@ export class GiantPilot {
     if (s.airNow && s.airNow.rho > 0) vc = Math.min(vc, Math.sqrt((2 * GIANT_PILOT.qMax) / s.airNow.rho));
     if (d < 100e3) vc = Math.min(vc, GIANT_PILOT.nearCap);
     // Speeds against the air where she is (it turns with the planet: the point's own motion where she gets there).
-    const vAir = airVel(w, s.r, vec3(), this.air);
+    // (Over a station's deck, the last of it against the gate's own motion: the station's wind, not the wind up there.)
+    const vAir = this.deck && d < 50e3 ? T.v : airVel(w, s.r, vec3(), this.air);
     const vDes = add(vAir, mul(unit(toAim), dAim > 1 ? vc : 0));
     const aT = cross(w, cross(w, s.r));
     const want = add(add(aT, mul(sub(vDes, s.v), GIANT_PILOT.k)), mul(g, -1));
     // The air matters (for not pushing down) where it has some hold on her.
     const inAir = !!s.airNow && s.airNow.q > GIANT_PILOT.airQ;
-    if (this.phase === 'descent' && d < GIANT_PILOT.arrive && len(sub(s.v, T.v)) < GIANT_PILOT.still) this.phase = 'hover';
+    if (this.phase === 'descent' && d < GIANT_PILOT.arrive && len(sub(s.v, T.v)) < GIANT_PILOT.still) this.phase = this.deck ? 'fall' : 'hover';
     this.thrust(want, inAir);
+  }
+
+  /**
+   * On her orbit until the station is where her descent would come down (the
+   * point downrange that a descent to anywhere would choose), within
+   * DECK.lineUp of longitude; then down to it. At most one turn of her orbit
+   * against the planet's (Jove Roads: about 4.7 h).
+   */
+  private waitForStation(): void {
+    const s = this.ship;
+    s.controls.main = 0;
+    if (s.free) s.setFree(false);
+    const dr = this.downrange(), at = floatLatLon(this.deck!.f, s.t);
+    const dl = ((((at.lon - dr.lon) % 360) + 540) % 360) - 180;
+    this.look = { along: dl, d: 0, aimUp: 0, vRel: 0 };
+    if (Math.abs(dl) < DECK.lineUp) {
+      s.setFree(true);
+      this.tPoint = s.t;
+      this.phase = 'descent';
+    }
+  }
+
+  /** Her structure's load less the air's (the landing burn and the lift-off are short: the crew's 3.6 g does not hold them), m/s^2. */
+  private aLand(): number {
+    const s = this.ship;
+    const aero = s.airNow ? len(s.airNow.accel) : 0;
+    return Math.max(0, Math.min(s.accelNow, Math.min(DECK.gMax, GIANT_PILOT.load * (s.aero?.gAxial ?? AIR_RULES.gAxial)) * G0 - aero));
+  }
+
+  /** The fall from the gate, the landing burn, the hover and touchdown on the deck. */
+  private onDeck(): void {
+    const s = this.ship, b = this.body;
+    if (s.landed) {
+      s.controls.main = 0;
+      this.phase = 'landed';
+      return;
+    }
+    const S = this.spotAt(s.t), up = S.up;
+    const foot = s.landingGear.foot;
+    // Where she hovers: her feet DECK.hover over the spot (her origin is `foot` above her feet, nose up).
+    const H = add(S.r, mul(up, foot + DECK.hover));
+    const e = sub(H, s.r), h = dot(sub(s.r, H), up);
+    const eh = sub(e, mul(up, dot(e, up)));
+    const u = sub(s.v, S.v), vz = dot(u, up);
+    const g = b.def.mu / dot(s.r, s.r);
+    const aMax = this.aLand();
+    this.look = { along: len(eh), d: len(e), aimUp: h, vRel: len(u) };
+    const gv = mul(unit(s.r), -g), aT = cross(bodyFrame(b, s.t).w, cross(bodyFrame(b, s.t).w, s.r));
+    if (this.phase === 'fall') {
+      // Drive off; she falls base first (in thick air she swings so). Light up when the stop would take all the height left.
+      const aB = DECK.brakeShare * Math.max(0.5, aMax - g);
+      s.controls.main = 0;
+      // (Her whole speed against the spot: the wind up here is not the wind at the deck, and she falls with it.)
+      if (vz < 0 && h <= dot(u, u) / (2 * aB) + DECK.margin) this.phase = 'final';
+      else if (h < DECK.margin) this.phase = 'final';
+      else {
+        point(s, up);
+        return;
+      }
+    }
+    if (this.phase === 'final') {
+      // Down to the hover point at the speed she can still stop from; across to it at once.
+      const aB = DECK.brakeShare * Math.max(0.5, aMax - g);
+      // (Close in, in proportion: a square-root law alone chatters about the point.)
+      const vDown = -Math.min(Math.sqrt(2 * aB * Math.max(0, h)), 0.5 * Math.max(0, h));
+      const vAcross = mul(unit(eh), Math.min(30, 0.4 * len(eh), Math.sqrt(2 * 0.3 * aB * len(eh))));
+      // The height first: what holds her to the speed down she can still stop from; across with what is left.
+      const uh = sub(u, mul(up, vz));
+      // (Following that speed down takes aB of braking over her weight, fed forward; the error trimmed on top.)
+      const av = Math.max(0, Math.min(aMax, g + (vz < 0 && h > 100 ? aB : 0) + 0.8 * (vDown - vz)));
+      let ah = mul(sub(vAcross, uh), 0.8);
+      const room = Math.sqrt(Math.max(0, aMax * aMax - av * av));
+      if (len(ah) > room) ah = mul(unit(ah), room);
+      const want = add(add(mul(up, av), ah), aT);
+      if (h < DECK.arrive && len(eh) < DECK.arrive * 2 && len(u) < DECK.still * 2) {
+        this.phase = 'settle';
+        s.gear = true;
+      }
+      return this.push(want, aMax);
+    }
+    // Settle: straight down at DECK.sink, held over the spot.
+    s.gear = true;
+    const vDes = add(add(S.v, mul(up, -DECK.sink)), mul(eh, 0.3));
+    const want = add(add(aT, mul(sub(vDes, s.v), 1.0)), mul(gv, -1));
+    // Upright: her nose along the local up, whatever the small corrections (the touchdown rule allows 5 deg).
+    this.push(want, aMax, up);
+  }
+
+  /** Off the deck: wet, straight up, then a coast, until the torch may be lit; then the climb. */
+  private offDeck(): void {
+    const s = this.ship, b = this.body, up = unit(s.r);
+    if (s.landed) s.liftOffNow(2);
+    const vr = dot(sub(s.v, cross(bodyFrame(b, s.t).w, s.r)), up);
+    const risen = len(s.r) - this.h0;
+    const g = b.def.mu / dot(s.r, s.r);
+    const drag = s.airNow ? Math.max(0, -dot(s.airNow.accel, up)) : 0;
+    const apex = risen + (vr > 0 ? (vr * vr) / (2 * (g + drag)) : 0);
+    const held = !!s.torchGuard?.(s.r, s.parent) || (!!s.dual && nearestStation(b, s.r, s.t, TORCH_KEEP_OUT) !== null);
+    if (!held && s.dual?.mode === 'torch') {
+      this.phase = 'lift';
+      return this.ascend();
+    }
+    point(s, up);
+    if (this.phase === 'boost' && apex >= DECK.rise) this.phase = 'coast';
+    if (this.phase === 'coast' && (vr < 20 || apex < DECK.rise * 0.98)) this.phase = 'boost';
+    s.controls.main = this.phase === 'boost' ? this.aLand() / Math.max(1e-9, s.accelNow) : 0;
+  }
+
+  /** Thrust along `want` (m/s^2, system axes) capped at aMax, never down; nose along `nose` if given (else along the push). */
+  private push(want: Vec3, aMax: number, nose?: Vec3): void {
+    const s = this.ship, up = unit(s.r);
+    const a = len(want);
+    if (!(a > 1e-6) || !(s.accelNow > 0) || dot(want, up) < 0) {
+      s.controls.main = 0;
+      if (nose) point(s, nose);
+      return;
+    }
+    const dir = nose ? nose : unit(want);
+    point(s, dir);
+    // Along a fixed nose: just the part of the want along it.
+    const along = nose ? Math.max(0, dot(want, nose)) : a;
+    s.controls.main = Math.min(1, Math.min(along, aMax) / s.accelNow);
   }
 
   /** Backing away from the station she started beside (CLEAR), then on to the descent. */
@@ -390,7 +603,7 @@ export class GiantPilot {
         this.point = { ...this.downrange(), bar: this.point!.bar };
         this.tPoint = s.t;
       }
-      this.phase = this.aero ? 'deorbit' : 'descent';
+      this.phase = this.deck ? 'wait' : this.aero ? 'deorbit' : 'descent';
       return;
     }
     const p = sub(s.r, st.r), u = sub(s.v, st.v), d = st.d;
@@ -536,6 +749,7 @@ export class GiantPilot {
   // ---------------------------------------------------------------- helpers
 
   private lastG = 0;
+  private tPrev = -Infinity;
   /** The descent's last figures (for readouts): along the ground and straight-line distance to the point, the aim's height over it, m; speed against it, m/s. */
   look = { along: 0, d: 0, aimUp: 0, vRel: 0 };
 
@@ -545,6 +759,11 @@ export class GiantPilot {
    * floating station there does.
    */
   target(t: number): { r: Vec3; v: Vec3 } {
+    if (this.deck) {
+      // The gate, straight over her spot.
+      const gate = (tt: number) => { const S = this.spotAt(tt); return add(S.r, mul(S.up, DECK.gate)); };
+      return { r: gate(t), v: sub(gate(t + 0.5), gate(t - 0.5)) };
+    }
     const P = this.point!, hT = heightOfBar(this.air, P.bar);
     const u = zonalWind(this.air, hT), R = this.body.def.radius + hT;
     const at = (tt: number) => stillAir(this.body, P.lat, P.lon + ((u / R) * (tt - this.tPoint) * 180) / Math.PI, hT, tt).r;
@@ -591,17 +810,19 @@ export class GiantPilot {
       F.hydrogenKg = Math.max(0, this.tanks0.hydrogen - t.wet.kg);
     }
     // The load: what is not gravity in her change of speed.
-    if (this.vPrev) {
+    const dt = Math.max(1e-6, s.t - this.tPrev);
+    if (this.vPrev && dt <= 2 * GIANT_PILOT.step) {
       const g = mul(unit(s.r), -this.body.def.mu / dot(s.r, s.r));
-      const a = sub(mul(sub(s.v, this.vPrev), 1 / GIANT_PILOT.step), g);
+      const a = sub(mul(sub(s.v, this.vPrev), 1 / dt), g);
       this.lastG = len(a) / G0;
       F.peakG = Math.max(F.peakG, this.lastG);
     }
     this.vPrev = { ...s.v };
+    this.tPrev = s.t;
     const h = s.airNow?.heat;
     const heat = h ? Math.max(h.tail, h.nose, h.belly, h.side) : 0;
     F.peakHeat = Math.max(F.peakHeat, heat);
-    F.heatLoad += heat * GIANT_PILOT.step;
+    F.heatLoad += heat * Math.min(dt, 2 * GIANT_PILOT.step);
     F.ablator = Math.max(0, this.abl0 - s.skin.abl);
     F.time = s.t - this.t0;
   }

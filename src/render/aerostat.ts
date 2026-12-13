@@ -52,6 +52,8 @@ import { releaseGeometryAfterUpload } from './release';
 export const NEAR_RANGE = 4500;
 /** The envelopes' finer mesh within this many metres of the station's centre. */
 export const ENVELOPE_NEAR = 15000;
+/** A station in nodes: a node's envelopes at the fine level within this many metres of its middle. */
+export const NODE_NEAR = 2500;
 /** Envelopes are drawn this much flatter than round (a natural-shape envelope under load), inside the sim's sphere. */
 export const ENVELOPE_FLAT = 0.94;
 
@@ -390,19 +392,40 @@ function buildCluster(f: Float, root: THREE.Group, k: Kit, line: (a: THREE.Vecto
   // The envelopes: one instanced mesh, finer near, each turned by whole gores and tinted a little apart.
   const mats: THREE.Matrix4[] = sh.envelopes.map((e) => T(e.x, e.y, e.z).multiply(new THREE.Matrix4().makeRotationZ((Math.floor(rnd() * s.gores) * TAU) / s.gores)));
   const tints = sh.envelopes.map(() => new THREE.Color().setRGB(0.95 + 0.05 * rnd(), 0.95 + 0.05 * rnd(), 0.93 + 0.06 * rnd()));
-  const inst = (geo: THREE.BufferGeometry, name: string) => {
-    const m = new THREE.InstancedMesh(geo, fabricMat(G), n);
+  const inst = (geo: THREE.BufferGeometry, name: string, which: number[] = mats.map((_, i) => i), at = V(0, 0, 0)) => {
+    const m = new THREE.InstancedMesh(geo, fabricMat(G), which.length);
     m.name = name;
-    mats.forEach((x, i) => { m.setMatrixAt(i, x); m.setColorAt(i, tints[i]); });
+    which.forEach((i, j) => { m.setMatrixAt(j, mats[i].clone().premultiply(T(-at.x, -at.y, -at.z))); m.setColorAt(j, tints[i]); });
     m.computeBoundingSphere();
     m.computeBoundingBox();
     return m;
   };
-  const lod = new THREE.LOD();
-  lod.name = 'aerostat-envelopes';
-  lod.addLevel(inst(envelopeGeometry(s, 3, 48, seed), 'envelopes-near'), 0);
-  lod.addLevel(inst(envelopeGeometry(s, 1, 20, seed), 'envelopes-far'), ENVELOPE_NEAR);
-  root.add(lod);
+  if (f.nodes) {
+    // A station in nodes: one LOD per node, about its own middle (from the deck in the ring's middle every node is a
+    // ring's radius off: the middle level; the fine one only near a node). The test's worst case is beside one node:
+    // the levels it would not draw then are marked (userData.notWorst).
+    const fine = envelopeGeometry(s, 3, 48, seed), mid = envelopeGeometry(s, 2, 30, seed), coarse = envelopeGeometry(s, 1, 20, seed);
+    f.nodes.centres.forEach((c, k) => {
+      const which = sh.envelopes.map((e, i) => ({ e, i })).filter(({ e }) => f.nodes!.centres.every((o) => Math.hypot(e.x - c.x, e.y - c.y) <= Math.hypot(e.x - o.x, e.y - o.y) + 1e-6)).map(({ i }) => i);
+      const at = V(c.x, c.y, 0);
+      const lod = new THREE.LOD();
+      lod.name = `aerostat-envelopes-${k}`;
+      lod.position.copy(at);
+      const a = inst(fine, 'envelopes-near', which, at), b = inst(mid, 'envelopes-mid', which, at), z = inst(coarse, 'envelopes-far', which, at);
+      if (k > 0) a.userData.notWorst = true;
+      else b.userData.notWorst = true;
+      lod.addLevel(a, 0);
+      lod.addLevel(b, NODE_NEAR);
+      lod.addLevel(z, ENVELOPE_NEAR);
+      root.add(lod);
+    });
+  } else {
+    const lod = new THREE.LOD();
+    lod.name = 'aerostat-envelopes';
+    lod.addLevel(inst(envelopeGeometry(s, 3, 48, seed), 'envelopes-near'), 0);
+    lod.addLevel(inst(envelopeGeometry(s, 1, 20, seed), 'envelopes-far'), ENVELOPE_NEAR);
+    root.add(lod);
+  }
 
   // Where a catenary line may leave the skin: the highest latitude from which a straight line to the fitting below stays outside the skin.
   const fit = V(0, 0, fl.fitting + 1);
@@ -439,8 +462,8 @@ function buildCluster(f: Float, root: THREE.Group, k: Kit, line: (a: THREE.Vecto
     }
     rod(k, mt.CABLE, V(e.x, e.y, e.z - top - 2.5), F, 0.3, 6);
     box(k, mt.FIT, 4, 4, 4, F.x, F.y, F.z - 2);
-    // Ties to the two nodes either side, at the belt.
-    for (const side of [-1, 1]) {
+    // Ties to the two nodes either side, at the belt (one ring of envelopes; a station in nodes has its platforms, buildNodes).
+    if (!f.nodes) for (const side of [-1, 1]) {
       const a0 = Math.atan2(e.y, e.x) + (side * Math.PI) / n;
       const N = V(node * Math.cos(a0), node * Math.sin(a0), 0);
       const dir = N.clone().sub(V(e.x, e.y, e.z)).setZ(0).normalize();
@@ -451,6 +474,7 @@ function buildCluster(f: Float, root: THREE.Group, k: Kit, line: (a: THREE.Vecto
       }
     }
   });
+  if (f.nodes) return buildNodes(f, k, line);
   // The frame: a triangular ring girder under the envelopes (corners under each envelope and at each gap), and a column up each gap to its node.
   const D = fl.depth, up = V(0, 0, 1);
   const corners: THREE.Vector3[] = [];
@@ -470,10 +494,103 @@ function buildCluster(f: Float, root: THREE.Group, k: Kit, line: (a: THREE.Vecto
   }
 }
 
+/**
+ * A station in nodes (sim/aerostat.ts Float.nodes; Jupiter's Weather Float):
+ * under each node's cluster a hexagonal platform of triangular truss (a
+ * corner under every outer envelope, spokes to the middle one), a column
+ * down from it to the span joint; the spans, deep triangular girders from
+ * node to node; and under each span a habitat street: a chain of pressure
+ * hulls with lit windows down both sides, end collars, a walkway on top, hung
+ * from the span by pairs of hangers. All from the figures (counts, ring,
+ * drops, the street's radius); no markings beyond lights.
+ */
+function buildNodes(f: Float, k: Kit, line: (a: THREE.Vector3, b: THREE.Vector3) => void): void {
+  const mt = M(), nd = f.nodes!, R = f.envelope, fl = frameLevels(R), D = fl.depth, up = V(0, 0, 1);
+  const env = f.shape.envelopes;
+  const spanZ = nd.spans.length ? nd.spans[0][0].z : fl.ring - 40;
+  const platZ = fl.ring - D / 2;
+  for (const c of nd.centres) {
+    const C = V(c.x, c.y, platZ);
+    // This node's envelopes: those nearer its centre than any other's.
+    const mine = env.filter((e) => nd.centres.every((o) => Math.hypot(e.x - c.x, e.y - c.y) <= Math.hypot(e.x - o.x, e.y - o.y) + 1e-6));
+    const outer = mine.filter((e) => Math.hypot(e.x - c.x, e.y - c.y) > 1).map((e) => V(e.x, e.y, platZ)).sort((a, b) => Math.atan2(a.y - c.y, a.x - c.x) - Math.atan2(b.y - c.y, b.x - c.x));
+    for (let q = 0; q < outer.length; q++) {
+      truss(k, mt.STRUCT, outer[q], outer[(q + 1) % outer.length], D / 2, up, D * 2.5, 0.035 * D, 0.018 * D);
+      truss(k, mt.STRUCT, C, outer[q], D / 2, up, D * 2.5, 0.035 * D, 0.018 * D);
+    }
+    // Down to the span joint: a square column, its node fitting, an obstruction light under it.
+    const J = V(c.x, c.y, spanZ);
+    const col = Math.max(3, 0.5 * D);
+    if (platZ - D / 2 - spanZ > 2) truss(k, mt.STRUCT, V(c.x, c.y, platZ - D / 2), J, col, V(c.x, c.y, 0).normalize(), col * 3, 0.06 * col + 0.1, 0.03 * col + 0.05);
+    box(k, mt.FIT, 3 * col, 3 * col, 3 * col, J.x, J.y, J.z);
+    k.add(mt.RED, lampG(0.8), T(J.x, J.y, J.z - 1.5 * col - 1));
+  }
+  // The spans: deep girders, apex up, node to node (corners of 14 m: a 4.5 km span of a few thousand tonnes in 1 g-equivalent of load).
+  const S = Math.max(6, 0.035 * R);
+  for (const [a, b] of nd.spans) {
+    const A = V(a.x, a.y, a.z), B = V(b.x, b.y, b.z);
+    truss(k, mt.STRUCT, A, B, S, up, 3 * S, 0.05 * S, 0.025 * S);
+    line(A, B);
+    // Obstruction lights along it.
+    const L = A.distanceTo(B), n = Math.max(1, Math.round(L / 600));
+    for (let q = 1; q < n; q++) k.add(mt.RED, lampG(0.6), T(...A.clone().lerp(B, q / n).add(V(0, 0, S + 1)).toArray() as [number, number, number]));
+  }
+  // The streets: pressure hulls along the span's line, under it.
+  const r = nd.street, hullL = 5 * r, gap = 0.4 * r;
+  nd.streets.forEach(([a, b], si) => {
+    const A = V(a.x, a.y, a.z), B = V(b.x, b.y, b.z), L = A.distanceTo(B);
+    const ax = B.clone().sub(A).normalize(), side = V(-ax.y, ax.x, 0);
+    const n = Math.max(1, Math.floor((L + gap) / (hullL + gap)));
+    const pitch = L / n, len = pitch - gap;
+    // Its frame: y along the street, x across it, z up.
+    const basis = new THREE.Matrix4().makeBasis(side, ax, up);
+    const at = (u: number, x: number, z: number) => A.clone().addScaledVector(ax, u).addScaledVector(side, x).add(V(0, 0, z));
+    for (let q = 0; q < n; q++) {
+      const u = (q + 0.5) * pitch, Cq = at(u, 0, 0);
+      const m = basis.clone().setPosition(Cq);
+      k.add(mt.HOUSE, cylG(r, r, len, 32, true, 20), m);
+      // End collars (the joints between hulls) and the flexible bellows over the gap.
+      for (const s of [-1, 1]) k.add(mt.FIT, torusG(r + 0.3, 0.7, 6, 32).rotateX(Math.PI / 2), m.clone().multiply(T(0, (s * len) / 2, 0)));
+      if (q < n - 1) k.add(mt.DARK, cylG(r * 0.8, r * 0.8, gap + 0.4, 24, true, 20), basis.clone().setPosition(at(u + pitch / 2, 0, 0)));
+      // Windows: a row of tall panes down each side at deck height, lit warm from within, set a little proud of the hull.
+      // (Single quads facing out, just proud of the skin: 2 triangles a pane.)
+      const panes = Math.max(2, Math.floor(len / 5));
+      for (const sx of [-1, 1]) {
+        const pane = (w: number, h: number) => new THREE.PlaneGeometry(h, w).rotateY((sx * Math.PI) / 2);
+        for (let w = 0; w < panes; w++) {
+          const y = -len / 2 + (w + 0.5) * (len / panes);
+          k.add(si % 2 === 0 && (q + w) % 7 === 3 ? mt.GLASS : mt.WARM, pane(2.6, 2.2), m.clone().multiply(T(sx * (r * 0.995 + 0.15), y, 0.1 * r)));
+        }
+        // A lower row of small ones (the deck below), on the hull where it curves in.
+        for (let w = 0; w < panes; w += 2) {
+          const y = -len / 2 + (w + 0.5) * (len / panes);
+          k.add(mt.WARM, pane(1.2, 0.9), m.clone().multiply(T(sx * (r * Math.cos(0.58) + 0.15), y, -r * Math.sin(0.58))));
+        }
+      }
+      // A walkway and its rails on top, and two hangers up to the span.
+      k.add(mt.STRUCT, boxG(3, len, 0.4, 20), m.clone().multiply(T(0, 0, r + 0.6)));
+      for (const sy of [-0.3, 0.3]) {
+        const foot = at(u + sy * len, 0, r + 1), top = foot.clone().setZ(spanZ - S / 2);
+        for (const sx of [-1.5, 1.5]) rod(k, mt.CABLE, foot.clone().addScaledVector(side, sx), top.clone().addScaledVector(side, sx), 0.25, 6);
+        line(foot, top);
+      }
+    }
+    // The street's ends: domed bulkheads, and a lamp at each.
+    for (const [P, s] of [[A, -1], [B, 1]] as const) {
+      const end = P.clone().addScaledVector(ax, (-s * gap) / 2);
+      k.add(mt.HOUSE, sphereG(r, 32, 12).scale(1, 0.45, 1), basis.clone().setPosition(end));
+      k.add(mt.WHITE, lampG(0.6), T(end.x, end.y, end.z + r + 2));
+    }
+  });
+}
+
 /** The lines: wire-rope bundles down the stack (four ropes) and up the bridles (two), clamped at every deck. */
 function buildStackLines(f: Float, k: Kit, line: (a: THREE.Vector3, b: THREE.Vector3) => void): void {
   const mt = M(), sh = f.shape;
-  for (const [a, b] of sh.tethers) {
+  const own = new Set(f.nodes ? [...f.nodes.spans, ...f.nodes.streets] : []);
+  for (const tb of sh.tethers) {
+    if (own.has(tb)) continue; // (a station in nodes: its spans and streets are drawn by buildNodes)
+    const [a, b] = tb;
     const A = V(a.x, a.y, a.z), B = V(b.x, b.y, b.z);
     line(A, B);
     const vertical = Math.abs(a.x - b.x) < 1e-6 && Math.abs(a.y - b.y) < 1e-6;
