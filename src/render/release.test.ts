@@ -151,3 +151,15 @@ describe('globes', () => {
     expect(Array.from(g.index!.array)).toEqual(before);
   });
 });
+
+describe('a shadow or depth pass first', () => {
+  it('keeps the arrays until a draw with the mesh\'s own material (a shadow pass uploads positions alone)', () => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    releaseGeometryAfterUpload(m);
+    const r = {} as never, s = new THREE.Scene(), c = new THREE.PerspectiveCamera();
+    m.onAfterRender(r, s, c, m.geometry, new THREE.MeshBasicMaterial(), null as never); // the shadow map's override
+    expect(m.geometry.attributes.normal.array.length).toBeGreaterThan(0);
+    m.onAfterRender(r, s, c, m.geometry, m.material, null as never);
+    expect(m.geometry.attributes.normal.array.length).toBe(0);
+  });
+});

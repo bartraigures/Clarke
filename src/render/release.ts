@@ -101,6 +101,10 @@ THREE.Mesh.prototype.onAfterRender = function (this: THREE.Mesh, renderer, scene
   meshAfter.call(this, renderer, scene, camera, geometry, material, group);
   const keep = waiting.get(geometry);
   if (keep === undefined) return;
+  // Only after a draw with her own material: a shadow or depth pass (an override material) uploads the positions
+  // alone, and letting the rest go then leaves the normals empty for the first real draw (a GPU validation error each
+  // frame that freezes the whole picture: seen 2026-12-13, the Packet's radiators first drawn into the Sun's shadow map).
+  if (Array.isArray(this.material) ? !this.material.includes(material as THREE.Material) : material !== this.material) return;
   waiting.delete(geometry);
   releaseGeometryNow(geometry, keep);
 };
