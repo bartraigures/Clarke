@@ -20,7 +20,7 @@ import { buildRcs } from './render/ships/rcs';
 import { modelNozzles } from './render/ships/nozzles';
 import { radiatorHeat } from './render/hullkit';
 import { createFx } from './render/fx';
-import { createAirSky } from './render/airsky';
+import { THICK_AIR, createAirSky, setThickAir, skyOf, skyRadiance, skyTransmission } from './render/airsky';
 import { globeHaze, hazeFigures, seaSkyNode, setHaze } from './render/groundcover';
 import { TONE, globeTone, tonedColour, type GlobeTone } from './render/groundtone';
 import { groundCover } from './sim/groundcover';
@@ -5422,6 +5422,27 @@ const airApi = {
       on: airSky.enabled, ...airSky.last, sunVeil: airSky.sunVeil, light: airSky.light,
       starsBehind: skyVeil.def ? { body: skyVeil.def.id, heightKm: skyVeil.h / 1e3, zenith: up } : null,
     };
+  },
+  /**
+   * The thick-air correction to the sky's light (render/airsky.ts THICK_AIR: under a deep haze, as Titan's, only
+   * what the column lets down lights the ground): on or off to compare (no argument: as it is), with the figures at
+   * the eye: the sky light on the ground (pi times the zenith, per unit sunlight), the direct sunlight left, and for
+   * 300 m and 5 km of air the transmission and the ground's share of what is seen (albedo 0.15 ground).
+   */
+  thick: (on?: boolean) => {
+    if (on !== undefined) setThickAir(on);
+    const b = airAround(camera.position.x, camera.position.y, camera.position.z) ?? ship.parent;
+    const s = skyOf(b.def);
+    if (!s) return { on: THICK_AIR.on, body: b.def.id, sky: null };
+    const h = Math.max(0, airSky.last.heightKm * 1e3), mu = airSky.last.muSun || 0.9, R = b.def.radius;
+    const z = skyRadiance(s, R, h, 1, mu, mu), sunT = skyTransmission(s, R, h, Math.max(0, mu));
+    const f = hazeFigures(b.def, h, mu, 1);
+    const ground = [0, 1, 2].map((c) => (0.15 * (Math.PI * z[c] + Math.max(0, mu) * sunT[c])) / Math.PI);
+    const at = (d: number) => f ? [0, 1, 2].map((c) => {
+      const T = Math.exp(-f.beta[c] * d), add = 0.5 * (f.toSun[c] + f.away[c]) * (1 - T);
+      return { T: +T.toFixed(3), groundShare: +((ground[c] * T) / (ground[c] * T + add)).toFixed(3) };
+    }) : null;
+    return { on: THICK_AIR.on, body: b.def.id, heightM: h, muSun: mu, skyLight: z.map((x) => +(Math.PI * x).toFixed(3)), sunLeft: sunT.map((x) => +x.toFixed(3)), m300: at(300), km5: at(5000) };
   },
   /** An entry from just above the air, the periapsis lowered to periKm. Default: Earth, 20 km, tail-first (she burns up without a shield). */
   entry: (bodyId = 'earth', periKm = 20, mode: AirTrim['mode'] | null = 'tail') => {
