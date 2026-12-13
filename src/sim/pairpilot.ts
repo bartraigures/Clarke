@@ -75,7 +75,8 @@
 // crossing plus a minute, a hold's end) and pushes are flown in at most 60 s
 // pieces of the ship's own clock, so the trip does not depend on the frames
 // it is flown in.
-import { apoapsis, elementsFromState, periapsis, stateAt, vec3, type Elements, type Vec3 } from './kepler';
+import { apoapsis, elementsFromState, periapsis, stateAt, timeAtRadius, vec3, type Elements, type Vec3 } from './kepler';
+import { ringHazard } from './ringsafe';
 import { lambert } from './lambert';
 import { parkingRadius, planLeg, type Arrival, type PlanMode } from './autopilot';
 import { reachOf } from './carrier';
@@ -83,7 +84,11 @@ import { DELIVER } from './capture';
 import {
   PUSH_AXIS, PUSH_WINDOW, polePoint, pushBudget, pushGate, pushPhase, pushRule, pushWindow, rockMass,
 } from './grapple';
-import { Ship, enterFrame, findEvent, nodeDeltaV, nodeMagnitude, predictFrom, type ManeuverNode } from './ship';
+import { Ship, enterFrame, findEvent, ignitionTime, nodeDeltaV, nodeMagnitude, predictFrom, type ManeuverNode, type Patch } from './ship';
+import { airMargin, patchLowest } from './airsafe';
+import { airTopRadius } from './aero';
+import { lowestOrbit } from './loworbit';
+import type { BodyDef } from './sol';
 import { bodyFrame, fixedDir, groundNormal, latLon, spinRate, toFixedAxes, type Ground } from './surface';
 import { SurfacePilot } from './surfacepilot';
 import type { Body } from './system';
@@ -143,6 +148,67 @@ const len = (a: Vec3) => Math.hypot(a.x, a.y, a.z);
 const unit = (a: Vec3) => mul(a, 1 / (len(a) || 1));
 const angle = (a: Vec3, b: Vec3) => Math.acos(Math.max(-1, Math.min(1, dot(unit(a), unit(b)))));
 const sinc = (x: number) => (x > 1e-9 ? Math.sin(x) / x : 1);
+
+// ------------------------------------------------------------------ keeping clear of worlds
+//
+// A clamped pair has no flight through air (ship.ts pairDown, Ship.losePair):
+// it is lost at a world's air top as at its surface. The pilot keeps every
+// path it flies above the air with a quarter of airsafe.ts's margin to spare
+// (and aims with all of it), or above an airless world's surface by 2% of its
+// radius (less where its lowest safe orbit is lower, as autopilot.ts hitHeight).
+
+/** The lowest a pair's path may come round a world, m from its centre. */
+export function pairFloor(def: BodyDef): number {
+  const top = airTopRadius(def);
+  return top > 0 ? top + 0.25 * airMargin(def) : def.radius + Math.min(0.02 * def.radius, 0.9 * lowestOrbit(def).height);
+}
+
+/** The lowest the pilot aims a pair round a world, m from its centre: the air top and all its margin, or the floor. */
+export function pairAim(def: BodyDef): number {
+  const top = airTopRadius(def);
+  return top > 0 ? top + airMargin(def) : pairFloor(def);
+}
+
+/** A path into (or too near) a world. */
+export interface PairDip {
+  body: Body;
+  /** When, s. */
+  t: number;
+  /** Lowest point, m from the world's centre (0: struck it). */
+  r: number;
+}
+
+/**
+ * The first place along these predicted legs (ship.ts predictFrom) where the
+ * pair would meet a world or come below its floor (pairFloor), no later than
+ * tEnd; null if none.
+ */
+export function pathDip(patches: readonly Patch[], tEnd = Infinity): PairDip | null {
+  for (const p of patches) {
+    if (p.t0 > tEnd) break;
+    const def = p.parent.def, floor = pairFloor(def);
+    const hit = p.end === 'impact' && p.t1 <= tEnd;
+    const low = patchLowest(p.t1 > tEnd ? { ...p, t1: tEnd } : p);
+    if (!hit && !(low.r < floor)) continue;
+    // When it goes below the floor (on the way down to its low point).
+    let t = hit ? Math.min(p.t1, low.t) : low.t;
+    if (!p.path) {
+      const tc = timeAtRadius(p.el, def.mu, floor, p.t0, true);
+      if (tc !== null && tc >= p.t0 && tc <= t) t = tc;
+    }
+    return { body: p.parent, t, r: hit ? Math.min(low.r, def.radius) : low.r };
+  }
+  return null;
+}
+
+/** In words: "into Saturn", "into the air of Earth", "within 30 km of the air of Saturn". */
+export function dipText(d: PairDip): string {
+  const def = d.body.def, top = airTopRadius(def);
+  const km = (m: number) => `${Math.round(m / 1e3).toLocaleString('en-GB')} km`;
+  if (d.r <= def.radius) return `into ${def.name}`;
+  if (top > 0 && d.r < top) return `into the air of ${def.name}`;
+  return top > 0 ? `within ${km(d.r - top)} of the air of ${def.name}` : `within ${km(d.r - def.radius)} of ${def.name}`;
+}
 
 /** The window theta (rad, within PUSH_WINDOW's range) whose sin(theta)/theta is s (s clamped to what the range gives). */
 function windowOf(s: number): number {
@@ -302,7 +368,8 @@ export function pairStandoff(station: Body): number {
  * arrival time aimed for and the corrections made.
  */
 class Course {
-  private pending: ManeuverNode[] = [];
+  /** The leg's burns still to come, each with the frame it was planned to be flown in and the leg's words. */
+  private pending: { node: ManeuverNode; parent: Body; label: string }[] = [];
   private transfer: { to: Body; from: Body; t2: number; corrections: number } | null = null;
   /** The pair's mean push along the way, m/s2 (set at each decision). */
   private aEff = 1;
@@ -332,6 +399,7 @@ class Course {
       const R = G.def.radius;
       rp = Math.min(Math.max(R + a.altitude, R * 1.02), Math.max(0.4 * G.soi, R * 1.06));
     }
+    rp = Math.max(rp, pairAim(G.def));
     if (!(vinf! > 0)) return rp;
     const mu = G.def.mu;
     const fits = (r: number) => {
@@ -363,18 +431,142 @@ class Course {
     return (ev.kind === 'enter' || ev.kind === 'exit') && ev.body ? { t: ev.t, kind: ev.kind, body: ev.body } : null;
   }
 
+  /**
+   * What to do next. Every push it hands back has been flown ahead on the
+   * rails (with the pair's mean push) and keeps the pair clear of every
+   * world (pathDip): a push that would not is never made (the pilot stops,
+   * saying why, if nothing else will do).
+   */
   decide(o: Orbit, t: number, aEff: number): Act {
+    const act = this.decideRaw(o, t, aEff);
+    if (act.kind !== 'burn') return act;
+    const d = this.unsafe(act, o, t, aEff);
+    if (!d) return act;
+    this.pending = [];
+    this.transfer = null;
+    return { kind: 'fail', message: `Stopped before a push (${act.label}) that would take ${this.rock.def.name} ${dipText(d)}` };
+  }
+
+  /**
+   * Would this push leave the pair on a path into a world (or below its
+   * floor)? Flown ahead as a fixed push with the pair's mean push, then on
+   * the rails to `horizon` (default: the next burn in hand, if it is to be
+   * flown in this frame). A dip at a world it is not round counts only within
+   * two days of the push's end: further off, corrections on the way put the
+   * pass right.
+   */
+  private unsafe(act: Extract<Act, { kind: 'burn' }>, o: Orbit, t: number, aEff: number, horizon?: number): PairDip | null {
+    const mag = len(act.dv);
+    const node: ManeuverNode = { t: Math.max(act.t, t), prograde: 0, normal: 0, radial: 0, inertial: { ...act.dv } };
+    const next = this.pending[0];
+    const tEnd = horizon ?? (next && next.parent === o.parent ? ignitionTime(next.node, aEff) : Infinity);
+    const d = pathDip(predictFrom({ parent: o.parent, el: o.el, t }, [node], aEff, 8, undefined, this.rock), tEnd);
+    if (!d) return null;
+    return d.body === o.parent || d.t < node.t + mag / aEff + 2 * DAY ? d : null;
+  }
+
+  /** On the rails now (no push), the pair's path into the world it is round, if it is on one. */
+  private danger(o: Orbit, t: number): PairDip | null {
+    const d = pathDip(predictFrom({ parent: o.parent, el: o.el, t }, [], this.aEff, 4, undefined, this.rock));
+    return d && d.body === o.parent && o.parent.def.kind !== 'star' ? d : null;
+  }
+
+  /**
+   * The way out of a path into the world it is round: a push across the
+   * radial line, the way she goes, that lifts the low point to where the
+   * pilot aims (pairAim), centred anywhere on the way down before it is too
+   * late (the earliest leaving time for a change of grip), the least found
+   * that keeps the pair clear when flown as a real push. If none will do,
+   * it says so, and what she can do.
+   */
+  private rescue(o: Orbit, t: number, aEff: number, dip: PairDip): Act {
+    const P = o.parent, mu = P.def.mu;
+    // Round a ringed world, an orbit reaching out to its rings is lifted clear of them too (ringsafe.ts: crossing them
+    // at orbital speed wrecks her); one wholly within their inner edge only above the air.
+    const H = ringHazard(P.def);
+    const ringed = !!H && H.clear > 0 && apoapsis(o.el) > H.inner;
+    const want = ringed ? Math.max(H!.clear, pairAim(P.def)) * 1.02 : pairAim(P.def) * 1.02;
+    const T = o.el.e < 1 ? 2 * Math.PI * Math.sqrt(o.el.a ** 3 / mu) : Infinity;
+    const end = Math.min(dip.t, t + (Number.isFinite(T) ? T : 30 * DAY));
+    // Not before a change of grip could be made, and on a rock that turns slowly (a ring piece turns once an orbit),
+    // half a firing window more: a push is flown from the opening of a whole window, whose middle is set on its centre.
+    const w = Math.abs(spinRate(this.rock, t));
+    const half = w > 0 ? Math.min(3 * 3600, PUSH_WINDOW.max / w) : 0;
+    const first = t + Math.min(REGRIP.time + 600 + half, 0.5 * (end - t));
+    let best: { dv: Vec3; t: number; tc: number; mag: number } | null = null;
+    const r = vec3(), v = vec3();
+    const N = 48;
+    for (let i = 0; i <= N; i++) {
+      const tc = first + ((end - first) * i) / N;
+      stateAt(o.el, mu, tc, r, v);
+      const rr = len(r);
+      if (!(rr > want)) continue;
+      const ru = unit(r), along = cross(unit(cross(r, v)), ru);
+      const vr = dot(v, ru), vt = dot(v, along);
+      const rpOf = (x: number) => periapsis(elementsFromState(r, add(mul(ru, vr), mul(along, x)), mu, tc));
+      let lo = Math.max(vt, 0), hi = lo + 3 * Math.sqrt((2 * mu) / rr);
+      if (rpOf(hi) < want) continue;
+      for (let k = 0; k < 50; k++) {
+        const mid = 0.5 * (lo + hi);
+        if (rpOf(mid) < want) lo = mid;
+        else hi = mid;
+      }
+      const need = hi - vt;
+      if (!(need > 0)) continue;
+      for (const k of [1, 1.1, 1.25, 1.5, 2]) {
+        const mag = need * k;
+        if (best && mag >= best.mag) break;
+        const t0 = tc - mag / aEff / 2;
+        if (t0 < t + 60) break;
+        const dv = mul(along, mag);
+        const node: ManeuverNode = { t: t0, prograde: 0, normal: 0, radial: 0, inertial: dv };
+        const d = pathDip(predictFrom({ parent: P, el: o.el, t }, [node], aEff, 6, undefined, this.rock));
+        if (d && d.body === P) continue;
+        best = { dv, t: t0, tc, mag };
+        break;
+      }
+    }
+    const hrs = (s: number) => (s < 2 * 3600 ? `${Math.max(1, Math.round(s / 60))} min` : s < 2 * DAY ? `${(s / 3600).toFixed(1)} h` : `${(s / DAY).toFixed(1)} days`);
+    if (!best) {
+      return {
+        kind: 'fail',
+        message: `${this.rock.def.name} is on a path ${dipText(dip)} in ${hrs(dip.t - t)}, and no push the pair can make in time keeps it clear. ` +
+          `Let go (u) and take the ship away on her own, or push by hand`,
+      };
+    }
+    const top = airTopRadius(P.def);
+    return {
+      kind: 'burn', dv: best.dv, t: best.t, centre: best.tc,
+      label: `keeping clear of ${P.def.name} (its path was ${dipText(dip)} in ${hrs(dip.t - t)}): low point up to ` +
+        (ringed ? `${Math.round(want / 1e3).toLocaleString('en-GB')} km from its centre, outside its rings` : `${Math.round((want - (top > 0 ? top : P.def.radius)) / 1e3).toLocaleString('en-GB')} km over ${top > 0 ? 'its air' : 'it'}`),
+    };
+  }
+
+  private decideRaw(o: Orbit, t: number, aEff: number): Act {
     this.aEff = aEff;
     const at = this.there(o, t);
     if (at && at.gap <= PAIR_DONE.gap && at.speed <= PAIR_DONE.speed) {
       return { kind: 'done', message: `Alongside ${this.target.def.name}: ${(at.gap / 1000).toFixed(1)} km from its centre at ${at.speed.toFixed(2)} m/s` };
     }
+    // On a path into this world (its surface, or its air): first of all, a push that keeps it clear.
+    const dip = this.danger(o, t);
+    if (dip) {
+      this.pending = [];
+      this.transfer = null;
+      return this.rescue(o, t, aEff, dip);
+    }
     const ch = this.change(o, t);
-    // The leg in hand: its next burn, if the pair is still in the frame it was planned in.
+    // The leg in hand: its next burn, if the pair is still in the frame it was planned in (else it is planned afresh:
+    // a burn planned for another world's sphere, flown here, would send the pair anywhere).
     if (this.pending.length) {
       const n = this.pending[0];
-      if (ch && ch.t < n.t) this.pending = [];
-      else return this.burnOf(this.pending.shift()!, o, t, aEff, 'arrival');
+      if ((ch && ch.t < n.node.t) || n.parent !== o.parent) this.pending = [];
+      else {
+        this.pending.shift();
+        const act = this.burnOf(n.node, o, t, aEff, n.label);
+        if (act.kind !== 'burn' || !this.unsafe(act, o, t, aEff)) return act;
+        this.pending = [];
+      }
     }
     const P = o.parent, G = this.toward(P);
     // On the way to a world: aim again until the pass is right, then coast in.
@@ -383,20 +575,21 @@ class Course {
       const enc = ch && ch.kind === 'enter' && ch.body === G ? this.encounter(o, ch.t, G) : null;
       const want = this.rpWant(G, enc ? Math.sqrt(Math.max(0, G.def.mu / -enc.el.a)) : this.approach(o, tr.t2, G));
       const tol = Math.max(50e3, 0.03 * want);
-      const safe = enc && enc.rp > G.def.radius * 1.02 + 30e3;
+      const safe = enc && enc.rp > Math.max(G.def.radius * 1.02 + 30e3, pairFloor(G.def));
       if (enc && safe && Math.abs(enc.rp - want) <= tol) {
         return { kind: 'wait', until: ch!.t + CROSSED, label: `coasting to ${G.def.name}: closest approach ${Math.round((enc.rp - G.def.radius) / 1e3).toLocaleString('en-GB')} km up` };
       }
       if (tr.corrections < MAX_CORRECTIONS) {
         const c = this.correction(o, t, G, want, enc);
-        if (c) {
+        if (c && (c.kind !== 'burn' || !this.unsafe(c, o, t, aEff))) {
           tr.corrections++;
           return c;
         }
       }
       if (enc && safe) return { kind: 'wait', until: ch!.t + CROSSED, label: `coasting to ${G.def.name}` };
     }
-    this.transfer = null;
+    // (Kept while she climbs out of the world she leaves from: the transfer it began goes on beyond.)
+    if (!(tr && P.parent && tr.from === P.parent && tr.from !== P)) this.transfer = null;
     // Leaving this world's neighbourhood for good: coast out first.
     if (ch && ch.kind === 'exit' && !this.within(P)) return { kind: 'wait', until: ch.t + CROSSED, label: `coasting out of ${P.def.name}'s sphere` };
 
@@ -546,15 +739,30 @@ class Course {
     // failing that (the search can miss), from other starts.
     const ch = this.change(o, t);
     let leg: ReturnType<typeof planLeg> = { status: 'failed', message: `No way to ${target.def.name} found`, nodes: [] };
+    // Each leg found is flown ahead: one whose first push would take the pair into a world is passed over.
+    let first: { nodes: ManeuverNode[]; act: Act } | null = null, unsafe = '';
     for (const lead of ch && ch.t < t + 3 * LEAD ? [0] : [LEAD, 2 * LEAD, 0, 3600 + LEAD]) {
       const proxy = new Ship(o.parent, o.el, t + lead);
       proxy.accel = aEff;
       proxy.exhaustVelocity = 1e12;
       proxy.dvCapacity = 1e9;
       leg = planLeg(proxy, target, this.mode === 'fast' ? 'now' : this.mode, arrival);
-      if (leg.status !== 'failed') break;
+      if (leg.status !== 'planned') {
+        if (leg.status === 'failed') continue;
+        break;
+      }
+      const nodes = leg.nodes.filter((n) => nodeMagnitude(n) > 0);
+      if (!nodes.length) break;
+      const act = this.burnOf(nodes[0], o, t, aEff, leg.message);
+      const d = act.kind === 'burn' ? this.unsafe(act, o, t, aEff, nodes[1] ? ignitionTime(nodes[1], aEff) : Infinity) : null;
+      if (!d) {
+        first = { nodes, act };
+        break;
+      }
+      unsafe = `${leg.message}: its first push would take ${this.rock.def.name} ${dipText(d)}`;
+      leg = { status: 'failed', message: unsafe, nodes: [] };
     }
-    if (leg.status === 'failed') return { kind: 'fail', message: leg.message };
+    if (leg.status === 'failed') return { kind: 'fail', message: unsafe ? `No safe way on found. ${unsafe}` : leg.message };
     if (leg.status === 'arrived') {
       if (target !== this.target) {
         // In the orbit asked for on the way: on to the station.
@@ -563,11 +771,21 @@ class Course {
       }
       return { kind: 'done', message: at ? `Alongside ${this.target.def.name}: ${(at.gap / 1000).toFixed(1)} km from its centre at ${at.speed.toFixed(2)} m/s` : leg.message };
     }
-    const nodes = leg.nodes.filter((n) => nodeMagnitude(n) > 0);
-    if (!nodes.length) return { kind: 'fail', message: `Nothing to push: ${leg.message}` };
-    this.pending = nodes.slice(1);
+    if (!first) return { kind: 'fail', message: `Nothing to push: ${leg.message}` };
+    const nodes = first.nodes;
+    // Each burn still to come with the frame it is to be flown in (as the leg would be flown).
+    const legs = predictFrom({ parent: P, el: o.el, t }, nodes, aEff, 16, undefined, this.rock);
+    this.pending = nodes.slice(1).map((n) => {
+      const ti = ignitionTime(n, aEff);
+      return { node: n, parent: legs.find((p) => p.t0 <= ti && ti <= p.t1)?.parent ?? P, label: leg.message };
+    });
     if (G && G.soi > 0 && nodes.length > 1) this.transfer = { to: G, from: P, t2: nodes[nodes.length - 1].t, corrections: 0 };
-    const act = this.burnOf(nodes[0], o, t, aEff, leg.message);
+    else if (!G && P.parent && nodes.length > 1) {
+      // Leaving this world for one round its parent: the transfer is aimed again on the way there, as one begun there would be.
+      const G2 = this.toward(P.parent);
+      if (G2 && G2.soi > 0) this.transfer = { to: G2, from: P.parent, t2: nodes[nodes.length - 1].t, corrections: 0 };
+    }
+    const act = first.act;
     // A departure on a transfer is timed to the minute: its arrival hangs on it.
     if (act.kind === 'burn' && this.transfer) act.loose = false;
     return act;
@@ -757,7 +975,7 @@ class Course {
       const b = len(m.B), vi = m.vinf, mu2 = G.def.mu;
       return (-mu2 + Math.sqrt(mu2 * mu2 + b * b * vi ** 4)) / (vi * vi);
     })();
-    if (Math.abs(rp - want) > Math.max(50e3, 0.03 * want) || rp < G.def.radius * 1.02 + 30e3) return null;
+    if (Math.abs(rp - want) > Math.max(50e3, 0.03 * want) || rp < Math.max(G.def.radius * 1.02 + 30e3, pairFloor(G.def))) return null;
     return { kind: 'burn', dv, t: tc, centre: null, label: `correction for ${G.def.name}` };
   }
 
@@ -916,7 +1134,11 @@ export function planPair(ship: Ship, target: Body, opts: PairOptions = {}): Pair
       const a = course.decide({ parent: p.parent, el: p.el }, p.t, aEff);
       if (a.kind === 'fail') return { ...base, reason: a.message, burns: base.burns };
       if (a.kind === 'done') { end = a.message; ok = true; break; }
-      if (a.kind === 'wait') { p.advance(Math.max(p.t, a.until)); continue; }
+      if (a.kind === 'wait') {
+        p.advance(Math.max(p.t, a.until));
+        if (p.crashed || p.airNow) return { ...base, reason: `On that course the pair would be lost against ${p.parent.def.name}` };
+        continue;
+      }
       const mag = len(a.dv);
       const dir = unit(a.dv);
       // A change of grip, if this push lies outside the cone of the last one (the first: from her grip now).
@@ -929,8 +1151,9 @@ export function planPair(ship: Ship, target: Body, opts: PairOptions = {}): Pair
       p.armed = true;
       const tEnd = Math.max(a.t, p.t) + mag / aEff;
       p.advance(tEnd + 1);
-      if (p.crashed) return { ...base, reason: `On that course the pair would strike ${p.parent.def.name}` };
+      if (p.crashed || p.airNow) return { ...base, reason: `On that course the pair would strike ${p.parent.def.name}` };
       p.advance(Math.max(p.t, tEnd + SETTLE));
+      if (p.crashed || p.airNow) return { ...base, reason: `On that course the pair would be lost against ${p.parent.def.name}` };
     }
     if (!ok) return { ...base, reason: `No way to ${target.def.name} found within 80 burns` };
     const firing = (base.dv / ns.eff) * overhead + base.regrips * REGRIP.dv;
@@ -1006,7 +1229,7 @@ export class PairPilot {
   flyTo(t: number): boolean {
     const ship = this.ship;
     for (let guard = 0; !this.done && ship.t < t && guard < 100000; guard++) {
-      if (ship.crashed) return this.fail('Ship lost');
+      if (ship.crashed) return this.fail(ship.wreckedOn ? `Lost: she ${ship.wreckedOn}` : 'Ship lost');
       if (this.grip) {
         this.grip.flyTo(t);
         if (!this.grip.done) break;
