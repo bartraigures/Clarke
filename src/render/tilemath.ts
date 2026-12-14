@@ -88,8 +88,13 @@ export const WANT_PX = 2 ** -1.25;
  * first where both a tile and all four of its finer tiles are wanted (the
  * coarse one is then left out), most wanted first, at most `slots`.
  * None when far.
+ *
+ * Below the coarsest level only the children of tiles found at the level
+ * above are tried (`prune`; a tile's texels are twice its children's over
+ * ground at least as near, so a wanted child has a wanted parent): a 32k map
+ * has 512 tiles at its finest level, and only a few dozen are looked at.
  */
-export function selectTiles(info: TileInfo, cam: [number, number, number], pxPerRad: number, slots: number, grid = 5): Wanted[] {
+export function selectTiles(info: TileInfo, cam: [number, number, number], pxPerRad: number, slots: number, grid = 5, prune = true): Wanted[] {
   const [cx, cy, cz] = cam;
   const cr = Math.hypot(cx, cy, cz);
   const alt = Math.max(1e-9, cr - 1);
@@ -102,8 +107,10 @@ export function selectTiles(info: TileInfo, cam: [number, number, number], pxPer
   for (let l = 0; l < N; l++) {
     const lv = info.levels[l], T = info.tile;
     if ((texel(l) / alt) * pxPerRad < WANT_PX) continue; // not even straight below
-    // Every tile (160 at most): its nearest point above the horizon, from a grid over it and its point nearest the sub-eye point.
+    // Each tile tried (every tile at the coarsest level, then the children of those found): its nearest point
+    // above the horizon, from a grid over it and its point nearest the sub-eye point.
     for (let y = 0; y < lv.ny; y++) for (let x = 0; x < lv.nx; x++) {
+      if (prune && l > 0 && !found.has(tileId({ l: l - 1, x: x >> 1, y: y >> 1 }))) continue;
       let best = Infinity;
       const u0 = (x * T) / lv.w, v0 = 1 - ((y + 1) * T) / lv.h, du = T / lv.w, dv = T / lv.h;
       const test = (u: number, v: number) => {

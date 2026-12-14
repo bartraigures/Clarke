@@ -8,6 +8,9 @@
 // line, the edge row repeated at the poles), so bilinear sampling inside a
 // tile's slot of the atlas never reaches another tile: no seams.
 //
+// Mars (all of it) and the Moon's 32k level are made by build-big.mjs from the
+// big USGS mosaics with libvips; run it after this when rebuilding those two.
+//
 // Output: public/textures/tiles/<name>/{info.json, base.jpg, L<level>/<x>_<y>.jpg},
 // level 1 the coarsest (8k), x east from longitude -180 (the map's left edge),
 // y down from the north edge.
@@ -44,11 +47,12 @@ export const TILE = 1024, PAD = 4, BASE_W = 4096, QUALITY = 90;
 /** The maps tiled: the 16k photographs, and the 8k ones of bodies seen close. */
 export const SOURCES = [
   { name: 'earth', file: 'earth_16k.jpg', width: 16384 },
-  { name: 'moon', file: 'moon_16k.jpg', width: 16384 },
+  // Level 3 (32k) of the Moon, and all of Mars (32k, from USGS's MDIM 2.1), come from tools/tiles/build-big.mjs.
+  { name: 'moon', file: 'moon_16k.jpg', width: 16384, finest: 32768 },
   { name: 'pluto', file: 'pluto_16k.jpg', width: 16384 },
   { name: 'earth_clouds', file: 'earth_clouds.jpg', width: 8192, grey: true },
   { name: 'mercury', file: 'mercury.jpg', width: 8192 },
-  { name: 'mars', file: 'mars.jpg', width: 8192 },
+  { name: 'mars', file: 'mars.jpg', width: 8192, finest: 32768, big: true },
   { name: 'io', file: 'io.jpg', width: 8192 },
   { name: 'europa', file: 'europa.jpg', width: 8192 },
   { name: 'ganymede', file: 'ganymede.jpg', width: 8192 },
@@ -104,6 +108,10 @@ function ktxSteps(magickArgs, out, encode, { grey = false, mips = false } = {}) 
 
 async function build(src) {
   const dir = join(OUT, src.name);
+  if (src.big) {
+    console.log(`${src.name}: made by tools/tiles/build-big.mjs (from the USGS mosaic), skipped here`);
+    return sizeOf(dir);
+  }
   if (!KTX_ONLY) rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   mkdirSync(WORK, { recursive: true });
@@ -142,8 +150,11 @@ async function build(src) {
 function writeInfo(src) {
   const dir = join(OUT, src.name);
   const levels = [];
-  for (let w = 8192; w <= src.width; w *= 2) levels.push({ w, h: w / 2, nx: w / TILE, ny: w / 2 / TILE });
-  const info = { name: src.name, source: src.file, width: src.width, height: src.width / 2, tile: TILE, pad: PAD, base: { w: BASE_W, h: BASE_W / 2, file: 'base.jpg' }, levels };
+  const finest = src.finest ?? src.width;
+  for (let w = 8192; w <= finest; w *= 2) levels.push({ w, h: w / 2, nx: w / TILE, ny: w / 2 / TILE });
+  const source = src.name === 'mars' ? 'Mars_Viking_MDIM21_ClrMosaic_global_232m.tif with mars.jpg colour (build-big.mjs)'
+    : src.finest ? `${src.file} (level ${levels.length} with LROC WAC detail, build-big.mjs)` : src.file;
+  const info = { name: src.name, source, width: finest, height: finest / 2, tile: TILE, pad: PAD, base: { w: BASE_W, h: BASE_W / 2, file: 'base.jpg' }, levels };
   const all = levels.every((lv, i) => {
     for (let y = 0; y < lv.ny; y++) for (let x = 0; x < lv.nx; x++) if (!existsSync(join(dir, `L${i + 1}`, `${x}_${y}.ktx2`))) return false;
     return true;

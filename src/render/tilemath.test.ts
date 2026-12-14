@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+// @ts-expect-error Node's own module; the project does not otherwise need Node's type definitions.
+import { existsSync, readFileSync } from 'node:fs';
 import { atlasUV, indirectionLayout, selectTiles, spherePoint, tileAt, uvOf, type TileInfo } from './tilemath';
 
 const EARTH: TileInfo = {
@@ -74,6 +76,56 @@ describe('tile selection', () => {
       const kids = [0, 1].flatMap((j) => [0, 1].map((i) => `1/${2 * t.key.x + i}_${2 * t.key.y + j}`));
       expect(kids.every((k) => ids.has(k))).toBe(false);
     }
+  });
+});
+
+/** A 32k map (Mars and the Moon since the USGS mosaics: tools/tiles/build-big.mjs). */
+const BIG: TileInfo = {
+  name: 'mars', width: 32768, height: 16384, tile: 1024, pad: 4, base: { w: 4096, h: 2048, file: 'base.jpg' },
+  levels: [{ w: 8192, h: 4096, nx: 8, ny: 4 }, { w: 16384, h: 8192, nx: 16, ny: 8 }, { w: 32768, h: 16384, nx: 32, ny: 16 }],
+};
+
+describe('a 32k map (three levels)', () => {
+  it('the indirection table stacks three levels', () => {
+    expect(indirectionLayout(BIG)).toEqual({ offsets: [0, 4, 12], width: 32, height: 28 });
+  });
+  it('trying only the children of tiles found picks what trying every tile picks', () => {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    let finest = 0;
+    for (let k = 0; k < 120; k++) {
+      const cam = eye(rnd() * 178 - 89, rnd() * 360 - 180, 10 ** (-3.5 + rnd() * 4));
+      const a = selectTiles(BIG, cam, PX, 16), b = selectTiles(BIG, cam, PX, 16, 5, false);
+      expect(a).toEqual(b);
+      finest += a.filter((t) => t.key.l === 2).length;
+    }
+    expect(finest).toBeGreaterThan(100); // the 32k level is reached
+  });
+  it('low over the ground: the 32k tile under the eye first', () => {
+    const w = selectTiles(BIG, eye(-5, -70, 20 / 3390), PX, 16);
+    expect(w[0].key).toEqual(tileAt(BIG, 2, 110 / 360, 85 / 180).key);
+  });
+});
+
+describe('the tile sets in public/textures/tiles', () => {
+  // Every level of every info.json there has all its tiles (and no more levels than files).
+  const root = 'public/textures/tiles';
+  const names = JSON.parse(readFileSync('public/textures/ktx.json', 'utf8')).tiles as string[];
+  for (const name of names) {
+    it(name, () => {
+      const info = JSON.parse(readFileSync(`${root}/${name}/info.json`, 'utf8')) as TileInfo;
+      expect(info.width).toBe(info.levels[info.levels.length - 1].w);
+      expect(info.levels[0].w).toBe(8192);
+      info.levels.forEach((lv, i) => {
+        expect(lv.w).toBe(8192 * 2 ** i);
+        expect([lv.nx, lv.ny]).toEqual([lv.w / 1024, lv.h / 1024]);
+        for (let y = 0; y < lv.ny; y++) for (let x = 0; x < lv.nx; x++) expect(existsSync(`${root}/${name}/L${i + 1}/${x}_${y}.jpg`)).toBe(true);
+      });
+      expect(existsSync(`${root}/${name}/L${info.levels.length + 1}`)).toBe(false);
+    });
+  }
+  it('Mars and the Moon go to 32k', () => {
+    for (const n of ['mars', 'moon']) expect(JSON.parse(readFileSync(`${root}/${n}/info.json`, 'utf8')).width).toBe(32768);
   });
 });
 

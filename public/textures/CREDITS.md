@@ -60,6 +60,21 @@ NASA/JHUAPL/SwRI and the USGS.
 
 These are US Government works in the public domain.
 
+## Close-up Mars and Moon tiles (USGS Astrogeology)
+
+The tiles in `tiles/mars/` and the finest level of `tiles/moon/` (`L3`) were
+made by `tools/tiles/build-big.mjs` from two global mosaics downloaded from
+<https://planetarymaps.usgs.gov/mosaic/>. US Government works in the public
+domain.
+
+- Mars Viking MDIM2.1 colour mosaic, USGS Astrogeology / NASA, public domain
+  (`Mars_Viking_MDIM21_ClrMosaic_global_232m.tif`). Its fine detail (below
+  about 20 km) is laid over the broad colours of `mars.jpg` (Solar System
+  Scope, CC BY 4.0, above).
+- LRO LROC WAC global mosaic 100 m, NASA/GSFC/Arizona State University, USGS
+  Astrogeology, public domain (`Lunar_LRO_LROC-WAC_Mosaic_global_100m_June2013.tif`).
+  Only its finest detail (below about 1.3 km) is laid over `moon_16k.jpg`.
+
 ## Martian terrain (NASA Mars Global Surveyor)
 
 - `mars_height.bin`, `mars_height.json`, `mars_normal.jpg` — derived from the
