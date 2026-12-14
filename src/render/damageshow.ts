@@ -82,7 +82,7 @@ export function showMarks(h: MarkHolder, kind: string, count: number, F: Vec3, t
   const alt = (k: number) => (k % 2 ? -1 : 1);
   const one: Record<string, (k: number) => void> = {
     scorch: (k) => put('scorch', mid + (k - (count - 1) / 2) * 1.6 * s, alt(k) * 0.12, { size: 1.1 * s }),
-    dent: (k) => dent(mid + (k - (count - 1) / 2) * 1.5 * s, alt(k) * 0.15, 0.3 + 0.1 * (k % 3)),
+    dent: (k) => dent(mid + (k - (count - 1) / 2) * 0.9 * s, alt(k) * 0.15, [0.08, 0.05, 0.11][k % 3]),
     hole: (k) => hole(mid + (k - (count - 1) / 2) * 0.6 * s, alt(k) * 0.18, [1.2, 0.9, 1.5, 1][k % 4], k === 0),
     cut: (k) => cut(mid - 0.8 * s, (k - (count - 1) / 2) * 0.16, (1.2 + 0.25 * (k % 3)) * s, [0, 20, 90, 600][k % 4], 0.1 + 0.03 * (k % 3)),
     pits: (k) => put('pits', mid + (k - (count - 1) / 2) * 1.1 * s, alt(k) * 0.12, { size: 0.9 * s, glow: k === 0 ? GLOW.pits : undefined, cool: coolRate(10) }),
@@ -99,7 +99,7 @@ export function showMarks(h: MarkHolder, kind: string, count: number, F: Vec3, t
     hole(mid - 1.1 * s, -0.2, 1.1, false);
     hole(mid + 0.3 * s, 0.32, 0.9, false);
     hole(mid + 1.8 * s, -0.22, 1.3, false);
-    dent(mid + 1.0 * s, -0.5, 0.45);
+    dent(mid + 1.0 * s, -0.45, 0.1);
     put('pits', mid + 2.6 * s, 0.2, { size: 0.9 * s });
     put('patch', mid - 3.1 * s, -0.35, { size: 1.6, was: 'hole' });
     put('patch', mid + 3.2 * s, 0.38, { size: 1.3, was: 'hole', t: t - 60 * 86400 });

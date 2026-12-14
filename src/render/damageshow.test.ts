@@ -9,7 +9,7 @@ import { hullFor } from '../sim/hulls';
 import type { Mark, MarkHolder } from '../sim/hitmarks';
 import { vec3, type Vec3 } from '../sim/kepler';
 import { buildShipModel } from './ships/fleetmodels';
-import { BUCKETS, BUCKET_COL, EXTRA_COL, ROW_TEXELS, SLOTS, markGate, nearGate, onPanels, packDamageRow } from './damagelook';
+import { BUCKETS, BUCKET_COL, EXTRA_COL, ROW_TEXELS, SLOTS, markGate, nearGate, onPanels, reach, packDamageRow } from './damagelook';
 import { SHOW_KINDS, showMarks } from './damageshow';
 
 const classes = Object.keys(SHIP_CLASSES) as ClassId[];
@@ -38,7 +38,7 @@ const takesDamage = (o: THREE.Object3D): boolean => {
 /** Points of a mark to cast: its centre and a ring at half its radius; along a cut, its slot. */
 function samples(m: Mark): Vec3[] {
   if (m.kind === 'cut' && m.to) return [0.1, 0.3, 0.5, 0.7, 0.9].map((f) => vec3(m.at.x + (m.to!.x - m.at.x) * f, m.at.y + (m.to!.y - m.at.y) * f, m.at.z + (m.to!.z - m.at.z) * f));
-  const R = Math.min(nearGate(m.size) * 0.6, 3);
+  const R = Math.min(nearGate(m.size) * 0.6, reach(m.kind, m.size) * 0.8, 3);
   const t1 = Math.abs(m.n.x) < 0.9 ? vec3(0, m.n.z, -m.n.y) : vec3(-m.n.z, 0, m.n.x);
   const l = Math.hypot(t1.x, t1.y, t1.z);
   const a = vec3(t1.x / l, t1.y / l, t1.z / l);
@@ -66,9 +66,9 @@ describe('show() marks reach the model through the shader gates', () => {
       const rc = new THREE.Raycaster();
       const L = SHIP_CLASSES[cls].length;
       const misses: string[] = [];
-      for (const F of FLANKS) {
+      for (const F of FLANKS) for (const [kind, n] of [['all', 4], ['heat', 1], ['dent', 3]] as const) {
         const h: MarkHolder = { list: [], hull: hullFor(cls), layout: partLayoutOf(SHIP_CLASSES[cls]), q: null };
-        const made = showMarks(h, 'all', 4, F, 1e6, L);
+        const made = showMarks(h, kind, n, F, 1e6, L);
         expect(Array.isArray(made)).toBe(true);
         // Nothing merged: the set is as laid out.
         expect(h.list.length).toBe((made as Mark[]).length);
@@ -89,7 +89,7 @@ describe('show() marks reach the model through the shader gates', () => {
             why.push(`w ${w.toFixed(2)} along ${(hit.point.clone().sub(new THREE.Vector3(m.at.x, m.at.y, m.at.z)).dot(new THREE.Vector3(m.n.x, m.n.y, m.n.z))).toFixed(2)} f ${N.dot(new THREE.Vector3(m.n.x, m.n.y, m.n.z)).toFixed(2)} b ${bucketHas(row, hit.point.x, i)}`);
             if (w > best && bucketHas(row, hit.point.x, i)) best = w;
           }
-          if (best < 0.5) misses.push(`${m.kind} at ${m.at.x.toFixed(1)},${m.at.y.toFixed(1)},${m.at.z.toFixed(1)} (flank ${F.y},${F.z}): best ${best.toFixed(2)} [${[...new Set(why)].slice(0, 3).join('; ')}]`);
+          if (best < 0.5) misses.push(`${m.kind} at ${m.at.x.toFixed(1)},${m.at.y.toFixed(1)},${m.at.z.toFixed(1)} (${kind}, flank ${F.y},${F.z}): best ${best.toFixed(2)} [${[...new Set(why)].slice(0, 3).join('; ')}]`);
         });
       }
       expect(misses, misses.join('\n')).toEqual([]);

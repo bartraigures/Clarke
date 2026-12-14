@@ -67,14 +67,18 @@ export const DAMAGE_LOOK = {
   /** Beads along a cut's lip, per metre. */
   cutBeads: 6,
   // Dents.
-  /** Radial creases' share of a dent's depth. */
-  crease: 0.45,
-  /** Creases round a dent. */
-  creases: 7,
+  /** Creases' share of a dent's depth. */
+  crease: 0.3,
+  /** Creases (folds) round a dent: a few. */
+  creases: 3,
   /** Overall slope gain for dents (1: the dent's true shape). */
   dentGain: 2,
-  /** Darkening of a dent's steep sides and crease valleys (they face away from the light more often than not). */
-  dentShade: 0.45,
+  /** How far a dent's outline wanders, x R. */
+  dentIrregular: 0.3,
+  /** Darkening at a dent's deepest (the light reaches into it less); its look is mostly the normal's tilt. */
+  dentShade: 0.12,
+  /** Paint chipped to bare metal at a dent's deepest point, 0..1. */
+  dentChips: 0.85,
   // Pits (a canister's pellets).
   /** Cell size of the pit pattern, m. */
   pitCell: 0.3,
@@ -82,11 +86,16 @@ export const DAMAGE_LOOK = {
   pitDensity: 0.55,
   /** Pit radius, m. */
   pitRadius: 0.045,
-  // Heat: temper colours (multiplying the surface: thin oxide), straw to blue; full on bare metal, this share on paint.
+  // Heat: on bare metal, temper colours multiplying it (thin oxide), straw to blue.
   straw: [1, 0.8, 0.5] as [number, number, number],
   blue: [0.55, 0.62, 0.95] as [number, number, number],
   heatStrength: 0.45,
-  heatPaint: 0.35,
+  // On paint: yellowed through the middle, a darker straw-to-brown ring at the edge, blistered.
+  heatYellow: [0.62, 0.5, 0.27] as [number, number, number],
+  heatBrown: [0.3, 0.18, 0.075] as [number, number, number],
+  /** How far paint yellows in the middle, and how dark its ring goes, 0..1. */
+  heatPaint: 0.6,
+  heatRing: 0.8,
   // Patches (mended spots): a slightly different white plate, a fine seam, rivet heads.
   patch: [0.84, 0.845, 0.85] as [number, number, number],
   /** How much of a patch shows when fully weathered (its seam and rivets stay). */
@@ -145,7 +154,7 @@ export function reach(kind: MarkKind, size: number, L: DamageLook = DAMAGE_LOOK)
   const R = Math.max(0.01, size / 2);
   switch (kind) {
     case 'scorch': return R * (L.scorchReach + L.streakDepth) * L.streak + 0.05;
-    case 'dent': return R * 1.02;
+    case 'dent': return R * (1 + L.dentIrregular) + 0.05;
     case 'hole': return R * L.holeScale * Math.max(L.holeScorch * 1.3, L.holeLip) + 0.05;
     case 'cut': return Math.max(L.cutScorch * 2.2, cutHalfWidth(size, L) + L.cutEdge) + 0.05;
     case 'pits': return R * 1.05;

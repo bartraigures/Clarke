@@ -140,6 +140,7 @@ const P_ = {
   tint: property('vec4', 'dmgTint'),
   glow: property('vec3', 'dmgGlow'),
   shade: property('float', 'dmgShade'),
+  paint: property('vec4', 'dmgPaint'),
   grad: property('vec3', 'dmgGrad'),
 };
 
@@ -178,6 +179,25 @@ function holeLook(o: { w: any; r: any; R: any; ang: any; ph: any; qh: any; th: a
   smax(P_.burn, w.mul(float(1).sub(smoothstep(0.7, 1.25, xs))).mul(0.85));
   const e = exp(r.sub(rc).div(R.mul(u('holeGlow'))).pow(2).negate());
   P_.glow.addAssign(lut(T).mul(w.mul(e)).mul(u('glowGain')));
+}
+
+/**
+ * Blisters (paint bubbles) where `amt` > 0: a dark rim and a raised crown (in the shading). Returns the crown
+ * (0..1) for the caller to lighten its own colour there.
+ */
+function blisterField(o: { w: any; amt: any; pu: any; pv: any; idx: any; t1v: any; t2v: any }) {
+  const g = vec2(o.pu, o.pv).div(u('blisterCell'));
+  const cell = floor(g), f = fract(g);
+  const k = o.idx.mul(5.3);
+  const off = vec2(hash(cell.add(2.3), k), hash(cell.add(5.9), k)).mul(0.5).add(0.25);
+  const br = hash(cell.add(8.1), k).mul(0.18).add(0.14);
+  const dv = f.sub(off);
+  const d = length(dv);
+  const on = step(float(1).sub(u('blisters').mul(o.amt)), hash(cell, k)).mul(o.w);
+  smax(P_.shade, on.mul(smoothstep(br.mul(0.7), br, d).sub(smoothstep(br, br.mul(1.3), d))).mul(0.35));
+  const gs = dv.mul(float(1).sub(smoothstep(0, br, d))).mul(-2.5).mul(on); // a dome: the normal leans out from its crown
+  P_.grad.addAssign(o.t1v.mul(gs.x).add(o.t2v.mul(gs.y)));
+  return float(1).sub(smoothstep(br.mul(0.5), br, d)).mul(on);
 }
 
 /** One mark (its four texels, its index) on this fragment: into the P_ properties. */
@@ -241,38 +261,32 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
       // Blisters: paint bubbles in the brown, a pale crown with a dark rim, raised (in the shading).
       const ring = fringe.mul(float(1).sub(core)).toVar();
       If(ring.greaterThan(0.01), () => {
-        const g = vec2(pu, pv).div(u('blisterCell'));
-        const cell = floor(g), f = fract(g);
-        const k = idx.mul(5.3);
-        const off = vec2(hash(cell.add(2.3), k), hash(cell.add(5.9), k)).mul(0.5).add(0.25);
-        const br = hash(cell.add(8.1), k).mul(0.18).add(0.14);
-        const dv = f.sub(off);
-        const d = length(dv);
-        const on = step(float(1).sub(u('blisters').mul(ring)), hash(cell, k)).mul(w);
-        const crown = float(1).sub(smoothstep(br.mul(0.5), br, d)).mul(on);
+        const crown = blisterField({ w, amt: ring, pu, pv, idx, t1v, t2v });
         P_.burn.assign(P_.burn.mul(float(1).sub(crown.mul(0.45))));
-        smax(P_.shade, on.mul(smoothstep(br.mul(0.7), br, d).sub(smoothstep(br, br.mul(1.3), d))).mul(0.35));
-        const gs = dv.mul(float(1).sub(smoothstep(0, br, d))).mul(-2.5).mul(on); // a dome: the normal leans out from its crown
-        P_.grad.addAssign(t1v.mul(gs.x).add(t2v.mul(gs.y)));
       });
     })
-    // dent: a dish with radial creases (shading only), paint cracked on the ridges.
+    // dent: a soft, shallow, irregular dish (in the shading: the normal tilts into the bowl), a few creases,
+    // paint chipped to bare metal at its deepest.
       .ElseIf(isK(1), () => {
         const d = ext.mul(u('dentGain'));
-        const x = clamp(r.div(R), 0, 1);
-        const inside = step(r, R);
-        const dh = d.mul(4).mul(x).mul(float(1).sub(x.mul(x))).div(R);
-        const m = u('creases');
-        const c = sin(ang.mul(m).add(ph));
-        const cr = d.mul(u('crease'));
-        const hr = cr.mul(c).mul(float(1).sub(x.mul(2))).mul(4).div(R);
-        const ht = cr.mul(m).mul(cos(ang.mul(m).add(ph))).mul(x).mul(float(1).sub(x)).mul(4).div(max(r, 0.05));
-        P_.grad.addAssign(w.mul(inside).mul(qh.mul(dh.add(hr)).add(th.mul(ht))));
-        // The bowl's steep sides and the crease valleys darker (in the colour: it reads under a light behind the eye too).
-        const slope = clamp(abs(dh).add(abs(hr)).mul(0.8), 0, 1);
-        smax(P_.shade, w.mul(inside).mul(slope.add(smoothstep(0.6, 1, c.negate()).mul(x.mul(float(1).sub(x)).mul(2))).mul(u('dentShade'))));
-        smax(P_.bare, w.mul(inside).mul(smoothstep(0.8, 1, abs(c))).mul(x.mul(float(1).sub(x)).mul(4)).mul(clamp(d.div(0.25), 0, 1)).mul(0.45));
-        smax(P_.soot, w.mul(inside).mul(float(1).sub(x)).mul(0.12));
+        const wob = mx_noise_float(vec3(cos(ang).mul(1.3), sin(ang).mul(1.3), idx.mul(2.1)));
+        const Re = R.mul(wob.mul(u('dentIrregular')).add(1)).toVar(); // a ragged outline
+        const x = clamp(r.div(Re), 0, 1).toVar();
+        const inside = float(1).sub(smoothstep(0.9, 1, r.div(Re))).toVar();
+        const lump = mx_noise_float(P.mul(float(2.5).div(max(R, 0.3))));
+        const dh = d.mul(4).mul(x).mul(float(1).sub(x.mul(x))).div(Re).mul(lump.mul(0.35).add(1));
+        // Creases: a few narrow folds out from near the middle, wandering.
+        const ca = ang.mul(u('creases').mul(0.5)).add(ph).add(wob.mul(1.2)).add(x.mul(0.9));
+        const cc = pow(abs(cos(ca)), 16).toVar();
+        const cf = x.mul(float(1).sub(x)).mul(4);
+        const ht = d.mul(u('crease')).mul(sin(ca)).mul(pow(abs(cos(ca)), 8)).mul(cf).mul(6).div(max(Re, 0.3));
+        P_.grad.addAssign(w.mul(inside).mul(qh.mul(dh).add(th.mul(ht))));
+        // A little darker in the bowl and along the folds (the light reaches into it less).
+        smax(P_.shade, w.mul(inside).mul(float(1).sub(x).mul(u('dentShade')).add(cc.mul(cf).mul(0.12))));
+        // Paint chipped and scuffed off at the deepest point.
+        const chip = smoothstep(0.15, 0.4, mx_noise_float(P.mul(float(9).div(max(R, 0.3))).add(idx)))
+          .mul(float(1).sub(smoothstep(0.08, 0.32, x))).mul(clamp(ext.div(0.06), 0, 1));
+        smax(P_.bare, w.mul(chip).mul(u('dentChips')));
       })
       // hole: a slug's, petalled.
       .ElseIf(isK(2), () => holeLook({ w, r, R: R.mul(u('holeScale')), ang, ph, qh, th, P, T, petals: 6 }))
@@ -320,13 +334,21 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
       })
       // heat: temper colours over the face that ran hot (straw to blue), glowing while it cools.
       .ElseIf(isK(5), () => {
-        const x = r.div(R);
         const wf = smoothstep(0.25, 0.75, dot(Ns, n));
-        const nz = mx_noise_float(P.mul(float(1.5).div(max(R, 0.5))));
-        const amt = wf.mul(float(1).sub(smoothstep(0.3, 1, x.add(nz.mul(0.15))))).mul(u('heatStrength')).mul(clamp(harm.mul(20).add(0.35), 0, 1)).toVar();
-        // Hottest in the middle: blue there, straw toward the edge.
-        const colr = mix(u('blue'), u('straw'), smoothstep(0.15, 0.7, x.add(nz.mul(0.2))));
+        const nz = mx_noise_float(vec3(pu, pv, idx.mul(2.3)).mul(vec3(float(1.6).div(max(R, 0.5)), float(1.6).div(max(R, 0.5)), 1)));
+        const xn = r.div(R).add(nz.mul(0.18)).toVar();
+        const k = wf.mul(clamp(harm.mul(20).add(0.5), 0, 1)).toVar();
+        // Bare metal: temper colours (blue where hottest, straw toward the edge).
+        const amt = k.mul(float(1).sub(smoothstep(0.3, 1, xn))).mul(u('heatStrength')).toVar();
+        const colr = mix(u('blue'), u('straw'), smoothstep(0.15, 0.7, xn));
         If(amt.greaterThan(P_.tint.w), () => { P_.tint.assign(vec4(colr, amt)); });
+        // Paint: yellowed through the middle, a darker straw-to-brown ring where the hot face ended, blistered.
+        const yel = k.mul(float(1).sub(smoothstep(0.5, 0.8, xn))).mul(u('heatPaint'));
+        const ring = k.mul(smoothstep(0.45, 0.72, xn).sub(smoothstep(0.8, 1, xn))).mul(u('heatRing')).toVar();
+        const crown = blisterField({ w, amt: k.mul(float(1).sub(smoothstep(0.55, 0.9, xn))), pu, pv, idx, t1v, t2v });
+        const pa = max(yel, ring).mul(w).mul(float(1).sub(crown.mul(0.35)));
+        const pc = mix(u('heatYellow'), u('heatBrown'), smoothstep(0.55, 0.85, xn));
+        If(pa.greaterThan(P_.paint.w), () => { P_.paint.assign(vec4(pc, pa)); });
         P_.glow.addAssign(lut(T).mul(amt.mul(0.6)).mul(u('glowGain')));
       })
       // patch: a fresh plate square to her frames, seams and fasteners, weathering back.
@@ -351,7 +373,7 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
 function makeRun(isRad: boolean) {
   return Fn(() => {
     P_.soot.assign(0); P_.burn.assign(0); P_.bare.assign(0); P_.hole.assign(0); P_.patch.assign(0); P_.oil.assign(0);
-    P_.tint.assign(vec4(0)); P_.glow.assign(vec3(0)); P_.grad.assign(vec3(0)); P_.shade.assign(0);
+    P_.tint.assign(vec4(0)); P_.glow.assign(vec3(0)); P_.grad.assign(vec3(0)); P_.shade.assign(0); P_.paint.assign(vec4(0));
     If(uRow.greaterThanEqual(0), () => {
       const row = int(uRow).toVar();
       const P = vec3(vShipPos).toVar();
@@ -407,8 +429,10 @@ export function damageLook(isRadiator: boolean) {
      */
     albedo: (a: any, cavity: any, metal: any = float(0)) => {
       const soot = r(); // the loop: emitted here, before this expression is assigned
-      // Heat first: temper colours multiply the surface (an oxide film), full on bare metal, less on paint.
-      let c = a.mul(mix(vec3(1), P_.tint.xyz, P_.tint.w.mul(mix(u('heatPaint'), float(1), clamp(metal, 0, 1)))));
+      // Heat first: temper colours multiply bare metal (an oxide film); paint yellows and browns instead.
+      const mt = clamp(metal, 0, 1);
+      let c = a.mul(mix(vec3(1), P_.tint.xyz, P_.tint.w.mul(mt)));
+      c = mix(c, P_.paint.xyz, P_.paint.w.mul(float(1).sub(mt.mul(0.85))));
       c = mix(c, u('burn'), P_.burn);
       c = mix(c, u('patch'), P_.patch);
       c = mix(c, u('bare'), P_.bare);
