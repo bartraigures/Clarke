@@ -16,7 +16,7 @@ import { groundFor } from './worldground';
 import { rocksNear } from './rockfield';
 import {
   CRATERS, DISC_CENTRE, EAGLE, FORWARD_BEARING, KEEP_OUT, LITTLE_WEST, LM, OBJECTS, R_SITE, SITE_DISC, bootPrints, craterHeight, footpads,
-  fromEagle, heritageNear, heritageObstacle, heritageRefusal, inSiteDisc, objectById, seat, siteFrameOn, siteLatLon, siteRelief, siteXY, trodden,
+  fromEagle, heritageNear, heritageObstacle, heritageCaution, inSiteDisc, objectById, seat, siteFrameOn, siteLatLon, siteRelief, siteXY, trodden,
 } from './apollo11';
 
 const T0 = 3.1e8;
@@ -121,19 +121,20 @@ describe('the protected zone', () => {
     return ship;
   }
 
-  it('makes the landing autopilot refuse any aim within 2 km of the descent stage, saying why', () => {
+  it('lets the landing autopilot aim within 2 km of the descent stage, with a warning', () => {
     for (const [x, y] of [[0, 0], [60, -3], [-1200, 800], [0, -1990]]) {
       const ll = siteLatLon(x, y);
-      expect(() => SurfacePilot.land(inOrbit(), moon, { kind: 'point', lat: ll.lat, lon: ll.lon })).toThrow(/protected heritage site.*2 km.*by hand/);
+      expect(() => SurfacePilot.land(inOrbit(), moon, { kind: 'point', lat: ll.lat, lon: ll.lon })).not.toThrow();
+      expect(heritageCaution('moon', ll.lat, ll.lon)).toMatch(/Warning.*heritage zone/);
     }
-    expect(heritageRefusal('moon', EAGLE.lat, EAGLE.lon)).toMatch(/Tranquility Base/);
+    expect(heritageCaution('moon', EAGLE.lat, EAGLE.lon)).toMatch(/Tranquility Base/);
   });
 
-  it('lets it land outside the zone, and on other bodies anywhere', () => {
+  it('gives no warning outside the zone, or on other bodies', () => {
     const ll = siteLatLon(-2300, 0);
     expect(() => SurfacePilot.land(inOrbit(), moon, { kind: 'point', lat: ll.lat, lon: ll.lon })).not.toThrow();
-    expect(heritageRefusal('moon', ll.lat, ll.lon)).toBeNull();
-    expect(heritageRefusal('mars', EAGLE.lat, EAGLE.lon)).toBeNull();
+    expect(heritageCaution('moon', ll.lat, ll.lon)).toBeNull();
+    expect(heritageCaution('mars', EAGLE.lat, EAGLE.lon)).toBeNull();
   });
 
   it('warns a pilot flying by hand inside it, and only there', () => {

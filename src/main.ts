@@ -141,7 +141,7 @@ import { LANDER, buildLander, buildLandingLegs, setLegDeploy } from './render/sh
 import { createLandingDisplay, padMarks } from './ui/landing';
 // Tranquility Base, the Apollo 11 site as it is now (sim/apollo11.ts, render/apollo11.ts).
 import {
-  DISC_CENTRE, EAGLE, KEEP_OUT, LITTLE_WEST, OBJECTS, SITE_DISC, SITE_NAME, footpads, fromEagle, heritageNear, heritageObstacle, inSiteDisc,
+  DISC_CENTRE, EAGLE, KEEP_OUT, LITTLE_WEST, OBJECTS, SITE_DISC, SITE_NAME, footpads, fromEagle, heritageCaution, heritageNear, heritageObstacle, inSiteDisc,
   siteFrameOn, siteLatLon, siteXY, type LocalFrame,
 } from './sim/apollo11';
 import { siteGroundJob, siteTable, tranquilityJob, type SiteGround, type Tranquility } from './render/apollo11';
@@ -3891,6 +3891,8 @@ function startSurface(make: () => SurfacePilot): string {
     say(m, 7000);
     return m;
   }
+  const caution = surface.mode === 'land' && surface.aim ? heritageCaution(surface.body.def.id, surface.aim.lat, surface.aim.lon) : null;
+  if (caution) return say(caution, 9000), `${surface.status}. ${caution}`;
   say(surface.status);
   return surface.status;
 }
@@ -4383,7 +4385,7 @@ function placeApollo(cx: number, cy: number, cz: number): void {
 function heritageWarning(lat: number, lon: number): string | undefined {
   const n = heritageNear(ship.parent.def.id, lat, lon);
   if (!n) return undefined;
-  return `PROTECTED: ${SITE_NAME} ${fmtDist(n.range)} at ${n.bearing.toFixed(0).padStart(3, '0')}°. No landing within ${KEEP_OUT / 1000} km (autopilot refuses; by hand at your own risk)`;
+  return `PROTECTED: ${SITE_NAME} ${fmtDist(n.range)} at ${n.bearing.toFixed(0).padStart(3, '0')}°. Heritage zone (${KEEP_OUT / 1000} km): land with care`;
 }
 
 /** The sun's elevation over Tranquility Base at time t, deg. */

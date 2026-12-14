@@ -86,9 +86,9 @@
 //   ground's albedo, and the boot prints.
 //
 // PROTECTION
-//   The landing autopilot refuses any aim within KEEP_OUT of the descent
-//   stage (heritageRefusal); a hand landing is not stopped, but the landing
-//   display warns inside it (heritageNear).
+//   Nothing is refused (owner, 2026-12-14): the landing autopilot warns when
+//   it is given an aim within KEEP_OUT of the descent stage (heritageCaution),
+//   and the landing display warns inside it (heritageNear).
 import { enu, fixedDir, offsetLatLon, rangeBearing, type Ground } from './surface';
 
 const D = Math.PI / 180;
@@ -226,13 +226,13 @@ export function inSiteDisc(bodyId: string, lat: number, lon: number, margin = 0)
 /** Range and bearing from the descent stage, m and deg. */
 export const fromEagle = (lat: number, lon: number) => rangeBearing(EAGLE.lat, EAGLE.lon, lat, lon, R_SITE);
 
-/** Why the landing autopilot will not come down at (lat, lon), or null. */
-export function heritageRefusal(bodyId: string, lat: number, lon: number): string | null {
+/** The warning for a landing aimed within KEEP_OUT of the descent stage (the autopilot still flies it), or null. */
+export function heritageCaution(bodyId: string, lat: number, lon: number): string | null {
   if (bodyId !== 'moon') return null;
   const { range } = fromEagle(lat, lon);
   if (range >= KEEP_OUT) return null;
-  return `${SITE_NAME} is a protected heritage site: the autopilot will not land within ${KEEP_OUT / 1000} km of Eagle's descent stage ` +
-    `(that aim is ${range < 1000 ? `${range.toFixed(0)} m` : `${(range / 1000).toFixed(2)} km`} from it). Choose a point farther off, or fly her down by hand.`;
+  return `Warning: landing ${range < 1000 ? `${range.toFixed(0)} m` : `${(range / 1000).toFixed(2)} km`} from Eagle's descent stage, inside ${SITE_NAME}'s ` +
+    `${KEEP_OUT / 1000} km heritage zone. Her blast will scour the site, and she can come down on the hardware.`;
 }
 
 /** Near the site (within the keep-out): range and bearing to the descent stage, for the landing display. */

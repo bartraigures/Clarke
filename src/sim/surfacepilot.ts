@@ -40,7 +40,6 @@ import {
 } from './surface';
 import { airFloorAt, airLimits, anchorsHold, descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
 import { guideHover, type HoverPhase, type HoverPlan } from './rockpilot';
-import { heritageRefusal } from './apollo11';
 import { clampRefusal } from './grapple';
 import { AIR_RULES, G0, MATERIALS, SUTTON_GRAVES, airOf, density } from './aero';
 import { baseOf, deckOf, deckRefusal, levelOfSite, sideApproach, type DeckLevel, type Float } from './aerostat';
@@ -561,9 +560,7 @@ export class SurfacePilot {
     if (!ground) throw new Error(`No ground model for ${body.def.name}`);
     const { aim, name } = resolveTarget(target, body, ship);
     if (fliesEntry(body, ship)) return SurfacePilot.landThroughAir(ship, body, target, aim, name, lineUp);
-    // Tranquility Base is protected: no autopilot landing within 2 km of it (by hand she may: sim/apollo11.ts).
-    const keepOut = heritageRefusal(body.def.id, aim.lat, aim.lon);
-    if (keepOut) throw new Error(keepOut);
+    // Tranquility Base: an aim within 2 km of it is flown, with a warning (main.ts startSurface, sim/apollo11.ts heritageCaution).
     if (anchorsHold(body.def)) {
       // A small rock: hover down to it on the thrusters (rockpilot.ts), from anywhere near it.
       const p = new SurfacePilot(ship, body, 'land', target, 'approach');
