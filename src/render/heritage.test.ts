@@ -17,6 +17,7 @@ import { seat } from '../sim/heritage/site';
 import type { SiteObjectData } from '../sim/heritage/types';
 import { groundOwnOf, pose } from './apollo11';
 import { buildSiteHardware, buildSiteObject, modelBuilders, registerModel, siteGroundJob } from './heritage';
+import { buildSband, buildStandingFlag, flagPixels } from './heritagemodels';
 import { inspect, strays } from './ships/shipcheck';
 import { encodePNG, rasterise, type Shot } from './ships/softraster';
 
@@ -109,6 +110,53 @@ for (const site of SITES) {
     });
   });
 }
+
+describe('the standing flag and the S-band antenna', () => {
+  it('has a 3 x 5 ft cloth, its top about 2.1 m up, two sheets lit on their own sides, matte, out of the shadow maps', () => {
+    const g = buildStandingFlag();
+    const cloth = g.children.filter((m) => ((m as THREE.Mesh).material as THREE.Material).name === 'flag-nylon') as THREE.Mesh[];
+    expect(cloth.length).toBe(2);
+    const n: number[] = [];
+    for (const m of cloth) {
+      m.geometry.computeBoundingBox();
+      const b = m.geometry.boundingBox!;
+      expect(b.max.x - b.min.x).toBeCloseTo(1.48, 2);
+      expect(b.max.z - b.min.z).toBeCloseTo(0.91, 2);
+      expect(b.max.z).toBeGreaterThan(2.0);
+      expect(b.max.z).toBeLessThan(2.2);
+      const nn = m.geometry.attributes.normal;
+      let sy = 0;
+      for (let i = 0; i < nn.count; i++) sy += nn.getY(i);
+      n.push(sy / nn.count);
+    }
+    expect(n[0] * n[1]).toBeLessThan(-0.5); // facing away from each other
+    const mat = cloth[0].material as THREE.MeshStandardMaterial;
+    expect(mat.roughness).toBeGreaterThan(0.9);
+    expect(mat.metalness).toBe(0);
+    expect(mat.userData.noShadow).toBe(true);
+    const box = new THREE.Box3().setFromObject(g);
+    expect(box.max.z).toBeLessThan(2.2);
+    expect(box.max.x).toBeLessThan(1.6);
+  });
+  it('draws the flag in faded red, white and blue: blue canton at the hoist, red stripe at the top and foot', () => {
+    const w = 256, h = 128, p = flagPixels(w, h);
+    const px = (u: number, v: number) => { const k = 4 * (Math.floor(v * h) * w + Math.floor(u * w)); return [p[k], p[k + 1], p[k + 2]]; };
+    const top = px(0.8, 0.99), foot = px(0.8, 0.01), canton = px(0.02, 0.95), second = px(0.8, 1 - 1.5 / 13);
+    expect(top[0]).toBeGreaterThan(top[2] + 30);
+    expect(foot[0]).toBeGreaterThan(foot[2] + 30);
+    expect(canton[2]).toBeGreaterThan(canton[0] + 20);
+    expect(second[0] - second[2]).toBeLessThan(15); // a white stripe
+  });
+  it('makes the S-band dish a see-through gold mesh lit on both faces', () => {
+    let mesh: THREE.Material | null = null;
+    buildSband().traverse((m) => { const mat = (m as THREE.Mesh).material as THREE.Material; if (mat?.name === 'sband-mesh') mesh = mat; });
+    const m = mesh as unknown as THREE.MeshStandardMaterial;
+    expect(m.transparent).toBe(true);
+    expect(m.opacity).toBeLessThan(0.5);
+    expect(m.side).toBe(THREE.DoubleSide);
+    expect(m.metalness).toBeLessThan(0.3);
+  });
+});
 
 describe('kinds', () => {
   const obj: SiteObjectData = { id: 'x', name: 'test', kind: 'not-yet-modelled', x: 0, y: 0, heading: 0, contacts: [[0.4, 0.3], [-0.4, -0.3]], source: 'test' };

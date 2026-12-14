@@ -27,7 +27,13 @@ function mats2(): More {
     paint: surface({ name: 'surveyor-paint', color: 0xb8a684, detail: 'plating', roughness: 0.8, metalness: 0.05, grime: 0.55, normalScale: 0.2 }),
     dusty: surface({ name: 'surveyor-tube', color: 0x9c9382, detail: 'machinery', roughness: 0.6, metalness: 0.3, wear: 0.05, grime: 0.5 }),
     fins: surface({ name: 'rtg-fins', color: 0x3a3a3a, detail: 'machinery', roughness: 0.55, metalness: 0.4, grime: 0.3 }),
-    mesh: Object.assign(new THREE.MeshStandardMaterial({ color: 0xc9b27a, roughness: 0.55, metalness: 0.45, side: THREE.DoubleSide, transparent: false }), { name: 'sband-mesh' }),
+    // The antenna's gold-plated wire mesh: seen through, lit on both faces, light (metal kept low: with nothing round about to mirror, a metallic surface renders dark).
+    mesh: (() => {
+      const m = new THREE.MeshStandardMaterial({ color: 0xe6c47a, roughness: 0.5, metalness: 0.15, side: THREE.DoubleSide, transparent: true, opacity: 0.32, depthWrite: false });
+      m.name = 'sband-mesh';
+      m.userData.noShadow = true;
+      return m;
+    })(),
     ball: Object.assign(new THREE.MeshStandardMaterial({ color: 0xe8e6df, roughness: 0.7, metalness: 0 }), { name: 'golf-ball' }),
     mylar: Object.assign(new THREE.MeshStandardMaterial({ color: 0xbdbcb6, roughness: 0.35, metalness: 0.35, side: THREE.DoubleSide }), { name: 'pse-skirt' }),
   });
@@ -364,7 +370,76 @@ export function buildSband(): THREE.Group {
   return g;
 }
 
-/** A flag standing: the staff (2.35 m, about 0.2 m of it in the ground), the crossbar, the cloth hanging from it, bleached white; the cloth along +x. */
+/**
+ * The flag's cloth, drawn in code: thirteen stripes, the blue canton seven
+ * stripes deep and 0.4 of the fly wide, fifty stars in nine rows; colours as
+ * decades of unfiltered sunlight leave them (the dyes fade towards the white
+ * of the nylon; LROC has not settled how far). `fade` 0 new, 1 white.
+ */
+export function flagPixels(w = 256, h = 128, fade = 0.18): Uint8Array {
+  const red = [0.70, 0.13, 0.20], white = [0.93, 0.92, 0.88], blue = [0.24, 0.23, 0.43];
+  const mixc = (c: number[]) => c.map((v, i) => v + (white[i] - v) * fade);
+  const R = mixc(red), Wt = white, B = mixc(blue);
+  // A five-pointed star of outer radius 1 at the origin, point up: inside?
+  const star = (x: number, y: number) => {
+    const r = Math.hypot(x, y);
+    if (r > 1) return false;
+    const a = Math.atan2(x, y), k = (2 * Math.PI) / 5;
+    const t = ((a % k) + k) % k - k / 2;
+    // The star's edge: between outer radius 1 at the points and 0.382 between them.
+    const inner = 0.382, ang = Math.abs(t) / (k / 2);
+    return r < 1 / (1 + ang * (1 / inner - 1)) * (1 + 0.15 * (1 - ang));
+  };
+  const out = new Uint8Array(w * h * 4);
+  const cw = 0.4, ch = 7 / 13;
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+    const u = (i + 0.5) / w, v = (j + 0.5) / h; // u from the hoist, v from the foot
+    let c = Math.floor((1 - v) * 13) % 2 === 0 ? R : Wt;
+    if (u < cw && v > 1 - ch) {
+      c = B;
+      // Stars: 9 rows alternately of 6 and 5, on a grid of 12 x 10 across the canton.
+      const cu = u / cw, cv = (1 - v) / ch;
+      const gx = cu * 12, gy = cv * 10;
+      const row = Math.round(gy - 1) , col = Math.round(gx - 1);
+      if (row >= 0 && row <= 8) {
+        const odd = row % 2 === 1;
+        const cc = odd ? Math.round((gx - 2) / 2) * 2 + 2 : Math.round((gx - 1) / 2) * 2 + 1;
+        if (cc >= 1 && cc <= 11 && (odd ? cc % 2 === 0 : cc % 2 === 1) && star((gx - cc) / 0.62, -(gy - (row + 1)) / 0.62)) c = Wt;
+      }
+      void col;
+    }
+    const k = 4 * (j * w + i);
+    // sRGB bytes (the texture is marked sRGB).
+    for (let q = 0; q < 3; q++) out[k + q] = Math.round(255 * Math.pow(c[q], 1 / 2.2));
+    out[k + 3] = 255;
+  }
+  return out;
+}
+
+let flagMat: THREE.MeshStandardMaterial | null = null;
+/** The flag cloth's material: matte nylon with the pattern; one-sided (each face of the cloth is its own sheet). It takes no shadow maps (a thin sheet shadows itself). */
+function flagMaterial(): THREE.MeshStandardMaterial {
+  if (flagMat) return flagMat;
+  const t = new THREE.DataTexture(flagPixels(), 256, 128, THREE.RGBAFormat, THREE.UnsignedByteType);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.magFilter = THREE.LinearFilter;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true;
+  t.anisotropy = 4;
+  t.needsUpdate = true;
+  flagMat = new THREE.MeshStandardMaterial({ map: t, roughness: 0.95, metalness: 0, side: THREE.FrontSide });
+  flagMat.name = 'flag-nylon';
+  flagMat.userData.noShadow = true;
+  return flagMat;
+}
+
+/**
+ * A flag standing: the staff (2.35 m, about 0.2 m of it in the ground), the
+ * horizontal crossbar at its head, the 3 x 5 ft cloth (0.91 x 1.52 m) hanging
+ * from it in creases (the Apollo 12 crossbar did not quite open: wrinkled),
+ * its top 2.1 m up; the cloth along +x. Two sheets back to back, each lit on
+ * its own side, the pattern seen reversed from behind.
+ */
 export function buildStandingFlag(): THREE.Group {
   const k = materials();
   const g = new THREE.Group();
@@ -372,15 +447,30 @@ export function buildStandingFlag(): THREE.Group {
   const top = 2.13, bar = 1.52, hoist = 0.91;
   rod(g, k.alu, V(0, 0, -0.2), V(0, 0, top), 0.0127, 8);
   rod(g, k.alu, V(0, 0, top - 0.03), V(bar, 0, top - 0.03), 0.009, 6);
-  // The cloth: hangs from the crossbar in creases (the Apollo 12 crossbar did not quite open: wrinkled).
-  const cl = new THREE.PlaneGeometry(bar - 0.04, hoist, 20, 12);
-  const p = cl.attributes.position;
-  for (let i = 0; i < p.count; i++) {
-    const x = p.getX(i) + (bar - 0.04) / 2 + 0.02, z = p.getY(i) - hoist / 2;
-    p.setXYZ(i, x, 0.025 * Math.sin(x * 11) * (0.4 + Math.min(1, -z / hoist)), top - 0.05 + z);
+  const fly = bar - 0.04, nx = 20, nz = 12;
+  for (const side of [1, -1]) {
+    const pos: number[] = [], uv: number[] = [], idx: number[] = [];
+    for (let j = 0; j <= nz; j++) for (let i = 0; i <= nx; i++) {
+      const u = i / nx, v = j / nz;
+      const x = 0.02 + u * fly, z = top - 0.05 - (1 - v) * hoist;
+      const sag = 1 - v;
+      const y = 0.025 * Math.sin(x * 11) * (0.4 + sag) + side * 0.0015;
+      pos.push(x, y, z);
+      uv.push(u, v);
+    }
+    for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) {
+      const a = j * (nx + 1) + i, b = a + 1, c = a + nx + 1, d = c + 1;
+      // Wound so each sheet's normal points away from the other (side 1: +y).
+      if (side > 0) idx.push(a, c, b, b, c, d);
+      else idx.push(a, b, c, b, d, c);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    add(g, geo, flagMaterial(), 0, 0, 0, true);
   }
-  cl.computeVertexNormals();
-  add(g, cl, k.cloth, 0, 0, 0, true);
   return g;
 }
 

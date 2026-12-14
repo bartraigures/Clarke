@@ -401,7 +401,8 @@ export class ShipShadows {
   }
 
   /**
-   * Receivers on or off: receiveShadow on every mesh under each root, set
+   * Receivers on or off: receiveShadow on every mesh under each root (but
+   * those whose material says userData.noShadow), set
    * only where it differs from what that root was last given (a traversal
    * when the shadow switches or a root is new). Draw the receivers with it on
    * only while `active`: off, their shaders are exactly those without shadows.
@@ -412,7 +413,8 @@ export class ShipShadows {
       this.marked.set(r, on);
       r.traverse((o) => {
         if (!(o as THREE.Mesh).isMesh) return;
-        o.receiveShadow = on;
+        // A material may opt out (a thin sheet such as a flag would shadow itself: render/heritagemodels.ts).
+        o.receiveShadow = on && !((o as THREE.Mesh).material as THREE.Material).userData?.noShadow;
         if (hull) o.userData.shipHull = true;
       });
     }

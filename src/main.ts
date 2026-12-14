@@ -4301,13 +4301,49 @@ const apollo = {
   fitted: new Map<string, string>(),
 };
 const APOLLO_DRAW = 8e3, APOLLO_SMALL = 400, APOLLO_GROUND = 15e3, APOLLO_PRINTS = 150, APOLLO_BUILD = 30e3;
+/** Freed again beyond these (hysteresis over the build ranges): a site's hardware, and its ground discs, m. */
+const APOLLO_FREE = 60e3, APOLLO_GROUND_FREE = 35e3;
 const enuDot = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) => a.x * b.x + a.y * b.y + a.z * b.z;
 const tmpBasis = new THREE.Matrix4();
 
 /** The heritage sites' drawn pieces (shadow casters and receivers): every built site's hardware and the disc shown. */
 function heritageRoots(out: (THREE.Object3D | null | undefined)[], ground: boolean): void {
-  for (const h of apollo.hw.values()) out.push(h.large, h.small);
+  for (const h of apollo.hw.values()) {
+    if (h.large.visible) out.push(h.large);
+    if (h.small.visible) out.push(h.small);
+  }
   if (ground) out.push(apollo.shown?.mesh);
+}
+
+/** Give back a mesh tree's geometry (its materials are shared: kept). */
+function freeTree(o: THREE.Object3D): void {
+  o.removeFromParent();
+  o.traverse((m) => (m as THREE.Mesh).geometry?.dispose());
+}
+
+/** Free a site's ground discs (all, or only those it no longer needs). */
+function freeSiteGrounds(site: HeritageSite): void {
+  site.discs.forEach((_, i) => {
+    const key = `${site.id}#${i}`, g = apollo.grounds.get(key);
+    if (apollo.job?.key === key) apollo.job = null;
+    if (!g) return;
+    if (apollo.shown === g) { apollo.shown = null; patchMat.hole(0, 0, -1); }
+    freeTree(g.mesh);
+    apollo.grounds.delete(key);
+    apollo.fitted.delete(key);
+  });
+}
+
+/** Free a site's hardware and discs (the camera went far from it; built again on coming back). */
+function freeSite(site: HeritageSite): void {
+  const hw = apollo.hw.get(site.id);
+  if (hw) {
+    freeTree(hw.large);
+    freeTree(hw.small);
+    apollo.hw.delete(site.id);
+  }
+  if (apollo.hwJob?.id === site.id) apollo.hwJob = null;
+  freeSiteGrounds(site);
 }
 
 function placeApollo(cx: number, cy: number, cz: number): void {
@@ -4321,7 +4357,12 @@ function placeApollo(cx: number, cy: number, cz: number): void {
     for (const h of apollo.hw.values()) h.large.visible = h.small.visible = false;
     hideGround();
   };
-  if (!moon || cross.ship || sysOf(moon) !== here() || groundPending(moon)) return hide();
+  if (!moon || cross.ship || sysOf(moon) !== here()) {
+    // Far away altogether: give everything back.
+    for (const site of SITES) if (apollo.hw.has(site.id) || apollo.grounds.size) freeSite(site);
+    return hide();
+  }
+  if (groundPending(moon)) return hide();
   const ground = groundFor(moon);
   if (!ground) return hide();
   // The disc nearest the camera, of every site.
@@ -4332,9 +4373,17 @@ function placeApollo(cx: number, cy: number, cz: number): void {
     const fr = pointFrame(moon, site.lat, site.lon, f.frame.r, state.t);
     const px = moon.pos.x + fr.origin.x - cx, py = moon.pos.y + fr.origin.y - cy, pz = moon.pos.z + fr.origin.z - cz;
     const dist = Math.hypot(px, py, pz);
+    if (dist > APOLLO_FREE) {
+      if (apollo.hw.has(site.id) || apollo.hwJob?.id === site.id) freeSite(site);
+      continue;
+    }
+    if (dist > APOLLO_GROUND_FREE) freeSiteGrounds(site);
     let hw = apollo.hw.get(site.id);
     if (!hw) {
-      if (dist > APOLLO_BUILD) continue;
+      if (dist > APOLLO_BUILD) {
+        if (apollo.hwJob?.id === site.id) apollo.hwJob = null;
+        continue;
+      }
       // Built a few milliseconds a frame (render/heritage.ts siteHardwareJob), from 30 km out; one site at a time.
       if (!apollo.hwJob) apollo.hwJob = { id: site.id, job: siteHardwareJob(site, f.groundZ) };
       if (apollo.hwJob.id === site.id) {
@@ -4426,6 +4475,11 @@ function apolloSite(): HeritageSite {
 
 /** The sun's elevation over a site at time t, deg. */
 function apolloSun(t = state.t, site: HeritageSite = apolloSite()): number {
+  return (Math.asin(Math.max(-1, Math.min(1, apolloSunDir(t, site).up))) * 180) / Math.PI;
+}
+
+/** The sun's direction over a site at time t: east, north, up components (unit). */
+function apolloSunDir(t = state.t, site: HeritageSite = apolloSite()): { east: number; north: number; up: number } {
   const moon = sys.get('moon');
   if (t !== state.t) sys.update(t);
   const fr = pointFrame(moon, site.lat, site.lon, site.R, t);
@@ -4433,9 +4487,10 @@ function apolloSun(t = state.t, site: HeritageSite = apolloSite()): number {
   let sx = sun.x - moon.pos.x - fr.origin.x, sy = sun.y - moon.pos.y - fr.origin.y, sz = sun.z - moon.pos.z - fr.origin.z;
   const m = Math.hypot(sx, sy, sz);
   sx /= m; sy /= m; sz /= m;
-  const e = (Math.asin(Math.max(-1, Math.min(1, sx * fr.up.x + sy * fr.up.y + sz * fr.up.z))) * 180) / Math.PI;
+  const l = enu(site.lat, site.lon);
+  const d = { east: sx * l.east.x + sy * l.east.y + sz * l.east.z, north: sx * l.north.x + sy * l.north.y + sz * l.north.z, up: sx * fr.up.x + sy * fr.up.y + sz * fr.up.z };
   if (t !== state.t) sys.update(state.t);
-  return e;
+  return d;
 }
 
 /** window.space.apollo: the heritage sites (Tranquility Base, Apollo 12, Apollo 14), for the console and screenshots. */
@@ -4473,9 +4528,9 @@ const apolloApi = {
    * (surveyor3, alsep12, met, golf-ball-1, ...), a site's own views (surveyor-crater, intrepid-surveyor, overview12, alsep14,
    * met-tracks, golf, overview14, ...), a site id for its descent stage (apollo12, apollo14), or 'site:name' (apollo12:flag12).
    * If the ship is not landed within 5 km of that site she is first set down 2.3 km west of it, outside the protected zone (a debug
-   * move). null: the usual camera.
+   * move). A view that would look into the sun is turned round its subject (`asIs` true: as written). null: the usual camera.
    */
-  view: (name: string | null = 'eagle'): string => {
+  view: (name: string | null = 'eagle', asIs = false): string => {
     if (name === null) {
       closeUp.eye = null;
       return 'usual camera';
@@ -4507,10 +4562,19 @@ const apolloApi = {
     }
     state.focus = shipTarget;
     state.warp = 0;
-    const eye = site.latLon(v.eye[0], v.eye[1]), look = site.latLon(v.look[0], v.look[1]);
+    // Not into the sun: a view looking within 60 deg of the sun's bearing is turned round its subject, so the sun is behind the camera.
+    const sd = apolloSunDir(state.t, site);
+    let [ex, ey] = [v.eye[0], v.eye[1]];
+    const lx = v.look[0] - ex, ly = v.look[1] - ey, ll0 = Math.hypot(lx, ly), sh = Math.hypot(sd.east, sd.north);
+    let turned = false;
+    if (!asIs && sd.up > 0.03 && ll0 > 0.5 && sh > 1e-6 && (lx * sd.east + ly * sd.north) / (ll0 * sh) > 0.5) {
+      [ex, ey] = [v.look[0] + lx, v.look[1] + ly];
+      turned = true;
+    }
+    const eye = site.latLon(ex, ey), look = site.latLon(v.look[0], v.look[1]);
     closeUp.eye = { east: 0, north: 0, height: v.eye[2], at: eye, look: { lat: look.lat, lon: look.lon, up: v.look[2] } };
     const sunEl = apolloSun(state.t, site);
-    return `${site.name}: ${v.what}. Sun ${sunEl.toFixed(1)}° ${sunEl < 2 ? '(night: space.apollo.daylight() brings the morning)' : 'up'}. space.apollo.view(null): usual camera`;
+    return `${site.name}: ${v.what}${turned ? ' (seen from the other side: the sun behind the camera)' : ''}. Sun ${sunEl.toFixed(1)}° ${sunEl < 2 ? '(night: space.apollo.daylight() brings the morning)' : 'up'}. space.apollo.view(null): usual camera`;
   },
   /** Move time on (while she stands landed) to the next time the sun is `deg` over the nearest site's eastern horizon. */
   daylight: (deg = 15): string => {

@@ -132,9 +132,9 @@ function toPath(x: number, y: number, path: readonly [number, number][]): number
 
 /** How a view's camera stands back from each kind of object (m), and the height looked at. */
 const VIEW_BACK: Record<string, number> = {
-  flag: 4.5, 'flag-standing': 4.5, psep: 4, tv: 4, lrrr: 3, surveyor: 8, sband: 6, met: 4, 'alsep-central': 4, rtg: 3, pse: 3.5, lsm: 4, sws: 3, side: 3, mortar: 3, subpallet: 3, cplee: 2.5,
+  flag: 4.5, 'flag-standing': 6, psep: 4, tv: 4, lrrr: 3, surveyor: 8, sband: 6, met: 4, 'alsep-central': 4, rtg: 3, pse: 3.5, lsm: 4, sws: 3, side: 3, mortar: 3, subpallet: 3, cplee: 2.5,
 };
-const VIEW_LOOK: Record<string, number> = { tv: 0.9, surveyor: 1.3, sband: 1.0, 'flag-standing': 1.0, 'alsep-central': 0.4, met: 0.5 };
+const VIEW_LOOK: Record<string, number> = { tv: 0.9, surveyor: 1.3, sband: 1.0, 'flag-standing': 1.5, 'alsep-central': 0.4, met: 0.5 };
 
 export class HeritageSite {
   readonly data: SiteData;
@@ -149,6 +149,8 @@ export class HeritageSite {
   readonly reach: number;
   /** The level's slope (m per m east, north). */
   tilt: [number, number] = [0, 0];
+  /** East, north, up at the descent stage (made on first use). */
+  private axes: ReturnType<typeof enu> | null = null;
   private printsMemo: Print[] | null = null;
   private viewsMemo: Record<string, ViewData> | null = null;
 
@@ -194,7 +196,7 @@ export class HeritageSite {
 
   /** The site offset of a latitude and longitude (the exact inverse of latLon). */
   xy(lat: number, lon: number): { x: number; y: number } {
-    const f = enu(this.lat, this.lon), d = fixedDir(lat, lon);
+    const f = (this.axes ??= enu(this.lat, this.lon)), d = fixedDir(lat, lon);
     const c = d.x * f.up.x + d.y * f.up.y + d.z * f.up.z;
     const t = this.R / c;
     return { x: t * (d.x * f.east.x + d.y * f.east.y + d.z * f.east.z), y: t * (d.x * f.north.x + d.y * f.north.y + d.z * f.north.z) };
@@ -225,13 +227,36 @@ export class HeritageSite {
   /** The site's craters at (lat, lon), m to add to the ground radius (0 away from them). */
   relief(lat: number, lon: number): number {
     if (!this.close(lat, lon)) return 0;
-    const p = this.xy(lat, lon);
+    return this.reliefAt(this.xy(lat, lon));
+  }
+
+  /** The craters' relief at a site offset, m. */
+  private reliefAt(p: { x: number; y: number }): number {
     let h = 0;
     for (const c of this.data.craters) {
-      const r = Math.hypot(p.x - c.x, p.y - c.y);
-      if (r < 2.6 * c.radius) h += craterHeight(c, r);
+      const dx = p.x - c.x, dy = p.y - c.y, R = 2.6 * c.radius;
+      if (dx > R || dx < -R || dy > R || dy < -R) continue;
+      const r = Math.hypot(dx, dy);
+      if (r < R) h += craterHeight(c, r);
     }
     return h;
+  }
+
+  /**
+   * The game's ground radius `g` at (lat, lon) as this site makes it: levelled
+   * (`g0`: the game's ground under the descent stage) and with its craters;
+   * the offset worked out once (the physics' ground calls this for every
+   * sample near a site: sim/heritage/index.ts withHeritage).
+   */
+  adjust(lat: number, lon: number, g: number, g0: number): number {
+    if (!this.close(lat, lon)) return g;
+    const p = this.xy(lat, lon);
+    const L = this.data.level;
+    if (L) {
+      const w = 1 - smoothstep(L.radius, L.radius + L.fade, Math.hypot(p.x, p.y));
+      if (w > 0) g += w * (g0 + this.tilt[0] * p.x + this.tilt[1] * p.y - g);
+    }
+    return g + this.reliefAt(p);
   }
 
   /**

@@ -57,19 +57,20 @@ export function heritageRelief(bodyId: string, lat: number, lon: number): number
 export function withHeritage(bodyId: string, ground: Ground): Ground {
   const on = heritageOn(bodyId);
   if (!on.length) return ground;
-  const levelled = on.filter((s) => s.data.level);
   const g0 = new Map<HeritageSite, number>();
   return (lat, lon) => {
     let g = ground(lat, lon);
-    for (const s of levelled) {
+    for (const s of on) {
       if (!s.close(lat, lon)) continue;
-      let b = g0.get(s);
-      if (b === undefined) g0.set(s, (b = ground(s.lat, s.lon)));
-      g = s.level(lat, lon, g, b);
+      let b = 0;
+      if (s.data.level) {
+        const c = g0.get(s);
+        if (c === undefined) g0.set(s, (b = ground(s.lat, s.lon)));
+        else b = c;
+      }
+      g = s.adjust(lat, lon, g, b);
     }
-    let h = 0;
-    for (const s of on) h += s.relief(lat, lon);
-    return g + h;
+    return g;
   };
 }
 
