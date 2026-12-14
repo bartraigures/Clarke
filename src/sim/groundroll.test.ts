@@ -67,7 +67,7 @@ describe('wings W3: on the ground', () => {
     expect(Math.abs(r.heading - 30)).toBeLessThan(0.1);
   });
 
-  it('a rolling take-off: Earth at sea level in a few hundred metres, Titan in a few tens; she climbs away', () => {
+  it('a rolling take-off: Earth at sea level in a few hundred metres, Titan in about a hundred; she climbs away', () => {
     const earth = takeOff('earth');
     const titan = takeOff('titan', 0.08); // a touch of throttle on Titan: full power there is 19 times her weight
     console.log(`take-off roll: Earth ${earth.roll.toFixed(0)} m at ${earth.liftV.toFixed(1)} m/s; Titan ${titan.roll.toFixed(1)} m at ${titan.liftV.toFixed(1)} m/s`);
@@ -75,7 +75,7 @@ describe('wings W3: on the ground', () => {
     expect(titan.climbed).toBe(true);
     expect(earth.roll).toBeGreaterThan(80);
     expect(earth.roll).toBeLessThan(700);
-    expect(titan.roll).toBeLessThan(80);
+    expect(titan.roll).toBeLessThan(150);
     expect(earth.c.touch).toBeNull(); // never touched down hard on the way
   });
 

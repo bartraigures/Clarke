@@ -90,14 +90,14 @@ export interface GearSpec {
  * centre of mass, mains 1.2 m behind it and 2.4 m out; wheels touching at
  * her gearHeight below it). Strike points from the model's skin: the nose
  * (6.7 m ahead), the trailing edge on the centre line (9.5 m behind, 0.3 m
- * up: about 19 deg of pitch on the mains), the wingtips (13 m out, 0.7 m up:
+ * up: about 19 deg of pitch on the mains; she rotates late, as tailless wings do, the mains being close behind her centre of mass), the wingtips (13 m out, 0.7 m up:
  * about 17 deg of bank), the belly's deepest point.
  */
 export const GIG_GEAR: GearSpec = {
   wheels: [
-    { name: 'nose', p: vec3(4.1, 0, -2.6), share: 0.7 / 4.8, steer: true, brake: false },
-    { name: 'left main', p: vec3(-0.7, 2.4, -2.6), share: (4.1 / 4.8) / 2, steer: false, brake: true },
-    { name: 'right main', p: vec3(-0.7, -2.4, -2.6), share: (4.1 / 4.8) / 2, steer: false, brake: true },
+    { name: 'nose', p: vec3(4.1, 0, -2.6), share: 1.2 / 5.3, steer: true, brake: false },
+    { name: 'left main', p: vec3(-1.2, 2.4, -2.6), share: (4.1 / 5.3) / 2, steer: false, brake: true },
+    { name: 'right main', p: vec3(-1.2, -2.4, -2.6), share: (4.1 / 5.3) / 2, steer: false, brake: true },
   ],
   sag: 0.1,
   zeta: 0.6,
@@ -119,7 +119,7 @@ export const GIG_GEAR: GearSpec = {
   ],
   skidSag: 0.05,
   skidMu: 0.5,
-  // Pitch: up to 1.5 deg short of her tail touching on the mains (tailStrike: about 18 deg; a flying wing comes in nose high, about 16 deg at 1.3 times the stall).
+  // Pitch: up to 1.5 deg short of her tail touching on the mains (tailStrike: about 19 deg; a flying wing comes in nose high, about 16 deg at 1.3 times the stall).
   rule: { sink: 3, side: 3, pitchMin: -2 * D, pitchMax: 16.7 * D, bank: 5 * D },
 };
 
