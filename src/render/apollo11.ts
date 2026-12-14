@@ -24,16 +24,17 @@
 // z up; sim/apollo11.ts siteFrameOn), placed by main.ts with surface.ts
 // pointFrame at the descent stage; the ground disc in its own frame at
 // DISC_CENTRE, a child of the terrain patch.
+//
+// The building of the site (the hardware job, the ground disc, the prints) is
+// now render/heritage.ts's, for every heritage site alike; the entry points
+// below (tranquilityJob, siteGroundJob, siteTable) call it for this site.
 import * as THREE from 'three/webgpu';
-import {
-  CRATERS, DISC_CENTRE, LM, OBJECTS, SITE_DISC, SOLE, blast, bootPrints, localIn, rotate, seat, siteLatLon, siteXY, trodden,
-  type LocalFrame, type Pose, type Print, type SiteObject,
-} from '../sim/apollo11';
+import { LM, SITE_DISC, SOLE, TRANQUILITY, rotate, siteXY, type Pose, type SiteObject } from '../sim/apollo11';
+import type { HeritageSite } from '../sim/heritage/site';
 import type { Ground } from '../sim/surface';
-import type { PatchShape } from '../sim/worldground';
-import { bake, bellMaterial, chamferBox, glass, revolve, rodMesh, surface } from './hullkit';
+import { bellMaterial, chamferBox, glass, revolve, rodMesh, surface } from './hullkit';
 import { solarMat } from './structkit';
-import { PRINT_TEX } from './grounddetail';
+import { DISC_STEP, RIM_BAND, buildSiteHardware, siteGroundJob as heritageGroundJob, siteHardwareJob, type SiteGround, type SiteHardware } from './heritage';
 
 const D = Math.PI / 180;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
@@ -573,7 +574,7 @@ export function groundOwnOf(p: Pose, groundZ: (x: number, y: number) => number):
 }
 
 /** The TV cable: from the MESA's foot to the camera, 30 m in loose loops on the ground (hardware frame). */
-export function buildCable(groundZ: (x: number, y: number) => number, from: THREE.Vector3, to: { x: number; y: number }): THREE.Mesh {
+export function buildCable(groundZ: (x: number, y: number) => number, from: THREE.Vector3, to: { x: number; y: number }, meander = 1.2, loop = true): THREE.Mesh {
   const k = materials();
   const pts: THREE.Vector3[] = [from.clone()];
   const start = { x: from.x + (to.x - from.x) * 0.04, y: from.y + (to.y - from.y) * 0.04 };
@@ -582,9 +583,9 @@ export function buildCable(groundZ: (x: number, y: number) => number, from: THRE
   for (let i = 0; i <= n; i++) {
     const t = i / n;
     // Meanders, and a loop near the LM where it caught a boot.
-    let off = 1.2 * Math.sin(t * Math.PI * 3.2) * Math.sin(t * Math.PI) + 0.5 * Math.sin(t * 23);
+    let off = meander * Math.sin(t * Math.PI * 3.2) * Math.sin(t * Math.PI) + (meander / 2.4) * Math.sin(t * 23);
     let along = 0;
-    if (t > 0.12 && t < 0.22) {
+    if (loop && t > 0.12 && t < 0.22) {
       const a = ((t - 0.12) / 0.1) * 2 * Math.PI;
       off += 0.6 * Math.sin(a);
       along = -0.6 * (1 - Math.cos(a)) / L;
@@ -593,261 +594,38 @@ export function buildCable(groundZ: (x: number, y: number) => number, from: THRE
     pts.push(V(x, y, groundZ(x, y) + 0.007));
   }
   const curve = new THREE.CatmullRomCurve3(pts);
-  const m = new THREE.Mesh(new THREE.TubeGeometry(curve, 240, 0.006, 5, false), k.cable);
-  m.name = 'tv-cable';
+  const m = new THREE.Mesh(new THREE.TubeGeometry(curve, Math.max(240, Math.round(Math.hypot(dx, dy) * 6)), 0.006, 5, false), k.cable);
+  m.name = 'cable';
   m.userData.uv = 'keep';
   return m;
 }
 
-export interface Tranquility {
-  /** The large pieces (hardware frame), merged per material. */
-  large: THREE.Group;
-  /** The small pieces, merged per material: drawn only from near by. */
-  small: THREE.Group;
-  /** Each object's pose, by id. */
-  poses: Map<string, Pose>;
-}
+export type Tranquility = SiteHardware;
 
 /** Build the site's hardware on its ground (sim/apollo11.ts siteFrameOn's groundZ). */
 export function buildTranquility(groundZ: (x: number, y: number) => number): Tranquility {
-  const job = tranquilityJob(groundZ);
-  let s = job.next();
-  while (!s.done) s = job.next();
-  return s.value;
+  return buildSiteHardware(TRANQUILITY, groundZ);
 }
 
 /** buildTranquility as a generator, a piece at a time (some 70 ms in all): spread it over frames. */
-export function* tranquilityJob(groundZ: (x: number, y: number) => number): Generator<void, Tranquility, void> {
-  const large = new THREE.Group(), small = new THREE.Group();
-  large.name = 'tranquility-base';
-  small.name = 'tranquility-small';
-  const poses = new Map<string, Pose>();
-  let lmPose: Pose | null = null;
-  for (const obj of OBJECTS) {
-    const p = seat(obj, groundZ, obj.kind === 'descent-stage' ? LM.padSink : 0);
-    poses.set(obj.id, p);
-    const m = buildObject(obj, groundOwnOf(p, groundZ));
-    pose(m, p);
-    (obj.small ? small : large).add(m);
-    if (obj.kind === 'descent-stage') lmPose = p;
-    yield;
-  }
-  // The cable, from the foot of the MESA table (own frame of the stage) to the TV tripod.
-  if (lmPose) {
-    const foot = V((BODY_A + BODY_H) / 2 + 0.75, -(BODY_A + BODY_H) / 2 - 0.75, 0.95);
-    const holder = new THREE.Object3D();
-    pose(holder, lmPose);
-    holder.updateMatrixWorld();
-    const from = foot.applyMatrix4(holder.matrixWorld);
-    const tv = OBJECTS.find((o) => o.kind === 'tv')!;
-    large.add(buildCable(groundZ, from, { x: tv.x - 0.15 * Math.sin(tv.heading * D), y: tv.y - 0.15 * Math.cos(tv.heading * D) }));
-  }
-  yield;
-  bake(large, 1);
-  yield;
-  bake(small, 1);
-  return { large, small, poses };
+export function tranquilityJob(groundZ: (x: number, y: number) => number): Generator<void, Tranquility, void> {
+  return siteHardwareJob(TRANQUILITY, groundZ);
 }
 
-// =====================================================================
-// The ground disc and the boot prints
-// =====================================================================
-
-export interface SiteGround {
-  /** The ground disc (its own frame at DISC_CENTRE), drawn with the terrain patch's material; the prints are its child. */
-  mesh: THREE.Mesh;
-  prints: THREE.Mesh;
-  /** Its frame. */
-  frame: LocalFrame;
-  /** Fit to a patch: its rim to the patch's drawn ground, its detail coordinates to the patch's detail frame. */
-  fit(shape: PatchShape, detail: { lat: number; lon: number; period: number }, R: number): void;
-}
+export type { SiteGround };
 
 /** Where the disc's rim begins to ease into the drawn patch, m from its centre. */
-export const RIM_EASE = 88;
-/** Ground spacing of the disc, m. */
-export const DISC_STEP = 1;
+export const RIM_EASE = SITE_DISC - RIM_BAND;
+export { DISC_STEP };
 
-/**
- * The ground disc and its prints, as a generator (the ground function is
- * asked for some 35,000 points: a few rows a frame). `ground` is the physics'
- * ground (with the craters).
- */
-export function* siteGroundJob(ground: Ground, material: THREE.Material, rowsPerYield = 3): Generator<void, SiteGround, void> {
-  const c = siteLatLon(DISC_CENTRE.x, DISC_CENTRE.y);
-  const frame: LocalFrame = { lat: c.lat, lon: c.lon, r: ground(c.lat, c.lon) };
-  const n = Math.ceil((SITE_DISC + 1.5) / DISC_STEP), W = 2 * n + 1;
-  const index = new Int32Array(W * W).fill(-1);
-  const lat: number[] = [], lon: number[] = [], gr: number[] = [], rr: number[] = [], sx: number[] = [], sy: number[] = [];
-  const pos: number[] = [];
-  for (let j = 0; j < W; j++) {
-    for (let i = 0; i < W; i++) {
-      const x = (i - n) * DISC_STEP, y = (j - n) * DISC_STEP;
-      const r = Math.hypot(x, y);
-      if (r > SITE_DISC + 1.5) continue;
-      const s = { x: DISC_CENTRE.x + x, y: DISC_CENTRE.y + y };
-      const ll = siteLatLon(s.x, s.y);
-      const g = ground(ll.lat, ll.lon);
-      index[j * W + i] = lat.length;
-      lat.push(ll.lat); lon.push(ll.lon); gr.push(g); rr.push(r); sx.push(s.x); sy.push(s.y);
-      pos.push(...localIn(frame, ll.lat, ll.lon, g));
-    }
-    if (j % rowsPerYield === rowsPerYield - 1) yield;
-  }
-  const count = lat.length;
-  yield;
-  const idx: number[] = [];
-  for (let j = 0; j + 1 < W; j++) for (let i = 0; i + 1 < W; i++) {
-    const a = index[j * W + i], b = index[j * W + i + 1], cc = index[(j + 1) * W + i], d = index[(j + 1) * W + i + 1];
-    if (a < 0 || b < 0 || cc < 0 || d < 0) continue;
-    idx.push(a, b, cc, d, cc, b);
-  }
-  // The ground's look: the blast zone's albedo and smoothing, the trodden ground darker.
-  const prints = bootPrints();
-  const grid = new Map<number, Print[]>();
-  const key = (x: number, y: number) => (Math.floor(x) + 4096) * 8192 + Math.floor(y) + 4096;
-  for (const p of prints) {
-    const kk = key(p.x, p.y);
-    let l = grid.get(kk);
-    if (!l) grid.set(kk, (l = []));
-    l.push(p);
-  }
-  const gnd = new Float32Array(count * 4);
-  for (let v = 0; v < count; v++) {
-    const near: Print[] = [];
-    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
-      const l = grid.get(key(sx[v] + dx, sy[v] + dy));
-      if (l) near.push(...l);
-    }
-    const trod = near.length ? trodden(sx[v], sy[v], near) : 0;
-    const b = blast(sx[v], sy[v]);
-    gnd[4 * v] = b.albedo * (1 - 0.1 * Math.min(1, trod / 2));
-    gnd[4 * v + 1] = 0;
-    gnd[4 * v + 2] = b.smooth;
-    gnd[4 * v + 3] = 2;
-    if (v % 1500 === 1499) yield;
-  }
-  const uvs = new Float32Array(count * 2);
-  for (let v = 0; v < count; v++) {
-    uvs[2 * v] = (lon[v] + 180) / 360;
-    uvs[2 * v + 1] = (lat[v] + 90) / 180;
-  }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-  geo.setAttribute('ground', new THREE.BufferAttribute(gnd, 4));
-  geo.setAttribute('detail', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
-  geo.setIndex(new THREE.BufferAttribute(new Uint32Array(idx), 1));
-  yield;
-  geo.computeVertexNormals();
-  geo.computeBoundingSphere();
-  const mesh = new THREE.Mesh(geo, material);
-  mesh.name = 'tranquility-ground';
-  mesh.frustumCulled = false;
-  yield;
-
-  // The prints: a quad each, 1.2 cm over the ground (a little more for each later one, so overlapping prints never fight).
-  const pp: number[] = [], pn: number[] = [], pu: number[] = [], pg: number[] = [], pll: number[] = [], pidx: number[] = [];
-  const L = PRINT_TEX.length, Wd = PRINT_TEX.width;
-  for (let i = 0; i < prints.length; i++) {
-    if (i % 100 === 99) yield;
-    const p = prints[i];
-    const h = p.heading * D, ax = Math.sin(h), ay = Math.cos(h), lx = -Math.cos(h), ly = Math.sin(h);
-    const lift = 0.012 + 0.0007 * (i % 12);
-    const base = pp.length / 3;
-    const head = ((((p.heading % 360) + 360) % 360) / 360) * 0.999;
-    for (const [a, b] of [[0, 0], [1, 0], [1, 1], [0, 1]]) {
-      const ex = p.x + ax * (a - 0.5) * L + lx * (b - 0.5) * Wd, ey = p.y + ay * (a - 0.5) * L + ly * (b - 0.5) * Wd;
-      const ll = siteLatLon(ex, ey), g = ground(ll.lat, ll.lon);
-      const q = localIn(frame, ll.lat, ll.lon, g + lift);
-      pp.push(...q);
-      pll.push(ll.lat, ll.lon);
-      pu.push((ll.lon + 180) / 360, (ll.lat + 90) / 180);
-      pg.push(a, b, 0.6, 3 + head);
-    }
-    // The ground's normal under it, from its corners' heights.
-    const P = (k: number) => V(pp[3 * (base + k)], pp[3 * (base + k) + 1], pp[3 * (base + k) + 2]);
-    const nrm = P(1).sub(P(0)).cross(P(3).sub(P(0))).normalize();
-    if (nrm.z < 0) nrm.negate();
-    for (let k = 0; k < 4; k++) pn.push(nrm.x, nrm.y, nrm.z);
-    // Wound counter-clockwise from above: (0,0) (1,0) (1,1) (0,1) run along then to the left.
-    pidx.push(base, base + 1, base + 2, base, base + 2, base + 3);
-  }
-  const pgeo = new THREE.BufferGeometry();
-  pgeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pp), 3));
-  pgeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(pn), 3));
-  pgeo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(pu), 2));
-  pgeo.setAttribute('ground', new THREE.BufferAttribute(new Float32Array(pg), 4));
-  pgeo.setAttribute('detail', new THREE.BufferAttribute(new Float32Array((pp.length / 3) * 2), 2));
-  pgeo.setIndex(new THREE.BufferAttribute(new Uint32Array(pidx), 1));
-  pgeo.computeBoundingSphere();
-  const printMesh = new THREE.Mesh(pgeo, material);
-  printMesh.name = 'tranquility-prints';
-  printMesh.frustumCulled = false;
-  mesh.add(printMesh);
-  yield;
-
-  const latA = Float64Array.from(lat), lonA = Float64Array.from(lon), grA = Float64Array.from(gr), rA = Float64Array.from(rr);
-  const pLL = Float64Array.from(pll);
-  return {
-    mesh, prints: printMesh, frame,
-    fit(shape, df, R) {
-      // The rim eases from the physics' ground into the patch as drawn (any level of it).
-      const P = geo.getAttribute('position') as THREE.BufferAttribute;
-      const arr = P.array as Float32Array;
-      for (let v = 0; v < count; v++) {
-        if (rA[v] <= RIM_EASE) continue;
-        const drawn = shape.radiusAt(latA[v], lonA[v]);
-        const t = Math.min(1, (rA[v] - RIM_EASE) / (SITE_DISC - RIM_EASE));
-        const k = t * t * (3 - 2 * t);
-        const g = Number.isFinite(drawn) ? grA[v] + (drawn - grA[v]) * k : grA[v];
-        const q = localIn(frame, latA[v], lonA[v], g);
-        arr[3 * v] = q[0]; arr[3 * v + 1] = q[1]; arr[3 * v + 2] = q[2];
-      }
-      P.needsUpdate = true;
-      geo.computeVertexNormals();
-      // Detail coordinates as the patch makes them (worldground.ts latticePatchJob): metres in the detail frame, less whole periods.
-      const la = df.lat * D, lo = df.lon * D;
-      const Ea = [-Math.sin(lo), Math.cos(lo), 0], Na = [-Math.sin(la) * Math.cos(lo), -Math.sin(la) * Math.sin(lo), Math.cos(la)];
-      const A = [Math.cos(la) * Math.cos(lo) * R, Math.cos(la) * Math.sin(lo) * R, Math.sin(la) * R];
-      const cl0 = Math.cos(shape.lat * D);
-      const C = [cl0 * Math.cos(shape.lon * D) * R - A[0], cl0 * Math.sin(shape.lon * D) * R - A[1], Math.sin(shape.lat * D) * R - A[2]];
-      const off = [
-        Math.round((C[0] * Ea[0] + C[1] * Ea[1] + C[2] * Ea[2]) / df.period) * df.period,
-        Math.round((C[0] * Na[0] + C[1] * Na[1] + C[2] * Na[2]) / df.period) * df.period,
-      ];
-      const det = (la2: number, lo2: number, out: Float32Array, o: number) => {
-        const c2 = Math.cos(la2 * D);
-        const bx = c2 * Math.cos(lo2 * D) * R - A[0], by = c2 * Math.sin(lo2 * D) * R - A[1], bz = Math.sin(la2 * D) * R - A[2];
-        out[o] = bx * Ea[0] + by * Ea[1] + bz * Ea[2] - off[0];
-        out[o + 1] = bx * Na[0] + by * Na[1] + bz * Na[2] - off[1];
-      };
-      const dA = geo.getAttribute('detail') as THREE.BufferAttribute, dArr = dA.array as Float32Array;
-      for (let v = 0; v < count; v++) det(latA[v], lonA[v], dArr, 2 * v);
-      dA.needsUpdate = true;
-      const pA = pgeo.getAttribute('detail') as THREE.BufferAttribute, pArr = pA.array as Float32Array;
-      for (let v = 0; v < pLL.length / 2; v++) det(pLL[2 * v], pLL[2 * v + 1], pArr, 2 * v);
-      pA.needsUpdate = true;
-      // The globe uv, unwrapped about the patch's centre as the patch's are.
-      const uc = (shape.lon + 180) / 360;
-      const uA = geo.getAttribute('uv') as THREE.BufferAttribute, uArr = uA.array as Float32Array;
-      for (let v = 0; v < count; v++) { const u = (lonA[v] + 180) / 360; uArr[2 * v] = u - Math.round(u - uc); }
-      uA.needsUpdate = true;
-    },
-  };
+/** Tranquility Base's ground disc and its prints, as a generator (render/heritage.ts siteGroundJob). */
+export function siteGroundJob(ground: Ground, material: THREE.Material, rowsPerYield = 3): Generator<void, SiteGround, void> {
+  return heritageGroundJob(TRANQUILITY, 0, ground, material, rowsPerYield);
 }
 
-/** Where the site's things are, for space.apollo.info: each object and crater with its offset and latitude, longitude. */
-export function siteTable() {
-  const rows = OBJECTS.map((o) => {
-    const ll = siteLatLon(o.x, o.y);
-    return { id: o.id, name: o.name, east: +o.x.toFixed(2), north: +o.y.toFixed(2), range: +Math.hypot(o.x, o.y).toFixed(1), lat: +ll.lat.toFixed(6), lon: +ll.lon.toFixed(6), source: o.source };
-  });
-  for (const c of CRATERS) {
-    const ll = siteLatLon(c.x, c.y);
-    rows.push({ id: c.name.toLowerCase().replace(/[^a-z]+/g, '-').replace(/-$/, ''), name: `${c.name}, ${(2 * c.radius).toFixed(0)} m across, ${c.depth} m deep`, east: c.x, north: c.y, range: +Math.hypot(c.x, c.y).toFixed(1), lat: +ll.lat.toFixed(6), lon: +ll.lon.toFixed(6), source: 'ALSJ / traverse map (see sim/apollo11.ts)' });
-  }
-  return rows;
+/** Where a site's things are, for space.apollo.info: each object and crater with its offset and latitude, longitude. */
+export function siteTable(site: HeritageSite = TRANQUILITY) {
+  return site.table();
 }
 
 export { SOLE, siteXY };

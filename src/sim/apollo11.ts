@@ -89,14 +89,23 @@
 //   Nothing is refused (owner, 2026-12-14): the landing autopilot warns when
 //   it is given an aim within KEEP_OUT of the descent stage (heritageCaution),
 //   and the landing display warns inside it (heritageNear).
-import { enu, fixedDir, offsetLatLon, rangeBearing, type Ground } from './surface';
+//
+// THE FRAMEWORK
+//   This is one heritage site among several (sim/heritage/: types.ts the
+//   SiteData interface, site.ts the maths, index.ts the list). The data is
+//   exported as APOLLO11 (a SiteData); the names below (EAGLE, siteLatLon,
+//   heritageCaution, ...) are kept for this site alone, as before. The game
+//   itself uses sim/heritage/index.ts, which works over every site.
+import { rangeBearing, type Ground } from './surface';
+import { D, LM, LM_CONTACTS, MESA_FOOT, MOON_R, box4, craterHeight, out, rotate } from './heritage/geom';
+import { HeritageSite, SOLE, blast, localIn, seat, slopeAt, trodden as troddenOn, type LocalFrame, type Pose, type Print } from './heritage/site';
+import type { CraterData, SiteData, SiteObjectData, TrampleData, WalkData } from './heritage/types';
 
-const D = Math.PI / 180;
+export { LM, MOON_R, craterHeight, out, rotate, SOLE, blast, localIn, seat, slopeAt, box4 };
+export type { LocalFrame, Pose, Print };
 
 /** The descent stage of Eagle (LROC / Wagner et al. 2017). */
 export const EAGLE = { lat: 0.67416, lon: 23.47314 } as const;
-/** The Moon's mean radius as the game has it (sol.ts), m. */
-export const MOON_R = 1737400;
 /** The site's ground radius (LROC elevation -1926 m), for turning offsets into latitude and longitude. */
 export const R_SITE = MOON_R - 1926;
 /** Bearing of the LM's +Z axis (forward hatch, ladder, the leg without a probe), deg. */
@@ -106,225 +115,37 @@ export const KEEP_OUT = 2000;
 /** Name for messages. */
 export const SITE_NAME = 'Tranquility Base';
 
-/** The disc of ground drawn finely (render/apollo11.ts) and kept clear of generated rocks: centre (x, y) and radius, m. */
+/** The disc of ground drawn finely (render/heritage.ts) and kept clear of generated rocks: centre (x, y) and radius, m. */
 export const DISC_CENTRE = { x: 20, y: -4 } as const;
 export const SITE_DISC = 100;
 
-// ---------- frame ----------
-
-/** Latitude and longitude of a site offset (x east, y north, m). */
-export function siteLatLon(x: number, y: number): { lat: number; lon: number } {
-  return offsetLatLon(EAGLE.lat, EAGLE.lon, x, y, R_SITE);
-}
-
-/** The site offset of a latitude and longitude (the exact inverse of siteLatLon). */
-export function siteXY(lat: number, lon: number): { x: number; y: number } {
-  const f = enu(EAGLE.lat, EAGLE.lon), d = fixedDir(lat, lon);
-  const c = d.x * f.up.x + d.y * f.up.y + d.z * f.up.z;
-  const t = R_SITE / c;
-  return { x: t * (d.x * f.east.x + d.y * f.east.y + d.z * f.east.z), y: t * (d.x * f.north.x + d.y * f.north.y + d.z * f.north.z) };
-}
-
-/** A local frame on the Moon: east, north, up at (lat, lon), origin at radius r. */
-export interface LocalFrame {
-  lat: number;
-  lon: number;
-  r: number;
-}
-
-/** A body-fixed point (lat, lon, radius) in a local frame's axes, m (as surface.ts pointFrame places a model). */
-export function localIn(f: LocalFrame, lat: number, lon: number, radius: number): [number, number, number] {
-  const a = enu(f.lat, f.lon), d = fixedDir(lat, lon);
-  const px = d.x * radius - a.up.x * f.r, py = d.y * radius - a.up.y * f.r, pz = d.z * radius - a.up.z * f.r;
-  return [
-    px * a.east.x + py * a.east.y + pz * a.east.z,
-    px * a.north.x + py * a.north.y + pz * a.north.z,
-    px * a.up.x + py * a.up.y + pz * a.up.z,
-  ];
-}
-
-/**
- * The hardware's frame: east, north, up at the descent stage, origin on the
- * ground under its centre. `groundZ(x, y)` is the ground's height in it at
- * local (x, y) (taken along the radial through the tangent-plane point).
- */
-export function siteFrameOn(ground: Ground): { frame: LocalFrame; groundZ: (x: number, y: number) => number } {
-  const r0 = ground(EAGLE.lat, EAGLE.lon);
-  const frame: LocalFrame = { lat: EAGLE.lat, lon: EAGLE.lon, r: r0 };
-  const groundZ = (x: number, y: number) => {
-    const ll = offsetLatLon(EAGLE.lat, EAGLE.lon, x, y, r0);
-    return localIn(frame, ll.lat, ll.lon, ground(ll.lat, ll.lon))[2];
-  };
-  return { frame, groundZ };
-}
-
 // ---------- the ground: craters ----------
 
-export interface Crater {
-  name: string;
-  x: number;
-  y: number;
-  /** Rim radius, m. */
-  radius: number;
-  /** Floor below the surrounding ground, m. */
-  depth: number;
-  /** Rim crest above it, m. */
-  rim: number;
-}
-
-export const LITTLE_WEST: Crater = { name: 'Little West', x: 60, y: -3, radius: 16.5, depth: 4.0, rim: 0.7 };
+export type Crater = CraterData;
+const CRATER_SOURCE = 'ALSJ / traverse map (see sim/apollo11.ts)';
+export const LITTLE_WEST: Crater = { name: 'Little West', x: 60, y: -3, radius: 16.5, depth: 4.0, rim: 0.7, source: CRATER_SOURCE };
 export const CRATERS: readonly Crater[] = [
   LITTLE_WEST,
-  { name: 'Double Crater (east bowl)', x: -17.6, y: -1.0, radius: 3.5, depth: 0.7, rim: 0.15 },
-  { name: 'Double Crater (north bowl)', x: -18.6, y: 4.0, radius: 3.0, depth: 0.55, rim: 0.12 },
+  { name: 'Double Crater (east bowl)', x: -17.6, y: -1.0, radius: 3.5, depth: 0.7, rim: 0.15, source: CRATER_SOURCE },
+  { name: 'Double Crater (north bowl)', x: -18.6, y: 4.0, radius: 3.0, depth: 0.55, rim: 0.12, source: CRATER_SOURCE },
 ];
-
-const smoothstep = (a: number, b: number, x: number) => {
-  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
-  return t * t * (3 - 2 * t);
-};
-
-/** Height of a crater's relief at distance r from its centre, m: a parabolic bowl to a sharp rim, the ejecta falling away outside, nothing past 2.6 radii. */
-export function craterHeight(c: Crater, r: number): number {
-  const x = r / c.radius;
-  if (x < 1) return -c.depth + (c.depth + c.rim) * x * x;
-  if (x >= 2.6) return 0;
-  return c.rim * Math.exp(-2.2 * (x - 1)) * (1 - smoothstep(1.8, 2.6, x));
-}
-
-/** How far round the site the relief reaches, deg (a quick rejection for the physics). */
-const RELIEF_REACH = (100 + 2.6 * LITTLE_WEST.radius) / R_SITE / D * 1.5;
-
-/** The site's craters at (lat, lon), m to add to the ground radius (0 away from them). */
-export function siteRelief(lat: number, lon: number): number {
-  if (Math.abs(lat - EAGLE.lat) > RELIEF_REACH || Math.abs(lon - EAGLE.lon) > RELIEF_REACH) return 0;
-  const p = siteXY(lat, lon);
-  let h = 0;
-  for (const c of CRATERS) {
-    const r = Math.hypot(p.x - c.x, p.y - c.y);
-    if (r < 2.6 * c.radius) h += craterHeight(c, r);
-  }
-  return h;
-}
-
-/** A ground with the site's craters pressed in (the Moon's; any other body's is returned as it is). */
-export function withSite(bodyId: string, ground: Ground): Ground {
-  if (bodyId !== 'moon') return ground;
-  return (lat, lon) => ground(lat, lon) + siteRelief(lat, lon);
-}
-
-/** Inside the finely drawn disc (generated rocks are kept out of it: they would sit on the lattice, not on the craters). */
-export function inSiteDisc(bodyId: string, lat: number, lon: number, margin = 0): boolean {
-  if (bodyId !== 'moon') return false;
-  if (Math.abs(lat - EAGLE.lat) > RELIEF_REACH * 3 || Math.abs(lon - EAGLE.lon) > RELIEF_REACH * 3) return false;
-  const p = siteXY(lat, lon);
-  return Math.hypot(p.x - DISC_CENTRE.x, p.y - DISC_CENTRE.y) < SITE_DISC + margin;
-}
-
-// ---------- protection ----------
-
-/** Range and bearing from the descent stage, m and deg. */
-export const fromEagle = (lat: number, lon: number) => rangeBearing(EAGLE.lat, EAGLE.lon, lat, lon, R_SITE);
-
-/** The warning for a landing aimed within KEEP_OUT of the descent stage (the autopilot still flies it), or null. */
-export function heritageCaution(bodyId: string, lat: number, lon: number): string | null {
-  if (bodyId !== 'moon') return null;
-  const { range } = fromEagle(lat, lon);
-  if (range >= KEEP_OUT) return null;
-  return `Warning: landing ${range < 1000 ? `${range.toFixed(0)} m` : `${(range / 1000).toFixed(2)} km`} from Eagle's descent stage, inside ${SITE_NAME}'s ` +
-    `${KEEP_OUT / 1000} km heritage zone. Her blast will scour the site, and she can come down on the hardware.`;
-}
-
-/** Near the site (within the keep-out): range and bearing to the descent stage, for the landing display. */
-export function heritageNear(bodyId: string, lat: number, lon: number): { range: number; bearing: number } | null {
-  if (bodyId !== 'moon') return null;
-  if (Math.abs(lat - EAGLE.lat) > 1 || Math.abs(lon - EAGLE.lon) > 1) return null;
-  const { range, bearing } = fromEagle(lat, lon);
-  if (range >= KEEP_OUT) return null;
-  // Bearing from her to the descent stage.
-  return { range, bearing: (bearing + 180) % 360 };
-}
-
-/** Touching down on the hardware itself: the descent stage (her feet span about 16 m). */
-export function heritageObstacle(bodyId: string, lat: number, lon: number): string | null {
-  if (bodyId !== 'moon') return null;
-  if (Math.abs(lat - EAGLE.lat) > 0.01 || Math.abs(lon - EAGLE.lon) > 0.01) return null;
-  return fromEagle(lat, lon).range < 12 ? "Eagle's descent stage" : null;
-}
-
-// ---------- the descent stage ----------
-
-/** Figures of the descent stage (LM-5), m. Apollo news reference / LM fact sheets: 4.22 m across the body, 3.23 m tall, 9.45 m over the footpads. */
-export const LM = {
-  /** Footpad centres from the vertical axis. */
-  padRadius: 4.25,
-  /** Footpad diameter (37 in). */
-  padDiameter: 0.94,
-  /** How far the pads pressed into the regolith (Apollo 11: 1 to 3 in). */
-  padSink: 0.03,
-  /** Body: across the flats, its bottom and top deck above the ground. */
-  bodyAcross: 4.22,
-  bodyBottom: 1.45,
-  deck: 3.15,
-  /** Descent engine nozzle exit: height above ground and diameter (54 in). */
-  nozzleExit: 0.55,
-  nozzleDiameter: 1.37,
-  /** Lunar-surface sensing probes (68 in) on the -Z, +Y and -Y legs; none on +Z, so the crew could not trip on it. */
-  probeLength: 1.73,
-  probeLegs: ['-Z', '+Y', '-Y'] as const,
-};
-
-/** The four legs: name and bearing. */
-export function legBearings(): { leg: '+Z' | '-Z' | '+Y' | '-Y'; bearing: number }[] {
-  const f = FORWARD_BEARING;
-  return [
-    { leg: '+Z', bearing: f },
-    { leg: '+Y', bearing: (f + 90) % 360 },
-    { leg: '-Z', bearing: (f + 180) % 360 },
-    { leg: '-Y', bearing: (f + 270) % 360 },
-  ];
-}
-
-/** A point `range` m out at `bearing` from (x, y). */
-export function out(bearing: number, range: number, x = 0, y = 0): { x: number; y: number } {
-  return { x: x + range * Math.sin(bearing * D), y: y + range * Math.cos(bearing * D) };
-}
-
-/** Footpad centres. */
-export const footpads = () => legBearings().map((l) => ({ leg: l.leg, ...out(l.bearing, LM.padRadius) }));
 
 // ---------- the objects ----------
 
 export type ObjectKind =
   | 'descent-stage' | 'flag' | 'psep' | 'lrrr' | 'tv' | 'plss' | 'overshoe' | 'bag' | 'armrest' | 'packet' | 'alscc' | 'swc-staff' | 'scrap';
 
-export interface SiteObject {
-  id: string;
-  name: string;
+export interface SiteObject extends SiteObjectData {
   kind: ObjectKind;
-  /** Where it stands, m east and north of the descent stage's centre. */
-  x: number;
-  y: number;
-  /** Which way it faces (its own +x), bearing, deg. */
-  heading: number;
-  /** Points it rests on, m in its own frame (x forward along `heading`, y to its left), at its foot level. */
-  contacts: [number, number][];
-  /** Lies on its side, tipped over or folded: the renderer's hint. */
-  lying?: boolean;
-  /** Small things are drawn only from near by. */
-  small?: boolean;
-  source: string;
 }
 
-const box4 = (a: number, b: number): [number, number][] => [[-a, -b], [a, -b], [a, b], [-a, b]];
-
-const flagBase = out(308.7, 10.7);
 /** The site's hardware and everything left there. */
+const flagBase = out(308.7, 10.7);
 export const OBJECTS: readonly SiteObject[] = [
   {
     id: 'descent-stage', name: "Eagle's descent stage", kind: 'descent-stage', x: 0, y: 0, heading: FORWARD_BEARING,
     // Its pads, in its own frame (x along +Z, y to its left = -Y).
-    contacts: [[LM.padRadius, 0], [0, -LM.padRadius], [-LM.padRadius, 0], [0, LM.padRadius]],
+    contacts: LM_CONTACTS, sink: LM.padSink, obstacle: 12,
     source: 'LROC 2016 coordinates (Wagner et al. 2017): 0.67416 N, 23.47314 E; yaw from ALSJ photogrammetry (13.3 deg)',
   },
   {
@@ -385,98 +206,11 @@ export const OBJECTS: readonly SiteObject[] = [
   })),
 ];
 
-export const objectById = (id: string) => OBJECTS.find((o) => o.id === id);
-
-/** A pose on the ground: origin (local frame), heading, and up (the normal of the plane through its contacts). */
-export interface Pose {
-  x: number;
-  y: number;
-  z: number;
-  heading: number;
-  up: [number, number, number];
-  /** Contacts in the local frame, where the pose puts them. */
-  contacts: [number, number, number][];
-}
-
-/** A contact's offset in local (east, north) for an object's heading. */
-export function rotate(heading: number, cx: number, cy: number): [number, number] {
-  // Own x along the heading (east sin h, north cos h); own y to its left.
-  const s = Math.sin(heading * D), c = Math.cos(heading * D);
-  return [cx * s - cy * c, cx * c + cy * s];
-}
-
-/** The ground's slope (dz/dx, dz/dy) at (x, y), over 0.3 m either way. */
-export function slopeAt(groundZ: (x: number, y: number) => number, x: number, y: number, s = 0.3): [number, number] {
-  return [(groundZ(x + s, y) - groundZ(x - s, y)) / (2 * s), (groundZ(x, y + s) - groundZ(x, y - s)) / (2 * s)];
-}
-
-/**
- * Set an object on the ground: its contacts meet it (least-squares plane
- * through the ground under them; one contact: the ground's own slope), less
- * `sink` (feet pressed in).
- */
-export function seat(obj: SiteObject, groundZ: (x: number, y: number) => number, sink = 0): Pose {
-  const pts = obj.contacts.map(([cx, cy]) => {
-    const [dx, dy] = rotate(obj.heading, cx, cy);
-    return [obj.x + dx, obj.y + dy, groundZ(obj.x + dx, obj.y + dy)] as [number, number, number];
-  });
-  let b = 0, c = 0, a: number;
-  if (pts.length >= 3) {
-    // z = a + b (x - x0) + c (y - y0), least squares.
-    let sxx = 0, sxy = 0, syy = 0, sxz = 0, syz = 0, mz = 0;
-    for (const p of pts) mz += p[2];
-    mz /= pts.length;
-    const mx = pts.reduce((s, p) => s + p[0], 0) / pts.length, my = pts.reduce((s, p) => s + p[1], 0) / pts.length;
-    for (const p of pts) {
-      const dx = p[0] - mx, dy = p[1] - my, dz = p[2] - mz;
-      sxx += dx * dx; sxy += dx * dy; syy += dy * dy; sxz += dx * dz; syz += dy * dz;
-    }
-    const det = sxx * syy - sxy * sxy;
-    if (det > 1e-6 * (sxx + syy) ** 2) {
-      b = (sxz * syy - syz * sxy) / det;
-      c = (syz * sxx - sxz * sxy) / det;
-    } else {
-      // Contacts in a line (a staff lying down): the ground's own slope, the height through them.
-      [b, c] = slopeAt(groundZ, mx, my);
-    }
-    a = mz + b * (obj.x - mx) + c * (obj.y - my);
-  } else {
-    [b, c] = slopeAt(groundZ, obj.x, obj.y);
-    a = groundZ(obj.x, obj.y);
-  }
-  const n = Math.hypot(b, c, 1);
-  const z = a - sink;
-  return {
-    x: obj.x, y: obj.y, z, heading: obj.heading, up: [-b / n, -c / n, 1 / n],
-    contacts: pts.map((p) => [p[0], p[1], z + b * (p[0] - obj.x) + c * (p[1] - obj.y)]),
-  };
-}
 
 // ---------- boot prints ----------
 
-export interface Print {
-  x: number;
-  y: number;
-  /** Toe direction, bearing, deg. */
-  heading: number;
-}
-
-/** A boot print's size: the overshoe sole, 33 by 15 cm (ALSJ photogrammetry). */
-export const SOLE = { length: 0.33, width: 0.15 };
-
-function rng(seed: number) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = s;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
 /** Places along which they walked (polylines, m), with their stride (m between successive prints) and passes. */
-export const WALKS: readonly { name: string; path: [number, number][]; stride: number; passes: number }[] = [
+export const WALKS: readonly WalkData[] = [
   { name: 'ladder to the TV camera (carrying it out, and back)', path: [[-5.0, -0.6], [-6.5, 4], [-9, 10], [-12.0, 18.4]], stride: 0.75, passes: 3 },
   { name: 'ladder to the flag', path: [[-4.8, 0.4], [-6.8, 4.2], [-8.0, 6.3]], stride: 0.7, passes: 3 },
   { name: 'MESA to the solar wind staff', path: [[-2.6, 3.0], [0.4, 6.0], [3.2, 8.1]], stride: 0.7, passes: 2 },
@@ -490,7 +224,7 @@ export const WALKS: readonly { name: string; path: [number, number][]; stride: n
 ];
 
 /** Ground worked over, prints in all directions: centre, radius, how many. */
-export const TRAMPLED: readonly { name: string; x: number; y: number; r: number; n: number }[] = [
+export const TRAMPLED: readonly TrampleData[] = [
   { name: 'foot of the ladder', x: -5.4, y: -1.0, r: 2.4, n: 170 },
   { name: 'at the MESA (TV, bulk sample)', x: -3.6, y: 2.4, r: 2.2, n: 140 },
   { name: 'the contingency sample', x: -7.2, y: -3.0, r: 1.2, n: 25 },
@@ -507,73 +241,84 @@ export const TRAMPLED: readonly { name: string; x: number; y: number; r: number;
   { name: 'the bootprint photographs, north of the LM', x: -2.5, y: 7.6, r: 1.0, n: 18 },
 ];
 
-let printsMemo: Print[] | null = null;
+
+/** The views space.apollo.view knows here (besides one per object): eye (m east, north; height over the ground), and what to look at. */
+const VIEWS = (() => {
+  const v: NonNullable<SiteData['views']> = {};
+  const lad = out(FORWARD_BEARING, LM.padRadius);
+  v.eagle = { eye: [-11, -9, 1.7], look: [0, 0, 1.8], what: "Eagle's descent stage from the south-west" };
+  v.descent = v.eagle;
+  v['eagle-east'] = { eye: [12, 6, 1.7], look: [0, 0, 1.8], what: 'the descent stage from the east (the engine bell, the SEQ bay)' };
+  v.ladder = { eye: [lad.x * 1.9, lad.y * 1.9 - 0.6, 1.6], look: [lad.x * 0.72, lad.y * 0.72, 1.5], what: 'the ladder, the blank plate on its strut, the porch' };
+  v.plaque = { eye: [lad.x * 1.45, lad.y * 1.45, 1.55], look: [lad.x * 0.73, lad.y * 0.73, 1.55], what: 'the blank plate on the ladder strut' };
+  v.mesa = { eye: [-7, 6, 1.6], look: [-2, 1.2, 1.2], what: 'the lowered MESA, the TV cable leaving it' };
+  v.experiments = { eye: [-12, -34, 2.2], look: [-3, -26, 0.3], what: 'the seismometer and the retroreflector' };
+  v['little-west'] = { eye: [LITTLE_WEST.x - LITTLE_WEST.radius - 3, LITTLE_WEST.y - 4, 1.7], look: [LITTLE_WEST.x + 4, LITTLE_WEST.y, -2.5], what: 'Little West crater from its west rim, where Armstrong stood' };
+  v.run = { eye: [-9, -25, 1.6], look: [30, -10, 0], what: "Armstrong's run east from the LRRR towards Little West" };
+  v.prints = { eye: [-7.4, -3.4, 1.1], look: [-5.4, -1.0, 0], what: 'boot prints at the foot of the ladder' };
+  v.bootprints = v.prints;
+  v['prints-run'] = { eye: [8, -19, 1.1], look: [12, -15.5, 0], what: "the prints of Armstrong's run" };
+  v.jettison = { eye: [-11.5, -5, 1.5], look: [-7.5, -1.5, 0.1], what: 'the PLSS backpacks, overshoes, bags and armrests in front of the ladder' };
+  v.blast = { eye: [-25, 18, 6], look: [0, 0, 0.5], what: 'the blast zone round the descent stage, from above' };
+  v.overview = { eye: [-45, -55, 14], look: [15, -5, 0], what: 'the whole site from the south-west, 14 m up' };
+  return v;
+})();
+
+/** Tranquility Base as a heritage site (sim/heritage/types.ts). */
+export const APOLLO11: SiteData = {
+  id: 'apollo11',
+  name: SITE_NAME,
+  mission: 'Apollo 11',
+  centreName: "Eagle's descent stage",
+  body: 'moon',
+  anchor: { ...EAGLE, elevation: -1926, source: 'LROC 2016 coordinates (Wagner et al. 2017): 0.67416 N, 23.47314 E, -1926 m, +-0.3 m' },
+  forwardBearing: FORWARD_BEARING,
+  forwardSource: 'ALSJ Apollo 11 photogrammetry: LM rotated 13.3 deg counterclockwise from due west',
+  keepOut: KEEP_OUT,
+  discs: [{ name: 'Tranquility Base', x: DISC_CENTRE.x, y: DISC_CENTRE.y, radius: SITE_DISC }],
+  objects: OBJECTS as SiteObjectData[],
+  craters: CRATERS as CraterData[],
+  walks: WALKS as WalkData[],
+  trampled: TRAMPLED as TrampleData[],
+  cables: [{ name: 'TV cable', from: { object: 'descent-stage', own: MESA_FOOT }, to: { object: 'tv', back: 0.15 } }],
+  printClear: [{ x: 0.3, y: -28.5, r: 0.45 }, { x: -6.4, y: -24, r: 0.4 }],
+  printSeed: 0xa11,
+  views: VIEWS,
+  sources: [
+    'LROC "Spacecraft related coordinates, 2016 update"; Wagner et al., Icarus 283 (2017) 92-103',
+    'Apollo Lunar Surface Journal: Apollo 11 photogrammetry, landing-site coordinates (laser ranging), traverse map',
+  ],
+};
+
+/** The worked-out site (sim/heritage/site.ts). */
+export const TRANQUILITY = new HeritageSite(APOLLO11);
+
+// ---------- this site's names, as before ----------
+
+export const siteLatLon = (x: number, y: number) => TRANQUILITY.latLon(x, y);
+export const siteXY = (lat: number, lon: number) => TRANQUILITY.xy(lat, lon);
+export const siteFrameOn = (ground: Ground) => TRANQUILITY.frameOn(ground);
+export const siteRelief = (lat: number, lon: number) => TRANQUILITY.relief(lat, lon);
+/** A ground with the site's craters pressed in (the Moon's; any other body's is returned as it is). */
+export function withSite(bodyId: string, ground: Ground): Ground {
+  if (bodyId !== 'moon') return ground;
+  return (lat, lon) => ground(lat, lon) + siteRelief(lat, lon);
+}
+/** Inside the finely drawn disc (generated rocks are kept out of it: they would sit on the lattice, not on the craters). */
+export const inSiteDisc = (bodyId: string, lat: number, lon: number, margin = 0) => bodyId === 'moon' && TRANQUILITY.discAt(lat, lon, margin) >= 0;
+/** Range and bearing from the descent stage, m and deg. */
+export const fromEagle = (lat: number, lon: number) => rangeBearing(EAGLE.lat, EAGLE.lon, lat, lon, R_SITE);
+/** The warning for a landing aimed within KEEP_OUT of the descent stage (the autopilot still flies it), or null. */
+export const heritageCaution = (bodyId: string, lat: number, lon: number) => (bodyId === 'moon' ? TRANQUILITY.caution(lat, lon) : null);
+/** Near the site (within the keep-out): range and bearing to the descent stage, for the landing display. */
+export const heritageNear = (bodyId: string, lat: number, lon: number) => (bodyId === 'moon' ? TRANQUILITY.near(lat, lon) : null);
+/** Touching down on the hardware itself: the descent stage (her feet span about 16 m). */
+export const heritageObstacle = (bodyId: string, lat: number, lon: number) => (bodyId === 'moon' ? TRANQUILITY.obstacle(lat, lon) : null);
+export const legBearings = () => TRANQUILITY.legBearings();
+export const footpads = () => TRANQUILITY.footpads();
+export const objectById = (id: string) => OBJECTS.find((o) => o.id === id);
 /** Every boot print, from the walks and the trampled ground (seeded: always the same). */
-export function bootPrints(): Print[] {
-  if (printsMemo) return printsMemo;
-  const out: Print[] = [];
-  const rnd = rng(0xa11);
-  for (const w of WALKS) {
-    for (let pass = 0; pass < w.passes; pass++) {
-      const back = pass % 2 === 1;
-      const pts = back ? [...w.path].reverse() : w.path;
-      // Each pass a little to one side of the last.
-      const shift = (pass - (w.passes - 1) / 2) * 0.45 + (rnd() - 0.5) * 0.2;
-      let carry: number = rnd() * w.stride, foot = 0;
-      for (let k = 0; k + 1 < pts.length; k++) {
-        const [x0, y0] = pts[k], [x1, y1] = pts[k + 1];
-        const L = Math.hypot(x1 - x0, y1 - y0);
-        const ux = (x1 - x0) / L, uy = (y1 - y0) / L;
-        const heading = Math.atan2(ux, uy) / D;
-        let s = carry;
-        for (; s < L; s += w.stride) {
-          // Left and right feet either side of the line (side > 0: to the right of the way walked).
-          const side = (foot++ % 2 ? 1 : -1) * 0.12 + shift;
-          out.push({
-            x: x0 + ux * s + uy * side + (rnd() - 0.5) * 0.06,
-            y: y0 + uy * s - ux * side + (rnd() - 0.5) * 0.06,
-            heading: heading + (rnd() - 0.5) * 14,
-          });
-        }
-        carry = s - L;
-      }
-    }
-  }
-  for (const a of TRAMPLED) {
-    for (let k = 0; k < a.n; k++) {
-      const r = a.r * Math.sqrt(rnd()), t = rnd() * 2 * Math.PI;
-      out.push({ x: a.x + r * Math.cos(t), y: a.y + r * Math.sin(t), heading: rnd() * 360 });
-    }
-  }
-  // None under the descent stage's footpads, inside its body's shadow on the ground, or in the experiments' own feet.
-  const pads = footpads();
-  return (printsMemo = out.filter((p) =>
-    Math.hypot(p.x, p.y) > 1.9 && pads.every((q) => Math.hypot(p.x - q.x, p.y - q.y) > 0.65) &&
-    Math.hypot(p.x - 0.3, p.y + 28.5) > 0.45 && Math.hypot(p.x + 6.4, p.y + 24) > 0.4));
-}
-
+export const bootPrints = () => TRANQUILITY.bootPrints();
 /** How trodden the ground is at (x, y): about the number of prints within half a metre. */
-export function trodden(x: number, y: number, prints: readonly Print[] = bootPrints()): number {
-  let s = 0;
-  for (const p of prints) {
-    const dx = p.x - x, dy = p.y - y, d2 = dx * dx + dy * dy;
-    if (d2 < 1.2) s += Math.exp(-d2 / (2 * 0.3 * 0.3));
-  }
-  return s;
-}
-
-/**
- * The descent engine's mark on the ground at (x, y): `albedo` a factor on
- * the ground's brightness (the blast zone round a landing site is brighter:
- * the fine dust scoured off, LROC), `smooth` 0..1 how much of the small
- * relief was blown flat.
- */
-export function blast(x: number, y: number): { albedo: number; smooth: number } {
-  const r = Math.hypot(x, y);
-  // Radial streaks: the exhaust spread along the ground in rays.
-  const a = Math.atan2(y, x);
-  const streak = 0.5 * Math.sin(a * 23 + 1.3) + 0.3 * Math.sin(a * 57 + 0.4) + 0.2 * Math.sin(a * 131 + 2.2);
-  const halo = smoothstep(2, 10, r) * (1 - smoothstep(30, 90, r));
-  const albedo = 1 + 0.09 * halo * (1 + 0.35 * streak) - 0.04 * (1 - smoothstep(1.5, 5, r));
-  return { albedo, smooth: 0.8 * (1 - smoothstep(6, 35, r)) };
-}
+export const trodden = (x: number, y: number, prints: readonly Print[] = bootPrints()) => troddenOn(x, y, prints);
+void D;
