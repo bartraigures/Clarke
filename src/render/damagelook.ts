@@ -23,64 +23,80 @@ import type { Conditions } from '../sim/damage';
  * are multiples of the mark's radius (half its size).
  */
 export const DAMAGE_LOOK = {
-  // Burnt paint: a brown-black core with a rusty brown fringe, streaked.
-  soot: [0.03, 0.026, 0.022] as [number, number, number],
-  burn: [0.16, 0.085, 0.035] as [number, number, number],
-  /** Core of a scorch, x R (it fades to the fringe from here). */
-  scorchCore: 0.45,
+  // Burnt paint: a brown-black core going brown at its fringe, ragged, in long streaks, blistered.
+  soot: [0.035, 0.024, 0.016] as [number, number, number],
+  burn: [0.2, 0.105, 0.04] as [number, number, number],
+  /** Core of a scorch, x R (the black runs to here, a sharp ragged edge). */
+  scorchCore: 0.55,
+  /** Width of a scorch's edge, x R (small: a sharp edge). */
+  scorchEdge: 0.1,
   /** The brown fringe reaches this far, x R. */
-  scorchReach: 1.5,
+  scorchReach: 1.25,
   /** How dark a scorch's core gets, 0..1. */
-  scorchStrength: 0.92,
-  /** Streak stretch along a seeded direction (1: round). */
-  streak: 1.8,
+  scorchStrength: 0.95,
+  /** Streak stretch along her length (1: round). */
+  streak: 3,
+  /** How far the streaks run the edge in and out, x R. */
+  streakDepth: 0.45,
+  /** Blisters in the scorch's fringe: cell size, m, and share of cells holding one. */
+  blisterCell: 0.09,
+  blisters: 0.55,
   // Torn metal and holes.
   /** Bright torn aluminium at a hole's lip and in pits' rims. */
-  bare: [0.62, 0.62, 0.63] as [number, number, number],
+  bare: [0.7, 0.7, 0.71] as [number, number, number],
+  /** Torn metal's metalness and roughness (rough, so it shows lit, not only the black sky's reflection). */
+  bareMetal: 0.35,
+  bareRough: 0.42,
   /** Inside a hole, a slot or a missing panel. */
   void: [0.006, 0.006, 0.007] as [number, number, number],
+  /** A hole is drawn this many times its true size (the slug's hole and the plate torn round it). */
+  holeScale: 1.6,
   /** Petals of torn metal reach this far, x the hole's radius. */
-  holeLip: 2.1,
+  holeLip: 2.4,
   /** Soot round a hole reaches this far, x the hole's radius. */
   holeScorch: 4.5,
   /** Petal bend (slope, m/m) for the shading. */
-  petalSlope: 0.9,
+  petalSlope: 1.1,
   // Laser cuts.
-  /** Half width of the open slot, m. */
-  cutWidth: 0.02,
+  /** Half width of the open slot, m (a cut's size over 0.1 m widens it). */
+  cutWidth: 0.045,
   /** Width of the molten lip each side of the slot (where it glows), m. */
-  cutEdge: 0.035,
+  cutEdge: 0.05,
   /** Half width of the soot band along a cut, m. */
-  cutScorch: 0.3,
+  cutScorch: 0.4,
   /** Beads along a cut's lip, per metre. */
-  cutBeads: 9,
+  cutBeads: 6,
   // Dents.
   /** Radial creases' share of a dent's depth. */
-  crease: 0.35,
+  crease: 0.45,
   /** Creases round a dent. */
   creases: 7,
   /** Overall slope gain for dents (1: the dent's true shape). */
-  dentGain: 1,
+  dentGain: 2,
+  /** Darkening of a dent's steep sides and crease valleys (they face away from the light more often than not). */
+  dentShade: 0.45,
   // Pits (a canister's pellets).
   /** Cell size of the pit pattern, m. */
-  pitCell: 0.14,
+  pitCell: 0.3,
   /** Share of cells holding a pit at the centre. */
-  pitDensity: 0.45,
+  pitDensity: 0.55,
   /** Pit radius, m. */
-  pitRadius: 0.022,
-  // Heat in air.
-  straw: [0.42, 0.3, 0.13] as [number, number, number],
-  blue: [0.16, 0.17, 0.26] as [number, number, number],
-  heatStrength: 0.7,
-  // Patches (mended spots).
-  patch: [0.78, 0.79, 0.8] as [number, number, number],
-  /** How much of a patch shows when fully weathered (its seams and fasteners stay). */
-  patchFloor: 0.18,
+  pitRadius: 0.045,
+  // Heat: temper colours (multiplying the surface: thin oxide), straw to blue; full on bare metal, this share on paint.
+  straw: [1, 0.8, 0.5] as [number, number, number],
+  blue: [0.55, 0.62, 0.95] as [number, number, number],
+  heatStrength: 0.45,
+  heatPaint: 0.35,
+  // Patches (mended spots): a slightly different white plate, a fine seam, rivet heads.
+  patch: [0.84, 0.845, 0.85] as [number, number, number],
+  /** How much of a patch shows when fully weathered (its seam and rivets stay). */
+  patchFloor: 0.25,
   /** Seam line width, m. */
-  patchSeam: 0.012,
-  /** Fastener pitch and inset from the edge, m. */
-  fastenerPitch: 0.1,
-  fastenerInset: 0.035,
+  patchSeam: 0.018,
+  /** Rivet pitch, inset from the edge, and head radius, m. */
+  fastenerPitch: 0.15,
+  fastenerInset: 0.05,
+  fastenerRadius: 0.014,
   // Structure below this condition goes wavy between frames (oil-canning).
   oilStart: 0.7,
   /** Slope at the worst (structure 0). */
@@ -91,11 +107,11 @@ export const DAMAGE_LOOK = {
   glowGain: 1,
   /** Lip width of a hole's glow, x the hole's radius. */
   holeGlow: 0.25,
-  // Projection: a mark on a hull sphere is cast down onto the model along its normal.
+  // Projection: a mark on a hull sphere is cast down onto the model along its normal (markGate below).
   /** How far below the mark's point a surface still takes it, m. */
   projectDepth: 12,
-  /** How far above, m. */
-  projectUp: 3,
+  /** How far above, m (a model's skin stands up to a few metres proud of its hull spheres). */
+  projectUp: 8,
   /** Least facing (cos of the angle between the surface and the mark's normal) that takes a mark. */
   facing: 0.12,
 };
@@ -128,15 +144,39 @@ export interface RadiatorSpan { x0: number; x1: number; cells: number }
 export function reach(kind: MarkKind, size: number, L: DamageLook = DAMAGE_LOOK): number {
   const R = Math.max(0.01, size / 2);
   switch (kind) {
-    case 'scorch': return R * L.scorchReach * L.streak + 0.05;
+    case 'scorch': return R * (L.scorchReach + L.streakDepth) * L.streak + 0.05;
     case 'dent': return R * 1.02;
-    case 'hole': return R * Math.max(L.holeScorch, L.holeLip) + 0.05;
-    case 'cut': return Math.max(L.cutScorch * 2.2, L.cutWidth + L.cutEdge) + 0.05;
+    case 'hole': return R * L.holeScale * Math.max(L.holeScorch * 1.3, L.holeLip) + 0.05;
+    case 'cut': return Math.max(L.cutScorch * 2.2, cutHalfWidth(size, L) + L.cutEdge) + 0.05;
     case 'pits': return R * 1.05;
     case 'heat': return R * 1.02;
     case 'gone': return R * L.holeScorch * 0.5 + 0.3;
     case 'patch': return R * 1.42 + 0.05;
   }
+}
+
+/** A cut's open slot, half width, m: the look's, widened by a cut's size over 0.1 m. */
+export const cutHalfWidth = (size: number, L: DamageLook = DAMAGE_LOOK): number => L.cutWidth * Math.max(1, Math.min(3, size / 0.1));
+
+/** How far from a mark's point (in its plane) the shader looks at it at all, m (its cheap gate; cuts and heat are not held to it). */
+export const nearGate = (size: number): number => Math.max(size / 2, 0.005) * 8 + 0.5;
+
+const smooth = (a: number, b: number, x: number) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+/**
+ * The shader's gates for a mark at a fragment (render/damageskin.ts markLook: keep the two the same): the
+ * fragment at P (her axes, m) with surface normal Ns takes a mark at `at` with normal n by this weight,
+ * 0..1 (facing the mark, within the projection's depth below or above its point, near enough in its plane).
+ */
+export function markGate(P: { x: number; y: number; z: number }, Ns: { x: number; y: number; z: number }, m: Pick<Mark, 'kind' | 'at' | 'n' | 'size'>, L: DamageLook = DAMAGE_LOOK): number {
+  const nl = Math.hypot(m.n.x, m.n.y, m.n.z) || 1, n = { x: m.n.x / nl, y: m.n.y / nl, z: m.n.z / nl };
+  const rx = P.x - m.at.x, ry = P.y - m.at.y, rz = P.z - m.at.z;
+  const along = rx * n.x + ry * n.y + rz * n.z;
+  const r = Math.sqrt(Math.max(0, rx * rx + ry * ry + rz * rz - along * along));
+  const facing = smooth(L.facing, L.facing + 0.25, Ns.x * n.x + Ns.y * n.y + Ns.z * n.z);
+  const depthW = smooth(-L.projectDepth, -0.7 * L.projectDepth, along) * (1 - smooth(0.6 * L.projectUp, L.projectUp, along));
+  const near = m.kind === 'cut' || m.kind === 'heat' || r < nearGate(m.size);
+  return near ? facing * depthW : 0;
 }
 
 /** Which marks win a bucket's slots when more than SLOTS reach it. */

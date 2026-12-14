@@ -173,7 +173,8 @@ import { cargoAboard, courtRuling, courtValue, crewRefusal, fullComplement, plan
 import { ClampPilot, chooseSpot, clampFace, contactNow, intoHer, type ClampMount, type Obstacle, type PilotOpts, type PoseFn } from './sim/clamppilot';
 import type { BoardView } from './ui/combat';
 import { HULK_MASS, HULK_PREFIX, hulkMarks, hulkState, knockHulk, makeHulk, placeHulk, strikeHulk, type Hulk } from './sim/hulk';
-import { GLOW, HOLE_SIZE, MARK_KINDS, addMark, coolRate, dentSize, glowAt, hullPoint, markRoll, ringMarks, testMark, toShipAxes, weathered, type Mark, type MarkKind } from './sim/hitmarks';
+import { MARK_KINDS, glowAt, ringMarks, testMark, toShipAxes, weathered, type MarkKind } from './sim/hitmarks';
+import { showMarks } from './render/damageshow';
 import { damageStats, flushDamage, setDamage, tuneDamage } from './render/damageskin';
 import { DAMAGE_LOOK } from './render/damagelook';
 // Winged flight (docs/wings.md W0-W2): a test craft for the console, space.wings, before the gig is a class.
@@ -5460,43 +5461,11 @@ function sunFlank(): Vec3 {
   const f = vec3(0, d.y, d.z), l = Math.hypot(f.y, f.z);
   return l > 1e-6 * Math.hypot(d.x, d.y, d.z) && l > 0 ? vec3(0, f.y / l, f.z / l) : vec3(0, 1, 0);
 }
-/** Test hook body: marks on her sunlit flank (space.damage.show). */
+/** Test hook body: marks on her sunlit flank round her middle (space.damage.show; render/damageshow.ts). */
 function showDamage(kind: string, count: number): string {
-  const h = ship.marksOn(), t = state.t, F = (damageFlank = sunFlank());
-  const L = SHIP_CLASSES[fleet.current.cls].length;
-  const seed = h.list.length * 31 + 7;
-  const roll = (k: number): [number, number, number] => [0.5, 0.35 + 0.3 * markRoll(seed, k, 1), 0.35 + 0.3 * markRoll(seed, k, 2)];
-  const place = (part: Mark['part'], along: number, k: number) => hullPoint(h.hull, h.layout, part, F, roll(k), along);
-  const made: Mark[] = [];
-  const add = (m: Mark) => made.push(addMark(h.list, m));
-  const base = (part: Mark['part'], along: number, k: number) => { const p = place(part, along, k); return { p, m: { part, at: p.at, n: p.n, t, energy: 1e8, harm: 0.01, hits: 1 } }; };
-  const along = (k: number) => (k - (count - 1) / 2) * Math.max(2.5, 0.05 * L);
-  const one: Record<string, (k: number) => void> = {
-    scorch: (k) => add({ kind: 'scorch', ...base('hold', along(k), k).m, size: 3 }),
-    dent: (k) => { const { p, m } = base('crew', along(k), k); add({ kind: 'dent', ...m, depth: 0.35, size: dentSize(0.35, p.r) }); },
-    hole: (k) => add({ kind: 'hole', ...base(k % 2 ? 'hold' : 'crew', along(k), k).m, size: HOLE_SIZE, ...(k === 0 ? { glow: GLOW.hole, cool: coolRate(10) } : {}) }),
-    cut: (k) => {
-      const { m } = base('hold', along(k), k);
-      const n = m.n, tx = vec3(1 - n.x * n.x, -n.x * n.y, -n.x * n.z), tl = Math.hypot(tx.x, tx.y, tx.z) || 1;
-      const c = vec3(n.y * tx.z - n.z * tx.y, n.z * tx.x - n.x * tx.z, n.x * tx.y - n.y * tx.x);
-      const len = 3.5;
-      const to = vec3(m.at.x + (tx.x / tl) * len + (c.x / tl) * 0.15 * len, m.at.y + (tx.y / tl) * len + (c.y / tl) * 0.15 * len, m.at.z + (tx.z / tl) * len + (c.z / tl) * 0.15 * len);
-      // The first still cutting (white-hot), the others cut a while ago (cooled dull orange, then dark).
-      add({ kind: 'cut', ...m, to, size: 0.1, glow: GLOW.cut, cool: coolRate(10), t: t - [0, 20, 90, 600][k % 4] });
-    },
-    pits: (k) => add({ kind: 'pits', ...base('tanks', along(k), k).m, size: 3.5 }),
-    heat: (k) => add({ kind: 'heat', ...base('structure', 0, k).m, size: 0.6 * L, face: 'side', glow: k ? 0 : 1100, cool: coolRate(5) }),
-    gone: (k) => add({ kind: 'gone', ...base('radiators', 0, k).m, size: 1, cell: 2 * k + 3 }),
-    patch: (k) => add({ kind: 'patch', ...base('crew', along(k), k).m, size: 1.6, was: 'hole', t: t - k * 60 * 86400 }),
-  };
-  if (kind !== 'all') {
-    const f = one[kind];
-    if (!f) return `No kind ${kind} (all, ${Object.keys(one).join(', ')})`;
-    for (let k = 0; k < count; k++) f(k);
-  } else {
-    one.scorch(0); one.dent(1); one.hole(0); one.hole(2); one.hole(3); one.cut(0); one.cut(2);
-    one.pits(3); one.gone(0); one.gone(1); one.gone(2); one.patch(0); one.patch(2);
-  }
+  const h = ship.marksOn(), F = (damageFlank = sunFlank());
+  const made = showMarks(h, kind, count, F, state.t, SHIP_CLASSES[fleet.current.cls].length);
+  if (typeof made === 'string') return made;
   return `${made.length} marks on her sunlit flank (${h.list.length} in all); space.damage.view() to look`;
 }
 /** Test hook body: the camera close on her flank (the one show() marked, else the sunlit one), the Sun behind the eye. */

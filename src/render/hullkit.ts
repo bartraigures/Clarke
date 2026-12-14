@@ -611,7 +611,7 @@ export function surface(s: SurfaceSpec): THREE.MeshStandardNodeMaterial {
   } else {
     // Hull damage (render/damageskin.ts): worked out once, in the colour (built first), and read by the rest.
     const dmg = damageLook(s.detail === 'radiator');
-    m.colorNode = vec4(dmg.albedo(albedo, mask.b), 1);
+    m.colorNode = vec4(dmg.albedo(albedo, mask.b, metalness), 1);
     m.roughnessNode = dmg.roughness(roughness);
     m.metalnessNode = dmg.metalness(metalness);
     m.normalNode = dmg.normal(normal);

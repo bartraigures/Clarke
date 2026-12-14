@@ -139,6 +139,7 @@ const P_ = {
   oil: property('float', 'dmgOil'),
   tint: property('vec4', 'dmgTint'),
   glow: property('vec3', 'dmgGlow'),
+  shade: property('float', 'dmgShade'),
   grad: property('vec3', 'dmgGrad'),
 };
 
@@ -155,18 +156,26 @@ function holeLook(o: { w: any; r: any; R: any; ang: any; ph: any; qh: any; th: a
   const { w, r, R, ang, ph, qh, th, P, T } = o;
   const nz = mx_noise_float(P.mul(float(6).div(max(R, 0.05))));
   const m = o.petals || 9;
-  const pr = cos(ang.mul(m).add(ph)).mul(0.5).add(0.5);
-  const rc = R.mul(nz.mul(0.18).add(0.8)).toVar();
-  const lipR = rc.add(R.mul(u('holeLip').sub(0.8)).mul(pow(pr, 1.5)).mul(nz.mul(0.25).add(0.75)).mul(o.petals ? 1 : 0.35));
-  const core = float(1).sub(smoothstep(rc.mul(0.92), rc, r));
-  const lip = smoothstep(rc.mul(0.92), rc, r).mul(float(1).sub(smoothstep(lipR.mul(0.85), lipR.add(0.002), r))).toVar();
+  // Petals: torn tongues of plate, pointed (a sharp power of a cosine), uneven in length, jagged at the edge.
+  const ja = ang.add(nz.mul(0.35));
+  const pr = pow(cos(ja.mul(m).add(ph)).mul(0.5).add(0.5), 2.5).toVar();
+  const rc = R.mul(nz.mul(0.22).add(0.78)).toVar();
+  const lenK = fract(sin(floor(ja.mul(m).add(ph).div(6.2832).add(0.5)).mul(12.9898).add(ph)).mul(43758.5453)).mul(0.6).add(0.55);
+  const lipR = rc.add(R.mul(u('holeLip').sub(0.8)).mul(pr).mul(lenK).mul(o.petals ? 1 : 0.35)).add(R.mul(0.12));
+  const core = float(1).sub(smoothstep(rc.mul(0.94), rc, r));
+  const lip = smoothstep(rc.mul(0.94), rc, r).mul(float(1).sub(smoothstep(lipR.mul(0.9), lipR.add(0.004), r))).toVar();
   smax(P_.hole, w.mul(core));
-  smax(P_.bare, w.mul(lip).mul(o.petals ? 0.9 : 0.4));
-  // Petals bend out: slope down and away, twisted.
-  if (o.petals) P_.grad.addAssign(w.mul(lip).mul(qh.mul(u('petalSlope').mul(pr).negate()).add(th.mul(u('petalSlope').mul(0.6).mul(sin(ang.mul(m).add(ph)))))));
-  const xs = r.div(R.mul(u('holeScorch'))).mul(nz.mul(0.3).add(1));
-  smax(P_.soot, w.mul(float(1).sub(lip)).mul(float(1).sub(core)).mul(float(1).sub(smoothstep(0.12, 1, xs))).mul(0.85));
-  smax(P_.burn, w.mul(smoothstep(0.55, 1, xs).sub(smoothstep(1, 1.45, xs))).mul(0.5));
+  smax(P_.bare, w.mul(lip).mul(o.petals ? 1 : 0.45));
+  // Petals bend out: slope down and away, twisted; their roots (by the hole) in shadow.
+  if (o.petals) {
+    P_.grad.addAssign(w.mul(lip).mul(qh.mul(u('petalSlope').mul(pr.add(0.3)).negate()).add(th.mul(u('petalSlope').mul(0.7).mul(sin(ja.mul(m).add(ph)))))));
+    smax(P_.shade, w.mul(lip).mul(float(1).sub(smoothstep(rc, rc.mul(1.35), r))).mul(0.55));
+  }
+  // Soot blown out round it, ragged, the paint burnt brown beyond.
+  const xs = r.div(R.mul(u('holeScorch'))).mul(nz.mul(0.35).add(1));
+  const so = float(1).sub(lip).mul(float(1).sub(core)).mul(float(1).sub(smoothstep(0.25, 0.75, xs))).mul(0.9);
+  smax(P_.soot, w.mul(so));
+  smax(P_.burn, w.mul(float(1).sub(smoothstep(0.7, 1.25, xs))).mul(0.85));
   const e = exp(r.sub(rc).div(R.mul(u('holeGlow'))).pow(2).negate());
   P_.glow.addAssign(lut(T).mul(w.mul(e)).mul(u('glowGain')));
 }
@@ -212,15 +221,40 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
   });
 
   // Cheap gate: facing, within the projection's depth, and near enough in the plane (a cut is measured along its slot below).
-  const near = isK(3).or(isK(5)).or(r.lessThan(R.mul(5).add(0.5)));
+  const near = isK(3).or(isK(5)).or(r.lessThan(R.mul(8).add(0.5))); // damagelook.ts nearGate
   If(w.greaterThan(0.001).and(near), () => {
     // scorch: brown-black core, rusty fringe, streaked along a seeded direction, ragged.
     If(isK(0), () => {
-      const sd = cos(ph).mul(pu).add(sin(ph).mul(pv)), sp = sin(ph).negate().mul(pu).add(cos(ph).mul(pv));
-      const nz = mx_noise_float(P.mul(float(2.5).div(max(R, 0.3))));
-      const x = length(vec2(sd.div(u('streak')), sp)).div(R).mul(nz.mul(0.35).add(1));
-      smax(P_.soot, w.mul(float(1).sub(smoothstep(u('scorchCore'), 1, x))).mul(u('scorchStrength')));
-      smax(P_.burn, w.mul(smoothstep(u('scorchCore').mul(0.8), 1, x).sub(smoothstep(1, u('scorchReach'), x))).mul(0.8));
+      // Streaks run along her length (t2v is along her where it can be), tilted a little by the seed.
+      const a = ph.sub(3.1416).mul(0.12);
+      const sd = cos(a).mul(pv).add(sin(a).mul(pu)), sp = cos(a).mul(pu).sub(sin(a).mul(pv));
+      const Rk = max(R, 0.3);
+      const st = mx_noise_float(vec3(sd.mul(0.35).div(Rk), sp.mul(6).div(Rk), idx.mul(3.7))).toVar(); // long streaks
+      const fine = mx_noise_float(vec3(sd.mul(4), sp.mul(16), idx)).toVar(); // ragged edge
+      const x = length(vec2(sd.div(u('streak')), sp)).div(R);
+      const e = x.add(st.mul(u('streakDepth'))).add(fine.mul(0.06)).toVar();
+      const core = float(1).sub(smoothstep(u('scorchCore'), u('scorchCore').add(u('scorchEdge')), e)).toVar();
+      const sootAmt = w.mul(core).mul(u('scorchStrength')).mul(st.mul(0.15).add(0.85));
+      smax(P_.soot, sootAmt);
+      const fringe = float(1).sub(smoothstep(u('scorchReach').sub(0.25), u('scorchReach'), e));
+      smax(P_.burn, w.mul(max(fringe.mul(fine.mul(0.2).add(0.75)), core)));
+      // Blisters: paint bubbles in the brown, a pale crown with a dark rim, raised (in the shading).
+      const ring = fringe.mul(float(1).sub(core)).toVar();
+      If(ring.greaterThan(0.01), () => {
+        const g = vec2(pu, pv).div(u('blisterCell'));
+        const cell = floor(g), f = fract(g);
+        const k = idx.mul(5.3);
+        const off = vec2(hash(cell.add(2.3), k), hash(cell.add(5.9), k)).mul(0.5).add(0.25);
+        const br = hash(cell.add(8.1), k).mul(0.18).add(0.14);
+        const dv = f.sub(off);
+        const d = length(dv);
+        const on = step(float(1).sub(u('blisters').mul(ring)), hash(cell, k)).mul(w);
+        const crown = float(1).sub(smoothstep(br.mul(0.5), br, d)).mul(on);
+        P_.burn.assign(P_.burn.mul(float(1).sub(crown.mul(0.45))));
+        smax(P_.shade, on.mul(smoothstep(br.mul(0.7), br, d).sub(smoothstep(br, br.mul(1.3), d))).mul(0.35));
+        const gs = dv.mul(float(1).sub(smoothstep(0, br, d))).mul(-2.5).mul(on); // a dome: the normal leans out from its crown
+        P_.grad.addAssign(t1v.mul(gs.x).add(t2v.mul(gs.y)));
+      });
     })
     // dent: a dish with radial creases (shading only), paint cracked on the ridges.
       .ElseIf(isK(1), () => {
@@ -234,11 +268,14 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
         const hr = cr.mul(c).mul(float(1).sub(x.mul(2))).mul(4).div(R);
         const ht = cr.mul(m).mul(cos(ang.mul(m).add(ph))).mul(x).mul(float(1).sub(x)).mul(4).div(max(r, 0.05));
         P_.grad.addAssign(w.mul(inside).mul(qh.mul(dh.add(hr)).add(th.mul(ht))));
+        // The bowl's steep sides and the crease valleys darker (in the colour: it reads under a light behind the eye too).
+        const slope = clamp(abs(dh).add(abs(hr)).mul(0.8), 0, 1);
+        smax(P_.shade, w.mul(inside).mul(slope.add(smoothstep(0.6, 1, c.negate()).mul(x.mul(float(1).sub(x)).mul(2))).mul(u('dentShade'))));
         smax(P_.bare, w.mul(inside).mul(smoothstep(0.8, 1, abs(c))).mul(x.mul(float(1).sub(x)).mul(4)).mul(clamp(d.div(0.25), 0, 1)).mul(0.45));
         smax(P_.soot, w.mul(inside).mul(float(1).sub(x)).mul(0.12));
       })
       // hole: a slug's, petalled.
-      .ElseIf(isK(2), () => holeLook({ w, r, R, ang, ph, qh, th, P, T, petals: 6 }))
+      .ElseIf(isK(2), () => holeLook({ w, r, R: R.mul(u('holeScale')), ang, ph, qh, th, P, T, petals: 6 }))
       // cut: the slot, its molten lip (glowing in beads while hot, dark after), a soot band, a brown edge.
       .ElseIf(isK(3), () => {
         const seg = to.sub(at);
@@ -249,15 +286,17 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
         const dc = length(c).toVar();
         const s = tt.mul(sqrt(L2));
         const nz = mx_noise_float(P.mul(9));
-        const W = u('cutWidth').mul(nz.mul(0.25).add(1)).toVar();
+        const W = u('cutWidth').mul(clamp(size.div(0.1), 1, 3)).mul(nz.mul(0.25).add(1)).toVar(); // damagelook.ts cutHalfWidth
         const slot = float(1).sub(smoothstep(W.mul(0.7), W, dc));
         const lip = smoothstep(W.mul(0.7), W, dc).mul(float(1).sub(smoothstep(W.add(u('cutEdge').mul(0.5)), W.add(u('cutEdge')), dc))).toVar();
         const beads = sin(s.mul(u('cutBeads')).mul(6.2832).add(nz.mul(4))).mul(0.45).add(0.55);
         smax(P_.hole, w.mul(slot));
         smax(P_.soot, w.mul(lip).mul(0.95));
         const sw = u('cutScorch').mul(nz.mul(0.4).add(1));
-        smax(P_.soot, w.mul(exp(dc.div(sw).pow(2).negate())).mul(0.8));
-        smax(P_.burn, w.mul(exp(dc.sub(sw.mul(1.4)).div(sw.mul(0.6)).pow(2).negate())).mul(0.55));
+        // Soot along the slot, streaked along it; the paint burnt brown beyond.
+        const ss = mx_noise_float(vec3(s.mul(0.6), dc.mul(8), idx)).mul(0.35).add(1);
+        smax(P_.soot, w.mul(exp(dc.div(sw.mul(ss)).pow(2).negate())).mul(0.85));
+        smax(P_.burn, w.mul(exp(dc.div(sw.mul(ss).mul(1.8)).pow(2).negate())).mul(0.9));
         P_.glow.addAssign(lut(T).mul(w.mul(lip).mul(beads)).mul(u('glowGain')));
         P_.grad.addAssign(w.mul(lip).mul(c.div(max(dc, 1e-4))).mul(float(1).sub(smoothstep(W, W.add(u('cutEdge')), dc).mul(2))).mul(0.5));
       })
@@ -283,9 +322,10 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
       .ElseIf(isK(5), () => {
         const x = r.div(R);
         const wf = smoothstep(0.25, 0.75, dot(Ns, n));
-        const amt = wf.mul(float(1).sub(smoothstep(0.55, 1, x))).mul(u('heatStrength')).mul(clamp(harm.mul(20).add(0.35), 0, 1)).toVar();
-        const nz = mx_noise_float(P.mul(0.4));
-        const colr = mix(u('straw'), u('blue'), smoothstep(-0.2, 0.4, nz));
+        const nz = mx_noise_float(P.mul(float(1.5).div(max(R, 0.5))));
+        const amt = wf.mul(float(1).sub(smoothstep(0.3, 1, x.add(nz.mul(0.15))))).mul(u('heatStrength')).mul(clamp(harm.mul(20).add(0.35), 0, 1)).toVar();
+        // Hottest in the middle: blue there, straw toward the edge.
+        const colr = mix(u('blue'), u('straw'), smoothstep(0.15, 0.7, x.add(nz.mul(0.2))));
         If(amt.greaterThan(P_.tint.w), () => { P_.tint.assign(vec4(colr, amt)); });
         P_.glow.addAssign(lut(T).mul(amt.mul(0.6)).mul(u('glowGain')));
       })
@@ -293,14 +333,16 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
       .ElseIf(isK(7), () => {
         const fresh = float(1).sub(wea);
         const d = max(abs(pu), abs(pv));
-        const inside = float(1).sub(smoothstep(R.sub(0.006), R, d));
+        const inside = float(1).sub(smoothstep(R.sub(0.004), R, d)).toVar();
         smax(P_.patch, w.mul(inside).mul(mix(u('patchFloor'), float(1), fresh)));
-        smax(P_.soot, w.mul(float(1).sub(smoothstep(0, u('patchSeam'), abs(d.sub(R))))).mul(0.55));
+        // The seam: a fine dark line; the plate's edge a touch raised (in the shading).
+        smax(P_.shade, w.mul(float(1).sub(smoothstep(0, u('patchSeam'), abs(d.sub(R))))).mul(0.4));
+        // Rivet heads in a row inside the edge: small domes, a little darker.
         const e = abs(d.sub(R.sub(u('fastenerInset'))));
         const alongB = select(abs(pu).greaterThan(abs(pv)), pv, pu);
         const fp = fract(alongB.div(u('fastenerPitch'))).sub(0.5);
         const fd = length(vec2(fp.mul(u('fastenerPitch')), e));
-        smax(P_.bare, w.mul(inside).mul(float(1).sub(smoothstep(0.005, 0.009, fd))).mul(mix(float(0.25), float(0.7), fresh)));
+        smax(P_.shade, w.mul(inside).mul(float(1).sub(smoothstep(u('fastenerRadius').mul(0.6), u('fastenerRadius'), fd))).mul(0.22));
       });
   });
 }
@@ -309,7 +351,7 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
 function makeRun(isRad: boolean) {
   return Fn(() => {
     P_.soot.assign(0); P_.burn.assign(0); P_.bare.assign(0); P_.hole.assign(0); P_.patch.assign(0); P_.oil.assign(0);
-    P_.tint.assign(vec4(0)); P_.glow.assign(vec3(0)); P_.grad.assign(vec3(0));
+    P_.tint.assign(vec4(0)); P_.glow.assign(vec3(0)); P_.grad.assign(vec3(0)); P_.shade.assign(0);
     If(uRow.greaterThanEqual(0), () => {
       const row = int(uRow).toVar();
       const P = vec3(vShipPos).toVar();
@@ -363,18 +405,20 @@ export function damageLook(isRadiator: boolean) {
      * Albedo: burn, heat tint, patch, torn metal, soot, holes; seams open with a failing structure (`cavity`: the
      * tile's B). It holds the marks' loop (the colour is built before the other outputs, which read what it left).
      */
-    albedo: (a: any, cavity: any) => {
+    albedo: (a: any, cavity: any, metal: any = float(0)) => {
       const soot = r(); // the loop: emitted here, before this expression is assigned
-      let c = mix(a, u('burn'), P_.burn);
-      c = mix(c, P_.tint.xyz.mul(max(max(a.x, a.y), a.z).mul(0.6).add(0.4)), P_.tint.w);
+      // Heat first: temper colours multiply the surface (an oxide film), full on bare metal, less on paint.
+      let c = a.mul(mix(vec3(1), P_.tint.xyz, P_.tint.w.mul(mix(u('heatPaint'), float(1), clamp(metal, 0, 1)))));
+      c = mix(c, u('burn'), P_.burn);
       c = mix(c, u('patch'), P_.patch);
       c = mix(c, u('bare'), P_.bare);
+      c = c.mul(float(1).sub(P_.shade)); // dents' sides, petals' roots, blisters' rims, a patch's seam and rivets
       c = mix(c, u('soot'), soot);
       c = mix(c, u('void'), P_.hole);
       return c.mul(mix(float(1), cavity.mul(cavity), P_.oil.mul(0.6)));
     },
-    roughness: (x: any) => mix(mix(mix(mix(x, float(0.5), P_.patch), float(0.32), P_.bare), float(0.9), P_.soot), float(1), P_.hole),
-    metalness: (x: any) => mix(mix(mix(mix(x, float(0.05), P_.patch), float(0.92), P_.bare), float(0.05), P_.soot), float(0), P_.hole),
+    roughness: (x: any) => mix(mix(mix(mix(x, float(0.5), P_.patch), u('bareRough'), P_.bare), float(0.9), P_.soot), float(1), P_.hole),
+    metalness: (x: any) => mix(mix(mix(mix(x, float(0.05), P_.patch), u('bareMetal'), P_.bare), float(0.05), P_.soot), float(0), P_.hole),
     ao: (x: any) => x.mul(float(1).sub(P_.hole.mul(0.95))),
     /** The (view-space) normal bent by the marks' slopes. */
     normal: (nView: any) => normalize(vec3(nView).sub(cameraViewMatrix.mul(uShipRot.mul(vec4(P_.grad, 0))).xyz)),
