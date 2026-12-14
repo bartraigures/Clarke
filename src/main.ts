@@ -168,7 +168,7 @@ import { stationReach } from './sim/porttrack';
 // Weapons (docs/privateer.md stage P2): the fight, ships off their timetables, the practice hulk, the panel and the effects.
 import { C_LIGHT, DRONE, Fight, LASER, SLUG, TICK, presentedSize, type CombatTarget, type HeatPort, type StateFn } from './sim/combat';
 import { LooseShips, lookAlong, npcDriveShare, npcLayout, type LooseShip } from './sim/npcloose';
-import { Boarding, CLAMP_ON, HAIL_EVERY, boardersFrom, boardingOdds, judgeClampOn, judgeShipDock, minCrew, prizeCargo, strikesAtHail, strikesWhenDisabled, surrenderOdds, type BoardingSnap, type ClampSpot } from './sim/boarding';
+import { Boarding, CLAMP_ON, HAIL_EVERY, boardersFrom, boardingOdds, heldWords, judgeClampOn, judgeShipDock, minCrew, prizeCargo, strikesAtHail, strikesWhenDisabled, surrenderOdds, type BoardingSnap, type ClampSpot } from './sim/boarding';
 import { cargoAboard, courtRuling, courtValue, fullComplement, planSail, sailState, type PrizeInfo } from './sim/prize';
 import { ClampPilot, chooseSpot, clampFace, contactNow, intoHer, type ClampMount, type Obstacle, type PilotOpts, type PoseFn } from './sim/clamppilot';
 import { CLAMP_REACH, PORT_SOUND, latchOwn, letGoText, ownClampCandidates, ownClampRefusal } from './sim/reclamp';
@@ -1825,7 +1825,8 @@ function flyToNpc(id: string, mode: PlanMode = 'now'): string {
   const name = npcLabel(s);
   if (!inSol()) return say('Other ships are known only in Sol'), 'Not in Sol';
   if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
-  if (clampHold || clampPilot) return say('The boarding clamp is in use: Release first (u)'), 'Clamped';
+  const held = clampHoldNote();
+  if (held) return say(held, 10000), held;
   if (ship.burn) return say('Burning: wait for the burn to finish'), 'Burning';
   const short = crewHold();
   if (short) return say(short, 9000), short;
@@ -2666,10 +2667,22 @@ let destinations = sys.bodies.filter((b) => b.def.kind !== 'star');
 const auto = {
   target: null as Body | null, mode: 'now' as PlanMode, status: 'No destination set', legs: 0,
   arrival: {} as ArrivalChoice,
+  /** Her delta-v spent when the last leg was planned, and how many legs running were planned with none of it flown since. */
+  dvAtLeg: 0, unflown: 0,
 };
+/** Legs planned in a row whose burns were never flown (something wiped them, or holds her) before the autopilot stops and says so. */
+const UNFLOWN_LEGS = 3;
 
 function autopilotTick() {
   if (!auto.target || ship.burn || ship.nodes.length) return;
+  // Riding a ship the clamp holds (not yet taken): no leg could ever be flown (clampTick sets her place each frame).
+  const held = clampHoldNote();
+  if (held) {
+    auto.status = held;
+    auto.target = null;
+    say(held, 10000);
+    return;
+  }
   // One of your own ships, coasting: her stand-in body brought up to her orbit now (sim/rendezvous.ts).
   if (isShipBody(auto.target)) {
     const fs = fleet.byId(shipIdOf(auto.target)!);
@@ -2684,7 +2697,10 @@ function autopilotTick() {
   // Another ship (sim/npcmeet.ts): her stand-in brought up to her path now, or on to where she is going.
   if (isNpcBody(auto.target) && !npcAutopilotTick()) return;
   if (auto.legs >= 16) {
-    auto.status = `Gave up on ${auto.target.def.name} after ${auto.legs} legs`;
+    // (the last leg's own words, if any, say what kept it from arriving)
+    const last = auto.status && auto.status !== 'Plotting…' ? `: last leg ${auto.status.charAt(0).toLowerCase()}${auto.status.slice(1)}` : '';
+    auto.status = `Gave up on ${auto.target.def.name} after ${auto.legs} legs${last}`;
+    say(auto.status, 9000);
     auto.target = null;
     return;
   }
@@ -2731,6 +2747,15 @@ function autopilotTick() {
   // Going to another ship (or one of your own): never through a station (sim/nearhop.ts).
   if (leg.status === 'planned' && (isNpcBody(auto.target) || isShipBody(auto.target)) && !legClearOfStations(leg.nodes)) return;
   if (leg.status === 'planned') {
+    // The last leg's burns gone with none of them flown (nothing spent since): again and again, and no leg ever will be.
+    auto.unflown = auto.legs > 0 && ship.dvSpent <= auto.dvAtLeg + 1e-6 ? auto.unflown + 1 : 0;
+    if (auto.unflown >= UNFLOWN_LEGS) {
+      auto.status = `Stopped going to ${auto.target.def.name}: the last ${auto.unflown} legs were planned but none of their burns was flown (something holds her where she is: hand control, a clamp or a dock). Free her, then set the course again`;
+      say(auto.status, 10000);
+      auto.target = null;
+      return;
+    }
+    auto.dvAtLeg = ship.dvSpent;
     ship.nodes = leg.nodes;
     ship.armed = true;
     auto.legs++;
@@ -2912,6 +2937,8 @@ const plan = createPlanPanel(ship, {
   warpToBurn: () => (state.warp = WARPS.length - 1),
   destinations: destinationList(),
   setCourse: (index, mode, arrival) => {
+    const held = clampHoldNote(); // riding a ship the clamp holds, not yet taken: board her first
+    if (held) { auto.status = held; return void say(held, 10000); }
     const short = crewHold(); // short of hands in port: sign on more first
     if (short) return void say(short, 9000);
     // Stars, and orders for a carrier: Fast is flat out; the others hold to half light speed.
@@ -3085,6 +3112,8 @@ function siteOrbit(site: SurfaceSite): number {
 
 /** Go to a surface site: by the ordinary autopilot to a low orbit round its body, then down on a free pad. */
 function goToSite(site: SurfaceSite, mode: PlanMode) {
+  const held = clampHoldNote();
+  if (held) return void say(held, 10000);
   const body = sys.get(site.body);
   // A floating station's deck: landers only (sim/aerostat.ts deckRefusal: torch drives keep out of its air).
   const deck = floatOfSite(site);
@@ -3480,7 +3509,7 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
   if (gig.active() && gig.key(key, shiftKey)) return PREVENT; // flying a gig (src/gigflight.ts): her own keys; the rocket's held off
   if (key === 'p' && !repeat) return shiftKey ? void loadSlot('quick') : quickSave(); // saved games
   if ((key === 'r' || key === 'g') && cross.ship && !cross.carrier) return say('In star flight: use the Go to menu (Sol, Stop or a star), or Clear to cut the drive');
-  if (key === 'r') return setFlight(!flight.on);
+  if (key === 'r') { const held = !flight.on && clampHold ? clampHoldNote() : null; return held ? void say(held, 10000) : setFlight(!flight.on); }
   if (key === 'g') {
     if (docking) return stopDocking(), setFlight(true), say('Docking cancelled: you have control');
     if (ship.habitat) return say(`Inside ${ship.habitat.def.name}: fly out up the axis through the north passage first`);
@@ -3540,7 +3569,7 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
   else if (rawKey === 'o') state.orbits = !state.orbits;
   else if (rawKey === 'l') starUi.cycleLabels();
   else if (rawKey === 'Escape') starUi.select(null);
-  else if (rawKey === 'n') plan.newNode();
+  else if (rawKey === 'n') { const held = clampHoldNote(); if (held) say(held, 10000); else plan.newNode(); }
   else if (rawKey === 'c') setFocus(shipTarget); // back to the ship
   else if (rawKey === '[' || rawKey === ']') {
     const i = targets.indexOf(state.focus) + (rawKey === ']' ? 1 : -1);
@@ -6404,6 +6433,19 @@ let clampSaid = '';
 /** NPCs whose first shot has been recorded as an incident (one per ship; a struck ship's is recorded per order). */
 const firedOn = new Set<string>();
 const clampFitted = () => Object.values(armsOf(econ.account)).includes('clamp');
+/**
+ * Why she cannot be flown anywhere now because the boarding clamp holds (or is closing on) a ship not yet taken, or
+ * null. Clamped on, you ride her: her place sets yours each frame (clampTick), so no burn of yours can move the two.
+ * A ship is towed only once she is yours (taken by Board: sim/boarding.ts, then Fleet.attachTow), as
+ * docs/privateer.md 6.3 has it. Said at once in place of planning legs that could never be flown.
+ */
+function clampHoldNote(): string | null {
+  if (clampPilot) return 'The clamp\'s autopilot is closing on her: wait for the latch, or Clamp on again to stop it';
+  if (shipDockPilot) return 'Docking with a ship under way: wait for the latch, or g to cancel';
+  if (!clampHold) return null;
+  const s = npcOf(clampHold.id), name = s ? npcLabel(s) : 'her';
+  return heldWords({ name, willing: clampHold.willing, port: clampHold.port, struck: !!(s && loose.get(s)?.struck(state.t)), boarding: !!boardingNow });
+}
 /** Her clamp: the flown class's port (its face, and axis: her +x). */
 const clampMount = (): ClampMount => ({ pos: flownClass().port.pos, axis: flownClass().port.axis });
 /** The NPC the fight is aimed at (not a hulk), or the one named. */
@@ -8637,6 +8679,8 @@ function goToShip(i: number, mode: PlanMode = 'now', arrival: ArrivalChoice = {}
   const fs = fleet.ships[i];
   if (!fs) return 'No such ship';
   if (fs === fleet.current) return say('That is the ship you are aboard'), 'Aboard her';
+  const held = clampHoldNote();
+  if (held) return say(held, 10000), held;
   const short = crewHold();
   if (short) return say(short, 9000), short;
   const g: ShipGoal = shipGoal(fleet, fs);
