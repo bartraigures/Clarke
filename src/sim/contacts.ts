@@ -131,6 +131,7 @@ export function contactList(
   if (filter.kind === 'port' && pi < 0) return [];
   for (const s of traffic.ships) {
     if (filter.kind === 'port' && !s.ports.includes(pi)) continue;
+    if (traffic.gone.size && !traffic.present(s, t)) continue; // taken as a prize: no longer in the world
     if (placed) {
       traffic.where(s, t, w);
       const f = w.frame.pos;

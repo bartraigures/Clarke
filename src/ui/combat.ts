@@ -8,6 +8,8 @@
 //   #combat (the panel), #combat-close, #combat-prev, #combat-next,
 //   #combat-aim (select), #combat-fire, #combat-hold, #combat-cease,
 //   #combat-auto (checkbox), #combat-drone, #combat-body.
+// Boarding (stage P3): #combat-hail, #combat-clamp, #combat-board,
+//   #combat-release, and the BOARDING lines in #combat-body.
 import { SUB_NAMES, SUBSYSTEMS, type SubId } from '../sim/damage';
 import type { WeaponLine } from '../sim/combat';
 import { fmtDist, fmtDuration } from './format';
@@ -30,6 +32,28 @@ export interface CombatView {
   engaged: boolean;
   log: string[];
   note: string;
+  /** Stage P3: boarding, or null with no ship targeted (a hulk cannot be boarded). */
+  board?: BoardView | null;
+}
+
+/** The boarding lines: her state, the surrender odds with their reasons, the clamp, the fight. */
+export interface BoardView {
+  /** 'running', 'struck', 'disabled', 'scuttled', or 'on her timetable'. */
+  state: string;
+  /** Odds she strikes if hailed now, and why; when the next hail can go (s from now, 0 now). */
+  odds: number;
+  reasons: string[];
+  hailIn: number;
+  hails: number;
+  /** The clamp: fitted, the spot ('her port', 'her hull'), the approach or contact in words, latched. */
+  clampFitted: boolean;
+  spot: string;
+  clamp: string;
+  latched: boolean;
+  /** Before going in: the odds and your expected losses; boarders and defenders. */
+  forecast: { taken: number; repelled: number; scuttled: number; lost: number; boarders: number; defenders: number } | null;
+  /** The fight going on: your boarders and her defenders standing, seconds left at most, its last line. */
+  fight: { att: number; def: number; left: number; line: string } | null;
 }
 
 export interface CombatHooks {
@@ -44,6 +68,11 @@ export interface CombatHooks {
   drone(): string;
   /** Fly to the target (the autopilot meets her): what it says. */
   goTo(id: string): string;
+  /** Stage P3: hail her (strike!), clamp on (the autopilot), board, let go. Each returns what happened. */
+  hail?(): string;
+  clamp?(): string;
+  board?(): string;
+  release?(): string;
 }
 
 const esc = (s: string) => s.replace(/[<&>"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]!);
@@ -86,7 +115,23 @@ export function combatHtml(v: CombatView): string {
     out.push(v.seen.map((p) => `<span class="${p.est < 0.25 ? 'bad' : p.est < 0.75 ? 'hurt' : ''}${p.id === v.aim ? ' aimed' : ''}">${esc(SUB_NAMES[p.id])} ${pct(p.est)}</span>`).join(''));
     out.push('</div>');
   }
+  if (v.board) out.push(boardHtml(v.board));
   if (v.log.length) out.push(`<div class="log">${v.log.slice(-5).map(esc).join('\n')}</div>`);
+  return out.join('');
+}
+
+/** The boarding lines (stage P3). */
+export function boardHtml(b: BoardView): string {
+  const out: string[] = [];
+  const hail = b.state === 'struck' || b.state === 'scuttled' ? '' : b.hailIn > 0 ? `next hail in ${Math.ceil(b.hailIn)} s` : 'Hail: she strikes or runs';
+  out.push(`<div class="row"><span class="sub">BOARDING</span><span>she is <b>${esc(b.state)}</b></span>${b.state === 'struck' || b.state === 'scuttled' ? '' : `<span>strikes if hailed: <b>${fmtOdds(b.odds)}</b></span>`}<span class="dim">${esc(hail)}${b.hails ? ` (${b.hails} hail${b.hails > 1 ? 's' : ''} so far)` : ''}</span></div>`);
+  if (b.reasons.length && b.state !== 'struck') out.push(`<div class="dim">${b.reasons.map(esc).join('; ')}</div>`);
+  out.push(`<div class="row"><span class="sub">CLAMP</span>${b.clampFitted ? `<span>${b.latched ? '<b>LATCHED</b>' : 'on'} ${esc(b.spot)}</span><span class="dim">${esc(b.clamp)}</span>` : '<span class="dim">no boarding clamp fitted (a yard that fits arms fits one)</span>'}</div>`);
+  if (b.fight) out.push(`<div class="row"><span class="sub">FIGHT</span><span>your boarders <b>${b.fight.att}</b></span><span>her crew <b>${b.fight.def}</b></span><span class="dim">decided within ${fmtDuration(Math.max(0, b.fight.left))}: ${esc(b.fight.line)}</span></div>`);
+  else if (b.forecast) {
+    const f = b.forecast;
+    out.push(`<div class="row"><span class="sub">IF YOU BOARD</span><span>${f.boarders} boarders against ${f.defenders}</span><span>taken <b>${fmtOdds(f.taken)}</b></span><span>repelled ${fmtOdds(f.repelled)}</span><span>scuttled ${fmtOdds(f.scuttled)}</span><span class="dim">your losses about ${f.lost.toFixed(1)}</span></div>`);
+  }
   return out.join('');
 }
 
@@ -99,6 +144,7 @@ export function createCombatPanel(hooks: CombatHooks) {
     '<div class="row"><span class="title">WEAPONS</span><span class="dim">&nbsp;the guns aim themselves at the part you choose</span><span class="grow"></span><span class="dim">9: close</span><button class="close" id="combat-close">×</button></div>' +
     '<div class="row"><button id="combat-prev">◀</button><button id="combat-next">▶ target</button><span>aim at</span><select id="combat-aim">' + opts + '</select><span class="grow"></span>' +
     '<button id="combat-fire">Fire</button><button id="combat-hold">Hold</button><button id="combat-cease">Cease fire</button><label><input type="checkbox" id="combat-auto"> Auto</label><button id="combat-drone">Drone</button></div>' +
+    '<div class="row"><span class="dim">boarding</span><button id="combat-hail">Hail</button><button id="combat-clamp">Clamp on</button><button id="combat-board">Board</button><button id="combat-release">Release</button></div>' +
     '<div id="combat-body"></div><div id="combat-note"></div>';
   document.body.append(el);
   const $ = <T extends HTMLElement>(id: string) => el.querySelector(`#${id}`) as T;
@@ -114,6 +160,10 @@ export function createCombatPanel(hooks: CombatHooks) {
   btn('combat-hold', () => hooks.hold());
   btn('combat-cease', () => { hooks.cease(); autoBox.checked = false; });
   btn('combat-drone', () => { note.textContent = hooks.drone(); });
+  btn('combat-hail', () => { note.textContent = hooks.hail?.() ?? ''; });
+  btn('combat-clamp', () => { note.textContent = hooks.clamp?.() ?? ''; });
+  btn('combat-board', () => { note.textContent = hooks.board?.() ?? ''; });
+  btn('combat-release', () => { note.textContent = hooks.release?.() ?? ''; });
   aimSel.addEventListener('change', () => { aimSel.blur(); hooks.aim(aimSel.value as SubId); refresh(true); });
   autoBox.addEventListener('change', () => { autoBox.blur(); hooks.auto(autoBox.checked); refresh(true); });
   body.addEventListener('click', (e) => {

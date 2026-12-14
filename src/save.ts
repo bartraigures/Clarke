@@ -77,8 +77,15 @@ import { emptyUnderSave } from './sim/undersea';
  *      `gig` (parked, they are ordinary landed ships), and the section
  *      `wing`: the flown gig's craft while she is under way (null parked;
  *      sim/wingflight.ts WingSnap). Older saves have no gigs: nothing to add.
+ *  14: boarding and prizes (docs/privateer.md P3, sim/boarding.ts,
+ *      sim/prize.ts): fleet ships may carry `prize`, `hands`, `tow` and
+ *      `sail`; fleet ships of the NPC classes (brig, transport, sloop,
+ *      cutter); the section `prizes` (a clamp holding and a boarding under
+ *      way, the incidents kept for P4); the `npcs` section's loose ships
+ *      gain hails and when they struck. Older saves have none of these:
+ *      nothing to add (an absent section starts empty).
  */
-export const SAVE_VERSION = 13;
+export const SAVE_VERSION = 14;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -199,6 +206,8 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
   11: (s) => ({ ...s, version: 12, ship: s.auto && s.ship && typeof s.ship === 'object' ? { ...s.ship, nodes: [], burn: null } : s.ship }),
   // Version 12 had no gigs: no winged craft in the fleet, none under way.
   12: (s) => ({ ...s, version: 13 }),
+  // Version 13 had no prizes, no boarding, no NPC classes in the fleet.
+  13: (s) => ({ ...s, version: 14 }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */

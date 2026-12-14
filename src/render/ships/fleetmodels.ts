@@ -14,6 +14,10 @@ import { buildPrivateer } from './privateer';
 import { buildLugger } from './lugger';
 import { buildGig } from './gig';
 import { buildPacketArms } from './packetarms';
+import { buildBrig } from './brig';
+import { buildTransport } from './transport';
+import { buildSloop } from './sloop';
+import { buildCutter } from './cutter';
 
 let cradleMat: THREE.Material | null = null;
 
@@ -43,8 +47,16 @@ export function buildCradle(): THREE.Group {
   return g;
 }
 
-/** A ship of this class, in metres. The Packet comes with her cradle and her optional arms (hidden until fitted). */
-export function buildShipModel(cls: ClassId): THREE.Group {
+/**
+ * A ship of this class, in metres. The Packet comes with her cradle and her optional arms (hidden until fitted).
+ * The merchant and revenue classes (flown only as prizes) are the traffic's own models; `seed` picks her variant
+ * (render/ships/npckit.ts seedOf her NPC id), so a prize looks as she did.
+ */
+export function buildShipModel(cls: ClassId, seed = 1): THREE.Group {
+  if (cls === 'brig') return buildBrig({ seed });
+  if (cls === 'transport') return buildTransport({ seed });
+  if (cls === 'sloop') return buildSloop({ seed });
+  if (cls === 'cutter') return buildCutter({ seed });
   if (cls === 'hoy') return buildTug();
   if (cls === 'lander') return buildLander();
   if (cls === 'lighter') return buildAirLander();

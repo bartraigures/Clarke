@@ -685,6 +685,26 @@ export class Traffic {
     return this.queue.filter((e) => e.ship !== s.idx || e.t < t);
   }
 
+  /**
+   * Ships no longer in the world from a time on (taken as prizes, stage P3:
+   * sim/boarding.ts): by index, when. They are struck from the timetable
+   * (strike) and placed nowhere (whereRecord gives NaN), so nothing draws,
+   * lists or meets them; a prize is the player's fleet ship from then on.
+   */
+  readonly gone = new Map<number, number>();
+
+  /** Take her out of the world for good from t (her cargo never arrives; she is no longer sailed or drawn). */
+  remove(s: NpcShip, t: number): void {
+    this.strike(s, t);
+    if (!this.gone.has(s.idx)) this.gone.set(s.idx, t);
+  }
+
+  /** In the world at t (not taken)? */
+  present(s: NpcShip, t = Infinity): boolean {
+    const g = this.gone.get(s.idx);
+    return g === undefined || t < g;
+  }
+
   /** Her events still queued (for tests and hooks). */
   queuedFor(s: NpcShip): { t: number; kind: 'depart' | 'arrive'; n: number }[] {
     return this.queue.list().filter((e) => e.ship === s.idx).map((e) => ({ t: e.t, kind: e.kind === 0 ? 'depart' : 'arrive', n: e.n }));
@@ -801,6 +821,18 @@ export class Traffic {
 
   /** Where her voyage record and timetable alone put her (stage N1): at the port's point while in port. */
   whereRecord(s: NpcShip, t: number, out: NpcWhere | null = null): NpcWhere {
+    if (this.gone.size && !this.present(s, t)) {
+      // Taken: nowhere (NaN never passes a distance test, so nothing draws, lists or meets her).
+      const w = out ?? { frame: this.ports[0].body, r: vec3(), state: 'under way', at: null, from: null, to: null, next: Infinity, burning: false, voyage: null };
+      w.frame = this.ports[0].body;
+      w.r.x = w.r.y = w.r.z = NaN;
+      w.state = 'under way';
+      w.at = w.from = w.to = null;
+      w.next = Infinity;
+      w.burning = false;
+      w.voyage = null;
+      return w;
+    }
     if (this.loose && this.struck.size && this.isStruck(s, t)) {
       const w = out ?? { frame: this.ports[0].body, r: vec3(), state: 'under way', at: null, from: null, to: null, next: Infinity, burning: false, voyage: null };
       if (this.loose.place(s, t, w)) return w;

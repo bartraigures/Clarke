@@ -35,6 +35,14 @@ export interface FleetRow {
   wreck?: boolean;
   /** A wrecked hired ship's damage charge, still owed (settle it at a yard). */
   owed?: number | null;
+  /** Stage P3: a prize (not yet condemned or kept): her hands aboard and the fewest she sails with. */
+  prize?: boolean;
+  hands?: number;
+  needs?: number;
+  /** A prize in tow of the flown ship: offer "hand over" (at a station) and "let go". */
+  towed?: boolean;
+  /** A prize that could sail for a station (offer "sail" with a station chosen in the hook). */
+  sail?: boolean;
 }
 
 export interface YardView {
@@ -96,8 +104,12 @@ export function fleetHtml(rows: FleetRow[], yard: YardView | null, rovers: Rover
       r.refuel ? btn('refuel', 'refuel', 'Fill her tanks from the water (Water & Volatiles) in her host\'s hold') : '',
       r.stow ? btn('stow', 'stow', 'Berth her at a free port of this station, off the cradle') : '',
       r.wreck && !r.active && !r.owed ? btn('abandon', 'abandon', 'Leave the wreck where she lies: off your list, for nothing') : '',
+      r.prize && !r.active ? btn('crew+', '+hand', 'Send a hand from the flown ship to her prize crew') + btn('crew-', '-hand', 'Bring a hand of her prize crew back to the flown ship') : '',
+      r.towed ? btn('handover', 'hand over', 'At a station (within 5 km, 5 m/s, or docked): berth her there') + btn('letgo', 'let go', 'Let go of her: she drifts on her own orbit') : '',
+      r.sail ? btn('sail', 'sail', 'Her prize crew sails her to the nearest station with a market (a fast leg on her own tanks)') : '',
     ].filter(Boolean).join(' ');
-    out.push(`<tr${r.active ? ' class="on"' : ''}><td class="name">${esc(r.name)}${r.hired ? ' (hired)' : ''}</td><td>${esc(r.cls)}</td><td class="name">${esc(r.where)}</td>` +
+    const crew = r.hands !== undefined ? `<br><span class="dim">${r.prize ? 'PRIZE: ' : ''}${r.hands} hands${r.needs ? ` (sails with ${r.needs})` : ''}</span>` : '';
+    out.push(`<tr${r.active ? ' class="on"' : ''}><td class="name">${esc(r.name)}${r.hired ? ' (hired)' : ''}${crew}</td><td>${esc(r.cls)}</td><td class="name">${esc(r.where)}</td>` +
       `<td>${(r.fuel * 100).toFixed(0)}%</td><td>${t(r.cargo)}/${t(r.hold)} t</td><td>${(r.hull * 100).toFixed(0)}%</td><td>${acts}</td></tr>`);
   }
   out.push('</tbody></table>');
