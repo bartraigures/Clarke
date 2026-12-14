@@ -19,6 +19,8 @@ import type { Quat } from './quat';
 import type { Body } from './system';
 import { cleanParts, driveFactor, hitAt, hullOf, layoutForHull, soundParts, type Conditions, type HitReport, type PartLayout } from './damage';
 import { NPC_CLASSES } from './npcclass';
+import { markBlow, packMarks, unpackMarks, type Mark, type MarkHolder, type PackedMark } from './hitmarks';
+import { hullFor } from './hulls';
 import { TICK } from './combat';
 import { NPC_BODY_PREFIX, npcReach } from './npcmeet';
 import type { LooseHook, NpcShip, NpcWhere, Traffic } from './traffic';
@@ -74,6 +76,8 @@ export interface LooseRecord {
   scuttled?: boolean;
   /** The disabled ship's own choice to strike was rolled (once). */
   rolled?: boolean;
+  /** The marks on her hull (sim/hitmarks.ts; save version 15, absent before: none). */
+  marks?: PackedMark[];
 }
 
 interface Pt { r: Vec3; v: Vec3 }
@@ -83,6 +87,8 @@ export class LooseShip {
   readonly mu: number;
   parts: Conditions;
   readonly layout: PartLayout;
+  /** The marks on her hull (sim/hitmarks.ts), her axes. */
+  marks: Mark[];
   /** Grid states every CHECK steps, from the strike on (k = 0, CHECK, 2 CHECK...). */
   private checks: Pt[] = [];
   private cache: { k: number; p: Pt } | null = null;
@@ -94,6 +100,7 @@ export class LooseShip {
     this.mu = frame.def.mu;
     this.parts = cleanParts(rec.parts);
     this.layout = npcLayout(ship);
+    this.marks = unpackMarks(rec.marks);
     this.kEnd = Math.max(0, Math.round((rec.burnEnd - rec.t0) / TICK));
     this.checks.push({ r: vec3(...rec.r), v: vec3(...rec.v) });
   }
@@ -213,6 +220,11 @@ export class LooseShip {
     return this.rec.struckAt !== undefined && t >= this.rec.struckAt;
   }
 
+  /** Her marks with what places them (her class's hull spheres, her layout, her attitude at t). */
+  marksOn(t: number): MarkHolder {
+    return { list: this.marks, hull: hullFor(this.ship.cls), layout: this.layout, q: t >= this.rec.t0 ? this.attitude(t).q : null };
+  }
+
   /** Hold her attitude still from now (adrift, or hove to). */
   hold(t: number): void {
     if (!this.rec.q) this.rec.q = this.attitude(t).q;
@@ -257,7 +269,7 @@ export class LooseShips implements LooseHook {
    * her hull in one blow). Already loose, her path starts again from the
    * blow (her burn, if any is left, goes on). Returns what became of her.
    */
-  ram(s: NpcShip, t: number, frame: Body, r: Vec3, v: Vec3, away: Vec3, at: Vec3, damage: number): { ship: LooseShip; fresh: boolean; disabled: boolean; lost: HitReport } {
+  ram(s: NpcShip, t: number, frame: Body, r: Vec3, v: Vec3, away: Vec3, at: Vec3, damage: number, energy?: number): { ship: LooseShip; fresh: boolean; disabled: boolean; lost: HitReport } {
     const had = this.map.get(s.idx);
     let ls: LooseShip;
     if (!had) ls = this.strike(s, t, frame, r, v, away, 'rammed by the player');
@@ -270,9 +282,12 @@ export class LooseShips implements LooseHook {
       };
       ls = new LooseShip(s, rec, f);
       ls.parts = had.parts; // the same object: a fight holding her parts sees the blow
+      ls.marks = had.marks;
       this.map.set(s.idx, ls);
     }
     const lost = damage > 0 ? hitAt(ls.parts, ls.layout, at, damage) : { lost: {}, hull: 0, cargo: 0 };
+    // Her mark: on the sphere struck, on its side toward her rammer (against `away`).
+    if (damage > 0) markBlow(ls.marksOn(t), at, vec3(-away.x, -away.y, -away.z), energy ?? damage * 0.5 * NPC_CLASSES[s.cls].dryTonnes * 1000 * 36, lost.hull, t, lost);
     const was = ls.rec.disabled;
     this.damaged(s, t);
     if (!ls.rec.disabled && (damage >= RAM_DISABLE || hullOf(ls.parts) <= 1e-9)) {
@@ -391,7 +406,10 @@ export class LooseShips implements LooseHook {
   }
 
   snapshot(): LooseRecord[] {
-    return [...this.map.values()].map((l) => ({ ...l.rec, parts: { ...l.parts }, changes: l.rec.changes.map(([a, b]) => [a, b] as [number, number]) }));
+    return [...this.map.values()].map((l) => ({
+      ...l.rec, parts: { ...l.parts }, changes: l.rec.changes.map(([a, b]) => [a, b] as [number, number]),
+      ...(l.marks.length ? { marks: packMarks(l.marks) } : { marks: undefined }),
+    }));
   }
 
   /** Take saved records back (before Traffic.load restarts the queue: struck ships are left out of it). */
@@ -410,6 +428,7 @@ export class LooseShips implements LooseHook {
         parts: cleanParts(x.parts), casualties: num(x.casualties) ? x.casualties : 0, disabled: !!x.disabled, why: typeof x.why === 'string' ? x.why : 'fired on',
         ...(num(x.struckAt) ? { struckAt: x.struckAt } : {}), ...(num(x.hails) ? { hails: x.hails } : {}), ...(num(x.lastHail) ? { lastHail: x.lastHail } : {}),
         ...(Array.isArray(x.q) && x.q.length === 4 && x.q.every(num) ? { q: x.q as Quat } : {}), ...(x.scuttled ? { scuttled: true } : {}), ...(x.rolled ? { rolled: true } : {}),
+        ...(Array.isArray(x.marks) ? { marks: x.marks } : {}),
       };
       this.map.set(s.idx, new LooseShip(s, rec, f));
       this.traffic.struck.set(s.idx, rec.t0);

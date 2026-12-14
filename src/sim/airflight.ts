@@ -342,6 +342,8 @@ export interface HeatStepResult {
   /** Hottest face (over its limit by the most, or nearest it) and how near its limit, 0..>1. */
   hottest: Face;
   nearLimit: number;
+  /** Hull lost to heat by each face (for her marks, sim/hitmarks.ts heatMarks): only faces that lost any. */
+  perFace: Partial<Record<Face, number>>;
 }
 
 /**
@@ -351,6 +353,7 @@ export interface HeatStepResult {
  */
 export function skinStepAll(ctx: AirCtx, skin: Skin, s0: AirSample, s1: AirSample, dt: number): HeatStepResult {
   let heat = 0, hottest: Face = 'tail', near = -Infinity;
+  const perFace: Partial<Record<Face, number>> = {};
   const Tenv = 0.5 * (envTemp(ctx, s0) + envTemp(ctx, s1));
   for (const f of FACES) {
     const m = ctx.skin[f], q = 0.5 * (s0.heat[f] + s1.heat[f]);
@@ -360,13 +363,15 @@ export function skinStepAll(ctx: AirCtx, skin: Skin, s0: AirSample, s1: AirSampl
     skin.T[f] = st.T;
     if (st.eaten > 0) skin.abl = Math.max(0, skin.abl - st.eaten);
     const Tmax = MATERIALS[mat].Tmax;
-    heat += heatDamage(st.T, Tmax, dt);
+    const dmg = heatDamage(st.T, Tmax, dt);
+    heat += dmg;
+    if (dmg > 0) perFace[f] = dmg;
     const ratio = Number.isFinite(Tmax) ? (st.T - SKIN_COLD) / (Tmax - SKIN_COLD) : 0;
     if (ratio > near) { near = ratio; hottest = f; }
   }
   skin.t += dt;
   const ld = loadDamage(Math.max(s0.gAxial, s1.gAxial), Math.max(s0.gLateral, s1.gLateral), dt, ctx.shape.gAxial);
-  return { heat, load: ld.damage, broken: ld.broken, hottest, nearLimit: near };
+  return { heat, load: ld.damage, broken: ld.broken, hottest, nearLimit: near, perFace };
 }
 
 // ---------- a whole pass, for the drawn path and for tests ----------

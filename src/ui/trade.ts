@@ -289,6 +289,7 @@ export function createTradeUi(hooks: TradeHooks) {
     const at = station();
     if (!at) return;
     const econ = hooks.econ(), t = hooks.now();
+    const partsBefore = { ...ship.parts }; // (her marks follow any repair: sim/hitmarks.ts)
     const no = refusal(id);
     if (no) last = { ok: false, text: no };
     else if (id === 'trade-water10' || id === 'trade-waterfill') {
@@ -334,6 +335,7 @@ export function createTradeUi(hooks: TradeHooks) {
       if (q.ok && q.hull >= 1) ship.casualties = 0; // and the yard makes her crew up again
       last = m;
     }
+    ship.repairMarks(partsBefore);
     refresh();
   }
 

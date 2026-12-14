@@ -84,8 +84,13 @@ import { emptyUnderSave } from './sim/undersea';
  *      way, the incidents kept for P4); the `npcs` section's loose ships
  *      gain hails and when they struck. Older saves have none of these:
  *      nothing to add (an absent section starts empty).
+ *  15: hit records (docs/damage-visuals.md D0, src/sim/hitmarks.ts): a
+ *      ship's `damage` may carry `marks` (dents, holes, cuts, panels gone,
+ *      heat, patches; packed rows, at most 64), and so may the `npcs`
+ *      section's loose ships. Older saves have none: their ships load
+ *      clean (whatever their parts' conditions).
  */
-export const SAVE_VERSION = 14;
+export const SAVE_VERSION = 15;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -208,6 +213,8 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
   12: (s) => ({ ...s, version: 13 }),
   // Version 13 had no prizes, no boarding, no NPC classes in the fleet.
   13: (s) => ({ ...s, version: 14 }),
+  // Version 14 had no marks on any hull: they load clean.
+  14: (s) => ({ ...s, version: 15 }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */

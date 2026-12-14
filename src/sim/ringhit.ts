@@ -97,7 +97,12 @@ function layerMean(za: number, zb: number, sigma: number): number {
 }
 
 /** One piece hit. */
-export interface RingContact { id: string; radius: number; massKg: number; speed: number; energy: number; t: number }
+export interface RingContact {
+  id: string; radius: number; massKg: number; speed: number; energy: number; t: number;
+  /** The hull sphere it struck (index into her hull), and her outward normal there (toward the piece, system axes): for her mark (sim/hitmarks.ts). */
+  sphere?: number;
+  n?: Vec3;
+}
 
 export interface RingSweep {
   /** Energy delivered to her, J (over RING_SAFE), and the hull it costs (0..; 1 is the whole hull). */
@@ -114,6 +119,8 @@ export interface RingSweep {
   speed: number;
   /** Time of the first harmful contact (NaN: none). */
   first: number;
+  /** The side the ice struck: her outward normal there, energy-weighted, system axes (unit; absent if nothing struck). */
+  face?: Vec3;
 }
 
 /** Her path: position and velocity relative to the planet, system axes, at time t. */
@@ -149,6 +156,13 @@ export class RingHitter {
     if (!(tau > 0)) return 0;
     const { index } = this.F.lawAt(r);
     return (this.allPerTau[index] - this.smallPerTau[index]) * Math.min(tau, this.F.caps[index]);
+  }
+
+  /** Energy-weighted struck side over a sweep, ring axes. */
+  private faceAcc = vec3();
+  private fromRing(a: Vec3): Vec3 {
+    const B = this.B;
+    return vec3(a.x * B.x.x + a.y * B.y.x + a.z * B.z.x, a.x * B.x.y + a.y * B.y.y + a.z * B.z.y, a.x * B.x.z + a.y * B.y.z + a.z * B.z.z);
   }
 
   private toRing(a: Vec3, out: Vec3): Vec3 {
@@ -193,6 +207,7 @@ export class RingHitter {
     const n = Math.max(1, Math.min(4000, Math.ceil((t1 - t0) / COARSE)));
     let ta = t0, za = zAt(ta), ra = rhoNow();
     const dvRing = vec3();
+    this.faceAcc.x = this.faceAcc.y = this.faceAcc.z = 0;
     for (let i = 1; i <= n; i++) {
       const tb = t0 + ((t1 - t0) * i) / n, zb = zAt(tb), rb = rhoNow();
       const inA = Math.abs(za) < zone, inB = Math.abs(zb) < zone, across = za * zb < 0;
@@ -224,6 +239,9 @@ export class RingHitter {
       dvRing.x * B.x.y + dvRing.y * B.y.y + dvRing.z * B.z.y,
       dvRing.x * B.x.z + dvRing.y * B.y.z + dvRing.z * B.z.z,
     );
+    const fa = this.faceAcc, fm = Math.hypot(fa.x, fa.y, fa.z);
+    if (fm > 0) out.face = this.fromRing(vec3(fa.x / fm, fa.y / fm, fa.z / fm));
+    for (const h of out.hits) if (h.n) h.n = this.fromRing(h.n);
     return out;
   }
 
@@ -268,7 +286,10 @@ export class RingHitter {
       const dm = this.mediumDensity(rho) * area * layerMean(pa.z, pb.z, sigma) * speed * dt;
       if (dm > 0) {
         out.swept += dm;
-        out.energy += 0.5 * dm * (speed * speed - RING_SAFE * RING_SAFE);
+        const e = 0.5 * dm * (speed * speed - RING_SAFE * RING_SAFE);
+        out.energy += e;
+        // She drives into the ice along rel: that side is struck.
+        this.faceAcc.x += (e * rel.x) / speed; this.faceAcc.y += (e * rel.y) / speed; this.faceAcc.z += (e * rel.z) / speed;
         const k = dm / M;
         dvRing.x -= k * rel.x; dvRing.y -= k * rel.y; dvRing.z -= k * rel.z;
         out.speed = Math.max(out.speed, speed);
@@ -283,12 +304,13 @@ export class RingHitter {
         if (this.recent.has(id) || F.gone.has(id)) continue;
         F.position(x.piece, tm, pc, pv);
         const wx = pv.x - vm.x, wy = pv.y - vm.y, wz = pv.z - vm.z, w2 = wx * wx + wy * wy + wz * wz;
-        let when = Infinity;
-        for (const sp of spheres) {
+        let when = Infinity, si = 0;
+        for (let i = 0; i < spheres.length; i++) {
+          const sp = spheres[i];
           const Px = pc.x - (pm.x + sp.at.x), Py = pc.y - (pm.y + sp.at.y), Pz = pc.z - (pm.z + sp.at.z);
           const tau = w2 > 0 ? Math.max(-0.5 * dt, Math.min(0.5 * dt, -(Px * wx + Py * wy + Pz * wz) / w2)) : 0;
           const d = Math.hypot(Px + wx * tau, Py + wy * tau, Pz + wz * tau);
-          if (d < sp.r + x.piece.s) when = Math.min(when, tau);
+          if (d < sp.r + x.piece.s && tau < when) { when = tau; si = i; }
         }
         if (!Number.isFinite(when)) continue;
         this.recent.set(id, tm + when);
@@ -297,7 +319,9 @@ export class RingHitter {
         const m = pieceMass(x.piece.s), mu = (m * M) / (m + M);
         const energy = 0.5 * mu * (w2 - RING_SAFE * RING_SAFE);
         out.energy += energy;
-        out.hits.push({ id, radius: x.piece.s, massKg: m, speed: w, energy, t: tm + when });
+        // Her outward normal there: toward the piece, against its motion relative to her (ring axes until the sweep's end).
+        out.hits.push({ id, radius: x.piece.s, massKg: m, speed: w, energy, t: tm + when, sphere: si, n: vec3(-wx / w, -wy / w, -wz / w) });
+        this.faceAcc.x -= (energy * wx) / w; this.faceAcc.y -= (energy * wy) / w; this.faceAcc.z -= (energy * wz) / w;
         out.knocked.push(id);
         const k = m / (m + M);
         dvRing.x += k * wx; dvRing.y += k * wy; dvRing.z += k * wz;

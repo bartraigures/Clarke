@@ -1,6 +1,6 @@
 # Visible damage, destruction, impacts and break-up: a plan
 
-Status 2026-12-14: plan only. Nothing here is built. Numbers were worked out by hand or in a throwaway script (not committed), from the game's own figures where they exist (`sim/damage.ts`, `sim/collision.ts`, `sim/surface.ts`, `sim/aero.ts`, `sim/combat.ts`, `sim/trade.ts`, `sim/heat.ts`). Figures marked *(check)* need checking by the stage that uses them.
+Status 2026-12-14: D0 (hit records) built; the rest is plan only. Numbers were worked out by hand or in a throwaway script (not committed), from the game's own figures where they exist (`sim/damage.ts`, `sim/collision.ts`, `sim/surface.ts`, `sim/aero.ts`, `sim/combat.ts`, `sim/trade.ts`, `sim/heat.ts`). Figures marked *(check)* need checking by the stage that uses them.
 
 Companion plans: `docs/privateer.md` (stage P7 "visuals": beams, tracers, hits, venting, damage on the hull kit; this plan takes over the hits, venting and hull damage, and leaves beams and tracers to P7), `docs/surfacegfx.md` (S3 traces, S4 craters, S6 dust, S9 wrecks: this plan's ground scars feed those), `docs/atmospheres.md` (burn-up rules), `docs/rings.md` R3 (ring hits).
 
@@ -227,6 +227,22 @@ The marks a ship carries, as data. Pure and DOM-free.
 - **Save** v15: `marks` on fleet ships and on loose NPCs (in `npcs`), about 1 kB a ship at most. Old saves load clean. The hulk is not saved, as today.
 - Tests: the same fight at two frame steps gives the same marks; repairs clear the right ones; save round trip; the marks' parts agree with the `HitReport`.
 - Hook: `space.damage.marks()`, `space.damage.mark(kind, part)`.
+
+**Built 2026-12-14** (`sim/hitmarks.ts`, tests `sim/hitmarks.test.ts` and one in `sim/npcloose.test.ts`). As planned, with these details and changes:
+
+- A `Mark` also carries `harm` (the hull figure it stands for: the cap keeps the worst by it), `cool` (its cooling constant, so its glow is a function of the mark alone), `depth` (dent), `cell` (gone), `face` (heat), `was` (patch) and `hits` (marks merged into it). Kind `scorch` is also a scuff: a blow under 2 cm of crush (`DENT_MIN`). Dents are d = E / 20 MN, across the chord of that cap on the struck sphere.
+- A mark's part is the report's worst placed part (so it agrees with the `HitReport`), else the nearest. Heat on her belly and sides is on `structure`.
+- Merging: nearby marks of a kind on a part (closer than half their sizes; heat by face and side) become one, energy, harm and depth added. Two slug holes that close become one ragged hole. Over 64: oldest patches go, then close pairs merge, then the least harmful go (cells gone last).
+- Repairs: one rule for every repair (`repairMarks(before, after)`, called from station services and `space.damage.repair`): a part made whole mends all its marks; a part partly repaired mends its oldest marks in proportion to the damage made good. Mended marks become patches (`weathered()`: 1 − e^(−age / 120 days)).
+- Weapons: lasers grow one `cut` per part while the beam stays on it (5 s), by the cells' share cut along the part's span (`ARMOUR.size` × her length); every hit that crosses a cell boundary adds a `gone` mark per cell (not for the structure). Marks face the shooter when the target's attitude is known (NPCs: `LooseShip.attitude`; the hulk only if `h.q` is set, else a seeded side). A drone at the player pits her radiators on the side it came from.
+- Air: `skinStepAll` now also returns `perFace` heat damage; each face over its limit grows one `heat` mark (sides: one each way). Legs torn off by the air leave a scuff at her stern.
+- Landings: a hard landing, a rebound off a small rock and a crash dent her stern rim (tail-first) or her bow (nose-first clamp crash), energy ½ M v².
+- Ring ice: `RingSweep` gains `face` (the struck side, energy-weighted) and each `RingContact` its `sphere` and `n`: a dent per piece, pits on the windward face for the fine ice.
+- **Save size:** about 60-90 bytes a mark packed, so up to about 5 kB for a ship with all 64, not 1 kB (most ships carry a handful).
+- **D1 texture layout** (`packMarkTexels`, 64 marks × 4 RGBA float texels, 4 kB): texel 0 `at.xyz, size`; texel 1 `n.xyz, kind + 16 × part`; texel 2 `to.xyz` (a cut's far end, else `at`), depth / cell / face index; texel 3 glow now (K, 0 when under 650 K), weathering, harm, hits. Kind 15 is an empty slot.
+- **Found:** the Packet's hull spheres (`collision.ts HULL`) have no radiator wings (her radiators are on booms), so her radiator marks sit on her body at the radiators' place; D1 should draw radiator marks by `part` and `cell` on the radiator geometry (or the Packet's hulls gain wing spheres, which would change her collisions). NPC classes have wing spheres and their radiator marks lie on the wings.
+- **Not yet marked:** rover, hydro, gig and cradle-tear damage (they set `hull` directly, with no place), crushing in a giant, overload in air (the structure's look in D1 covers it), heat's crew losses, the `space.damage.hit` test hook (use `space.damage.mark`). A prize taken from an NPC does not yet take her marks into the fleet (main.ts prize code, one line: `ps.marks = l.marks.map((m) => ({ ...m }))`).
+- Hooks: `space.damage.marks(id?)` (the flown ship's, or a hulk's or an NPC's by id), `space.damage.mark(kind, part)`, `space.damage.clearMarks()`.
 
 ### D1: Hull damage you can see, "especially the structure" (about 900 lines, two browser passes)
 
