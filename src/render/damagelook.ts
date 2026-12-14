@@ -10,7 +10,8 @@
 //              place along them by its cell index, its size one cell)
 //   256        count, x0 (the buckets' start, m), buckets per metre, structure condition
 //   257        radiator panels' x0, x1 (m, her axes), cells, 1 if the model has radiator panels
-//   258, 259   spare
+//   258        deep dents (crumpled: depth over crumpleFrom, D3), 0, 0, 0
+//   259        spare
 //   260 ..     BUCKETS buckets along her length, SLOTS mark indexes each
 //              (SLOTS / 4 texels a bucket; -1 an empty slot): a fragment
 //              reads only the marks whose reach covers its bucket.
@@ -123,6 +124,21 @@ export const DAMAGE_LOOK = {
   projectUp: 8,
   /** Least facing (cos of the angle between the surface and the mark's normal) that takes a mark. */
   facing: 0.12,
+  // D2: a radiator cell gone is cut out of the panels (discarded), not drawn black (1; 0: the D1 black strip).
+  panelsCut: 1,
+  // D3: crumpling. A dent deeper than this (m) pushes the hull's vertices in round it (docs 4.4: 4 m/s on a Packet, 1.2 m).
+  crumpleFrom: 0.5,
+  /** Share of a deep dent's depth the vertices go in (0: off). */
+  crumpleGain: 1,
+  /** How far round the dent the push reaches, x its radius. */
+  crumpleReach: 1.3,
+  /** Folds across the push (ripples), and their share of the depth. */
+  crumpleFolds: 3,
+  crumpleFold: 0.25,
+  /** Below this structure condition the plating round a crumpled dent peels. */
+  peelBelow: 0.4,
+  /** Peeled strips' width, m. */
+  peelStrip: 0.7,
 };
 export type DamageLook = typeof DAMAGE_LOOK;
 
@@ -146,8 +162,11 @@ export interface DamageSource {
   parts?: Readonly<Conditions> | null;
 }
 
-/** Her radiator panels' extent along her axis (from the model), and how many cells they hold. */
-export interface RadiatorSpan { x0: number; x1: number; cells: number }
+/**
+ * Her radiator panels' extent along her axis (from the model), and how many cells they hold; D2: a panel's
+ * height (out from her axis, m) and its middle's distance from her axis (for the loose panel thrown).
+ */
+export interface RadiatorSpan { x0: number; x1: number; cells: number; h?: number; mid?: number }
 
 /** How far round a mark (in the plane of the hull) its look reaches, m. */
 export function reach(kind: MarkKind, size: number, L: DamageLook = DAMAGE_LOOK): number {
@@ -201,6 +220,8 @@ export interface Packed {
   hot: boolean;
   /** A patch is weathering (packed again now and then). */
   patches: boolean;
+  /** Dents deep enough to crumple the hull (D3). */
+  deep: number;
 }
 
 /**
@@ -212,7 +233,7 @@ export function packDamageRow(src: DamageSource, now: number, rad: RadiatorSpan 
   out.fill(0);
   const list = src.marks.length > MAX_MARKS ? src.marks.slice(0, MAX_MARKS) : src.marks;
   const count = packMarkTexels(list, now, out.subarray(0, MARK_COLS * 4));
-  let hot = false, patches = false;
+  let hot = false, patches = false, deep = 0;
   // Each mark's reach along her axis.
   const lo = new Float64Array(count), hi = new Float64Array(count);
   let x0 = Infinity, x1 = -Infinity;
@@ -220,6 +241,7 @@ export function packDamageRow(src: DamageSource, now: number, rad: RadiatorSpan 
     const m = list[i], o = i * MARK_TEXELS * 4;
     if (out[o + 12] > 0) hot = true;
     if (m.kind === 'patch') patches = true;
+    if (m.kind === 'dent' && (m.depth ?? 0) > L.crumpleFrom) deep++;
     if (onPanels(m, rad)) {
       // A missing panel: its place along the panels by its cell, one cell wide.
       const cells = Math.max(1, rad!.cells), w = (rad!.x1 - rad!.x0) / cells;
@@ -241,6 +263,7 @@ export function packDamageRow(src: DamageSource, now: number, rad: RadiatorSpan 
   const perM = BUCKETS / (x1 - x0);
   out[e] = count; out[e + 1] = x0; out[e + 2] = perM; out[e + 3] = sc;
   out[e + 4] = rad ? rad.x0 : 0; out[e + 5] = rad ? rad.x1 : 0; out[e + 6] = rad ? rad.cells : 0; out[e + 7] = rad ? 1 : 0;
+  out[e + 8] = deep;
   // Buckets: the marks reaching each, best first.
   const b0 = BUCKET_COL * 4;
   const order = Array.from({ length: count }, (_, i) => i).sort((a, b) => RANK[list[b].kind] - RANK[list[a].kind] || list[b].harm - list[a].harm || a - b);
@@ -254,7 +277,24 @@ export function packDamageRow(src: DamageSource, now: number, rad: RadiatorSpan 
     }
     for (; k < SLOTS; k++) out[b0 + b * SLOTS + k] = -1;
   }
-  return { count, hot, patches };
+  return { count, hot, patches, deep };
+}
+
+/**
+ * D2: whether a radiator surface at P (her axes, m) is cut away by a 'gone' radiator mark (the shader's mask:
+ * render/damageskin.ts panelMask; keep the two the same). The mark as packed: its x moved onto the panels'
+ * strip for its cell (packDamageRow), one cell wide, on her side of the mark. Returns the cut's weight, 0..1
+ * (the shader discards over 0.5).
+ */
+export function panelCut(P: { x: number; y: number; z: number }, m: Pick<Mark, 'kind' | 'part' | 'at' | 'cell'>, rad: RadiatorSpan | null): number {
+  if (!rad || m.kind !== 'gone' || m.part !== 'radiators') return 0;
+  const cells = Math.max(1, rad.cells), w = (rad.x1 - rad.x0) / cells;
+  const c = Math.min(cells - 1, Math.max(0, m.cell ?? 0));
+  const x = rad.x0 + (c + 0.5) * w, R = Math.max(w / 2, 0.005);
+  const dx = Math.abs(P.x - x);
+  const la = Math.hypot(m.at.y, m.at.z), lp = Math.max(Math.hypot(P.y, P.z), 1e-3);
+  const side = la < 0.01 ? 1 : smooth(-0.2, 0.2, (m.at.y * P.y + m.at.z * P.z) / (la * lp));
+  return side * (1 - smooth(0.9 * R, R, dx));
 }
 
 /** Whether a ship needs a row at all: marks, or a structure weak enough to show. */

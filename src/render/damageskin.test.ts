@@ -43,9 +43,11 @@ describe('damage shaders', () => {
     for (const spec of specs) {
       test(`${spec.name} builds for ${webgl ? 'WebGL2' : 'WebGPU'}, the marks' loop once, behind the row test`, () => {
         const fs = shader(spec, webgl);
-        expect(fs.match(/for \(/g)?.length ?? 0).toBe(1);
+        // One loop over the marks; radiators one more before it, for the cells cut out (D2: panelMask, its own row test).
+        expect(fs.match(/for \(/g)?.length ?? 0).toBe(spec.detail === 'radiator' ? 2 : 1);
+        if (spec.detail === 'radiator') expect(fs).toMatch(/discard/);
         // Initialised before the loop, read after it.
-        const init = fs.indexOf('dmgSoot = 0.0'), loop = fs.indexOf('for ('), used = fs.lastIndexOf('dmgSoot');
+        const init = fs.indexOf('dmgSoot = 0.0'), loop = fs.indexOf('for (', init), used = fs.lastIndexOf('dmgSoot');
         expect(init).toBeGreaterThan(0);
         expect(init).toBeLessThan(loop);
         expect(used).toBeGreaterThan(loop);

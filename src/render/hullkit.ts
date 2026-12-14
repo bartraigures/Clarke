@@ -617,6 +617,8 @@ export function surface(s: SurfaceSpec): THREE.MeshStandardNodeMaterial {
     m.normalNode = dmg.normal(normal);
     m.aoNode = dmg.ao(ao);
     m.emissiveNode = dmg.emissive(emissive);
+    m.positionNode = dmg.position(); // D3: pushed in round crumpled dents
+    if (s.detail === 'radiator') m.maskNode = dmg.mask(); // D2: cells gone are cut out
   }
   m.userData.detail = s.detail;
   m.userData.tile = d.metres;
