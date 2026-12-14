@@ -39,7 +39,12 @@ You need the AWS CLI signed in to the account (`aws configure`, or `aws sso logi
 
    Optional parameters: `Branch` (default `main`), `MonthlyBudgetUSD` (default 5), `PriceClass` (default `PriceClass_100`, the cheapest), `BuildCompute` (default `BUILD_GENERAL1_SMALL`).
 
-2. **Approve the GitHub connection (once).** AWS cannot finish this by itself. In the console: *Developer Tools → Settings → Connections*, open the pending connection, choose *Update pending connection*, and authorise the AWS Connector app for the repository.
+2. **Connect GitHub (once).** For pushes to start the pipeline, the connection must use the AWS Connector app's installation, not only your GitHub login:
+   - install the app on the repository (https://github.com/apps/aws-connector-for-github, *Only select repositories*);
+   - in the console, **in the stack's region**, *Developer Tools → Settings → Connections → Create connection → GitHub*, choose that app installation, *Connect*;
+   - update the stack with `ConnectionArn=<that connection's ARN>` (repeat step 1 with the extra parameter). The stack's own connection is then removed.
+
+   (Without `ConnectionArn` the stack makes a connection to approve under *Update pending connection*; that one fetches the code when the pipeline is started by hand, but may not see pushes.)
 
 3. **Publish:** push to the branch, or run the pipeline once by hand (the first run fails while the connection is pending):
 
