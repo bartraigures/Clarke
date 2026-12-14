@@ -2963,7 +2963,7 @@ const plan = createPlanPanel(ship, {
     if (arrival.ring !== undefined) return void ringCourse(destinations[index], mode, arrival.ring); // into the rings (sim/ringorbit.ts)
     // The autopilot takes the ship back from hand control, letting go of the station first.
     if (ship.docked) undock(ship);
-    stopDocking();
+    stopDocking('Go to took over');
     stopSurface();
     flight.on = false;
     ship.setFree(false);
@@ -3409,7 +3409,12 @@ function startHabPilot(mode: 'land' | 'climb') {
   say(mode === 'land' ? 'Landing autopilot: down where she is. 1/2/3 or r: take over' : 'Autopilot: up to the axis and out through the north passage. 1/2/3 or r: take over', 6000);
 }
 
-function stopDocking() {
+/**
+ * End any docking autopilot. One still flying her (not docked, not wrecked) never ends silently: `why` is said
+ * (empty: the caller says it itself).
+ */
+function stopDocking(why = 'another order took the ship') {
+  if (docking && docking.phase !== 'docked' && !ship.docked && !ship.crashed && why) say(`Auto-docking ended: ${why}`, 8000);
   docking?.letGo();
   docking = null;
 }
@@ -3417,7 +3422,7 @@ function stopDocking() {
 function setFlight(on: boolean) {
   if (on && (ship.burn || ship.crashed)) return;
   const takeOver = !!docking || !!surface || !!habPilot || !!pairPilot; // the landing autopilots too, and the rock's
-  stopDocking();
+  stopDocking('you have the controls');
   stopSurface();
   stopHabPilot();
   stopPairPilot();
@@ -3513,7 +3518,7 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
   if ((key === 'r' || key === 'g') && cross.ship && !cross.carrier) return say('In star flight: use the Go to menu (Sol, Stop or a star), or Clear to cut the drive');
   if (key === 'r') { const held = !flight.on && clampHold ? clampHoldNote() : null; return held ? void say(held, 10000) : setFlight(!flight.on); }
   if (key === 'g') {
-    if (docking) return stopDocking(), setFlight(true), say('Docking cancelled: you have control');
+    if (docking) return stopDocking(''), setFlight(true), say('Docking cancelled: you have control');
     if (ship.habitat) return say(`Inside ${ship.habitat.def.name}: fly out up the axis through the north passage first`);
     // A pinnace within a few km of a free cradle of the fleet docks on it (before any station's port).
     const cr = ridesCradle() && !ship.docked && !ship.landed ? fleet.cradleApproach(CRADLE_REACH) : null;
@@ -11374,7 +11379,7 @@ renderer.setAnimationLoop(() => {
     if (docking?.stuck) {
       // Her tanks ran dry, or her thrusters or port failed, on the way in: the pilot gives her back, saying why.
       const why = docking.stuck;
-      stopDocking();
+      stopDocking('');
       state.warp = 0;
       say(why, 10000);
     }

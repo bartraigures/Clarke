@@ -12,7 +12,7 @@
 // motion (thrusting toward the axis to keep pace round the circle) and, with
 // attitude hold set to match the spin, its roll; then comes straight down.
 import { autoDockRefusal } from './damage';
-import { vec3, type Vec3 } from './kepler';
+import { stateAt, vec3, type Vec3 } from './kepler';
 import { CAPTURE, approach, contact, portNow, portOf, stationPorts, type Approach, type Port } from './docking';
 import { RAMA_HULL, RAMA_OMEGA, RAMA_TOP, isVisitor, spinVector, visitorBasis } from './rama';
 import { qrotate, type Quat } from './quat';
@@ -34,6 +34,12 @@ export const MAX_TURN = 0.05;
 export const HULL_ROOM = 15;
 /** Seconds allowed to notice and start braking, in the stopping check. */
 const REACT = 2;
+/** Fastest she closes or moves round the station on the way in, m/s (slower close in: see decide). */
+export const TRANSIT_MAX = 5;
+/** How much farther from the station's centre than where she started she may get before the pilot gives up, m. */
+export const WANDER_MAX = 2000;
+/** Longest the pilot keeps trying, s. */
+export const DOCK_TIME_MAX = 3 * 3600;
 
 const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
 
@@ -45,6 +51,11 @@ export class DockPilot {
   bumps = 0;
   /** Why she gave up (her tanks ran dry on the way in: Ship.thrustRefusal), or null while flying. */
   stuck: string | null = null;
+  /** When she started, and the farthest from the station's centre she may get (WANDER_MAX beyond where she started), m. */
+  private readonly t0: number;
+  private readonly farthest: number;
+  /** Why the pilot is bringing her to a stop to hand her back (then `stuck`), or null. */
+  private stopping: string | null = null;
 
   /** `port`: the station's port to use (as stationPorts numbers them from 0); by default the nearest. */
   constructor(readonly ship: Ship, readonly station: Body, port?: number | null) {
@@ -56,6 +67,9 @@ export class DockPilot {
     if (dry) throw new Error(dry);
     const ports = stationPorts(station);
     this.port = port != null && ports[port] ? ports[port] : approach(ship, station).port;
+    this.t0 = ship.t;
+    // (A spinning visitor's way in goes round to over its north end first: that far again is allowed.)
+    this.farthest = this.centreRange() + WANDER_MAX + (isVisitor(station) ? RAMA_TOP + 1500 : 0);
     ship.setFree(true);
     ship.controls.hold = true;
     ship.controls.fine = false;
@@ -74,9 +88,11 @@ export class DockPilot {
         this.letGo();
         return false;
       }
-      // Damage on the way in (a hit to the port or the thrusters): stop where she is and hand her back.
-      const no = autoDockRefusal(ship.parts);
+      // Damage on the way in (a hit to the port or the thrusters), or the way in going wrong (wandering off, taking far
+      // too long): stop where she is and hand her back, saying why.
+      const no = this.stopping ?? autoDockRefusal(ship.parts) ?? this.watch();
       if (no) {
+        this.stopping = no;
         if (this.brakeToStop()) {
           this.stuck = this.status = `Docking stopped: ${no}`;
           this.letGo();
@@ -101,11 +117,26 @@ export class DockPilot {
     return this.phase === 'docked';
   }
 
+  /** Her centre's distance from the station's centre, m. */
+  private centreRange(): number {
+    const s = vec3();
+    stateAt(this.station.def.elements!, this.station.orbitMu, this.ship.t, s);
+    return Math.hypot(this.ship.r.x - s.x, this.ship.r.y - s.y, this.ship.r.z - s.z);
+  }
+
+  /** Why the way in has gone wrong (drifted well out, or far too long at it), or null. */
+  private watch(): string | null {
+    const d = this.centreRange();
+    if (d > this.farthest) return `she drifted ${(d / 1e3).toFixed(1)} km out from ${this.station.def.name}, away from the way in. Try again (g) or fly her in by hand (r)`;
+    if (this.ship.t - this.t0 > DOCK_TIME_MAX) return `no way in to bay ${this.port.name} after ${Math.round((this.ship.t - this.t0) / 60)} min. Try again (g) or fly her in by hand (r)`;
+    return null;
+  }
+
   /** Brake to rest against the station on whatever thrusters she has. True once (nearly) at rest. */
   private brakeToStop(): boolean {
     const ap = approach(this.ship, this.station, this.port);
     const v = ap.relVel;
-    this.status = `Docking at ${this.station.def.name}: thrusters or port failing, braking to a stop`;
+    this.status = `Docking at ${this.station.def.name}: stopping (${this.stopping ?? 'thrusters or port failing'})`;
     if (Math.hypot(v.x, v.y, v.z) < 0.05) return true;
     this.ship.controls.torque.x = this.ship.controls.torque.y = this.ship.controls.torque.z = 0;
     this.push(vec3(-v.x, -v.y, -v.z));
@@ -180,8 +211,11 @@ export class DockPilot {
   /**
    * A point (from the station's port, system axes) on the way round the
    * station's still structure to the side the port faces, at her own
-   * distance along the rings' axis: straight out first if she is close in,
-   * then round by at most 50 degrees at a time.
+   * distance along the rings' axis: first straight out from (or in toward)
+   * the axis to a fixed radius a couple of hundred metres beyond the
+   * structure and her hull, then round at that radius by at most 50 degrees
+   * at a time (a fixed radius: following her own radius let any overshoot
+   * ratchet the round wider).
    */
   private roundPoint(here: Vec3): Vec3 {
     const st = this.station, L = layout(st), P = this.port.pos;
@@ -193,9 +227,8 @@ export class DockPilot {
     const rgo = across + this.reach + 200;
     const rho = Math.hypot(here.y, here.z);
     let dx = rho > 1 ? here.y / rho : ux, dy = rho > 1 ? here.z / rho : uy;
-    let r = Math.max(rho, rgo);
-    if (rho < rgo - 30) r = rgo + 30; // straight out from the axis first
-    else {
+    const r = rgo;
+    if (Math.abs(rho - rgo) <= 60) {
       const ang = Math.atan2(dx * uy - dy * ux, dx * ux + dy * uy); // from where she is round to the port's side
       const step = Math.abs(ang) <= 0.87 ? ang : Math.sign(ang) * 0.87;
       const c = Math.cos(step), sn = Math.sin(step);
@@ -304,7 +337,7 @@ export class DockPilot {
       const speed = Math.hypot(ap.relVel.x, ap.relVel.y, ap.relVel.z);
       if (atGate && d < 1.5 && speed < 0.08 && ap.angle < 2) this.phase = 'final';
       // Fast when far, never faster than the thrusters can stop from, and slow close in.
-      const limit = clamp(0.02 * ap.range, 0.5, 25);
+      const limit = clamp(0.02 * ap.range, 0.5, TRANSIT_MAX);
       const v = Math.min(limit, Math.sqrt(0.7 * ship.rcsAccel * d), 0.15 * d + 0.3 * (atGate ? 0 : 1));
       if (d > 1e-6) { want.x = (dx / d) * v; want.y = (dy / d) * v; want.z = (dz / d) * v; }
       // Last guard: if she could not stop short of the structure on the thrusters she has now, stop first.
@@ -370,7 +403,7 @@ export class DockPilot {
       const gv = track ? now.vel : vec3();
       const rv = vec3(ap.portVel.x - gv.x, ap.portVel.y - gv.y, ap.portVel.z - gv.z);
       if (atGate && d < 1.5 && Math.hypot(rv.x, rv.y, rv.z) < 0.08 && ap.angle < 2 && ap.turnError < CAPTURE.turn / 2) this.phase = 'final';
-      const limit = clamp(0.02 * ap.range, 0.5, 25);
+      const limit = clamp(0.02 * ap.range, 0.5, TRANSIT_MAX);
       const v = Math.min(limit, Math.sqrt(0.6 * ship.rcsAccel * d), 0.15 * d + 0.3 * (atGate ? 0 : 1));
       if (d > 1e-6) want = vec3((dx / d) * v, (dy / d) * v, (dz / d) * v);
       want = vec3(want.x + gv.x, want.y + gv.y, want.z + gv.z);

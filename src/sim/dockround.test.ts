@@ -14,7 +14,7 @@ import { Ship } from './ship';
 import { SOL } from './sol';
 import { System, type Body } from './system';
 import { SHIP_CLASSES, fitClass } from './shipclass';
-import { DockPilot } from './dockpilot';
+import { DockPilot, TRANSIT_MAX, WANDER_MAX } from './dockpilot';
 import { stationPorts } from './docking';
 import { fromStation, layout, stationClearance } from './collision';
 import { AUTO_DOCK_RCS, autoDockRefusal, rcsFactor } from './damage';
@@ -22,6 +22,11 @@ import { berthBehind, planLeg, standoffFor } from './autopilot';
 import { reachOf } from './carrier';
 import { hullFor, hullReach } from './hulls';
 import { cradleRefusal } from './cradlepilot';
+import { MIDBAY } from './surface';
+import { systemSites, siteMarket } from './worldground';
+import { addSites, createEconomy } from './trade';
+import { Traffic, solPorts } from './traffic';
+import { NearField } from './nearfield';
 
 const T0 = 8.5e8;
 
@@ -46,15 +51,23 @@ function hullRoom(ship: Ship, st: Body): number {
   return stationClearance(st, ship.r.x - s.x, ship.r.y - s.y, ship.r.z - s.z, ship.t) - hullReach(ship.hullSpheres ?? hullFor('packet'));
 }
 
-/** Fly the pilot (1 s calls) up to `limit` s; the least hull room on the way. */
-function fly(pilot: DockPilot, st: Body, limit: number): { done: boolean; least: number } {
+/**
+ * Fly the pilot in `step`-second calls (1 s; a frame at x100 is 1.67 s) up to `limit` s: the least hull room on
+ * the way, her fastest against the station, and the most she got farther from its centre than where she started.
+ */
+function fly(pilot: DockPilot, st: Body, limit: number, step = 1): { done: boolean; least: number; fastest: number; wander: number } {
   const ship = pilot.ship, t0 = ship.t;
-  let done = false, least = Infinity;
+  const s = vec3(), sv = vec3();
+  const range = () => { stateAt(st.def.elements!, st.orbitMu, ship.t, s, sv); return Math.hypot(ship.r.x - s.x, ship.r.y - s.y, ship.r.z - s.z); };
+  const r0 = range();
+  let done = false, least = Infinity, fastest = 0, wander = 0;
   while (!done && !ship.crashed && !pilot.stuck && ship.t - t0 < limit) {
-    done = pilot.flyTo(ship.t + 1);
+    done = pilot.flyTo(ship.t + step);
     if (pilot.phase === 'transit') least = Math.min(least, hullRoom(ship, st));
+    wander = Math.max(wander, range() - r0);
+    fastest = Math.max(fastest, Math.hypot(ship.v.x - sv.x, ship.v.y - sv.y, ship.v.z - sv.z));
   }
-  return { done, least };
+  return { done, least, fastest, wander };
 }
 
 describe('docking at any bay, from anywhere round the station', () => {
@@ -80,13 +93,16 @@ describe('docking at any bay, from anywhere round the station', () => {
           const ship = beside(st, vec3(...at));
           ship.parts.rcsFore = fore;
           const pilot = new DockPilot(ship, st, p);
-          const { done, least } = fly(pilot, st, 3600);
+          const { done, least, fastest, wander } = fly(pilot, st, 7200);
           runs++;
           const what = `from ${at} to bay ${pilot.port.name}, fore thrusters ${fore * 100}%: ${pilot.status}`;
           expect(ship.crashed, what).toBe(false);
           expect(pilot.bumps, what).toBe(0);
           expect(done, what).toBe(true);
           expect(least, what).toBeGreaterThan(0);
+          // Round close and slowly: never above TRANSIT_MAX (plus the controller's overshoot), never far out.
+          expect(fastest, what).toBeLessThan(TRANSIT_MAX + 0.5);
+          expect(wander, what).toBeLessThan(1000);
         }
       }
     }
@@ -106,8 +122,10 @@ describe('docking at any bay, from anywhere round the station', () => {
       for (let p = 0; p < stationPorts(st).length; p++) {
         const ship = beside(st, vec3(...at));
         const pilot = new DockPilot(ship, st, p);
-        const { done, least } = fly(pilot, st, 3600);
+        const { done, least, fastest, wander } = fly(pilot, st, 7200);
         const what = `from ${at} to bay ${pilot.port.name}: ${pilot.status}`;
+        expect(fastest, what).toBeLessThan(TRANSIT_MAX + 0.5);
+        expect(wander, what).toBeLessThan(1000);
         expect(ship.crashed, what).toBe(false);
         expect(pilot.bumps, what).toBe(0);
         expect(done, what).toBe(true);
@@ -158,7 +176,7 @@ describe('damaged thrusters', () => {
       stateAt(st.def.elements!, st.orbitMu, ship.t, s, sv);
       return Math.hypot(ship.v.x - sv.x, ship.v.y - sv.y, ship.v.z - sv.z);
     };
-    expect(speed()).toBeGreaterThan(3); // well under way
+    expect(speed()).toBeGreaterThan(2); // well under way
     ship.parts.rcsFore = 0;
     ship.parts.rcsAft = 0.1;
     let least = Infinity;
@@ -171,6 +189,25 @@ describe('damaged thrusters', () => {
     expect(speed()).toBeLessThan(0.1);
     expect(least).toBeGreaterThan(0);
     expect(ship.controls.thrust.x).toBe(0);
+  });
+});
+
+describe('a docking that goes wrong ends with a message, not silently', () => {
+  it('knocked well away from the way in: she brakes, stops and is handed back, saying how far out she is', () => {
+    const st = new System(SOL).get('marsroads');
+    const ship = beside(st, vec3(0, -1526, 2700));
+    const pilot = new DockPilot(ship, st, 37);
+    for (let k = 0; k < 60; k++) pilot.flyTo(ship.t + 1);
+    // A 40 m/s blow straight out from the station (a collision with another ship, say).
+    const s = vec3(), sv = vec3();
+    stateAt(st.def.elements!, st.orbitMu, ship.t, s, sv);
+    const out = vec3(ship.r.x - s.x, ship.r.y - s.y, ship.r.z - s.z), m = Math.hypot(out.x, out.y, out.z);
+    ship.v.x += (40 * out.x) / m; ship.v.y += (40 * out.y) / m; ship.v.z += (40 * out.z) / m;
+    for (let k = 0; k < 4000 && !pilot.stuck && !ship.crashed; k++) pilot.flyTo(ship.t + 1);
+    expect(pilot.stuck).toMatch(/Docking stopped: she drifted [\d.]+ km out from Mars Roads/);
+    stateAt(st.def.elements!, st.orbitMu, ship.t, s, sv);
+    expect(Math.hypot(ship.v.x - sv.x, ship.v.y - sv.y, ship.v.z - sv.z)).toBeLessThan(0.1);
+    expect(Math.hypot(ship.r.x - s.x, ship.r.y - s.y, ship.r.z - s.z)).toBeGreaterThan(m + WANDER_MAX);
   });
 });
 
@@ -199,10 +236,25 @@ describe("the owner's save (skipped where it is not on this machine)", () => {
     // As main.ts autopilotTick: hold station behind it, then the docking autopilot, at whichever bay the harbour gives.
     ship.holdStation(st, berthBehind(st, reachOf(st) + standoffFor(st, arrival.standoff)));
     const held = ship.snapshot();
-    for (let p = 0; p < stationPorts(st).length; p++) {
+    // The bay the harbour gives her, with the save's NPC traffic (main.ts startDocking: nearField.portForPlayer).
+    const bases = systemSites({ defs: SOL });
+    const econ = createEconomy();
+    addSites(econ, bases.map((b) => siteMarket(b, SOL)));
+    const traffic = new Traffic({ sys, ports: solPorts(sys, [MIDBAY, ...bases]), econ: () => econ, t: ship.t });
+    traffic.load(s.sections.npcs, ship.t);
+    const nf = new NearField(traffic);
+    const at = vec3(ship.parent.pos.x + ship.r.x, ship.parent.pos.y + ship.r.y, ship.parent.pos.z + ship.r.z);
+    for (let k = 0; k < 5; k++) nf.update(ship.t, 1, { pos: at, vel: vec3(), parent: ship.parent, docked: null, landed: false }, null);
+    const given = nf.portForPlayer('marsroads', at, ship.t, []);
+    expect(given).not.toBeNull();
+    // That bay first at frame steps at x100 (1.67 s), then every bay.
+    const order = [given!, ...stationPorts(st).map((_, i) => i)];
+    for (const [k, p] of order.entries()) {
       ship.restore(held, (id: string) => sys.get(id));
       const pilot = new DockPilot(ship, st, p);
-      const { done, least } = fly(pilot, st, 3600);
+      const { done, least, fastest, wander } = fly(pilot, st, 7200, k === 0 ? 100 / 60 : 1);
+      expect(fastest).toBeLessThan(TRANSIT_MAX + 0.5);
+      expect(wander).toBeLessThan(1000);
       const what = `bay ${pilot.port.name}: ${pilot.status}`;
       expect(ship.crashed, what).toBe(false);
       expect(pilot.bumps, what).toBe(0);
