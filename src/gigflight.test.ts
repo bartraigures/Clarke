@@ -9,7 +9,8 @@ import { System } from './sim/system';
 import { Ship } from './sim/ship';
 import { SHIP_CLASSES, fitClass } from './sim/shipclass';
 import { GIG } from './sim/wing';
-import { createGig, spot, type GigDeps } from './gigflight';
+import { createGig, spot, wreckText, type GigDeps } from './gigflight';
+import { isAirWreck } from './sim/aero';
 import { latLon, inertialToFixed, rangeBearing } from './sim/surface';
 import { vec3 } from './sim/kepler';
 import { SOL_FLOATS } from './sim/sol';
@@ -163,6 +164,44 @@ describe('the gig in the fleet (W4)', () => {
     expect(ship.crashed).toBe(false);
     expect(ship.landed?.deck).toBe(f.def.id);
     expect(Math.abs(ship.landed!.groundRadius - top)).toBeLessThan(0.5);
+  });
+
+  it('2 at cruise speed: she slows to a hover over a point ahead, 2 again lands her there; parked with her nacelles up, and they stay up', () => {
+    const { ship, gig, run, said } = rig();
+    gig.takeoff();
+    run(120, 1 / 60, () => said.some((m) => /Climbed away/.test(m)));
+    run(30);
+    const r0 = gig.readout()!;
+    expect(r0.groundSpeed).toBeGreaterThan(60);
+    expect(gig.key('2', false)).toBe(true);
+    expect(said[said.length - 1]).toMatch(/Slowing to a hover/);
+    expect(gig.state().transit).not.toBeNull();
+    const lines: string[] = [];
+    gig.hud(lines);
+    expect(lines.join(' ')).toMatch(/TO HOVER/);
+    expect(lines.join(' ')).not.toMatch(/STALL/);
+    let pMax = 0;
+    run(240, 1 / 30, () => { pMax = Math.max(pMax, Math.abs(gig.readout()!.pitch)); return !!gig.state().hover && gig.readout()!.groundSpeed < 0.3; });
+    expect(gig.state().hover).not.toBeNull();
+    expect(pMax).toBeLessThan(20);
+    // Hovering at a crawl: no stall warning.
+    lines.length = 0;
+    gig.hud(lines);
+    expect(lines.join(' ')).not.toMatch(/STALL/);
+    expect(gig.key('2', false)).toBe(true);
+    run(240, 1 / 30, () => !gig.flying());
+    expect(gig.flying()).toBe(false);
+    expect(ship.crashed).toBe(false);
+    expect(ship.landed!.tilt!).toBeGreaterThan(80 * Math.PI / 180);
+    // Woken again (throttle), the nacelles are where she was parked with them.
+    gig.key('=', false);
+    expect(gig.craft()!.ctl.tilt).toBeGreaterThan(80 * Math.PI / 180);
+  });
+
+  it('a crash reads as a whole phrase ("crashed: her nose struck the ground ..."), not "wrecked on her nose ..."', () => {
+    const w = wreckText('her nose struck the ground at 19.4 m/s');
+    expect(w).toBe('crashed: her nose struck the ground at 19.4 m/s');
+    expect(isAirWreck(w)).toBe(true);
   });
 
   it('the rocket keys are hers or refused; other keys pass through', () => {

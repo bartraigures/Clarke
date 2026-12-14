@@ -9,7 +9,9 @@ import { airOf, density, heightOfPressure, soundSpeed, temperature } from './aer
 import { qmul, qnormalize, type Quat } from './quat';
 import { GIG, localG, wingEnvelope } from './wing';
 import { CALORIC_ENERGY, fanThrust, shaftEfficiency } from './airbreather';
-import { advanceWing, dropWing, handsOn, headingOf, wingCtx, wingReadout, wingWarpRate, type WingCraft } from './wingflight';
+import { advanceWing, dropWing, handsOn, headingOf, startTransit, transitLeft, wingCtx, wingReadout, wingWarpRate, FAN_AUG, type WingCraft } from './wingflight';
+import { fullFlap, stallSpeed } from './wing';
+import { rangeBearing } from './surface';
 import { latLon, inertialToFixed } from './surface';
 
 const T0 = 4.2e8;
@@ -170,8 +172,9 @@ describe('wings W1: the holds and the trimmed cruise', () => {
       c.hover = { aim: { lat: ll.lat, lon: ll.lon, groundRadius: ctx.R }, to: { x: 60, y: -30, z: 25 }, tol: 1 };
       return c;
     };
-    for (const kind of ['free', 'cruise', 'hover']) {
-      const a = make(kind), b = make(kind);
+    for (const kind of ['free', 'cruise', 'hover', 'transit']) {
+      const a = kind === 'transit' ? make('cruise') : make(kind), b = kind === 'transit' ? make('cruise') : make(kind);
+      if (kind === 'transit') { a.hold!.heading = b.hold!.heading = 0; a.hold!.alt = b.hold!.alt = 3000; startTransit(ctx, a); startTransit(ctx, b); }
       const span = 120;
       for (let t = 0; t < span; t += 1 / 60) advanceWing(ctx, a, T0 + Math.min(span, t + 1 / 60));
       for (let t = 0; t < span; t += 1.7) advanceWing(ctx, b, T0 + Math.min(span, t + 1.7));
@@ -271,4 +274,95 @@ describe('wings W2: hover on the fans (surface.ts guideHoverTo)', () => {
       expect(lowest).toBeGreaterThan(10);
     });
   }
+});
+
+describe('the transition: key 2 at speed slows her to a hover over a point ahead (owner, 2026-12-14)', () => {
+  const D = Math.PI / 180;
+  for (const [id, V, most] of [['earth', 110, 6000], ['titan', 40, 2500], ['titan', 120, 8000]] as const) {
+    it(`${id}, 300 m up at ${V} m/s: a stable hover over the point within ${most / 1e3} km, never stalled, pitch within 20 deg, height within 60 m`, () => {
+      const ctx = ctxOf(id), body = sys.get(id);
+      const c = dropWing(ctx, T0, { h: 300, V, heading: 1, hold: true });
+      advanceWing(ctx, c, T0 + 5);
+      const ll0 = latLon(inertialToFixed(body, c.t, c.r).r);
+      const { dist } = startTransit(ctx, c);
+      const aim = c.transit!.aim;
+      expect(c.cmd.flap).toBe(fullFlap(GIG));
+      let pMax = -90, pMin = 90, stall = 0, hMin = Infinity, hMax = -Infinity, hoverAt = -1, t = T0 + 5;
+      const g = ctx.mu / (c.r.x ** 2 + c.r.y ** 2 + c.r.z ** 2);
+      for (let k = 0; k < 300 * 4 && c.status === 'flying'; k++) {
+        t += 0.25;
+        advanceWing(ctx, c, t);
+        const r = wingReadout(ctx, c);
+        pMax = Math.max(pMax, r.pitch); pMin = Math.min(pMin, r.pitch);
+        hMin = Math.min(hMin, r.h); hMax = Math.max(hMax, r.h);
+        // The wing's stall, while the wing flies her (above 0.6 of the slats' stall).
+        if (r.V > 0.6 * stallSpeed(GIG, fullFlap(GIG), c.last.rho, c.mass * g)) stall = Math.max(stall, r.stalled);
+        if (hoverAt < 0 && c.hover) hoverAt = t - T0;
+      }
+      const r = wingReadout(ctx, c), ll = latLon(inertialToFixed(body, c.t, c.r).r);
+      const off = rangeBearing(aim.lat, aim.lon, ll.lat, ll.lon, aim.groundRadius).range;
+      const went = rangeBearing(ll0.lat, ll0.lon, ll.lat, ll.lon, aim.groundRadius).range;
+      console.log(`transition, ${id} ${V} m/s: point ${dist.toFixed(0)} m ahead; hovering after ${hoverAt.toFixed(0)} s; stopped ${went.toFixed(0)} m on, ${off.toFixed(1)} m from the point, ${r.groundSpeed.toFixed(2)} m/s; pitch ${pMin.toFixed(1)} to ${pMax.toFixed(1)} deg; height ${hMin.toFixed(0)}-${hMax.toFixed(0)} m; stalled ${stall.toFixed(2)}`);
+      expect(c.status).toBe('flying');
+      expect(c.hover).not.toBeNull();
+      expect(transitLeft(ctx, c)).toBeNull();
+      expect(hoverAt).toBeGreaterThan(0);
+      expect(r.groundSpeed).toBeLessThan(0.5);
+      expect(off).toBeLessThan(5);
+      expect(went).toBeLessThan(most);
+      expect(Math.max(pMax, -pMin)).toBeLessThan(20);
+      expect(Math.abs(r.pitch)).toBeLessThan(3);
+      expect(stall).toBeLessThan(0.05);
+      expect(hMax - 300).toBeLessThan(60);
+      expect(300 - hMin).toBeLessThan(60);
+      expect(finite(c)).toBe(true);
+      void D;
+    });
+  }
+
+  it('the fans\' ram drag: full power, nacelles up at 95 m/s brakes her hard (it is the air they swallow, losing its speed across them)', () => {
+    const ctx = ctxOf('earth');
+    const c = dropWing(ctx, T0, { h: 300, V: 95, heading: 1 });
+    handsOn(c, { flap: fullFlap(GIG), tilt: 90 * (Math.PI / 180), throttle: 0.05 });
+    advanceWing(ctx, c, T0 + 12); // the nacelles swing up
+    handsOn(c, { throttle: 1 });
+    const V0 = wingReadout(ctx, c).V;
+    advanceWing(ctx, c, T0 + 22);
+    const r = wingReadout(ctx, c);
+    console.log(`ram drag: ${V0.toFixed(0)} to ${r.V.toFixed(0)} m/s in 10 s at full power, nacelles up (ram ${(-c.ram!.x / 1e3).toFixed(0)} kN now)`);
+    expect(r.V).toBeLessThan(V0 - 10);
+    expect(-c.ram!.x).toBeGreaterThan(0.4 * c.mass * 9.8);
+  });
+
+  it('the owner\'s crash, 2026-12-14: slowing by hand, slats out, nacelles up, then full power at about 90 m/s: the fans\' attitude hold keeps her within 20 deg; she does not pitch up and stall', () => {
+    const ctx = ctxOf('earth');
+    const c = dropWing(ctx, T0, { h: 300, V: 95, heading: 1 });
+    // Hands on: stick held back a little (as the owner held her off), throttle closed, slats, nacelles up.
+    handsOn(c, { throttle: 0, flap: fullFlap(GIG), tilt: 90 * (Math.PI / 180), elev: c.ctl.elev + 0.1 });
+    let t = T0, pMax = -90, pMin = 90, aug = false;
+    for (let k = 0; k < 60 * 4 && c.status === 'flying'; k++) {
+      t += 0.25;
+      if (k === 40) handsOn(c, { throttle: 1 });
+      advanceWing(ctx, c, t);
+      const r = wingReadout(ctx, c);
+      if (k > 40) { pMax = Math.max(pMax, r.pitch); pMin = Math.min(pMin, r.pitch); aug ||= !!c.aug; }
+    }
+    const r = wingReadout(ctx, c);
+    console.log(`full power at ${'~90'} m/s, nacelles up: pitch ${pMin.toFixed(1)} to ${pMax.toFixed(1)} deg; after 50 s ${r.V.toFixed(0)} m/s, ${r.h.toFixed(0)} m, ${c.status}`);
+    expect(aug).toBe(true);
+    expect(c.status).toBe('flying');
+    expect(Math.max(pMax, -pMin)).toBeLessThan(FAN_AUG.pitchMax / (Math.PI / 180) + 1);
+  });
+
+  it('the fans\' attitude hold lets go off the fans: nacelles forward, she flies on her surfaces again', () => {
+    const ctx = ctxOf('earth');
+    const c = dropWing(ctx, T0, { h: 300, V: 0 });
+    handsOn(c, { throttle: c.ctl.throttle });
+    advanceWing(ctx, c, T0 + 1);
+    expect(c.aug).toBeTruthy();
+    handsOn(c, { tilt: 0, throttle: 1 });
+    advanceWing(ctx, c, T0 + 30);
+    expect(c.aug).toBeFalsy();
+    expect(c.status).toBe('flying');
+  });
 });

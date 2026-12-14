@@ -1184,7 +1184,7 @@ export class Fleet {
       return `on ${host?.name ?? 'a host'}'s cradle${many ? ` ${(fs.slot ?? 0) + 1}` : ''}`;
     }
     if (s.crashed) {
-      const w = s.wreckedOn ? (/^(burnt up|broke up)/.test(s.wreckedOn) ? s.wreckedOn : `wrecked on ${s.wreckedOn}`) : `wrecked on ${s.parent.def.name}`;
+      const w = s.wreckedOn ? (isAirWreck(s.wreckedOn) ? s.wreckedOn : `wrecked on ${s.wreckedOn}`) : `wrecked on ${s.parent.def.name}`;
       const owed = this.owed(fs);
       return owed === null ? w : `${w} (hire owed ${cr(owed)})`;
     }

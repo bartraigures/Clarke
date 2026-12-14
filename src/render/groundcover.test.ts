@@ -12,6 +12,9 @@ import { groundMaterial, groundStyle, liftGround, type DetailQuality } from './g
 import { globeHaze, hazedGround, hazeFigures, pathDensity } from './groundcover';
 import { RockLayer } from './rockfield';
 import { ScrubLayer, bushesIn, SCRUB_CELL } from './scrub';
+import { systemSites } from '../sim/worldground';
+import { onStrip, stripFor } from '../sim/strips';
+import { offsetLatLon } from '../sim/surface';
 
 const def = (id: string) => SOL.find((d) => d.id === id)!;
 const temperate = { id: 'gen-temperate-x', name: 'x', kind: 'planet', parent: 'x', mu: 3.98e14, radius: 6.37e6, color: 0x888888, surface: { kind: 'temperate rocky planet', temp: 290 } } as BodyDef;
@@ -259,6 +262,45 @@ describe('bush layer cost', () => {
     if (process.env.TRACE) console.log('scrub: drawn', layer.stats.drawn, 'cells', layer.stats.cells, 'avg ms', avg.toFixed(3), 'worst', worst.toFixed(3));
     expect(layer.stats.drawn).toBeGreaterThan(0);
     expect(avg).toBeLessThan(1); // node; the browser's JIT is about as fast
+  });
+});
+
+describe('bushes keep off the strips (sim/strips.ts, from each base\'s data)', () => {
+  it('Holdfast Landing: none on its strip or within 15 m of it; bushes there without the strip given', () => {
+    const earth = def('earth'), R = earth.radius, D = Math.PI / 180;
+    const site = systemSites({ defs: SOL }).find((s) => s.body === 'earth' && stripFor(s, earth))!;
+    const st = stripFor(site, earth)!;
+    const ue = Math.sin(st.bearing * D), un = Math.cos(st.bearing * D);
+    const c = groundCover(earth);
+    let on = 0, near = 0, without = 0;
+    // The eye low over points along the strip, its patch centred there (a sphere of radius R, axes as rockfield.ts toLatLon).
+    for (const k of [-0.45, -0.15, 0.15, 0.45]) {
+      const mid = offsetLatLon(site.lat, site.lon, st.east + ue * k * st.length, st.north + un * k * st.length, R);
+      const cla = Math.cos(mid.lat * D), sla = Math.sin(mid.lat * D), clo = Math.cos(mid.lon * D), slo = Math.sin(mid.lon * D);
+      const E = [-slo, clo, 0], N = [-sla * clo, -sla * slo, cla], U = [cla * clo, cla * slo, sla];
+      const shape = {
+        lat: mid.lat, lon: mid.lon, r0: R, ci: 0, cj: 0, cells: 64, levels: 6, halfEast: 20e3, halfNorth: 20e3, maskRadius: 18e3,
+        vertex: () => R, radiusAt: () => R,
+        local(lat: number, lon: number, r: number): [number, number, number] {
+          const cc = Math.cos(lat * D), p = [r * cc * Math.cos(lon * D), r * cc * Math.sin(lon * D), r * Math.sin(lat * D)];
+          const d = (a: number[]) => a[0] * p[0] + a[1] * p[1] + a[2] * p[2];
+          return [d(E), d(N), d(U) - R];
+        },
+      };
+      for (const strip of [true, false]) {
+        const layer = new ScrubLayer();
+        layer.update({ id: 'earth', radius: R, seed: 99 }, c, [site], shape as never, [0, 0, 20], 1e9, strip ? () => st : undefined);
+        const list = (layer as unknown as { nearList: { lat: number; lon: number }[] }).nearList;
+        for (const b of list) {
+          if (!strip) { if (onStrip(st, site, b.lat, b.lon)) without++; continue; }
+          if (onStrip(st, site, b.lat, b.lon)) on++;
+          else if (onStrip(st, site, b.lat, b.lon, 15)) near++;
+        }
+      }
+    }
+    console.log(`bushes on Holdfast Landing's strip: ${on} (within 15 m: ${near}); without the strip given: ${without}`);
+    expect(without).toBeGreaterThan(0);
+    expect(on + near).toBe(0);
   });
 });
 declare const process: { env: Record<string, string | undefined> };

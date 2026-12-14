@@ -69,6 +69,8 @@ export interface TradeHooks {
   landerWater?(): { level: number; capacity: number } | null;
   /** Buy up to `tonnes` more lander water here (commit false: quote); the hook keeps the level and her mass. */
   fillLanderWater?(tonnes: number, commit: boolean): WaterQuote;
+  /** The flown ship is a winged craft (src/gigflight.ts): her caloric burned (g) in place of a rocket's tanks; null for a rocket. */
+  winged?(): { caloricG: number } | null;
   /** False while the player is away from her ship (under the ice): the ship's services are hidden. */
   shipServices?(): boolean;
 }
@@ -482,7 +484,12 @@ export function createTradeUi(hooks: TradeHooks) {
     // Ship services.
     const tk = ship.tanks, dfill = tk ? dualFuel(at.id, false, false) : null;
     const fill = shipFuel(econ, at.id, t, ship, 1, false, hooks.hull?.());
-    if (tk && dfill) {
+    const wing = hooks.winged?.() ?? null;
+    for (const id of ['trade-fuel10', 'trade-fuelfill']) $(id).style.display = wing ? 'none' : '';
+    if (wing) {
+      // A winged craft: no tanks; her air-breathers heat the air with a few grams of caloric a day (docs/wings.md 3.1).
+      fuelOut.innerHTML = `Caloric core: <b>${wing.caloricG < 1 ? wing.caloricG.toFixed(3) : wing.caloricG.toFixed(1)} g</b> burned lately   (about 0.14 g an hour at full power: no charge)`;
+    } else if (tk && dfill) {
       const t1 = (kg: number) => fmtTonnes(kg / 1000);
       const full = dfill.tanks.wet.toKg - dfill.tanks.wet.fromKg < 1 && dfill.tanks.torch.toKg - dfill.tanks.torch.fromKg < 1;
       fuelOut.innerHTML = `Hydrogen <b>${t1(tk.wet.kg)} / ${t1(tk.wet.fullKg)} t</b>   water <b>${t1(tk.torch.kg)} / ${t1(tk.torch.fullKg)} t</b>   ` +
@@ -512,7 +519,8 @@ export function createTradeUi(hooks: TradeHooks) {
     grapOff.style.display = grap && yard ? '' : 'none';
     drawArms(at);
     const cargo = shipLoad(econ.account);
-    perfOut.textContent = `Laden with ${fmtTonnes(cargo)} t${fitted || grap || Object.keys(armsOf(econ.account)).length ? ' (fittings included)' : ''}: drive ${(ship.accel / 9.80665).toFixed(3)} g, Δv ${fmtSpeed(ship.dvCapacity)} on full tanks` +
+    if (wing) perfOut.textContent = `Laden with ${fmtTonnes(cargo)} t: she flies on her wings and fans in this world's air (no rocket drive)`;
+    else perfOut.textContent = `Laden with ${fmtTonnes(cargo)} t${fitted || grap || Object.keys(armsOf(econ.account)).length ? ' (fittings included)' : ''}: drive ${(ship.accel / 9.80665).toFixed(3)} g, Δv ${fmtSpeed(ship.dvCapacity)} on full tanks` +
       (cargo > 0 ? ` (empty hold: ${fmtSpeed((hooks.hull?.().tank ?? PACKET_TANK).dvCapacity)})` : '');
     if (v?.kind === 'carrier') {
       const kept = v.lines.filter((l) => l.traded).map((l) => l.name).join(', ');
