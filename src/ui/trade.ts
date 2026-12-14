@@ -69,6 +69,10 @@ export interface TradeHooks {
   crew?(): { crew: number; prizeCrew?: number };
   /** The flown ship's lander water tanks (tonnes); none, or capacity 0, hides the line. */
   landerWater?(): { level: number; capacity: number } | null;
+  /** A whaler's bulk water tanks (tonnes); none, or capacity 0, hides the line. */
+  bulkWater?(): { level: number; capacity: number } | null;
+  /** Pump all her bulk water into this station's Water & Volatiles (commit false: quote); the hook lowers her tanks. */
+  pumpBulkWater?(commit: boolean): { ok: boolean; reason?: string; tonnes: number; credits: number };
   /** Buy up to `tonnes` more lander water here (commit false: quote); the hook keeps the level and her mass. */
   fillLanderWater?(tonnes: number, commit: boolean): WaterQuote;
   /** The flown ship is a winged craft (src/gigflight.ts): her caloric burned (g) in place of a rocket's tanks; null for a rocket. */
@@ -128,6 +132,7 @@ export function createTradeUi(hooks: TradeHooks) {
     <div class="sub">SHIP SERVICES</div>
     <div class="row"><span id="trade-fuel" class="grow"></span><button id="trade-fuel10">+10%</button><button id="trade-fuelfill">Fill</button></div>
     <div class="row" id="trade-water-row" style="display: none"><span id="trade-water" class="grow"></span><button id="trade-water10">+10%</button><button id="trade-waterfill">Fill</button></div>
+    <div class="row" id="trade-bulk-row" style="display: none"><span id="trade-bulk" class="grow"></span><button id="trade-waterpump">Pump across</button></div>
     <div class="row"><span id="trade-hull" class="grow"></span><button id="trade-rep10">+10%</button><button id="trade-repfull">Full</button></div>
     <div id="trade-parts" style="display: none">${SUBSYSTEMS.map((p) => `<div class="row"><span id="trade-part-${p}" class="grow"></span><button id="trade-reppart-${p}">Repair</button></div>`).join('')}
       <div class="row"><span class="grow"></span><button id="trade-repall">Repair all</button></div></div>
@@ -165,6 +170,7 @@ export function createTradeUi(hooks: TradeHooks) {
   const fuelOut = $('trade-fuel'), hullOut = $('trade-hull'), perfOut = $('trade-perf'), carrierOut = $('trade-carrier'), hintsOut = $('trade-hints');
   const trafficOut = $('trade-traffic');
   const waterRow = $('trade-water-row'), waterOut = $('trade-water');
+  const bulkRow = $('trade-bulk-row'), bulkOut = $('trade-bulk');
   const armsOut = $('trade-arms');
   const crewRow = $('trade-crew-row'), crewOut = $('trade-crew'), crewN = $<HTMLInputElement>('trade-crewn');
   /** The class whose mount rows armsOut holds (rebuilt only when she changes, so a hovered button survives refreshes). */
@@ -249,6 +255,13 @@ export function createTradeUi(hooks: TradeHooks) {
     if (!q) return { ok: false, text: 'She has no lander water tanks' };
     return waterLine(q, commit ? (plus ? 'Bought lander water' : 'Filled lander water') : plus ? 'Lander water +10%' : 'Fill lander water');
   };
+  /** Her bulk water pumped across to the market. */
+  const pumpQuote = (commit: boolean): Msg => {
+    const q = hooks.pumpBulkWater?.(commit);
+    if (!q) return { ok: false, text: 'She has no bulk water tanks' };
+    if (!q.ok) return { ok: false, text: q.reason ?? 'Not possible' };
+    return { ok: true, text: `${commit ? 'Pumped across' : 'Pump across'} ${fmtTonnes(q.tonnes)} t of water: ${fmtCr(q.credits)}` };
+  };
   const hullTarget = (plus: boolean) => (plus ? Math.min(1, ship.hull + 0.1) : 1);
 
   /** A fitting her class cannot take. */
@@ -263,6 +276,7 @@ export function createTradeUi(hooks: TradeHooks) {
     const at = station();
     if (!at) return null;
     const econ = hooks.econ(), t = hooks.now();
+    if (id === 'trade-waterpump') return pumpQuote(false);
     if (id === 'trade-water10' || id === 'trade-waterfill') return waterQuote(id, false);
     if (id === 'trade-signon' || id === 'trade-payoff' || id === 'trade-crewfull') return crewQuote(id, false);
     if (id === 'trade-fuel10' || id === 'trade-fuelfill') {
@@ -302,7 +316,9 @@ export function createTradeUi(hooks: TradeHooks) {
     const partsBefore = { ...ship.parts }; // (her marks follow any repair: sim/hitmarks.ts)
     const no = refusal(id);
     if (no) last = { ok: false, text: no };
-    else if (id === 'trade-water10' || id === 'trade-waterfill') {
+    else if (id === 'trade-waterpump') {
+      last = pumpQuote(true);
+    } else if (id === 'trade-water10' || id === 'trade-waterfill') {
       last = waterQuote(id, true);
     } else if (id === 'trade-signon' || id === 'trade-payoff' || id === 'trade-crewfull') {
       last = crewQuote(id, true);
@@ -542,6 +558,13 @@ export function createTradeUi(hooks: TradeHooks) {
       const wq = hooks.fillLanderWater?.(lw.capacity - lw.level, false);
       waterOut.innerHTML = `Lander water <b>${fmtTonnes(lw.level)} / ${fmtTonnes(lw.capacity)} t</b>   ` +
         (lw.capacity - lw.level < 1e-6 ? 'tanks full' : wq?.ok ? `fill ${fmtCr(wq.cost)}` : esc(wq?.reason ?? ''));
+    }
+    const bw = hooks.bulkWater?.();
+    bulkRow.style.display = bw && bw.capacity > 0 ? '' : 'none';
+    if (bw && bw.capacity > 0) {
+      const pq = bw.level >= 1 ? hooks.pumpBulkWater?.(false) : null;
+      bulkOut.innerHTML = `Water tanks <b>${fmtTonnes(bw.level)} / ${fmtTonnes(bw.capacity)} t</b>   ` +
+        (bw.level < 1 ? 'empty' : pq?.ok ? `pump across for ${fmtCr(pq.credits)}` : esc(pq?.reason ?? ''));
     }
     const rep = repairQuote(econ, at.id, t, ship.hull, 1);
     hullOut.innerHTML = `Hull <b>${(ship.hull * 100).toFixed(1)}%</b>   ${fmtCr(rep.perPercent)} per %   ` + (rep.percent > 0 ? `full ${fmtCr(rep.cost)}` : 'sound');

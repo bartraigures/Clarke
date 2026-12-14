@@ -1026,6 +1026,30 @@ export function landerWaterQuote(econ: Economy, stationId: string, t: number, le
   return { ...base, cost, ok: true };
 }
 
+/**
+ * Pump `tonnes` of a whaler's bulk water (her water tanks, not the hold) into
+ * a station's Water & Volatiles market, at its sell price as stock goes (the
+ * same curve as selling from the hold: a big load floods the market and the
+ * price falls with it). Until the bulk works price of docs/harvester.md H6.
+ * commit false: just quote. The caller lowers her tanks by `tonnes`.
+ */
+export function bulkWaterSale(econ: Economy, stationId: string, t: number, tonnes: number, commit = false): { ok: boolean; reason?: string; tonnes: number; credits: number } {
+  const q = Math.floor(Math.max(0, tonnes));
+  if (q < 1) return { ok: false, reason: 'No water in her tanks', tonnes: 0, credits: 0 };
+  const p = stationProfile(econ, stationId);
+  if (!p) return { ok: false, reason: 'No market here', tonnes: 0, credits: 0 };
+  const wi = GOOD_INDEX.get('water')!;
+  if (!p.goods[wi].traded) return { ok: false, reason: `${p.name} buys no water`, tonnes: 0, credits: 0 };
+  const S = stockAt(econ, p, wi, t);
+  const got = Math.floor(sellRevenue(pricing(p, wi, t), S, q));
+  if (commit) {
+    const st = touch(econ, p, t);
+    st.stock[wi] += q;
+    econ.account.credits += got;
+  }
+  return { ok: true, tonnes: q, credits: got };
+}
+
 // ------------------------------------------------------------------ hands
 
 /**

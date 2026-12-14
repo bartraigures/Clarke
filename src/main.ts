@@ -57,6 +57,7 @@ import { regionAt, ringViewDirection, sunElevation, tauAt, type RingView } from 
 import { RingPilot, hasRings, planRingOrbit, ringPresets, ringState, type RingPlan } from './sim/ringorbit'; // Go to a ringed planet: the ring orbit
 import { RingNear, discFade } from './render/ringfield'; // the rings close up: pieces, sprites, haze (docs/rings.md R2)
 import { RingField, pieceId, ringBasis, type RingQuality } from './sim/ringfield';
+import { MOUTH_WIDTH, PLANT_RATE, conditions as harvestConditions, harvestFor, harvestRefusal, newHarvest, restoreHarvest, snapshotHarvest, type HarvestConditions } from './sim/harvest';
 import { CAPTURE_MIN, RingRecord, pieceBodyDef, pieceById, pieceMass } from './sim/ringpieces'; // ring pieces taken or knocked out (docs/rings.md R3)
 import { RING_SAFE, RingHitter, hullFor, speedInLayer } from './sim/ringhit'; // the ship among the ring pieces
 import { PLAN_LOSS, registerRings, ringDip, ringLossText, type RingDip } from './sim/ringsafe'; // the autopilot and the warp keep out of the rings
@@ -77,7 +78,7 @@ import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
 import { climbCheck, collapseHeight, giantReadout, heightOfBar, stillAir } from './sim/giant';
-import { GOODS, REACTION_MAX, addSites, signOnFee, dvSpentAt, sell as tradeSell, type GoodId, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
+import { GOODS, REACTION_MAX, addSites, bulkWaterSale, signOnFee, dvSpentAt, sell as tradeSell, type GoodId, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { ARMS, armById, armsOf, armsSoldAt, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
 import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, autoDockRefusal, dockRefusal, driveFactor, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo, type Conditions, type PartLayout } from './sim/damage';
 import { HEAT_SHOWN, WEAPON_LIMIT, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
@@ -3346,6 +3347,7 @@ function controlContext(): ControlContext {
     clamped: !!ship.clampedTo || !!ship.landed?.clamped,
     grapple: !!ship.grapple,
     miningGear: !!econ.account.gear,
+    harvest: fleet.current.cls === 'whaler' && ship.parent.def.id === 'saturn' && !ship.landed && !ship.docked,
     starFlight: !!cross.ship && !cross.carrier,
     fleetSize: fleet.ships.length,
     armed: armedNow(),
@@ -3694,7 +3696,7 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
     if (ship.docked && isVisitor(ship.docked.station)) return say('No one answers', 5000);
     return void (tradeUi.toggle() || say('Station services: dock at a station, or land on a pad, first'));
   }
-  if (key === '4') return void toggleMining(); // mining, while landed
+  if (key === '4') return void (fleet.current.cls === 'whaler' && !ship.landed ? toggleHarvest() : toggleMining()); // mining, while landed; a whaler's harvest in a ring (sim/harvest.ts)
   if (key === '6') return void fleetPanel.toggle(); // the fleet (k is taken: hand control's slide down)
   if (key === '7') return void contactsPanel.toggle(); // other ships, as seen (sim/contacts.ts)
   if (key === '8') return void deliverRock(); // hand a captured rock over at the station beside it (sim/capture.ts)
@@ -5554,6 +5556,16 @@ const tradeUi = createTradeUi({
   armsClass: () => fleet.current.cls,
   crew: () => ({ crew: flownClass().crew, prizeCrew: flownClass().prizeCrew }),
   landerWater: () => fleet.water(),
+  bulkWater: () => (Fleet.bulkCapacity(fleet.current) ? fleet.bulkWater(fleet.current) : null),
+  pumpBulkWater: (commit) => {
+    const st = ship.docked?.station;
+    if (!st) return { ok: false, reason: 'Dock at a station first', tonnes: 0, credits: 0 };
+    harvestFlush();
+    const fs = fleet.current, w = fleet.bulkWater(fs);
+    const q = bulkWaterSale(econ, st.def.id, state.t, w.level, commit);
+    if (commit && q.ok) { fleet.setBulk(fs, w.level - q.tonnes); cargoChanged(); }
+    return q;
+  },
   winged: () => (gig.active() ? { caloricG: gig.caloricG() } : null),
   fillLanderWater: (tonnes, commit) => fleet.fillWater(econ, waterMarket(), state.t, tonnes, commit),
   passage: () => {
@@ -9212,6 +9224,36 @@ const whalerApi = {
     const w = fleet.bulkWater(fs);
     return `${fs.name}: ${Math.round(w.level).toLocaleString('en-GB')} of ${w.capacity.toLocaleString('en-GB')} t of water; ${(ship.accel / 9.81).toFixed(3)} g, ${(ship.dvLeft / 1e3).toFixed(0)} km/s left`;
   },
+  /** Start harvesting (as key 4): in a ring's layer, mouth open. What it says. */
+  harvest: () => (harvest.on ? 'Already harvesting' : toggleHarvest()),
+  /** Stop harvesting. */
+  stop: () => (harvest.on ? toggleHarvest() : 'Not harvesting'),
+  /** The harvest now: the run, what her mouth meets, her tanks and screens. */
+  state: () => {
+    const fs = fleet.current, c = harvestHere();
+    return {
+      on: harvest.on, rateTph: harvest.rate * 3.6, screens: harvest.on ? harvest.screens : harvestScreens[fs.id] ?? 1,
+      run: { processedT: harvest.processed / 1e3, waterT: harvest.water / 1e3, rejectsT: harvest.rejects / 1e3 },
+      tanks: { ...fleet.bulkWater(fs), level: fleet.bulkWater(fs).level + (harvest.on ? harvestPending : 0) },
+      mouth: { asked: whalerPose.mouth, now: whalerPose.mouthNow },
+      here: c && { region: c.region, km: c.radius / 1e3, heightM: c.height, sigma: c.sigma, layerM: c.layer, share: c.share, ice: c.ice,
+        speed: c.speed, forward: c.forward, offeredTph: c.intake * 3.6, perMetreT: perMetreAt(c), fullSweep: fullSweepAt(c),
+        refusal: harvestRefusal(c, whalerPose.mouthNow, harvestScreens[fs.id] ?? 1) },
+    };
+  },
+  /** Docked at a station with a market: pump her tanks' water (all, or `tonnes`) into its Water & Volatiles, at the market's sell price. */
+  unload: (tonnes?: number) => {
+    const fs = fleet.current, st = ship.docked?.station;
+    if (!Fleet.bulkCapacity(fs)) return 'Not aboard a whaler';
+    if (!st) return 'Dock at a station first';
+    harvestFlush();
+    const w = fleet.bulkWater(fs);
+    const q = bulkWaterSale(econ, st.def.id, state.t, Math.min(w.level, tonnes ?? w.level), true);
+    if (!q.ok) return q.reason!;
+    fleet.setBulk(fs, w.level - q.tonnes);
+    cargoChanged();
+    return `${q.tonnes.toLocaleString('en-GB')} t of water pumped across to ${st.def.name} for ${fmtCr(q.credits)}`;
+  },
   /**
    * For a look: dock at High Dock (if not docked at a yard that builds her), add her price to the account if it is short,
    * buy a whaler and go aboard. What it says.
@@ -9230,6 +9272,94 @@ const whalerApi = {
     return `${r}. ${switchShip(fs)}`;
   },
 };
+
+// The whaler's harvest (sim/harvest.ts, docs/harvester.md H2): key 4 in a ring's layer with her mouth open.
+let harvest = newHarvest();
+/** Screens of each whaler in the fleet (by fleet id); the one flown is harvest.screens while harvesting. */
+let harvestScreens: Record<string, number> = {};
+/** The fleet ship the harvest is for, water not yet put in her tanks (t: applied in lumps, as her mass is refigured), and the last sim time. */
+let harvestFor_ = '', harvestPending = 0, harvestT = 0;
+/** What her mouth meets now (null: not a whaler, or not at a ringed planet). */
+function harvestHere(): HarvestConditions | null {
+  if (fleet.current.cls !== 'whaler' || cross.ship || ship.docked || ship.landed) return null;
+  if (ship.parent.def.id !== 'saturn') return null;
+  const w = ringWorld();
+  if (!w) return null;
+  return harvestConditions(w.field, ship.parent.def, ship.r, ship.v, ship.q, whalerPose.mouthNow);
+}
+function harvestFlush(): void {
+  if (!harvestPending) return;
+  const fs = fleet.ships.find((f) => f.id === harvestFor_);
+  if (fs) { fleet.setBulk(fs, fleet.bulkWater(fs).level + harvestPending); cargoChanged(); }
+  harvestPending = 0;
+}
+function stopHarvest(why: string): string {
+  harvest.on = false;
+  harvest.rate = 0;
+  harvestFlush();
+  if (harvestFor_) harvestScreens[harvestFor_] = harvest.screens;
+  return say(why, 7000), why;
+}
+function toggleHarvest(): string {
+  if (harvest.on) return stopHarvest(`Harvest stopped: ${Math.round(harvest.water / 1e3).toLocaleString('en-GB')} t of water taken this run`);
+  const fs = fleet.current;
+  const screens = harvestScreens[fs.id] ?? 1;
+  const c = harvestHere();
+  const no = fs.cls !== 'whaler' ? 'Not aboard a whaler' : harvestRefusal(c, whalerPose.mouthNow, screens);
+  if (no) return say(no, 7000), no;
+  const w = fleet.bulkWater(fs);
+  if (w.level >= w.capacity - 0.5) return say('Her water tanks are full', 7000), 'Her water tanks are full';
+  harvest = { ...newHarvest(screens), on: true };
+  harvestFor_ = fs.id;
+  harvestT = state.t;
+  const m = `Harvesting in the ${c!.region || 'ring'}: ${perMetreAt(c!).toFixed(1)} t per metre swept; ${fullSweepAt(c!).toFixed(2)} m/s forward against the ice fills the plant (4 again to stop)`;
+  return say(m, 8000), m;
+}
+const perMetreAt = (c: HarvestConditions) => (c.share > 0 ? (c.intake > 0 && c.forward > 0 ? c.intake / c.forward : c.sigma * MOUTH_WIDTH * c.share) / 1e3 : 0);
+const fullSweepAt = (c: HarvestConditions) => { const m = perMetreAt(c) * 1e3; return m > 0 ? PLANT_RATE / m : Infinity; };
+/** Each frame: what her plant took since last time, exactly, however fast time runs (conditions from the frame's start). */
+function harvestTick(): void {
+  const dt = state.t - harvestT;
+  harvestT = state.t;
+  if (!harvest.on) return;
+  const fs = fleet.current;
+  if (fs.id !== harvestFor_) return void stopHarvest('Harvest stopped: you left her');
+  const c = harvestHere();
+  if (!c || !(c.sigma > 0)) return void stopHarvest('Harvest stopped: out of the ring');
+  if (whalerPose.mouth < 0.05) return void stopHarvest('Harvest stopped: her mouth is shut');
+  const w = fleet.bulkWater(fs), room = (w.capacity - w.level - harvestPending) * 1e3;
+  const r = harvestFor(harvest, c.intake, c.ice, dt, room);
+  harvestPending += r.water / 1e3;
+  if (harvestPending >= 10 || r.full || r.worn) harvestFlush();
+  harvestScreens[fs.id] = harvest.screens;
+  if (r.full) stopHarvest('Water tanks full: harvest stopped. Close her mouth (space.whaler.mouth(0)) before you go');
+  else if (r.worn) stopHarvest('The screens are worn through: harvest stopped (re-line them at a yard)');
+}
+/** HUD lines while harvesting, or with her mouth open in a ring. */
+function harvestHud(lines: string[]): void {
+  if (fleet.current.cls !== 'whaler') return;
+  if (!harvest.on && whalerPose.mouth < 0.05) return;
+  const c = harvestHere();
+  if (!c || !(c.sigma > 0)) return;
+  const w = fleet.bulkWater(fleet.current), level = w.level + (harvest.on ? harvestPending : 0);
+  const fwd = `${c.forward >= 0 ? '' : '<b>backing</b> '}${Math.abs(c.forward) < 0.1 ? `${(Math.abs(c.forward) * 100).toFixed(1)} cm/s` : fmtSpeed(Math.abs(c.forward))}`;
+  lines.push(`<b>${harvest.on ? 'HARVEST' : 'MOUTH OPEN'}</b>   ${c.region || 'ring'}   intake <b>${((harvest.on ? harvest.rate : Math.min(c.intake, PLANT_RATE)) * 3.6).toFixed(0)} t/h</b> of 5,000   sweep ${fwd} forward (${fmtSpeed(c.speed)} against the ice)   for a full plant ${fullSweepAt(c) < 100 ? `${(fullSweepAt(c) * 100).toFixed(1)} cm/s` : '-'}`);
+  lines.push(`        tanks <b>${Math.round(level).toLocaleString('en-GB')}</b> of ${w.capacity.toLocaleString('en-GB')} t   mouth ${Math.round(whalerPose.mouthNow * 100)}%, ${Math.round(c.share * 100)}% of the layer   ${Math.abs(c.height).toFixed(1)} m ${c.height >= 0 ? 'north' : 'south'}   screens ${Math.round((harvest.on ? harvest.screens : harvestScreens[fleet.current.id] ?? 1) * 100)}%${harvest.on ? `   rejects ${Math.round(harvest.rejects / 1e3).toLocaleString('en-GB')} t` : '   4: harvest'}`);
+}
+registerSaveSection('harvest', {
+  save: () => ({ run: snapshotHarvest(harvest), ship: harvestFor_, screens: { ...harvestScreens } }),
+  load: (d) => {
+    const o = (d ?? {}) as { run?: unknown; ship?: string; screens?: Record<string, number> };
+    harvest = restoreHarvest(o.run);
+    harvestFor_ = typeof o.ship === 'string' ? o.ship : '';
+    harvestScreens = {};
+    for (const [k, v] of Object.entries(o.screens ?? {})) if (typeof v === 'number' && Number.isFinite(v)) harvestScreens[k] = Math.min(1, Math.max(0, v));
+    harvestPending = 0;
+    harvestT = state.t;
+    if (harvest.on) whalerPose.mouth = whalerPose.mouthNow = 1; // she was harvesting: her mouth was open
+  },
+  reset: () => void (harvest = newHarvest(), harvestScreens = {}, harvestFor_ = '', harvestPending = 0),
+});
 
 /** window.space.fleet: for the console and test scripts. */
 const fleetApi = {
@@ -11707,6 +11837,7 @@ renderer.setAnimationLoop(() => {
   oceanTick(); // a smack in the water and the bells (docs/oceans.md O1-O2; grey placeholders)
   updateSurface(dt); // landing figures, touchdown news, legs
   miningTick(); // ore dug since last frame
+  harvestTick(); // a whaler's ring ice taken in since last frame
   updatePatch(); // the close-up ground under a low ship
 
   // A lone node left unarmed until its time has passed moves on to the next
@@ -12148,6 +12279,7 @@ renderer.setAnimationLoop(() => {
       : `fuel    ${(ship.propellant * 100).toFixed(1)}%   Δv left ${fmtSpeed(ship.dvLeft)}`);
     if (ship.dual) lines.push(`        ${driveModeLine()}`); // a tender: which drive, both tanks
     damageHud(lines); // heat and damaged parts, only when they matter
+    harvestHud(lines); // a whaler in a ring: intake, tanks, sweep speed
     if (ship.docked) lines.push(`<b>DOCKED</b> at ${ship.docked.station.def.name}`);
     if (ship.grapple && !ship.clampedTo && (ship.grappleDeployed > 0 || ship.grappleWant)) {
       const d = ship.grappleDeployed;

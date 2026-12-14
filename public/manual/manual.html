@@ -474,7 +474,7 @@ or have her towed in.</p>
   <tr><td><b>Pinnace</b></td><td>Lander for airless worlds. 28 m on four legs, 20 t of crew and cargo, 4.5 km/s laden on hydrogen: a round trip to the Moon's surface on one fill. Mars only if she can refuel to climb back. Rides a Packet's or a barque's cradle.</td><td class="num">45,000</td><td class="num">150 a day</td></tr>
   <tr><td><b>Lighter</b></td><td>Air lander, for Earth and other worlds with thick air (and airless ones). 40 m cone, 20 t of crew and cargo, ablative heat shield. Too big for the Packet's cradle: station-based, or on a barque's middle cradle.</td><td class="num">120,000</td><td class="num">400 a day</td></tr>
   <tr><td><b>Barque</b></td><td>Exploration mother ship. 180 m of open truss with a spinning habitat ring, 150 t hold, 0.5 g. Cradles for two pinnaces and a lighter. Never lands. Rides an Indiaman's great berth between the stars. Built only at the biggest yards (High Dock, Port Tranquil).</td><td class="num">2,400,000</td><td class="num">-</td></tr>
-  <tr><td><b>Whaler</b></td><td>Ring harvester. 280 m: a long armoured whale's head with a jaw that opens on two ranks of bars, crushers and a melt plant behind it, 30,000 t of water tanks round her spine, folding radiator wings, a torch at the stern. 0.42 g empty, 0.14 g with her tanks full; 100 t hold; 30 crew. Never lands. Rides an Indiaman's great berth. Built only at the biggest yards (High Dock, Port Tranquil). Harvesting ice in the rings is still to come.</td><td class="num">6,000,000</td><td class="num">-</td></tr>
+  <tr><td><b>Whaler</b></td><td>Ring harvester. 280 m: a long armoured whale's head with a jaw that opens on two ranks of bars, crushers and a melt plant behind it, 30,000 t of water tanks round her spine, folding radiator wings, a torch at the stern. 0.42 g empty, 0.14 g with her tanks full; 100 t hold; 30 crew. Never lands. Rides an Indiaman's great berth. Built only at the biggest yards (High Dock, Port Tranquil). She harvests ice in the rings (see <a href="#harvest">Harvesting ring ice</a>).</td><td class="num">6,000,000</td><td class="num">-</td></tr>
   <tr><td><b>Privateer</b></td><td>Armed raider. 96 m, 150 t hold, 2.5 g (2.35 g with the hold full), 10,000 km/s. Crew of 40 with berths for 20 more as prize crews. Hardpoints for a spinal coilgun, two laser turrets, four point-defence turrets, six drones and a boarding clamp. Never lands. Built at High Dock and Mars Roads.</td><td class="num">900,000</td><td class="num">-</td></tr>
   <tr><td><b>Gig</b></td><td>Flying wing for worlds with air: 26 m span, 26 t, two cruise fans that tilt up and four lift fans for vertical landings, wheels for strips and fields. Caloric heats the air through her fans: no rocket, so she never leaves her world. Bought or hired at bases and floating stations where she can fly. See <a href="#gig">Flying a gig</a>.</td><td class="num">60,000</td><td class="num">200 a day</td></tr>
   <tr><td><b>Lugger</b></td><td>Small privateer. 60 m, 60 t hold, 2 g, 8,000 km/s, crew of 15. One turret, one point-defence turret and a boarding clamp. Never lands. Built at High Dock and Mars Roads.</td><td class="num">300,000</td><td class="num">-</td></tr>
@@ -640,6 +640,16 @@ A 1,000 t boulder from Bennu to Port Tranquil with a Hoy takes about two years a
   <li>Choose Saturn in <b>Go to</b> and <b>Ring orbit</b>: a circular orbit in the ring plane, moving with the ice. Pick a named place in the rings or type a distance. This is a two-press trip.</li>
   <li>Crossing the rings at speed is dangerous. At 1 m/s relative to the ice no harm is done; at 5 m/s you lose a few percent of hull; at 50 m/s you are likely to be wrecked. The named gaps hold only dust.</li>
   <li>With a grapple, <kbd>5</kbd> takes a piece of 1 m or more within 150 m. It becomes a rock of ice that you can deliver (sold as water) or dig.</li>
+</ul>
+<h3 id="harvest">Harvesting ring ice (the Whaler)</h3>
+<p>A Whaler swallows ring ice whole: her mouth is 56 m wide and opens to about 20 m. The ice goes through screens and a melt plant into her 30,000 t of water tanks.</p>
+<ul>
+  <li>Put her in a <b>Ring orbit</b>, open her mouth, then press <kbd>4</kbd>. Press <kbd>4</kbd> again to stop. Harvesting stops by itself when the tanks are full or you leave the ring.</li>
+  <li>The ring layer is only about 10 m thick, so stay within a few metres of the ring plane. The HUD shows how much of the layer her mouth covers.</li>
+  <li>To take ice in, creep forward through the ring with her nose ahead. Speed is measured against the ice around you, not against Saturn. The plant takes at most 5,000 t an hour. In the A ring, about 11 cm/s keeps it full. The dense B ring needs about 2 cm/s, and the thin C ring about 1.3 m/s. Stay under 1 m/s and the ice does her no harm.</li>
+  <li>A full load takes about 6 hours of harvesting. About 3% is rock and dust (10% in the C ring and the Cassini Division), and that is pumped out aft.</li>
+  <li>The screens wear by 1% for every 20,000 t that goes through them. Below half, the plant slows with them.</li>
+  <li>To sell the water, dock at a station, open station services (<kbd>b</kbd>) and press <b>Pump across</b>. The water goes into that station's Water &amp; Volatiles market and you get the market's price. A load this large brings the price down a long way. A better price for bulk water is planned.</li>
 </ul>
 <div class="limits"><p>Tugs and boulders are recent. Delivering rocks and pushing them with the autopilot work, but have been tried less than trading and landing.</p></div>
 
@@ -976,7 +986,7 @@ Full details: <a href="../textures/CREDITS.md">textures/CREDITS.md</a> and <a hr
   <tr><td class="k"><kbd>C</kbd></td><td>gig: chase camera behind her on / off</td></tr>
 
   <tr class="grp"><th colspan="2">MINING, GRAPPLE AND ROCKS</th></tr>
-  <tr><td class="k"><kbd>4</kbd></td><td>dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away</td></tr>
+  <tr><td class="k"><kbd>4</kbd></td><td>dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away. A whaler in a ring's layer, mouth open: harvest ice</td></tr>
   <tr><td class="k"><kbd>5</kbd></td><td>clamp nose-first at the nearer pole of a small rock (grapple fitted: it runs out first); ring pieces: take one; again to cancel</td></tr>
   <tr><td class="k"><kbd>Shift+5</kbd></td><td>run the grapple out, or stow it along her shoulders (10 s; she docks only with it stowed)</td></tr>
   <tr><td class="k"><kbd>U</kbd></td><td>let go of a clamped rock (the grapple then stows), or of a ship on the boarding clamp</td></tr>

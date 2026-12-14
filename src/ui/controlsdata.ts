@@ -155,7 +155,7 @@ export const CONTROL_GROUPS: ControlGroup[] = [
     id: 'mine',
     title: 'Mining, grapple and rocks',
     entries: [
-      { keys: ['4'], text: 'dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away' },
+      { keys: ['4'], text: 'dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away. A whaler in a ring\'s layer, mouth open: harvest ice' },
       { keys: ['5'], text: 'clamp nose-first at the nearer pole of a small rock (grapple fitted: it runs out first); ring pieces: take one; again to cancel' },
       { keys: ['5'], caps: ['Shift+5'], text: 'run the grapple out, or stow it along her shoulders (10 s; she docks only with it stowed)' },
       { keys: ['u'], text: 'let go of a clamped rock (the grapple then stows), or of a ship on the boarding clamp' },
@@ -229,6 +229,8 @@ export interface ControlContext {
   clamped: boolean;
   grapple: boolean;
   miningGear: boolean;
+  /** A whaler at a ringed planet (her harvest, key 4). */
+  harvest?: boolean;
   /** Flying between stars. */
   starFlight: boolean;
   fleetSize: number;
@@ -342,6 +344,7 @@ export function touchButtons(c: ControlContext): TouchButton[] {
   if (c.grapple && !c.docked && !c.clamped && !c.starFlight) out.push(B('grapple', 'Grapple', '5', { shift: true })); // out or stowed
   if (c.clamped && !c.landed) out.push(B('letgo', 'Let go', 'u'));
   if (c.clamped) out.push(B('deliver', 'Deliver', '8'));
+  if (c.harvest && !c.landed && !c.docked) out.push(B('harvest', 'Harvest', '4')); // a whaler at a ringed planet
   // Hand flying: the switch always; the throttle while flying by hand.
   if (!c.docked && !c.starFlight) out.push(B('hand', c.handFlying ? 'Hand off' : 'Hand', 'r'));
   if (c.handFlying) out.push(B('full', 'Drive full', 'z'), B('cut', 'Cut', 'x'), B('thr+', 'Thr +', '='), B('thr-', 'Thr -', '-'), B('hold', 'Att hold', 't'));
