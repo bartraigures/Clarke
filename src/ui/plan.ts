@@ -192,6 +192,26 @@ export interface PlanPanelHooks {
   boulderGo?: (id: string) => void;
   /** What lining up over a point would take from where she is now (src/sim/overfly.ts), in plain words; '' when she is not round that body. */
   overflyPreview?: (index: number, arrival: ArrivalChoice) => string;
+  /**
+   * A station or carrier with ports (sim/portchoice.ts): the Port menu's lines (value: the port's index, text, choosable),
+   * which one is chosen ('auto' for nearest free), and the auto line's text; null where there is no choice of port.
+   */
+  ports?: (index: number) => PortMenu | null;
+  /** The Port menu was set: book that port (its index as a string) or go back to 'auto'. */
+  choosePort?: (index: number, value: string) => void;
+}
+
+/** The Port menu (autopilot panel and docking display). */
+export interface PortMenu {
+  auto: string;
+  rows: { value: string; text: string; ok: boolean }[];
+  chosen: string;
+}
+
+/** The Port menu's options: auto first, then every port, taken ones disabled. */
+export function portMenuHtml(m: PortMenu): string {
+  const e = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  return `<option value="auto">${e(m.auto)}</option>` + m.rows.map((r) => `<option value="${r.value}"${r.ok ? '' : ' disabled'}>${e(r.text)}</option>`).join('');
 }
 
 export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
@@ -233,6 +253,9 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
       <select id="plan-hold" title="Dock: arrive this far off, then dock automatically (at one of your ships: a pinnace onto her cradle). Hold: sit beside it, sharing its orbit. Circle: loop round it once per orbit, coming this close at the nearest and twice as far at the farthest">
         <option value="d">Dock, from</option><option value="h">Hold at</option><option value="c">Circle at</option></select>
       <input id="plan-standoff" type="number" min="0.2" step="0.1" value="2" title="Distance from its surface (from her hull, for one of your ships)"> km
+    </div>
+    <div class="row" data-for="port"><label>Port</label>
+      <select id="plan-port" style="max-width:250px" title="Which docking port to use. Nearest free (auto): the nearest port no ship holds when she comes to dock. Choosing one books it now, so no other ship is given it; taken ports are listed but cannot be chosen"><option value="auto">Nearest free (auto)</option></select>
     </div>
     <div class="row" data-for="surface"><label>On arrival</label>
       <span title="The autopilot flies to a 50 km orbit over the equator, then down on a free pad">50 km orbit, then down on a free pad</span>
@@ -350,6 +373,28 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     ringAt.value = d?.rings?.some((p) => String(p.km) === ringKm.value) ? ringKm.value : '';
   });
   const holdSel = el.querySelector<HTMLSelectElement>('#plan-hold')!;
+  const portSel = el.querySelector<HTMLSelectElement>('#plan-port')!;
+  let portKey = '', portAt = 0, portsOn = false, built = false;
+  /** The Port row: shown for a station with ports when docking on arrival; its lines kept fresh about once a second (not while open). */
+  const syncPorts = (force = false) => {
+    const i = Number(dest.value), d = hooks.destinations[i];
+    const on = !!d && d.station && d.ports && holdSel.value === 'd' && !!hooks.ports;
+    if (!on) { if (portsOn || force) show('port', false); portsOn = false; return; }
+    const wall = performance.now();
+    if (portsOn && !force && (wall - portAt < 1000 || document.activeElement === portSel)) return;
+    portAt = wall;
+    const m = hooks.ports!(i);
+    show('port', !!m);
+    portsOn = !!m;
+    if (!m) return;
+    const html = portMenuHtml(m);
+    if (html !== portKey) { portKey = html; portSel.innerHTML = html; }
+    if (portSel.value !== m.chosen) portSel.value = m.chosen;
+  };
+  portSel.addEventListener('change', () => {
+    hooks.choosePort?.(Number(dest.value), portSel.value);
+    syncPorts(true);
+  });
   const overSel = el.querySelector<HTMLSelectElement>('#plan-over')!;
   const overIncl = el.querySelector<HTMLSelectElement>('#plan-overincl')!;
   const overPick = el.querySelector<HTMLSelectElement>('#plan-overpick')!;
@@ -448,9 +493,13 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     const dockOpt = holdSel.querySelector<HTMLOptionElement>('option[value="d"]')!;
     dockOpt.hidden = dockOpt.disabled = !d.ports;
     if (reset) holdSel.value = d.ports ? 'd' : 'h';
+    portKey = '';
+    if (built) syncPorts(true);
+    else show('port', false);
     syncLow();
     syncOver(reset);
   };
+  holdSel.addEventListener('change', () => syncArrival(false));
   dest.addEventListener('change', () => syncArrival(true));
   shape.addEventListener('change', () => syncArrival(false));
   syncArrival(true);
@@ -624,6 +673,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     if (list.some((b) => b.id === was)) boulderSel.value = was;
   };
   let lastResult = 0;
+  built = true;
   return {
     newNode,
     /** The list of places has changed (a new star system, say): rebuild the menu. */
@@ -639,6 +689,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     /** Call every frame with the current prediction. */
     refresh(patches: Patch[]) {
       statusOut.textContent = hooks.status();
+      syncPorts();
       syncStar();
       syncOverNote();
       syncBoulders();

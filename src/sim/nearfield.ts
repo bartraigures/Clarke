@@ -51,6 +51,16 @@ export const LOOKAHEAD = 90;
 /** Above this much game time a frame, the near field is off, s. */
 export const WARP_OFF = 600;
 
+/** How one docking port of a station stands for the player (NearField.portStates). */
+export interface PortState {
+  state: 'free' | 'taken' | 'reserved' | 'cramped' | 'held';
+  /** The NPC ship at it, or due at it. */
+  by: string | null;
+  /** From when and until when she holds it, s. */
+  from: number;
+  until: number;
+}
+
 /** What the near field knows of the player. */
 export interface PlayerNear {
   /** System-frame position and velocity, m and m/s. */
@@ -293,7 +303,8 @@ export class NearField {
 
   /** Hold the player's port (docked, or her docking autopilot bound for it), and keep her ground clear. */
   private claims(player: PlayerNear, t: number): void {
-    const want = [player.docked ?? this.pilotClaim, this.padClaim].filter((c): c is { station: string; port: number } => !!c);
+    // (a port booked from the Port menu, sim/portchoice.ts, is held while she lies docked elsewhere too)
+    const want = [player.docked, this.pilotClaim, this.padClaim].filter((c): c is { station: string; port: number } => !!c);
     const same = (a: { station: string; port: number }, b: { station: string; port: number }) => a.station === b.station && a.port === b.port;
     for (const c of this.claimed) {
       if (!want.some((w) => same(w, c)) && this.harbours.map.has(c.station)) this.harbours.harbour(c.station).unclaim(t, c.port);
@@ -353,6 +364,70 @@ export class NearField {
 
   releasePilot(): void {
     this.pilotClaim = null;
+  }
+
+  /** The port held for her docking autopilot or booked from the Port menu, if any. */
+  get pilotPort(): { station: string; port: number } | null { return this.pilotClaim; }
+
+  /**
+   * How each docking port of a station stands for the player at t (null if
+   * the harbour does not know the station: not in the traffic's ports):
+   *  - 'held': held for the player (booked, bound for it, or docked there);
+   *  - 'taken': an NPC ship is at it or on her way in and out now (`by`, until `until`);
+   *  - 'reserved': an NPC ship is given it within the next two hours (`by`, from `from`);
+   *  - 'cramped': free, but a ship at a neighbouring port would leave no room for her hull;
+   *  - 'free'.
+   * The same rules as portForPlayer.
+   */
+  portStates(stationId: string, t: number): PortState[] | null {
+    if (!this.harbours.map.has(stationId) && !this.traffic.ports.some((p) => p.id === stationId && p.kind === 'station')) return null;
+    const h = this.harbours.harbour(stationId);
+    if (!this.harbours.active.has(stationId)) h.advance(t);
+    const geo = h.geo;
+    if (!geo) return null;
+    const name = (s: NpcShip) => `${NPC_CLASSES[s.cls].name.toLowerCase()} ${s.name}`;
+    return geo.berths.map((_, k) => {
+      const list = h.uses[k] ?? [];
+      if (list.some((u) => !u.stay && u.t0 <= t && u.t1 > t)) return { state: 'held', by: null, from: -Infinity, until: Infinity };
+      const now = list.find((u) => u.stay && u.t0 <= t && u.t1 > t);
+      if (now) return { state: 'taken', by: name(now.stay!.ship), from: now.t0, until: now.t1 };
+      const soon = list.filter((u) => u.stay && u.t0 > t && u.t0 < t + 7200).sort((a, b) => a.t0 - b.t0)[0];
+      if (soon) return { state: 'reserved', by: name(soon.stay!.ship), from: soon.t0, until: soon.t1 };
+      if (h.crowded(k, PLAYER, t, t + 7200)) return { state: 'cramped', by: null, from: -Infinity, until: Infinity };
+      return { state: 'free', by: null, from: -Infinity, until: Infinity };
+    });
+  }
+
+  /**
+   * Book docking port k of a station for the player (chosen from the Port
+   * menu): held at once, so no NPC ship is given it (any that had it later
+   * is moved), until releasePilot. Refused (the reason, in words) if a ship
+   * holds it within two hours, if ships at neighbouring ports leave no room
+   * for her hull, or if it would put her too close to one of her own fleet's
+   * (`others`, station frame). Null: booked.
+   */
+  bookPort(stationId: string, k: number, t: number, others: readonly Lying[] = []): string | null {
+    const states = this.portStates(stationId, t);
+    const h = states ? this.harbours.harbour(stationId) : null;
+    const b = h?.geo?.berths[k];
+    if (!states || !h || !b) return 'no such port';
+    const s = states[k];
+    const mine = this.pilotClaim && this.pilotClaim.station === stationId && this.pilotClaim.port === k;
+    if (s.state === 'taken') return `the ${s.by} is at it`;
+    if (s.state === 'reserved') return `the ${s.by} is due at it within two hours`;
+    if (s.state === 'held' && !mine) return 'it is already held for you';
+    if (s.state === 'cramped') return 'ships at the ports beside it leave no room for her hull';
+    if (others.length && !portClear({ pos: b.P, axis: b.n }, playerAtPort.hull, playerAtPort.port, others)) return 'one of your own ships lies too close to it';
+    const was = this.pilotClaim;
+    if (was && !(was.station === stationId && was.port === k) && this.harbours.map.has(was.station)) {
+      this.harbours.harbour(was.station).unclaim(t, was.port);
+      this.claimed = this.claimed.filter((x) => !(x.station === was.station && x.port === was.port));
+    }
+    this.pilotClaim = { station: stationId, port: k };
+    // Held at once, even if the harbour is not active yet (as setPadClaim does): a restart carries it over.
+    if (!h.claims.some((c) => c.berth === k)) h.claim(k, t);
+    if (!this.claimed.some((x) => x.station === stationId && x.port === k)) this.claimed.push({ station: stationId, port: k });
+    return null;
   }
 
   /**
