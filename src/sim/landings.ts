@@ -25,7 +25,7 @@ import {
 import type { Body } from './system';
 import { rockGround, rockRange } from './rockground';
 import { rockMake } from './rockshape';
-import { withSite } from './apollo11';
+import { withHeritage } from './heritage';
 import { deckOf, judgeDeck } from './aerostat';
 import { SUTTON_GRAVES, airOf, density, steadyLimit, suttonGraves } from './aero';
 import { attachHeightMap, attachUnitMap, descentOptions, groundFor, isLumpy, judgeTouchdown, landability, surfaceAt, terrainRangeOf, worldOf, type AirRating, type Landability, type SurfaceInfo, type World } from './worldground';
@@ -106,8 +106,8 @@ export function heightMapGround(def: BodyDef, map: HeightMap, units?: UnitMap): 
   // Its seas and lakes first (sim/liquid.ts: the ground is their flat surface where they lie).
   if (units) attachUnitMap(def.id, units);
   attachHeightMap(def.id, map);
-  // Tranquility Base's craters (Little West, Double Crater), too small for the 20 m lattice, pressed in (sim/apollo11.ts).
-  const ground = withSite(def.id, groundFor(def, sites));
+  // The heritage sites' craters (Tranquility Base's Little West, Surveyor crater, ...), pressed in (sim/heritage/index.ts).
+  const ground = withHeritage(def.id, groundFor(def, sites));
   mapGrounds.set(def.id, { map, sites, units, ground });
   return ground;
 }

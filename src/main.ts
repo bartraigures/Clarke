@@ -139,12 +139,13 @@ import { ScrubLayer } from './render/scrub';
 import { HAZARD_SIZE, rocksNear } from './sim/rockfield';
 import { LANDER, buildLander, buildLandingLegs, setLegDeploy } from './render/ships/lander';
 import { createLandingDisplay, padMarks } from './ui/landing';
-// Tranquility Base, the Apollo 11 site as it is now (sim/apollo11.ts, render/apollo11.ts).
+// The heritage sites: Tranquility Base, Apollo 12 and 14 as they are now (sim/heritage, render/heritage.ts).
+import { EAGLE, TRANQUILITY, type LocalFrame } from './sim/apollo11';
 import {
-  DISC_CENTRE, EAGLE, KEEP_OUT, LITTLE_WEST, OBJECTS, SITE_DISC, SITE_NAME, footpads, fromEagle, heritageCaution, heritageNear, heritageObstacle, inSiteDisc,
-  siteFrameOn, siteLatLon, siteXY, type LocalFrame,
-} from './sim/apollo11';
-import { siteGroundJob, siteTable, tranquilityJob, type SiteGround, type Tranquility } from './render/apollo11';
+  SITES, findView, heritageCaution, heritageNear, heritageObstacle, heritageOn, inHeritageDisc, nearestSite, siteById as heritageSite, viewNames, type HeritageSite,
+} from './sim/heritage';
+import { siteTable } from './render/apollo11';
+import { siteGroundJob as heritageGroundJob, siteHardwareJob, type SiteGround, type SiteHardware } from './render/heritage';
 // Other ships: Sol's traffic as voyage records that move the markets (docs/npcs.md N1).
 import { LINES as LINE_NAMES, Traffic, solPorts, type NpcShip } from './sim/traffic';
 import { createTrafficView, npcLabel } from './render/traffic';
@@ -3791,7 +3792,8 @@ function groundShadows(): void {
     ci.stamp = rockLayer.stats.uploads;
     ci.fill = fill;
     casterRoots.length = 0;
-    casterRoots.push(rockLayer.group, apollo.hw?.large, apollo.hw?.small);
+    casterRoots.push(rockLayer.group);
+    heritageRoots(casterRoots, false);
     // Bases within a few km of the map (the map culls their meshes to its square).
     for (const base of bases.values()) if (base.visible && base.position.lengthSq() < 8e3 * 8e3) casterRoots.push(base);
     if (ti.sun[2] > 0) casterShadows.update(renderer, ci);
@@ -3808,7 +3810,8 @@ function shadowedGround(): void {
   const any = shadows.active || terrainShadows.active || casterShadows.active;
   const on = any;
   shadowRoots.length = 0;
-  shadowRoots.push(closeUp.patch?.mesh, rockLayer.group, apollo.ground?.mesh, apollo.hw?.large, apollo.hw?.small);
+  shadowRoots.push(closeUp.patch?.mesh, rockLayer.group);
+  heritageRoots(shadowRoots, true);
   for (const b of bases.values()) shadowRoots.push(b);
   shadows.receive(shadowRoots, on);
   // Her own hull (and a pinnace on her cradle), with self-shadowing on.
@@ -4231,7 +4234,7 @@ function placeFloats(cx: number, cy: number, cz: number): void {
 /** Put each base where its site is, for a camera at (cx, cy, cz) (float64 here, small numbers to the GPU); seen within 400 km. */
 function placeSurface(cx: number, cy: number, cz: number): void {
   placePatch(cx, cy, cz); // the close-up ground under a low ship
-  placeApollo(cx, cy, cz); // Tranquility Base
+  placeApollo(cx, cy, cz); // the heritage sites (Tranquility Base, Apollo 12, Apollo 14)
   placeFloats(cx, cy, cz); // floating stations (sim/aerostat.ts)
   for (const site of knownSites()) {
     const body = sys.get(site.body);
@@ -4276,94 +4279,121 @@ function placeSurface(cx: number, cy: number, cz: number): void {
   }
 }
 
-// ---------- Tranquility Base (sim/apollo11.ts, render/apollo11.ts) ----------
-// The hardware is built the first time the camera comes within 30 km of it
-// (once the Moon's ground is in), drawn within 8 km, its small pieces within
-// 400 m. The finely drawn ground disc is made a few milliseconds a frame
-// while the terrain patch covers the site and the camera is within 15 km,
-// hung in the patch (whose material it shares), and fitted to each new patch.
+// ---------- Heritage sites: Tranquility Base, Apollo 12, Apollo 14 (sim/heritage, render/heritage.ts) ----------
+// Each site's hardware is built the first time the camera comes within 30 km
+// of it (once the Moon's ground is in), drawn within 8 km, its small pieces
+// within 400 m. Of all the sites' finely drawn ground discs only the one
+// nearest the camera is drawn (the patch has one hole), made a few
+// milliseconds a frame while the terrain patch covers it and the camera is
+// within 15 km, hung in the patch (whose material it shares), and fitted to
+// each new patch. A site far away costs a few sums a frame.
 const apollo = {
-  hw: null as Tranquility | null,
-  frame: null as LocalFrame | null,
-  groundZ: null as ((x: number, y: number) => number) | null,
-  ground: null as SiteGround | null,
-  job: null as Generator<void, SiteGround, void> | null,
-  hwJob: null as Generator<void, Tranquility, void> | null,
-  /** The patch (and detail anchor) the disc was last fitted to. */
-  fitted: '',
+  /** Built hardware, by site id. */
+  hw: new Map<string, SiteHardware>(),
+  hwJob: null as { id: string; job: Generator<void, SiteHardware, void> } | null,
+  frames: new Map<string, { frame: LocalFrame; groundZ: (x: number, y: number) => number }>(),
+  /** Built ground discs, by `<site id>#<disc>`. */
+  grounds: new Map<string, SiteGround>(),
+  job: null as { key: string; job: Generator<void, SiteGround, void> } | null,
+  /** The disc drawn now. */
+  shown: null as SiteGround | null,
+  /** The patch (and detail anchor) each disc was last fitted to. */
+  fitted: new Map<string, string>(),
 };
-const APOLLO_DRAW = 8e3, APOLLO_SMALL = 400, APOLLO_GROUND = 15e3, APOLLO_PRINTS = 150;
+const APOLLO_DRAW = 8e3, APOLLO_SMALL = 400, APOLLO_GROUND = 15e3, APOLLO_PRINTS = 150, APOLLO_BUILD = 30e3;
 const enuDot = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) => a.x * b.x + a.y * b.y + a.z * b.z;
 const tmpBasis = new THREE.Matrix4();
 
+/** The heritage sites' drawn pieces (shadow casters and receivers): every built site's hardware and the disc shown. */
+function heritageRoots(out: (THREE.Object3D | null | undefined)[], ground: boolean): void {
+  for (const h of apollo.hw.values()) out.push(h.large, h.small);
+  if (ground) out.push(apollo.shown?.mesh);
+}
+
 function placeApollo(cx: number, cy: number, cz: number): void {
   const moon = sys.get('moon');
-  const hide = () => {
-    if (apollo.hw) apollo.hw.large.visible = apollo.hw.small.visible = false;
-    if (apollo.ground) apollo.ground.mesh.visible = false;
+  const hideGround = () => {
+    for (const g of apollo.grounds.values()) g.mesh.visible = false;
+    apollo.shown = null;
     patchMat.hole(0, 0, -1);
+  };
+  const hide = () => {
+    for (const h of apollo.hw.values()) h.large.visible = h.small.visible = false;
+    hideGround();
   };
   if (!moon || cross.ship || sysOf(moon) !== here() || groundPending(moon)) return hide();
   const ground = groundFor(moon);
   if (!ground) return hide();
-  if (!apollo.frame) {
-    const f = siteFrameOn(ground);
-    apollo.frame = f.frame;
-    apollo.groundZ = f.groundZ;
-  }
-  const fr = pointFrame(moon, EAGLE.lat, EAGLE.lon, apollo.frame.r, state.t);
-  const px = moon.pos.x + fr.origin.x - cx, py = moon.pos.y + fr.origin.y - cy, pz = moon.pos.z + fr.origin.z - cz;
-  const dist = Math.hypot(px, py, pz);
-  if (dist > 30e3 && !apollo.hw) return hide();
-  if (!apollo.hw) {
-    // Built a few milliseconds a frame (tranquilityJob), from 30 km out.
-    apollo.hwJob ??= tranquilityJob(apollo.groundZ!);
-    const end = performance.now() + 4;
-    while (performance.now() < end) {
-      const s = apollo.hwJob.next();
-      if (!s.done) continue;
-      apollo.hw = s.value;
-      apollo.hwJob = null;
-      for (const g of [apollo.hw.large, apollo.hw.small]) scene.add(g);
-      break;
+  // The disc nearest the camera, of every site.
+  let best: { site: HeritageSite; disc: number; d: number; ll: { lat: number; lon: number }; r: number } | null = null;
+  for (const site of heritageOn('moon')) {
+    let f = apollo.frames.get(site.id);
+    if (!f) apollo.frames.set(site.id, (f = site.frameOn(ground)));
+    const fr = pointFrame(moon, site.lat, site.lon, f.frame.r, state.t);
+    const px = moon.pos.x + fr.origin.x - cx, py = moon.pos.y + fr.origin.y - cy, pz = moon.pos.z + fr.origin.z - cz;
+    const dist = Math.hypot(px, py, pz);
+    let hw = apollo.hw.get(site.id);
+    if (!hw) {
+      if (dist > APOLLO_BUILD) continue;
+      // Built a few milliseconds a frame (render/heritage.ts siteHardwareJob), from 30 km out; one site at a time.
+      if (!apollo.hwJob) apollo.hwJob = { id: site.id, job: siteHardwareJob(site, f.groundZ) };
+      if (apollo.hwJob.id === site.id) {
+        const end = performance.now() + 4;
+        while (performance.now() < end) {
+          const s = apollo.hwJob.job.next();
+          if (!s.done) continue;
+          hw = s.value;
+          apollo.hw.set(site.id, hw);
+          apollo.hwJob = null;
+          for (const g of [hw.large, hw.small]) scene.add(g);
+          break;
+        }
+      }
+      if (!hw) continue;
     }
-    if (!apollo.hw) return hide();
+    for (const g of [hw.large, hw.small]) {
+      g.position.set(px, py, pz);
+      g.quaternion.set(fr.q[0], fr.q[1], fr.q[2], fr.q[3]);
+    }
+    hw.large.visible = dist < APOLLO_DRAW;
+    hw.small.visible = dist < APOLLO_SMALL;
+    if (dist > APOLLO_GROUND + 2e3) continue;
+    site.discs.forEach((d, i) => {
+      const ll = site.latLon(d.x, d.y), r = ground(ll.lat, ll.lon);
+      const cf = pointFrame(moon, ll.lat, ll.lon, r, state.t);
+      const dc = Math.hypot(moon.pos.x + cf.origin.x - cx, moon.pos.y + cf.origin.y - cy, moon.pos.z + cf.origin.z - cz);
+      if (!best || dc < best.d) best = { site, disc: i, d: dc, ll, r };
+    });
   }
-  for (const g of [apollo.hw.large, apollo.hw.small]) {
-    g.position.set(px, py, pz);
-    g.quaternion.set(fr.q[0], fr.q[1], fr.q[2], fr.q[3]);
-  }
-  apollo.hw.large.visible = dist < APOLLO_DRAW;
-  apollo.hw.small.visible = dist < APOLLO_SMALL;
 
   // The ground disc, in the patch.
   const p = closeUp.patch;
-  const c = siteLatLon(DISC_CENTRE.x, DISC_CENTRE.y);
-  const covered = !!p && closeUp.body === moon && p.mesh.visible && dist < APOLLO_GROUND && Number.isFinite(p.shape.radiusAt(c.lat, c.lon));
-  if (!covered) {
-    if (apollo.ground) apollo.ground.mesh.visible = false;
-    patchMat.hole(0, 0, -1);
-    return;
-  }
-  if (!apollo.ground) {
-    apollo.job ??= siteGroundJob(ground, patchMat.material);
+  const b = best as { site: HeritageSite; disc: number; d: number; ll: { lat: number; lon: number }; r: number } | null;
+  const covered = !!b && !!p && closeUp.body === moon && p.mesh.visible && b.d < APOLLO_GROUND && Number.isFinite(p.shape.radiusAt(b.ll.lat, b.ll.lon));
+  if (!covered || !b) return hideGround();
+  const key = `${b.site.id}#${b.disc}`;
+  let sg = apollo.grounds.get(key);
+  if (!sg) {
+    // One disc made at a time; one begun is finished (and kept) even if another becomes the nearest meanwhile.
+    apollo.job ??= { key, job: heritageGroundJob(b.site, b.disc, ground, patchMat.material) };
     const end = performance.now() + 4;
     while (performance.now() < end) {
-      const s = apollo.job.next();
+      const s = apollo.job.job.next();
       if (s.done) {
-        apollo.ground = s.value;
+        apollo.grounds.set(apollo.job.key, s.value);
         apollo.job = null;
         break;
       }
     }
-    if (!apollo.ground) return;
+    sg = apollo.grounds.get(key);
+    if (!sg) return hideGround();
   }
-  const sg = apollo.ground;
+  for (const g of apollo.grounds.values()) if (g !== sg) g.mesh.visible = false;
   if (sg.mesh.parent !== p!.mesh) p!.mesh.add(sg.mesh);
-  const key = `${p!.lat}|${p!.lon}|${closeUp.anchor?.lat}|${closeUp.anchor?.lon}`;
-  if (apollo.fitted !== key && closeUp.anchor) {
+  const pkey = `${p!.lat}|${p!.lon}|${closeUp.anchor?.lat}|${closeUp.anchor?.lon}`;
+  if (apollo.fitted.get(key) !== pkey && closeUp.anchor) {
     sg.fit(p!.shape, { lat: closeUp.anchor.lat, lon: closeUp.anchor.lon, period: DETAIL_PERIOD }, moon.def.radius);
-    apollo.fitted = key;
+    apollo.fitted.set(key, pkey);
   }
   // The disc's frame in the patch's: its origin, and its east, north and up in the patch's axes.
   const o = p!.shape.local(sg.frame.lat, sg.frame.lon, sg.frame.r);
@@ -4375,24 +4405,30 @@ function placeApollo(cx: number, cy: number, cz: number): void {
   sg.mesh.visible = true;
   sg.mesh.material = sg.prints.material = patchMat.material;
   // Prints only from near by: the camera's distance from the disc centre's ground.
-  const cf = pointFrame(moon, sg.frame.lat, sg.frame.lon, sg.frame.r, state.t);
-  const dc = Math.hypot(moon.pos.x + cf.origin.x - cx, moon.pos.y + cf.origin.y - cy, moon.pos.z + cf.origin.z - cz);
-  sg.prints.visible = dc < SITE_DISC + APOLLO_PRINTS;
-  patchMat.hole(o[0], o[1], SITE_DISC);
+  sg.prints.visible = b.d < sg.radius + APOLLO_PRINTS;
+  apollo.shown = sg;
+  patchMat.hole(o[0], o[1], sg.radius);
 }
 
-/** Within the protected zone round Tranquility Base: the landing display's warning. */
+/** Within the protected zone round a heritage site: the landing display's warning. */
 function heritageWarning(lat: number, lon: number): string | undefined {
   const n = heritageNear(ship.parent.def.id, lat, lon);
   if (!n) return undefined;
-  return `PROTECTED: ${SITE_NAME} ${fmtDist(n.range)} at ${n.bearing.toFixed(0).padStart(3, '0')}°. Heritage zone (${KEEP_OUT / 1000} km): land with care`;
+  return `PROTECTED: ${n.site.name} ${fmtDist(n.range)} at ${n.bearing.toFixed(0).padStart(3, '0')}°. Heritage zone (${n.site.keepOut / 1000} km): land with care`;
 }
 
-/** The sun's elevation over Tranquility Base at time t, deg. */
-function apolloSun(t = state.t): number {
+/** The site the console hooks mean by default: the one nearest the ship on or over the Moon, else Tranquility Base. */
+function apolloSite(): HeritageSite {
+  const at = ship.landed ?? sread;
+  if (at && ship.parent.def.id === 'moon') return nearestSite('moon', at.lat, at.lon)?.site ?? TRANQUILITY;
+  return TRANQUILITY;
+}
+
+/** The sun's elevation over a site at time t, deg. */
+function apolloSun(t = state.t, site: HeritageSite = apolloSite()): number {
   const moon = sys.get('moon');
   if (t !== state.t) sys.update(t);
-  const fr = pointFrame(moon, EAGLE.lat, EAGLE.lon, MOON_GROUND_R, t);
+  const fr = pointFrame(moon, site.lat, site.lon, site.R, t);
   const sun = SOLSYS.root.pos;
   let sx = sun.x - moon.pos.x - fr.origin.x, sy = sun.y - moon.pos.y - fr.origin.y, sz = sun.z - moon.pos.z - fr.origin.z;
   const m = Math.hypot(sx, sy, sz);
@@ -4401,62 +4437,52 @@ function apolloSun(t = state.t): number {
   if (t !== state.t) sys.update(state.t);
   return e;
 }
-const MOON_GROUND_R = 1737400 - 1926;
 
-/** The views space.apollo.view knows: eye (site m east, north; height over the ground), and what to look at (site m; height over the ground). */
-const APOLLO_VIEWS: Record<string, { eye: [number, number, number]; look: [number, number, number]; what: string }> = (() => {
-  const v: Record<string, { eye: [number, number, number]; look: [number, number, number]; what: string }> = {};
-  const lad = footpads().find((p) => p.leg === '+Z')!;
-  v.eagle = { eye: [-11, -9, 1.7], look: [0, 0, 1.8], what: "Eagle's descent stage from the south-west" };
-  v.descent = v.eagle;
-  v['eagle-east'] = { eye: [12, 6, 1.7], look: [0, 0, 1.8], what: 'the descent stage from the east (the engine bell, the SEQ bay)' };
-  v.ladder = { eye: [lad.x * 1.9, lad.y * 1.9 - 0.6, 1.6], look: [lad.x * 0.72, lad.y * 0.72, 1.5], what: 'the ladder, the blank plate on its strut, the porch' };
-  v.plaque = { eye: [lad.x * 1.45, lad.y * 1.45, 1.55], look: [lad.x * 0.73, lad.y * 0.73, 1.55], what: 'the blank plate on the ladder strut' };
-  v.mesa = { eye: [-7, 6, 1.6], look: [-2, 1.2, 1.2], what: 'the lowered MESA, the TV cable leaving it' };
-  for (const o of OBJECTS) {
-    if (o.kind === 'descent-stage') continue;
-    const d = o.kind === 'flag' ? 4.5 : o.kind === 'psep' || o.kind === 'tv' ? 4 : o.kind === 'lrrr' ? 3 : 2.2;
-    const lookAt: [number, number] = o.kind === 'flag' ? [o.x + 1.6 * Math.sin((o.heading * Math.PI) / 180), o.y + 1.6 * Math.cos((o.heading * Math.PI) / 180)] : [o.x, o.y];
-    v[o.id] = { eye: [lookAt[0] - d * 0.7, lookAt[1] - d * 0.7, o.small ? 1.2 : 1.6], look: [lookAt[0], lookAt[1], o.kind === 'tv' ? 0.9 : 0.15], what: o.name };
-  }
-  v.experiments = { eye: [-12, -34, 2.2], look: [-3, -26, 0.3], what: 'the seismometer and the retroreflector' };
-  v['little-west'] = { eye: [LITTLE_WEST.x - LITTLE_WEST.radius - 3, LITTLE_WEST.y - 4, 1.7], look: [LITTLE_WEST.x + 4, LITTLE_WEST.y, -2.5], what: 'Little West crater from its west rim, where Armstrong stood' };
-  v.run = { eye: [-9, -25, 1.6], look: [30, -10, 0], what: "Armstrong's run east from the LRRR towards Little West" };
-  v.prints = { eye: [-7.4, -3.4, 1.1], look: [-5.4, -1.0, 0], what: 'boot prints at the foot of the ladder' };
-  v.bootprints = v.prints;
-  v['prints-run'] = { eye: [8, -19, 1.1], look: [12, -15.5, 0], what: "the prints of Armstrong's run" };
-  v.jettison = { eye: [-11.5, -5, 1.5], look: [-7.5, -1.5, 0.1], what: 'the PLSS backpacks, overshoes, bags and armrests in front of the ladder' };
-  v.blast = { eye: [-25, 18, 6], look: [0, 0, 0.5], what: 'the blast zone round the descent stage, from above' };
-  v.overview = { eye: [-45, -55, 14], look: [15, -5, 0], what: 'the whole site from the south-west, 14 m up' };
-  return v;
-})();
-
-/** window.space.apollo: Tranquility Base, for the console and screenshots. */
+/** window.space.apollo: the heritage sites (Tranquility Base, Apollo 12, Apollo 14), for the console and screenshots. */
 const apolloApi = {
-  /** Every object and crater: offsets from the descent stage (m east, north), range, latitude, longitude, source. */
-  info: () => {
+  /** The sites: id, name, where, how far from the ship. */
+  sites: () => {
+    const at = ship.parent.def.id === 'moon' ? ship.landed ?? sread : null;
+    return SITES.map((s) => ({
+      id: s.id, name: s.name, mission: s.data.mission, lat: s.lat, lon: s.lon, keepOut: s.keepOut,
+      discs: s.discs.map((d) => d.name), built: { hardware: apollo.hw.has(s.id), grounds: s.discs.map((_, i) => apollo.grounds.has(`${s.id}#${i}`)) },
+      range: at ? +s.fromCentre(at.lat, at.lon).range.toFixed(0) : null,
+    }));
+  },
+  /** A site's objects and craters: offsets from its descent stage (m east, north), range, latitude, longitude, source, estimated. Default: the site nearest the ship. */
+  info: (id?: string) => {
+    const site = (id ? heritageSite(id) : apolloSite()) ?? TRANQUILITY;
     const g = groundFor(sys.get('moon'));
+    const ready = g && !groundPending(sys.get('moon'));
     return {
-      site: SITE_NAME, eagle: { ...EAGLE, ground: g && !groundPending(sys.get('moon')) ? +(g(EAGLE.lat, EAGLE.lon) - 1737400).toFixed(1) : null },
-      keepOut: KEEP_OUT, objects: siteTable(),
-      built: { hardware: !!apollo.hw, ground: !!apollo.ground, groundShown: !!apollo.ground?.mesh.visible },
-      views: Object.keys(APOLLO_VIEWS),
+      site: site.name, id: site.id, mission: site.data.mission,
+      centre: { lat: site.lat, lon: site.lon, ground: ready ? +(g(site.lat, site.lon) - 1737400).toFixed(1) : null, source: site.data.anchor.source },
+      eagle: site === TRANQUILITY ? { ...EAGLE, ground: ready ? +(g(EAGLE.lat, EAGLE.lon) - 1737400).toFixed(1) : null } : undefined,
+      keepOut: site.keepOut, objects: siteTable(site),
+      built: { hardware: apollo.hw.has(site.id), ground: site.discs.some((_, i) => apollo.grounds.has(`${site.id}#${i}`)), groundShown: !!apollo.shown?.mesh.visible },
+      views: Object.keys(site.views()).map((k) => (site === TRANQUILITY ? k : `${site.id}:${k}`)),
+      sites: SITES.map((s) => s.id),
+      sources: site.data.sources,
     };
   },
-  /** Sun elevation over the site now, deg. */
-  sun: () => +apolloSun().toFixed(1),
+  /** Sun elevation over a site now, deg (default: the one nearest the ship). */
+  sun: (id?: string) => +apolloSun(state.t, (id && heritageSite(id)) || apolloSite()).toFixed(1),
   /**
-   * The camera on the ground looking at something of the site (apollo.info().views: eagle, ladder, plaque, mesa, flag, psep, lrrr,
-   * experiments, tv, little-west, run, prints, prints-run, jettison, blast, overview, or any object id). If the ship is not landed within
-   * 5 km of the site she is first set down 2.3 km west of it, outside the protected zone (a debug move). null: the usual camera.
+   * The camera on the ground looking at something of a site. Names: Tranquility Base's (eagle, ladder, plaque, mesa, flag, psep, lrrr,
+   * experiments, tv, little-west, run, prints, prints-run, jettison, blast, overview, or any object id), any site's object id
+   * (surveyor3, alsep12, met, golf-ball-1, ...), a site's own views (surveyor-crater, intrepid-surveyor, overview12, alsep14,
+   * met-tracks, golf, overview14, ...), a site id for its descent stage (apollo12, apollo14), or 'site:name' (apollo12:flag12).
+   * If the ship is not landed within 5 km of that site she is first set down 2.3 km west of it, outside the protected zone (a debug
+   * move). null: the usual camera.
    */
   view: (name: string | null = 'eagle'): string => {
     if (name === null) {
       closeUp.eye = null;
       return 'usual camera';
     }
-    const v = APOLLO_VIEWS[name];
-    if (!v) return `No view "${name}". Views: ${Object.keys(APOLLO_VIEWS).join(', ')}`;
+    const found = findView(name);
+    if (!found) return `No view "${name}". Views: ${viewNames().join(', ')}`;
+    const { site, view: v } = found;
     if (cross.ship) return 'In star flight';
     const moon = sys.get('moon');
     if (sysOf(moon) !== here()) return 'Not in the Sol system';
@@ -4465,7 +4491,7 @@ const apolloApi = {
       return "The Moon's ground is still loading: try again in a moment";
     }
     const L = ship.landed;
-    const near = L && L.body === 'moon' && fromEagle(L.lat, L.lon).range < 5e3;
+    const near = L && L.body === 'moon' && site.fromCentre(L.lat, L.lon).range < 5e3;
     if (!near) {
       if (ship.docked) return 'Undock first';
       if (ship.parent !== moon) {
@@ -4475,46 +4501,50 @@ const apolloApi = {
       stopSurface();
       auto.target = null;
       ship.nodes = [];
-      const at = siteLatLon(-2300, 0), g = groundFor(moon)!;
+      const at = site.latLon(-2300, 0), g = groundFor(moon)!;
       ship.land({ body: 'moon', lat: at.lat, lon: at.lon, groundRadius: g(at.lat, at.lon), height: ship.gearNow.foot, q: UPRIGHT });
       ship.gear = true;
     }
     state.focus = shipTarget;
     state.warp = 0;
-    const eye = siteLatLon(v.eye[0], v.eye[1]), look = siteLatLon(v.look[0], v.look[1]);
+    const eye = site.latLon(v.eye[0], v.eye[1]), look = site.latLon(v.look[0], v.look[1]);
     closeUp.eye = { east: 0, north: 0, height: v.eye[2], at: eye, look: { lat: look.lat, lon: look.lon, up: v.look[2] } };
-    const sunEl = apolloSun();
-    return `${v.what}. Sun ${sunEl.toFixed(1)}° ${sunEl < 2 ? '(night: space.apollo.daylight() brings the morning)' : 'up'}. space.apollo.view(null): usual camera`;
+    const sunEl = apolloSun(state.t, site);
+    return `${site.name}: ${v.what}. Sun ${sunEl.toFixed(1)}° ${sunEl < 2 ? '(night: space.apollo.daylight() brings the morning)' : 'up'}. space.apollo.view(null): usual camera`;
   },
-  /** Move time on (while she stands landed) to the next time the sun is `deg` over the site's eastern horizon. */
+  /** Move time on (while she stands landed) to the next time the sun is `deg` over the nearest site's eastern horizon. */
   daylight: (deg = 15): string => {
     if (!ship.landed || cross.ship) return 'Only while landed';
+    const site = apolloSite();
     const t0 = state.t;
-    let prev = apolloSun(t0);
+    let prev = apolloSun(t0, site);
     for (let t = t0 + 1800; t < t0 + 32 * 86400; t += 1800) {
-      const e = apolloSun(t);
+      const e = apolloSun(t, site);
       if (prev < deg && e >= deg) {
         state.t = t;
         sys.update(t);
         ship.advance(t);
-        return `Time moved on ${((t - t0) / 86400).toFixed(1)} days: sun ${apolloSun().toFixed(1)}° over Tranquility Base`;
+        return `Time moved on ${((t - t0) / 86400).toFixed(1)} days: sun ${apolloSun(state.t, site).toFixed(1)}° over ${site.name}`;
       }
       prev = e;
     }
     return 'No sunrise found';
   },
-  /** The ground at a site offset (m east, north of the descent stage), m from the mean radius: Little West's floor is about 4 m down. */
-  groundAt: (east: number, north: number) => {
+  /** The ground at a site offset (m east, north of its descent stage), m from the mean radius: Little West's floor is about 4 m down. */
+  groundAt: (east: number, north: number, id?: string) => {
+    const site = (id && heritageSite(id)) || (id === undefined ? TRANQUILITY : null);
+    if (!site) return null;
     const g = groundFor(sys.get('moon'));
-    const ll = siteLatLon(east, north);
+    const ll = site.latLon(east, north);
     return g ? +(g(ll.lat, ll.lon) - 1737400).toFixed(3) : null;
   },
-  /** Where she is from the descent stage. */
+  /** Where she is from the nearest site's descent stage. */
   where: () => {
     const at = ship.landed ?? sread;
     if (!at || ship.parent.def.id !== 'moon') return 'Not on or over the Moon';
-    const xy = siteXY(at.lat, at.lon), rb = fromEagle(at.lat, at.lon);
-    return { east: +xy.x.toFixed(1), north: +xy.y.toFixed(1), range: +rb.range.toFixed(1), inKeepOut: rb.range < KEEP_OUT };
+    const site = apolloSite();
+    const xy = site.xy(at.lat, at.lon), rb = site.fromCentre(at.lat, at.lon);
+    return { site: site.id, east: +xy.x.toFixed(1), north: +xy.y.toFixed(1), range: +rb.range.toFixed(1), inKeepOut: rb.range < site.keepOut };
   },
 };
 
@@ -4529,10 +4559,11 @@ function drawLanding(showDock: boolean): boolean {
   const deckHere = deckOf(b);
   const marks = padMarks(deckHere ? deckHere.levels.map((l) => l.site) : sitesOn(b.def.id), b.def.id, padLatLon, (s, p) => !!PARKED[s]?.[p]);
   if (surface?.aim && surface.mode === 'land') marks.push({ lat: surface.aim.lat, lon: surface.aim.lon, label: 'aim', radius: 20, kind: 'aim' });
-  // Tranquility Base and its protected ring.
-  if (b.def.id === 'moon' && Math.abs(h.lat - EAGLE.lat) < 2 && Math.abs(h.lon - EAGLE.lon) < 2) {
-    marks.push({ lat: EAGLE.lat, lon: EAGLE.lon, label: 'Tranquility Base', radius: 5, kind: 'keepout' });
-    marks.push({ lat: EAGLE.lat, lon: EAGLE.lon, label: '', radius: KEEP_OUT, kind: 'keepout' });
+  // The heritage sites and their protected rings.
+  for (const site of heritageOn(b.def.id)) {
+    if (Math.abs(h.lat - site.lat) >= 2 || Math.abs(h.lon - site.lon) >= 2) continue;
+    marks.push({ lat: site.lat, lon: site.lon, label: site.name, radius: 5, kind: 'keepout' });
+    marks.push({ lat: site.lat, lon: site.lon, label: '', radius: site.keepOut, kind: 'keepout' });
   }
   const nose = toFixedAxes(bodyFrame(b, ship.t), noseOf(ship.q)), l = enu(h.lat, h.lon);
   const deg = (x: number) => (Math.asin(Math.max(-1, Math.min(1, x))) * 180) / Math.PI;
@@ -9934,8 +9965,8 @@ renderer.setAnimationLoop(() => {
     // Debug (space.surface.eye): a few metres over the ground beside the ship, looking at her.
     const b = ship.parent;
     const q = eyeOnGround()!;
-    // The drawn ground: the patch's, or within Tranquility Base's disc the physics' own (render/apollo11.ts draws that).
-    const drawn = closeUp.patch && closeUp.body === b && !inSiteDisc(b.def.id, q.lat, q.lon) ? closeUp.patch.shape.radiusAt(q.lat, q.lon) : NaN;
+    // The drawn ground: the patch's, or within a heritage site's disc the physics' own (render/heritage.ts draws that).
+    const drawn = closeUp.patch && closeUp.body === b && !inHeritageDisc(b.def.id, q.lat, q.lon) ? closeUp.patch.shape.radiusAt(q.lat, q.lon) : NaN;
     const gr = Number.isFinite(drawn) ? drawn : groundFor(b)?.(q.lat, q.lon) ?? b.def.radius;
     const fr = pointFrame(b, q.lat, q.lon, gr + closeUp.eye.height, state.t);
     cx = b.pos.x + fr.origin.x; cy = b.pos.y + fr.origin.y; cz = b.pos.z + fr.origin.z;

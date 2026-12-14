@@ -560,7 +560,7 @@ export class SurfacePilot {
     if (!ground) throw new Error(`No ground model for ${body.def.name}`);
     const { aim, name } = resolveTarget(target, body, ship);
     if (fliesEntry(body, ship)) return SurfacePilot.landThroughAir(ship, body, target, aim, name, lineUp);
-    // Tranquility Base: an aim within 2 km of it is flown, with a warning (main.ts startSurface, sim/apollo11.ts heritageCaution).
+    // A heritage site (Tranquility Base, Apollo 12, 14): an aim within 2 km of it is flown, with a warning (main.ts startSurface, sim/heritage heritageCaution).
     if (anchorsHold(body.def)) {
       // A small rock: hover down to it on the thrusters (rockpilot.ts), from anywhere near it.
       const p = new SurfacePilot(ship, body, 'land', target, 'approach');
