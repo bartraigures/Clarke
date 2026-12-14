@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  DEBRIS, MarkWatch, coolTime, cooled, deckAir, deckPressure, groundPieces, panelPlace, pieceAt, piecesFor, shardCount, shards, sparks, sunSeen, ventImpulse, ventJets,
+  DEBRIS, MarkWatch, coolTime, panelCell, radiatorWings, type RadWing, type RadiatorSpan, cooled, deckAir, deckPressure, groundPieces, panelPlace, pieceAt, piecesFor, shardCount, shards, sparks, sunSeen, ventImpulse, ventJets,
   type FxShip, type Piece, type PieceNow,
 } from './debris';
 import { PACKET_LAYOUT, leakRate, soundParts, type Conditions } from './damage';
@@ -11,7 +11,10 @@ import type { HullSphere } from './hulls';
 
 const hull: HullSphere[] = [-40, -20, 0, 20, 40].map((x) => ({ at: vec3(x, 0, 0), r: 6 }));
 const now = (): PieceNow => ({ pos: vec3(), angle: 0, T: 0, fade: 1 });
-const fsh: FxShip = { q: [0, 0, 0, 1], rad: { x0: -30, x1: 18, cells: 24, h: 6, mid: 10 }, mass: 3e6 };
+/** Two radiator wings as the Packet's (ships/packet.ts): 5.6 m along her, 4.4 m out, leaning outboard over her back. */
+const wing = (side: number): RadWing => ({ x0: -14.3, x1: -8.7, ry: side * 2.27, rz: 4.9, dy: side * Math.sin(0.95), dz: Math.cos(0.95), h: 4.4, thick: 0.15 });
+const RAD: RadiatorSpan = { x0: -14.3, x1: -8.7, cells: 24, wings: [wing(1), wing(-1)] };
+const fsh: FxShip = { q: [0, 0, 0, 1], rad: RAD, mass: 3e6 };
 
 describe('pieces move as closed forms of time', () => {
   it('a shard is where it is at t whatever frame steps came before', () => {
@@ -64,6 +67,8 @@ describe('cooling (docs 4.2)', () => {
     const s = sparks('slug', { at: vec3(), n: vec3(1, 0, 0), t: 0, energy: 1.25e8, seed: 2 });
     expect(g.length).toBeLessThan(s.length);
     for (const p of [...g, ...s]) expect(p.life).toBeLessThanOrEqual(DEBRIS.sparkLife);
+    // A slug's spray is gone in a fraction of a second.
+    for (const p of s) expect(p.life).toBeLessThanOrEqual(DEBRIS.sparkSeen.slug);
     const sp = (p: Piece) => Math.hypot(p.v.x, p.v.y, p.v.z);
     expect(Math.max(...s.map(sp))).toBeGreaterThan(10 * Math.max(...g.map(sp)));
     expect(Math.min(...s.map((p) => p.T0))).toBeGreaterThan(Math.max(...g.map((p) => p.T0)));
@@ -88,25 +93,27 @@ describe('collisions (docs 4.4)', () => {
 
 describe('a radiator panel cut away (D2)', () => {
   const gone = (cell: number, t = 10): Mark => ({ kind: 'gone', part: 'radiators', at: vec3(0, 7, 0), n: vec3(0, 1, 0), size: 1, cell, t, energy: 0, harm: 0.01, hits: 1, glow: 2743, cool: coolRate(1.5) });
-  it('is hidden in its cell on her side only, and thrown once', () => {
+  it('is hidden in its cell on its wing only, and thrown once', () => {
     const m = gone(5);
-    const rad = { x0: -30, x1: 18, cells: 24 };
-    const p = panelPlace(m, { ...rad, h: 6, mid: 10 });
-    // The cell's middle on her side: cut. The other side, the next cell along: not.
-    expect(panelCut(vec3(p.at.x, 9, 0.2), m, rad)).toBeGreaterThan(0.5);
-    expect(panelCut(vec3(p.at.x, -9, 0.2), m, rad)).toBeLessThan(0.5);
-    expect(panelCut(vec3(p.at.x + 2, 9, 0.2), m, rad)).toBeLessThan(0.5);
+    const p = panelPlace(RAD, 5)!;
+    const c = panelCell(RAD, 5)!;
+    const w = RAD.wings[c.wing], o = RAD.wings[1 - c.wing];
+    // The cell's middle on its wing (either face): cut. The same place on the other wing, the next cell along, off the wing: not.
+    expect(panelCut(vec3(p.at.x, p.at.y + 0.05 * w.dz, p.at.z - 0.05 * w.dy), m, RAD)).toBeGreaterThan(0.5);
+    expect(panelCut(vec3(p.at.x, o.ry + o.dy * c.sc, o.rz + o.dz * c.sc), m, RAD)).toBeLessThan(0.5);
+    expect(panelCut(vec3(p.at.x + c.cw, p.at.y, p.at.z), m, RAD)).toBeLessThan(0.5);
+    expect(panelCut(vec3(p.at.x, p.at.y + 1 * w.dz, p.at.z - 1 * w.dy), m, RAD)).toBeLessThan(0.5);
+    const w2 = new MarkWatch();
     // Seen over many frames: one panel, once.
-    const w = new MarkWatch();
     const list = [m];
     let panels = 0;
-    for (let f = 0; f < 50; f++) for (const e of w.look(list, 10 + f / 60)) panels += piecesFor(e, fsh, w, 7).filter((x) => x.kind === 'panel').length;
+    for (let f = 0; f < 50; f++) for (const e of w2.look(list, 10 + f / 60)) panels += piecesFor(e, fsh, w2, 7).filter((x) => x.kind === 'panel').length;
     expect(panels).toBe(1);
     // Even if its event were seen again (a second watcher look-alike), the same mark throws no second panel.
-    expect(piecesFor({ mark: m, fresh: true, energy: 0 }, fsh, w, 7).filter((x) => x.kind === 'panel')).toHaveLength(0);
+    expect(piecesFor({ mark: m, fresh: true, energy: 0 }, fsh, w2, 7).filter((x) => x.kind === 'panel')).toHaveLength(0);
     // A second cell gone is a second panel.
     list.push(gone(6, 11));
-    for (const e of w.look(list, 11.1)) panels += piecesFor(e, fsh, w, 8).filter((x) => x.kind === 'panel').length;
+    for (const e of w2.look(list, 11.1)) panels += piecesFor(e, fsh, w2, 8).filter((x) => x.kind === 'panel').length;
     expect(panels).toBe(2);
   });
   it('old marks seen first long after (a load) throw nothing', () => {
@@ -118,12 +125,45 @@ describe('a radiator panel cut away (D2)', () => {
     const [e] = w.look([gone(4)], 10);
     const [panel] = piecesFor(e, fsh, w, 1);
     expect(panel.kind).toBe('panel');
-    expect(panel.size.x).toBeCloseTo((48 / 24) * 0.96, 6);
-    expect(panel.size.y).toBe(6);
-    expect(panel.at.y).toBeCloseTo(10, 6);
+    const c = panelCell(RAD, 4)!, p = panelPlace(RAD, 4)!;
+    // The Packet's wings: 12 cells each, 4 along by 3 out, 1.4 m by 1.47 m.
+    expect(c.cw).toBeCloseTo(1.4, 6);
+    expect(c.ch).toBeCloseTo(4.4 / 3, 6);
+    expect(panel.size.x).toBeCloseTo(c.cw * 0.97, 6);
+    expect(panel.size.y).toBeCloseTo(c.ch * 0.97, 6);
+    expect(panel.size.z).toBeLessThan(0.1);
+    expect(Math.hypot(panel.at.x - p.at.x, panel.at.y - p.at.y, panel.at.z - p.at.z)).toBeLessThan(1e-9);
+    expect(Math.abs(panel.spin)).toBeLessThan(0.35);
     const v = Math.hypot(panel.v.x, panel.v.y, panel.v.z);
     expect(v).toBeGreaterThanOrEqual(DEBRIS.panelMin);
     expect(v).toBeLessThan(5);
+  });
+});
+
+describe('radiator wings found from the model', () => {
+  it('a box per wing, any number of points: its root, direction, height and length', () => {
+    const pts: { x: number; y: number; z: number }[] = [];
+    for (const w of RAD.wings) {
+      const n = { y: -w.dz, z: w.dy };
+      for (let i = 0; i <= 10; i++) for (let j = 0; j <= 20; j++) for (const t of [-0.05, 0.05]) {
+        const x = w.x0 + ((w.x1 - w.x0) * i) / 10, sv = (w.h * j) / 20;
+        pts.push(vec3(x, w.ry + w.dy * sv + n.y * t, w.rz + w.dz * sv + n.z * t));
+      }
+    }
+    const found = radiatorWings(pts);
+    expect(found).toHaveLength(2);
+    for (const f of found) {
+      const w = RAD.wings.find((k) => Math.sign(k.ry) === Math.sign(f.ry))!;
+      expect(f.h).toBeCloseTo(4.4, 3);
+      expect(f.x1 - f.x0).toBeCloseTo(5.6, 6);
+      expect(f.ry).toBeCloseTo(w.ry, 3);
+      expect(f.rz).toBeCloseTo(w.rz, 3);
+      expect(f.dy * w.dy + f.dz * w.dz).toBeCloseTo(1, 6);
+      expect(f.thick).toBeLessThan(0.3);
+    }
+    // A band all round her is not wings.
+    const band = Array.from({ length: 96 }, (_, i) => vec3(0, 5 * Math.cos(i / 15.28), 5 * Math.sin(i / 15.28)));
+    expect(radiatorWings(band)).toHaveLength(0);
   });
 });
 

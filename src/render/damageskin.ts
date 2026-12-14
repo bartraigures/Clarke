@@ -32,12 +32,13 @@ import {
   type DamageLook, type DamageSource, type RadiatorSpan,
 } from './damagelook';
 import { skinEmission } from './reentrymath';
+import { radiatorWings } from '../sim/debris';
 import { ARMOUR } from '../sim/combat';
 
 // The node graph below is untyped (three's TSL typings fight swizzles and mixed vector widths).
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const {
-  Fn, If, Loop, abs, atan, cameraViewMatrix, clamp, cos, cross, dot, exp, float, floor, fract, int, ivec2, length, materialEmissive, max, mix,
+  Fn, If, Loop, abs, atan, cameraViewMatrix, clamp, cos, cross, dot, exp, float, floor, fract, int, ivec2, length, materialEmissive, max, min, mix,
   mx_noise_float, normalLocal, normalize, positionLocal, pow, property, renderGroup, select, sin, smoothstep, sqrt, step, textureLoad, uniform, varying, vec2, vec3, vec4,
 } = TSL as any;
 
@@ -146,6 +147,7 @@ const P_ = {
   hole: property('float', 'dmgVoid'),
   patch: property('float', 'dmgPatch'),
   oil: property('float', 'dmgOil'),
+  oilNear: property('float', 'dmgOilNear'),
   tint: property('vec4', 'dmgTint'),
   glow: property('vec3', 'dmgGlow'),
   shade: property('float', 'dmgShade'),
@@ -209,8 +211,24 @@ function blisterField(o: { w: any; amt: any; pu: any; pv: any; idx: any; t1v: an
   return float(1).sub(smoothstep(br.mul(0.5), br, d)).mul(on);
 }
 
+/**
+ * D2: how much of a radiator surface at P (her axes) lies in a gone cell's panel (its texels t0, t2 as
+ * damagelook.ts packs them: x, wing, out along it, width; -, height, thickness), grown by `grow` m all round.
+ * damagelook.ts panelCut is the CPU mirror (grow 0); keep the two the same.
+ */
+function panelRect(P: any, t0: any, t2: any, row: any, grow: number) {
+  const wr = textureLoad(atlas, ivec2(int(EXTRA_COL + 3).add(int(t0.y.add(0.5))), row));
+  const d = vec2(P.y.sub(wr.x), P.z.sub(wr.y));
+  const sv = dot(d, wr.zw);
+  const across = abs(d.x.mul(wr.w).sub(d.y.mul(wr.z)));
+  const hw = t0.w.mul(0.5).add(grow), hh = t2.y.mul(0.5).add(grow);
+  const inX = float(1).sub(smoothstep(hw.mul(0.98), hw, abs(P.x.sub(t0.x))));
+  const inS = float(1).sub(smoothstep(hh.mul(0.98), hh, abs(sv.sub(t0.z))));
+  return inX.mul(inS).mul(step(across, t2.z));
+}
+
 /** One mark (its four texels, its index) on this fragment: into the P_ properties. */
-function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx: any; radOn: any; isRad: boolean; sc: any }) {
+function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx: any; radOn: any; isRad: boolean; sc: any; row: any }) {
   const { P, Ns, t0, t1, t2, t3, idx } = o;
   const at = t0.xyz, size = t0.w, n = normalize(t1.xyz), kp = t1.w;
   const part = floor(kp.div(16).add(0.01));
@@ -232,6 +250,7 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
   const facing = smoothstep(u('facing'), u('facing').add(0.25), dot(Ns, n));
   const depthW = smoothstep(u('projectDepth').negate(), u('projectDepth').mul(-0.7), along).mul(float(1).sub(smoothstep(u('projectUp').mul(0.6), u('projectUp'), along)));
   const w = facing.mul(depthW).toVar();
+  const wAll = w;
   const isK = (k: number) => kind.greaterThan(k - 0.5).and(kind.lessThan(k + 0.5));
 
   // gone: a radiator panel missing (by cell, across the panels on her side), else a part's cell burnt out.
@@ -239,11 +258,10 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
   If(isK(6), () => {
     if (o.isRad) {
       If(panel, () => {
-        const dx = abs(P.x.sub(at.x));
-        const ayz = vec2(at.y, at.z), pyz = vec2(P.y, P.z);
-        const side = select(length(ayz).lessThan(0.01), float(1), smoothstep(-0.2, 0.2, dot(normalize(ayz), pyz.div(max(length(pyz), 1e-3)))));
-        smax(P_.hole, side.mul(float(1).sub(smoothstep(R.mul(0.9), R, dx))));
-        smax(P_.soot, side.mul(smoothstep(R.mul(0.9), R, dx).sub(smoothstep(R, R.add(0.35), dx))).mul(0.9));
+        // The cell's panel on its wing: void inside (cut away by the mask), a scorched rim round it.
+        const inner = panelRect(P, t0, t2, o.row, 0);
+        smax(P_.hole, inner);
+        smax(P_.soot, panelRect(P, t0, t2, o.row, 0.18).sub(inner).max(0).mul(0.9));
       });
     }
     If(panel.not(), () => holeLook({ w, r, R, ang, ph, qh, th, P, T, petals: 0 }));
@@ -277,6 +295,11 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
     // dent: a soft, shallow, irregular dish (in the shading: the normal tilts into the bowl), a few creases,
     // paint chipped to bare metal at its deepest.
       .ElseIf(isK(1), () => {
+        // Nothing of a dent's reaches past dentReach (damagelook.ts dentTouches): its look, peel and waves stay local.
+        const Rl = max(size.mul(0.5), 0.3).mul(u('crumpleReach'));
+        const inReach = float(1).sub(smoothstep(Rl.mul(0.9), Rl, r));
+        const w = wAll.mul(inReach).toVar();
+        smax(P_.oilNear, w);
         const d = ext.mul(u('dentGain'));
         const wob = mx_noise_float(vec3(cos(ang).mul(1.3), sin(ang).mul(1.3), idx.mul(2.1)));
         const Re = R.mul(wob.mul(u('dentIrregular')).add(1)).toVar(); // a ragged outline
@@ -303,7 +326,7 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
           const g = pv.div(sw);
           const f = fract(g);
           const lifted = step(0.45, hash(vec2(floor(g), idx), float(3.1))).toVar();
-          const ring = smoothstep(0.3, 0.55, x).mul(float(1).sub(smoothstep(1.05, 1.35, r.div(Re)))).mul(lifted).mul(w).toVar();
+          const ring = smoothstep(0.3, 0.55, x).mul(float(1).sub(smoothstep(1.05, 1.35, r.div(Re)))).mul(lifted).mul(w).toVar(); // w: within dentReach
           const gap = float(1).sub(smoothstep(0.04, 0.1, f));
           const edge = smoothstep(0.08, 0.12, f).mul(float(1).sub(smoothstep(0.12, 0.3, f)));
           smax(P_.hole, ring.mul(gap).mul(0.9));
@@ -395,7 +418,7 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
 /** The loop over the marks reaching this fragment's bucket, and the structure's waves: fills P_. Returns dmgSoot. */
 function makeRun(isRad: boolean) {
   return Fn(() => {
-    P_.soot.assign(0); P_.burn.assign(0); P_.bare.assign(0); P_.hole.assign(0); P_.patch.assign(0); P_.oil.assign(0);
+    P_.soot.assign(0); P_.burn.assign(0); P_.bare.assign(0); P_.hole.assign(0); P_.patch.assign(0); P_.oil.assign(0); P_.oilNear.assign(0);
     P_.tint.assign(vec4(0)); P_.glow.assign(vec3(0)); P_.grad.assign(vec3(0)); P_.shade.assign(0); P_.paint.assign(vec4(0));
     If(uRow.greaterThanEqual(0), () => {
       const row = int(uRow).toVar();
@@ -415,11 +438,12 @@ function makeRun(isRad: boolean) {
           const t1 = textureLoad(atlas, ivec2(base.add(1), row)).toVar();
           const t2 = textureLoad(atlas, ivec2(base.add(2), row)).toVar();
           const t3 = textureLoad(atlas, ivec2(base.add(3), row)).toVar();
-          markLook({ P, Ns, t0, t1, t2, t3, idx, radOn: rx.w, isRad, sc: ex.w });
+          markLook({ P, Ns, t0, t1, t2, t3, idx, radOn: rx.w, isRad, sc: ex.w, row });
         });
       });
       // The structure below oilStart: plating wavy between its frames (oil-canning), seams opening.
-      const k = clamp(u('oilStart').sub(ex.w).div(u('oilStart')), 0, 1).toVar();
+      // With oilLocal, only round her dents (P_.oilNear, from the marks' loop): a crunch's waves stay by the crunch.
+      const k = clamp(u('oilStart').sub(ex.w).div(u('oilStart')), 0, 1).mul(mix(float(1), P_.oilNear, u('oilLocal'))).toVar();
       If(k.greaterThan(0), () => {
         const F = u('oilFreq');
         const ax = P.x.mul(F), ay = P.y.mul(F).mul(1.13).add(1.7), az = P.z.mul(F).mul(0.91).add(0.4);
@@ -460,11 +484,8 @@ const panelMask = Fn(() => {
           const kind = t1.w.sub(part.mul(16));
           If(kind.greaterThan(5.5).and(kind.lessThan(6.5)).and(part.greaterThan(RADIATORS - 0.5)).and(part.lessThan(RADIATORS + 0.5)), () => {
             const t0 = textureLoad(atlas, ivec2(base, row)).toVar();
-            const R = max(t0.w.mul(0.5), 0.005);
-            const dx = abs(P.x.sub(t0.x));
-            const ayz = vec2(t0.y, t0.z), pyz = vec2(P.y, P.z);
-            const side = select(length(ayz).lessThan(0.01), float(1), smoothstep(-0.2, 0.2, dot(normalize(ayz), pyz.div(max(length(pyz), 1e-3)))));
-            If(side.mul(float(1).sub(smoothstep(R.mul(0.9), R, dx))).greaterThan(0.5), () => { keep.assign(0); });
+            const t2 = textureLoad(atlas, ivec2(base.add(2), row)).toVar();
+            If(panelRect(P, t0, t2, row, 0).greaterThan(0.5), () => { keep.assign(0); });
           });
         });
       });
@@ -514,7 +535,7 @@ const crumplePosition = Fn(() => {
             // Folds across her length (t: along her where it can be), wandering with the mark.
             const tv = normalize(select(abs(n.x).lessThan(0.9), cross(n, vec3(1, 0, 0)), cross(n, vec3(0, 1, 0))));
             const fold = sin(dot(q, cross(n, tv)).div(R).mul(u('crumpleFolds')).mul(3.1416).add(idx.mul(1.7))).mul(u('crumpleFold')).add(1);
-            push.subAssign(n.mul(t2.w.mul(u('crumpleGain')).mul(bowl).mul(fold).mul(facing).mul(depthW)));
+            push.subAssign(n.mul(min(t2.w.mul(u('crumpleGain')), u('crumpleMax')).mul(bowl).mul(fold).mul(facing).mul(depthW)));
           });
         });
       });
@@ -572,9 +593,28 @@ export function damageLook(isRadiator: boolean) {
 const _p = new THREE.Vector3(), _q = new THREE.Quaternion(), _s = new THREE.Vector3(), _one = new THREE.Vector3(1, 1, 1);
 const _box = new THREE.Box3(), _m = new THREE.Matrix4();
 
-/** Her radiator panels' span along her axis, from the visible radiator surfaces under root (null: none). */
+const _pt = new THREE.Vector3(), _rel = new THREE.Matrix4(), _pp = new THREE.Vector3(), _pq = new THREE.Quaternion(), _ps = new THREE.Vector3();
+
+/**
+ * Her radiator panels (D2): their span along her axis and the wings they make, from the radiator points
+ * parttags.ts tagParts kept (userData.radPts, in that model's axes, metres) or, failing those, the corners of
+ * each visible radiator surface's box. Null: none.
+ */
 function radiatorSpan(s: Skin): RadiatorSpan | null {
-  let x0 = Infinity, x1 = -Infinity, rlo = Infinity, rhi = 0;
+  let x0 = Infinity, x1 = -Infinity;
+  const pts: { x: number; y: number; z: number }[] = [];
+  const kept = new Set<THREE.Object3D>();
+  s.root.traverseVisible((o) => {
+    const ra = o.userData?.radPts as number[] | undefined;
+    if (!Array.isArray(ra) || ra.length < 3) return;
+    kept.add(o);
+    o.matrixWorld.decompose(_pp, _pq, _ps);
+    _rel.multiplyMatrices(s.inv, _m.compose(_pp, _pq, _one));
+    for (let i = 0; i + 2 < ra.length; i += 3) {
+      _pt.set(ra[i], ra[i + 1], ra[i + 2]).applyMatrix4(_rel);
+      pts.push({ x: _pt.x, y: _pt.y, z: _pt.z });
+    }
+  });
   s.root.traverseVisible((o) => {
     const mesh = o as THREE.Mesh;
     if (!mesh.isMesh) return;
@@ -583,14 +623,20 @@ function radiatorSpan(s: Skin): RadiatorSpan | null {
     _box.copy(mesh.geometry.boundingBox).applyMatrix4(_m.multiplyMatrices(s.inv, mesh.matrixWorld));
     x0 = Math.min(x0, _box.min.x);
     x1 = Math.max(x1, _box.max.x);
-    // Out from her axis (D2: the size and place of a loose panel): the box's nearest and farthest in her YZ.
-    const ny = _box.min.y > 0 ? _box.min.y : _box.max.y < 0 ? -_box.max.y : 0, nz = _box.min.z > 0 ? _box.min.z : _box.max.z < 0 ? -_box.max.z : 0;
-    rlo = Math.min(rlo, Math.hypot(ny, nz));
-    rhi = Math.max(rhi, Math.hypot(Math.max(Math.abs(_box.min.y), Math.abs(_box.max.y)), Math.max(Math.abs(_box.min.z), Math.abs(_box.max.z))));
+    let up: THREE.Object3D | null = mesh;
+    while (up && !kept.has(up)) up = up.parent;
+    if (up) return; // its points are kept
+    // Its box filled with points (a flat panel's box is the panel).
+    const b = mesh.geometry.boundingBox;
+    _m.multiplyMatrices(s.inv, mesh.matrixWorld);
+    const N = 8;
+    for (let i = 0; i <= N; i++) for (let j = 0; j <= N; j++) for (let k = 0; k <= N; k++) {
+      _pt.set(b.min.x + ((b.max.x - b.min.x) * i) / N, b.min.y + ((b.max.y - b.min.y) * j) / N, b.min.z + ((b.max.z - b.min.z) * k) / N).applyMatrix4(_m);
+      pts.push({ x: _pt.x, y: _pt.y, z: _pt.z });
+    }
   });
   if (!(x1 > x0)) return null;
-  const lo = Number.isFinite(rlo) ? rlo : 0, h = Math.max(0.5, Math.min(25, rhi - lo));
-  return { x0, x1, cells: ARMOUR.radiators.cells, h, mid: lo + h / 2 };
+  return { x0, x1, cells: ARMOUR.radiators.cells, wings: radiatorWings(pts) };
 }
 
 function freeRow(s: Skin): void {

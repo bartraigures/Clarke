@@ -177,7 +177,7 @@ import { HULK_MASS, HULK_PREFIX, hulkMarks, hulkState, knockHulk, makeHulk, plac
 import { GLOW, MARK_KINDS, addMark, coolRate, glowAt, markRoll, ringMarks, testMark, toShipAxes, weathered, type Mark, type MarkKind } from './sim/hitmarks';
 import { flankPoint, showMarks } from './render/damageshow';
 import { createDamageFx, FX_LOOK, FX_ON, type FxAnchor, type JetDraw, type StationMarkDraw } from './render/damagefx';
-import { DEBRIS, MarkWatch, deckAir, deckPressure, crewBreaches, flakes as flakePieces, groundPieces, piecesFor, shards as shardPieces, sparks as sparkPieces, sunSeen, ventImpulse, ventJets, type FxShip, type Piece, type SparkKind } from './sim/debris';
+import { DEBRIS, MarkWatch, deckAir, deckPressure, crewBreaches, flakes as flakePieces, groundPieces, panelPlace, piecesFor, shards as shardPieces, sparks as sparkPieces, sunSeen, ventImpulse, ventJets, type FxShip, type Piece, type SparkKind } from './sim/debris';
 import { SHAKE, crushTime, joltOf, shakeAt, type Jolt } from './render/shake';
 import { damageStats, flushDamage, setDamage, tuneDamage } from './render/damageskin';
 import { DAMAGE_LOOK } from './render/damagelook';
@@ -5533,8 +5533,14 @@ function damageFxTick(cam: Vec3): void {
   while (panelQueue.length && panelQueue[0].t <= t) {
     const q = panelQueue.shift()!;
     const h = ship.marksOn(), F = (damageFlank ??= sunFlank());
-    const p = flankPoint(h.hull, 0, F, 0);
-    addMark(h.list, { kind: 'gone', part: 'radiators', at: p.at, n: p.n, size: 1, cell: q.cell, t: q.t, energy: 0, harm: 0.01, hits: 1, glow: GLOW.cut, cool: coolRate(1.5) });
+    // On the cell's own panel (its wing as the model has it), cut from the sunward face; her flank if no wings.
+    const rad = damageStats(shipView.object).radiators, pp = rad ? panelPlace(rad, q.cell) : null;
+    let at: Vec3, n: Vec3;
+    if (pp) {
+      const face = vec3(0, -pp.out.z, pp.out.y), sgn = face.y * F.y + face.z * F.z < 0 ? -1 : 1;
+      at = pp.at; n = vec3(0, face.y * sgn, face.z * sgn);
+    } else ({ at, n } = flankPoint(h.hull, 0, F, 0));
+    addMark(h.list, { kind: 'gone', part: 'radiators', at, n, size: pp ? pp.w : 1, cell: q.cell, t: q.t, energy: 0, harm: 0.01, hits: 1, glow: GLOW.cut, cool: coolRate(1.5) });
   }
   const holders: FxHolder[] = [];
   if (!cross.ship) {
@@ -5571,7 +5577,7 @@ function damageFxTick(cam: Vec3): void {
     const ev = h.marks.length ? markWatch.look(h.marks, t) : [];
     if (ev.length) {
       const rad = damageStats(h.root).radiators;
-      const fs: FxShip = { q, rad: rad ? { x0: rad.x0, x1: rad.x1, cells: rad.cells, h: rad.h ?? 3, mid: rad.mid ?? 6 } : null, mass: h.mass };
+      const fs: FxShip = { q, rad, mass: h.mass };
       let pieces: Piece[] = [];
       for (const e of ev) {
         const m = e.mark;
@@ -5833,6 +5839,7 @@ const damageApi = {
         if (!(k in tab)) continue;
         if (typeof tab[k] === 'number' && typeof v === 'number' && Number.isFinite(v)) tab[k] = v;
         else if (Array.isArray(tab[k]) && Array.isArray(v)) tab[k] = [...v];
+        else if (tab[k] && typeof tab[k] === 'object' && v && typeof v === 'object') Object.assign(tab[k] as object, v);
       }
     }
     return { debris: { ...DEBRIS }, look: { ...FX_LOOK }, shake: { ...SHAKE } };

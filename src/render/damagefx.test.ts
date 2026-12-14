@@ -78,3 +78,31 @@ describe('the pools', () => {
     }
   });
 });
+
+describe('sparks are streaks', () => {
+  it('each a quad from where it was an exposure ago to where it is, round-ended, gone fast', () => {
+    const scene = new THREE.Scene();
+    const fx = createDamageFx(scene, false);
+    const anchor = (_t: number, out: { x: number; y: number; z: number }) => { out.x = 0; out.y = 0; out.z = 0; };
+    const ps = sparks('slug', { at: vec3(), n: vec3(0, 1, 0), t: 0, energy: 5e7, seed: 9 });
+    fx.spawn(anchor, ps);
+    const t = 0.05;
+    fx.update(t, vec3(0, 0, -200), 1e-3, 1, [], []);
+    const mesh = scene.getObjectByName('damage-sparks') as THREE.Mesh;
+    const n = fx.counts().spark;
+    expect(n).toBeGreaterThan(10);
+    expect(mesh.geometry.drawRange.count).toBe(n * 6);
+    const P = mesh.geometry.attributes.position.array as Float32Array;
+    // The first spark drawn: its length along its flight is its speed times the exposure, plus its two round ends.
+    const p = ps.find((q) => q.life > t)!;
+    const sp = Math.hypot(p.v.x, p.v.y, p.v.z);
+    const tail = new THREE.Vector3(P[0], P[1], P[2]).add(new THREE.Vector3(P[3], P[4], P[5])).multiplyScalar(0.5);
+    const head = new THREE.Vector3(P[6], P[7], P[8]).add(new THREE.Vector3(P[9], P[10], P[11])).multiplyScalar(0.5);
+    const width = new THREE.Vector3(P[0], P[1], P[2]).distanceTo(new THREE.Vector3(P[3], P[4], P[5]));
+    expect(head.distanceTo(tail)).toBeCloseTo(sp * (1 / 30) + width, 3);
+    // A slug's spray is all gone within a fraction of a second.
+    fx.update(0.31, vec3(0, 0, -200), 1e-3, 1, [], []);
+    expect(fx.counts().spark).toBe(0);
+    expect(mesh.visible).toBe(false);
+  });
+});

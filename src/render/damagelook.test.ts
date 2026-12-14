@@ -5,6 +5,7 @@ import { vec3 } from '../sim/kepler';
 import { GLOW, type Mark } from '../sim/hitmarks';
 import { soundParts } from '../sim/damage';
 import { BUCKETS, BUCKET_COL, EXTRA_COL, ROW_TEXELS, SLOTS, damageSignature, needsRow, packDamageRow, reach } from './damagelook';
+import { panelCell } from '../sim/debris';
 
 const mark = (o: Partial<Mark>): Mark => ({ kind: 'hole', part: 'hold', at: vec3(0, 0, 5), n: vec3(0, 0, 1), size: 0.35, energy: 1e8, t: 0, harm: 0.01, hits: 1, ...o });
 const row = () => new Float32Array(ROW_TEXELS * 4);
@@ -66,19 +67,27 @@ describe('damage rows', () => {
     for (let i = 10; i < 20; i++) expect(b).toContain(i);
   });
 
-  test('a missing radiator panel goes onto the panels by its cell, one cell wide', () => {
+  test('a missing radiator panel goes onto its wing by its cell, one cell big', () => {
     const out = row();
-    const rad = { x0: -36, x1: -22, cells: 24 };
+    const wings = [-1, 1].map((sd) => ({ x0: -36, x1: -22, ry: sd * 2, rz: 4, dy: sd * 0.8, dz: 0.6, h: 6, thick: 0.15 }));
+    const rad = { x0: -36, x1: -22, cells: 24, wings };
     packDamageRow({ marks: [mark({ kind: 'gone', part: 'radiators', at: vec3(-9, 3, 9), cell: 5 }), mark({ kind: 'gone', part: 'tanks', at: vec3(-27, 0, 9), size: 1.2, cell: 1 })] }, 0, rad, out);
-    const w = 14 / 24;
-    expect(out[0]).toBeCloseTo(-36 + 5.5 * w);
-    expect(out[3]).toBeCloseTo(w);
-    expect(out[1]).toBe(3); // her side kept
+    const c = panelCell(rad, 5)!;
+    expect(out[0]).toBeCloseTo(c.xc);
+    expect(out[1]).toBe(c.wing);
+    expect(out[2]).toBeCloseTo(c.sc);
+    expect(out[3]).toBeCloseTo(c.cw);
+    expect(out[9]).toBeCloseTo(c.ch);
+    expect(out[10]).toBeCloseTo(0.15);
     expect(out[16]).toBe(-27); // not a radiator: where it was
-    expect(out[EXTRA_COL * 4 + 4]).toBe(-36);
-    expect(out[EXTRA_COL * 4 + 5]).toBe(-22);
-    expect(out[EXTRA_COL * 4 + 6]).toBe(24);
-    expect(out[EXTRA_COL * 4 + 7]).toBe(1);
+    const e = EXTRA_COL * 4;
+    expect([out[e + 4], out[e + 5], out[e + 6], out[e + 7], out[e + 9]]).toEqual([-36, -22, 24, 1, 2]);
+    expect(Array.from(out.subarray(e + 12, e + 20))).toEqual([-2, 4, -0.8, 0.6, 2, 4, 0.8, 0.6].map((v) => Math.fround(v)));
+    // No wings found (a band of radiator round her): drawn as D1 has it, where it was.
+    const band = row();
+    packDamageRow({ marks: [mark({ kind: 'gone', part: 'radiators', at: vec3(-9, 3, 9), cell: 5 })] }, 0, { ...rad, wings: [] }, band);
+    expect(band[0]).toBe(-9);
+    expect(band[e + 7]).toBe(0);
   });
 
   test('glowing marks make the row hot (packed again each frame), cooled ones do not', () => {

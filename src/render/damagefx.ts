@@ -16,7 +16,7 @@
 // frame something is alive: never passed to render/release.ts.
 import * as THREE from 'three/webgpu';
 import {
-  abs, atan, cos, dot, exp, float, instancedBufferAttribute, mix, mx_noise_float, normalView, positionGeometry, positionViewDirection, pow, smoothstep, step, texture, uniform, uv, vec3 as tvec3, vec4,
+  abs, atan, attribute, cos, dot, exp, float, instancedBufferAttribute, max as tmax, mix, mx_noise_float, normalMap, normalView, positionGeometry, positionViewDirection, pow, smoothstep, sqrt, step, texture, uniform, uv, vec2, vec3 as tvec3, vec4,
 } from 'three/tsl';
 import { FX_CAPS, SHARD_SHAPES, pieceAt, type FxCaps, type Piece, type PieceNow, type PieceKind } from '../sim/debris';
 import type { Vec3 } from '../sim/kepler';
@@ -58,20 +58,26 @@ export interface StationMarkDraw {
 export const FX_ON = { panels: true, shards: true, sparks: true, flakes: true, vent: true, ventThrust: true, stationMarks: true, crumple: true, shake: true };
 /** Drawing tunables (space.damage.fxTune). */
 export const FX_LOOK = {
-  /** Spark brightness (times skinEmission at its temperature), and their size on screen, px. */
+  /** Spark brightness (times skinEmission at its temperature, capped at sparkMax), and their width on screen at least, px. */
   sparkGain: 1.2,
   sparkPx: 2.2,
+  sparkMax: 6,
+  /** A spark is drawn as the streak it makes in this long, s (a camera's exposure), and at least this many px long. */
+  sparkStreak: 1 / 30,
+  sparkMinPx: 3,
   /** Flake brightness in full sunlight, and size on screen at least, px. */
   flakeGain: 0.5,
   flakePx: 1.4,
   /** A jet's length per sqrt(kg/s), m, and its least and most; its brightness in full sunlight. */
-  jetLength: 9,
-  jetMin: 2,
-  jetMax: 45,
-  jetGain: 0.9,
+  jetLength: 12,
+  jetMin: 3,
+  jetMax: 50,
+  jetGain: 1.3,
+  /** An air jet's brightness against a water one's (the frost of the deck's moisture freezing out). */
+  airGain: 1,
   /** Cone half-angles: water flashes to a wide cone (docs 4.3: about 60 deg across), air a thin jet. */
   waterHalf: 0.52,
-  airHalf: 0.16,
+  airHalf: 0.2,
   /** Hot glow of shards and panels' cut edges (times skinEmission). */
   glowGain: 1,
 };
@@ -156,6 +162,8 @@ function shardGeometry(shape: (typeof SHARD_SHAPES)[number]): THREE.BufferGeomet
 
 /** Paint, bare metal, dark machinery (Piece.tone for shards). */
 const TONES: [number, number, number][] = [[0.78, 0.78, 0.76], [0.55, 0.56, 0.58], [0.16, 0.16, 0.17]];
+/** A loose radiator panel: the hull kit's radiator paint (ships/packet.ts 0x2a2c2f), linear. */
+const PANEL_TONE = (() => { const c = new THREE.Color(0x2a2c2f); return [c.r, c.g, c.b]; })();
 
 export function createDamageFx(scene: THREE.Scene, small: boolean) {
   const caps: FxCaps = { ...(small ? FX_CAPS.phone : FX_CAPS.desktop) };
@@ -164,16 +172,22 @@ export function createDamageFx(scene: THREE.Scene, small: boolean) {
 
   // Shards and panels: lit hull-kit-like plate, glowing by temperature.
   const plating = detail('plating'), radiator = detail('radiator');
+  // A panel's height over its width, per instance (its tiles up it).
+  let aspect: THREE.InstancedBufferAttribute | null = null;
   function solid(n: number, geo: THREE.BufferGeometry, isPanel: boolean): { mesh: THREE.InstancedMesh; glow: THREE.InstancedBufferAttribute; tone: THREE.InstancedBufferAttribute } {
+    if (isPanel) aspect = new THREE.InstancedBufferAttribute(new Float32Array(n).fill(1), 1).setUsage(THREE.DynamicDrawUsage);
     const glow = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3).setUsage(THREE.DynamicDrawUsage);
     const tone = new THREE.InstancedBufferAttribute(new Float32Array(n * 4), 4).setUsage(THREE.DynamicDrawUsage);
     const g = instancedBufferAttribute<'vec3'>(glow, 'vec3'), c = instancedBufferAttribute<'vec4'>(tone, 'vec4');
     const m = new THREE.MeshStandardNodeMaterial({ side: THREE.DoubleSide });
     const d = isPanel ? radiator : plating;
-    const mask = texture(d.mask, uv().mul(c.w));
+    // tone.w: tiles across the piece's width; a panel's tiles up it in proportion (its tubes keep their pitch).
+    const tuv = isPanel ? uv().mul(vec2(c.w, c.w.mul(instancedBufferAttribute<'float'>(aspect!, 'float')))) : uv().mul(c.w);
+    const mask = texture(d.mask, tuv);
     m.colorNode = vec4(c.xyz.mul(mask.r.mul(2)).mul(mix(float(1), mask.b, 0.6)), 1);
-    m.roughnessNode = isPanel ? float(0.55).add(mask.g.sub(0.5).mul(0.5)) : float(0.5).add(mask.g.sub(0.5).mul(0.6));
-    m.metalnessNode = isPanel ? float(0.2) : float(0.35);
+    m.roughnessNode = isPanel ? float(0.65).add(mask.g.sub(0.5).mul(0.6)) : float(0.5).add(mask.g.sub(0.5).mul(0.6));
+    m.metalnessNode = isPanel ? float(0.4) : float(0.35);
+    if (isPanel) m.normalNode = normalMap(texture(d.normal, tuv));
     // A panel glows only along its cut edges; a hot shard all over.
     const e = isPanel ? float(1).sub(smoothstep(0.0, 0.06, uv().x.min(uv().y).min(float(1).sub(uv().x)).min(float(1).sub(uv().y)))) : float(1);
     m.emissiveNode = g.mul(e);
@@ -189,6 +203,8 @@ export function createDamageFx(scene: THREE.Scene, small: boolean) {
   const shardPools = SHARD_SHAPES.map((s) => solid(perShape, shardGeometry(s), false));
   const panelGeo = new THREE.BoxGeometry(1, 1, 1);
   const panelPool = solid(caps.panels, panelGeo, true);
+  panelPool.mesh.name = 'damage-panels';
+  shardPools.forEach((p, i) => { p.mesh.name = `damage-shards-${SHARD_SHAPES[i]}`; });
 
   // Sparks and flakes: point sprites, sized in pixels, additive.
   function points(n: number, rounded: boolean) {
@@ -209,7 +225,40 @@ export function createDamageFx(scene: THREE.Scene, small: boolean) {
     scene.add(s);
     return { s, pos, size, col };
   }
-  const sparkPool = points(caps.sparks, true);
+  // Sparks: short streaks (where each went in an exposure's time), round-ended, brightest at the head.
+  function streaks(n: number) {
+    const pos = new THREE.BufferAttribute(new Float32Array(n * 12), 3).setUsage(THREE.DynamicDrawUsage);
+    const col = new THREE.BufferAttribute(new Float32Array(n * 16), 4).setUsage(THREE.DynamicDrawUsage);
+    const uvs = new Float32Array(n * 8), idx = new Uint16Array(n * 6);
+    for (let i = 0; i < n; i++) {
+      uvs.set([0, 0, 0, 1, 1, 0, 1, 1], i * 8);
+      const a = i * 4;
+      idx.set([a, a + 2, a + 1, a + 1, a + 2, a + 3], i * 6);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', pos);
+    geo.setAttribute('sparkCol', col);
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    geo.setDrawRange(0, 0);
+    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e12);
+    const m = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false });
+    const k = attribute<'vec4'>('sparkCol', 'vec4');
+    const a = uv().y.mul(2).sub(1), x = uv().x, cap = k.w;
+    // Distance from the streak's line, in half-widths: round ends (the caps take `cap` of its length each).
+    const dx = tmax(tmax(cap.sub(x), x.sub(float(1).sub(cap))), float(0)).div(tmax(cap, float(1e-3)));
+    const d = sqrt(dx.mul(dx).add(a.mul(a)));
+    const fall = exp(d.mul(d).mul(-2.5)).mul(float(1).sub(smoothstep(0.75, 1, d)));
+    m.colorNode = vec4(k.xyz.mul(fall).mul(mix(float(0.25), float(1), x)), 1);
+    const mesh = new THREE.Mesh(geo, m);
+    mesh.name = 'damage-sparks';
+    mesh.frustumCulled = false;
+    mesh.visible = false;
+    mesh.renderOrder = 6;
+    scene.add(mesh);
+    return { mesh, pos, col };
+  }
+  const sparkPool = streaks(caps.sparks);
   const flakePool = points(caps.flakes, false);
 
   // Venting jets: flared cones (render/ships/rcs.ts's look), white where the Sun lights them, streaming.
@@ -287,6 +336,40 @@ export function createDamageFx(scene: THREE.Scene, small: boolean) {
     }
   }
 
+  const _h = new THREE.Vector3(), _d = new THREE.Vector3(), _sd = new THREE.Vector3(), _t = new THREE.Vector3();
+  /**
+   * Spark i as a streak: its head where it is now (camera-relative x, y, z), its tail where it was sparkStreak s
+   * before, at least sparkMinPx long and sparkPx wide on screen (`mPerPx` m a pixel at its distance), round-ended.
+   */
+  function streakQuad(pool: ReturnType<typeof streaks>, i: number, p: Piece, t: number, x: number, y: number, z: number, mPerPx: number, r: number, g: number, b: number): void {
+    const dt = t - p.t0, a = p.acc;
+    _d.set(p.v.x + (a ? a.x * dt : 0), p.v.y + (a ? a.y * dt : 0), p.v.z + (a ? a.z * dt : 0));
+    const sp = _d.length();
+    _h.set(x, y, z);
+    const half = Math.max(p.size.x, FX_LOOK.sparkPx * mPerPx) / 2;
+    let len = Math.max(sp * Math.min(FX_LOOK.sparkStreak, dt), FX_LOOK.sparkMinPx * mPerPx - 2 * half, 0);
+    // Square to the line of sight; along the flight as seen (none if it flies straight at the eye: a round dot).
+    _sd.crossVectors(_d, _h);
+    if (sp < 1e-9 || _sd.lengthSq() < 1e-12 * _d.lengthSq() * _h.lengthSq()) {
+      _sd.set(-_h.y, _h.x, 0);
+      if (_sd.lengthSq() < 1e-12) _sd.set(1, 0, 0);
+      _d.crossVectors(_h, _sd);
+      len = 0;
+    }
+    _sd.normalize().multiplyScalar(half);
+    _d.normalize();
+    const L = len + 2 * half, cap = half / L;
+    _t.copy(_h).addScaledVector(_d, -len - half); // the tail's end
+    _h.addScaledVector(_d, half); // the head's end
+    const P = pool.pos.array as Float32Array, o = i * 12;
+    P[o] = _t.x - _sd.x; P[o + 1] = _t.y - _sd.y; P[o + 2] = _t.z - _sd.z;
+    P[o + 3] = _t.x + _sd.x; P[o + 4] = _t.y + _sd.y; P[o + 5] = _t.z + _sd.z;
+    P[o + 6] = _h.x - _sd.x; P[o + 7] = _h.y - _sd.y; P[o + 8] = _h.z - _sd.z;
+    P[o + 9] = _h.x + _sd.x; P[o + 10] = _h.y + _sd.y; P[o + 11] = _h.z + _sd.z;
+    const C = pool.col.array as Float32Array;
+    for (let v = 0, o4 = i * 16; v < 4; v++, o4 += 4) { C[o4] = r; C[o4 + 1] = g; C[o4 + 2] = b; C[o4 + 3] = cap; }
+  }
+
   return {
     caps,
     /** Throw pieces (sim/debris.ts), measured from `anchor`. Over the caps the oldest of a kind go first. */
@@ -320,20 +403,23 @@ export function createDamageFx(scene: THREE.Scene, small: boolean) {
           if (!pieceAt(p, t, now)) continue;
           const x = ax + now.pos.x, y = ay + now.pos.y, z = az + now.pos.z;
           const dist = Math.hypot(x, y, z);
-          if (p.kind === 'spark' || p.kind === 'flake') {
-            const pool = p.kind === 'spark' ? sparkPool : flakePool;
-            const i = p.kind === 'spark' ? nSpark : nFlake;
-            if (i >= (p.kind === 'spark' ? caps.sparks : caps.flakes)) continue;
+          if (p.kind === 'spark') {
+            if (nSpark >= caps.sparks) continue;
+            const e = skinEmission(now.T);
+            const peak = Math.max(e[0], e[1], e[2]);
+            if (peak <= 0) continue;
+            const k = FX_LOOK.sparkGain * now.fade * Math.min(1, FX_LOOK.sparkMax / peak);
+            streakQuad(sparkPool, nSpark, p, t, x, y, z, dist * pxAngle, e[0] * k, e[1] * k, e[2] * k);
+            nSpark++;
+            continue;
+          }
+          if (p.kind === 'flake') {
+            const pool = flakePool;
+            const i = nFlake;
+            if (i >= caps.flakes) continue;
             (pool.pos.array as Float32Array).set([x, y, z], i * 3);
             const col = pool.col.array as Float32Array;
-            if (p.kind === 'spark') {
-              const e = skinEmission(now.T);
-              if (e[0] <= 0) continue;
-              const k = FX_LOOK.sparkGain * now.fade;
-              col[i * 3] = e[0] * k; col[i * 3 + 1] = e[1] * k; col[i * 3 + 2] = e[2] * k;
-              (pool.size.array as Float32Array)[i] = Math.max(FX_LOOK.sparkPx, p.size.x / Math.max(1e-9, dist * pxAngle));
-              nSpark++;
-            } else {
+            {
               // Lit by the Sun, twinkling as they turn.
               const tw = 0.55 + 0.45 * Math.abs(Math.sin(now.angle));
               const k = FX_LOOK.flakeGain * sun * p.tone * tw * now.fade;
@@ -358,9 +444,10 @@ export function createDamageFx(scene: THREE.Scene, small: boolean) {
           const e = now.T > 0 ? skinEmission(now.T) : [0, 0, 0];
           const k = FX_LOOK.glowGain;
           (pool.glow.array as Float32Array).set([e[0] * k, e[1] * k, e[2] * k], i * 3);
-          const tone = p.kind === 'panel' ? [0.62, 0.63, 0.64] : TONES[Math.min(2, Math.max(0, Math.round(p.tone)))];
-          const tile = p.kind === 'panel' ? Math.max(1, p.size.x / radiator.metres) : Math.max(0.3, p.size.x / plating.metres);
+          const tone = p.kind === 'panel' ? PANEL_TONE : TONES[Math.min(2, Math.max(0, Math.round(p.tone)))];
+          const tile = p.kind === 'panel' ? p.size.x / radiator.metres : Math.max(0.3, p.size.x / plating.metres);
           (pool.tone.array as Float32Array).set([tone[0], tone[1], tone[2], tile], i * 4);
+          if (p.kind === 'panel') (aspect!.array as Float32Array)[i] = p.size.y / Math.max(1e-3, p.size.x);
           if (p.kind === 'panel') nPanel++; else nShape[p.shape]++;
         }
       }
@@ -370,12 +457,13 @@ export function createDamageFx(scene: THREE.Scene, small: boolean) {
         if (n > 0) { mesh.instanceMatrix.needsUpdate = true; for (const a of attrs) a.needsUpdate = true; }
       };
       shardPools.forEach((sp, s) => finish(sp.mesh, nShape[s], [sp.glow, sp.tone]));
-      finish(panelPool.mesh, nPanel, [panelPool.glow, panelPool.tone]);
-      for (const [pool, n] of [[sparkPool, nSpark], [flakePool, nFlake]] as const) {
-        pool.s.count = n;
-        pool.s.visible = n > 0;
-        if (n > 0) { pool.pos.needsUpdate = true; pool.size.needsUpdate = true; pool.col.needsUpdate = true; }
-      }
+      finish(panelPool.mesh, nPanel, [panelPool.glow, panelPool.tone, aspect!]);
+      flakePool.s.count = nFlake;
+      flakePool.s.visible = nFlake > 0;
+      if (nFlake > 0) { flakePool.pos.needsUpdate = true; flakePool.size.needsUpdate = true; flakePool.col.needsUpdate = true; }
+      sparkPool.mesh.geometry.setDrawRange(0, nSpark * 6);
+      sparkPool.mesh.visible = nSpark > 0;
+      if (nSpark > 0) { sparkPool.pos.needsUpdate = true; sparkPool.col.needsUpdate = true; }
       live.panel = nPanel; live.shard = nShape.reduce((a, b) => a + b, 0); live.spark = nSpark; live.flake = nFlake;
 
       // Jets.
@@ -391,7 +479,7 @@ export function createDamageFx(scene: THREE.Scene, small: boolean) {
           Q.setFromUnitVectors(Y, X.set(j.n.x, j.n.y, j.n.z).normalize());
           M.compose(P.set(j.at.x, j.at.y, j.at.z), Q, S.set(wid, len, wid));
           jetMesh.setMatrixAt(nj, M);
-          jl[nj * 2] = b * (j.kind === 'water' ? 1 : 0.7);
+          jl[nj * 2] = b * (j.kind === 'water' ? 1 : FX_LOOK.airGain);
           jl[nj * 2 + 1] = j.seed % 97;
           nj++;
         }

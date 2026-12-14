@@ -120,6 +120,11 @@ export const DEBRIS = {
   laserSparks: 4,
   /** Sparks are gone after at most this long, s (most cool sooner). */
   sparkLife: 6,
+  /**
+   * How long a spark of each kind is seen at most, s: a slug's spray is gone in a blink (out of sight at a
+   * km/s, its drops broken up); grinding sparks a moment; a laser's beads of melt and loop coolant a little longer.
+   */
+  sparkSeen: { grind: 0.7, slug: 0.3, laser: 0.6, coolant: 1.5 } as Record<SparkKind, number>,
   /** Paint flakes a blow knocks loose: for a 1 MJ blow, and how long they hang about, s. */
   flakes: 8,
   flakeLife: 40,
@@ -223,7 +228,7 @@ export function sparks(kind: SparkKind, b: Blow, count?: number, D: DebrisTune =
         dir = inCone(b.n, 0.7, r(1), r(2)); sp = lerp(2, 12, r(3)); T0 = lerp(800, 1000, r(5)); rad = 1e-3 * lerp(0.5, 1.5, r(6)); break;
     }
     const k = dropCool(rad, kind === 'coolant' ? 0.6 : 0.3, kind === 'coolant' ? 1000 : 7800, kind === 'coolant' ? 1500 : 500);
-    const life = Math.min(D.sparkLife * lerp(0.7, 1, r(7)), Math.max(0.15, coolTime(T0, k, GLOW_ON)));
+    const life = Math.min(D.sparkLife, D.sparkSeen[kind]) * lerp(0.6, 1, r(7)) * Math.min(1, coolTime(T0, k, GLOW_ON) / Math.max(1e-3, D.sparkSeen[kind]));
     out.push({
       kind: 'spark', shape: 0, t0: b.t, at: { ...b.at }, v: vec3(dir.x * sp, dir.y * sp, dir.z * sp), acc: b.g ? { ...b.g } : undefined,
       axis: vec3(0, 0, 1), spin: 0, q0: [0, 0, 0, 1], size: vec3(2 * rad, 0, 0), T0, k, life, tone: 0,
@@ -266,8 +271,8 @@ export function panelPiece(o: { at: Vec3; n: Vec3; along: Vec3; out: Vec3; w: nu
   const Z = norm(vec3(X.y * Y.z - X.z * Y.y, X.z * Y.x - X.x * Y.z, X.x * Y.y - X.y * Y.x));
   return {
     kind: 'panel', shape: 0, t0: o.t, at: { ...o.at }, v: vec3(d.x * sp, d.y * sp, d.z * sp),
-    axis: norm(vec3(r(5) - 0.5, r(6) - 0.5, r(7) - 0.5)), spin: lerp(0.05, 0.6, r(8)) * (r(9) < 0.5 ? -1 : 1) * (o.laser ? 1 : 2),
-    q0: quatFromAxes(X, Y, Z), size: vec3(o.w, o.h, 0.03), T0: o.T0, k: coolRate(1.5), life: D.pieceLife * lerp(1, 1.3, r(10)), tone: 0,
+    axis: norm(vec3(r(5) - 0.5, r(6) - 0.5, r(7) - 0.5)), spin: lerp(0.03, 0.2, r(8)) * (r(9) < 0.5 ? -1 : 1) * (o.laser ? 1 : 1.5),
+    q0: quatFromAxes(X, Y, Z), size: vec3(o.w, o.h, 0.05), T0: o.T0, k: coolRate(1.5), life: D.pieceLife * lerp(1, 1.3, r(10)), tone: 0,
   };
 }
 
@@ -337,12 +342,96 @@ export class MarkWatch {
   }
 }
 
+// ------------------------------------------------------------------ radiator wings and their cells
+
+/**
+ * A radiator wing as the model has it (her axes, m): along her from x0 to x1, out from `root` (its edge
+ * nearest her axis, in her YZ plane) along `dir` (unit, YZ) for `h`; `thick` the half thickness of its plane.
+ */
+export interface RadWing { x0: number; x1: number; ry: number; rz: number; dy: number; dz: number; h: number; thick: number }
+/** Her radiator panels: their whole span along her, the cells they hold (ARMOUR), and the wings found in the model. */
+export interface RadiatorSpan { x0: number; x1: number; cells: number; wings: RadWing[] }
+
+/**
+ * The wings in a cloud of radiator points (her axes, m): grouped by their bearing round her axis (up to two,
+ * the most points first), each a plane fitted across (the main direction of its points in YZ, pointing out).
+ */
+export function radiatorWings(pts: readonly Vec3[]): RadWing[] {
+  const BINS = 48, bins: Vec3[][] = Array.from({ length: BINS }, () => []);
+  for (const p of pts) {
+    if (Math.hypot(p.y, p.z) < 0.05) continue;
+    const a = Math.atan2(p.z, p.y);
+    bins[Math.min(BINS - 1, Math.floor(((a + Math.PI) / (2 * Math.PI)) * BINS))].push(p);
+  }
+  // Runs of occupied bins round the circle are wings.
+  const start = bins.findIndex((b) => b.length === 0);
+  if (start < 0) return []; // all round her: a band, not wings
+  const groups: Vec3[][] = [];
+  let cur: Vec3[] | null = null;
+  for (let k = 1; k <= BINS; k++) {
+    const b = bins[(start + k) % BINS];
+    if (b.length) { if (!cur) groups.push((cur = [])); cur.push(...b); } else cur = null;
+  }
+  groups.sort((a, b) => b.length - a.length);
+  const out: RadWing[] = [];
+  for (const g of groups.slice(0, 2)) {
+    let cy = 0, cz = 0, x0 = Infinity, x1 = -Infinity;
+    for (const p of g) { cy += p.y; cz += p.z; x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); }
+    cy /= g.length; cz /= g.length;
+    let syy = 0, szz = 0, syz = 0;
+    for (const p of g) { const y = p.y - cy, z = p.z - cz; syy += y * y; szz += z * z; syz += y * z; }
+    const ang = 0.5 * Math.atan2(2 * syz, syy - szz);
+    let dy = Math.cos(ang), dz = Math.sin(ang);
+    if (dy * cy + dz * cz < 0) { dy = -dy; dz = -dz; }
+    let s0 = Infinity, s1 = -Infinity, across = 0;
+    for (const p of g) {
+      const y = p.y - cy, z = p.z - cz, sv = y * dy + z * dz;
+      s0 = Math.min(s0, sv); s1 = Math.max(s1, sv);
+      across = Math.max(across, Math.abs(y * dz - z * dy));
+    }
+    const h = s1 - s0;
+    if (h < 0.3 || !(x1 - x0 > 0.3)) continue;
+    out.push({ x0, x1, ry: cy + dy * s0, rz: cz + dz * s0, dy, dz, h, thick: Math.max(0.15, across + 0.1) });
+  }
+  return out;
+}
+
+/** A cell of the radiators: which wing, its middle along her (xc) and out along the wing (sc), its size (cw along her, ch out). */
+export interface PanelCell { wing: number; xc: number; sc: number; cw: number; ch: number }
+
+/**
+ * Where radiator cell `cell` is: cells go round the wings in turn (cell % wings), and on each wing in a grid
+ * of near-square panels (columns along her, rows out along the wing), so a cell is a panel's worth of wing.
+ */
+export function panelCell(rad: RadiatorSpan, cell: number): PanelCell | null {
+  const nw = rad.wings.length;
+  if (!nw) return null;
+  const c = Math.max(0, Math.floor(cell));
+  const wing = c % nw, w = rad.wings[wing];
+  const per = Math.max(1, Math.ceil(Math.max(1, rad.cells) / nw));
+  const L = w.x1 - w.x0;
+  const cols = Math.max(1, Math.min(per, Math.round(Math.sqrt((per * L) / Math.max(0.1, w.h)))));
+  const rows = Math.ceil(per / cols);
+  const k = Math.floor(c / nw) % (cols * rows);
+  const col = k % cols, row = Math.floor(k / cols);
+  const cw = L / cols, ch = w.h / rows;
+  return { wing, xc: w.x0 + (col + 0.5) * cw, sc: (row + 0.5) * ch, cw, ch };
+}
+
+/** Where a cell's panel hangs (ship axes): its middle, the wing's direction out (unit), its size. */
+export function panelPlace(rad: RadiatorSpan, cell: number): { at: Vec3; out: Vec3; w: number; h: number } | null {
+  const p = panelCell(rad, cell);
+  if (!p) return null;
+  const w = rad.wings[p.wing];
+  return { at: vec3(p.xc, w.ry + w.dy * p.sc, w.rz + w.dz * p.sc), out: vec3(0, w.dy, w.dz), w: p.cw, h: p.ch };
+}
+
 /** Where the ship is, for turning her marks into pieces: her attitude and her hull, and her radiator panels as drawn. */
 export interface FxShip {
   /** Ship axes to system axes (x, y, z, w; her model's turn). */
   q: [number, number, number, number];
   /** Her radiator panels as the model has them (render/damageskin.ts), or null. */
-  rad: { x0: number; x1: number; cells: number; h: number; mid: number } | null;
+  rad: RadiatorSpan | null;
   /** Gravity where she is (on the ground; null in space), system axes. */
   g?: Vec3 | null;
   /** Her mass, kg (a blow's closing speed from its energy: v = sqrt(2 E / M)). */
@@ -354,15 +443,6 @@ export function rot(q: readonly [number, number, number, number], v: Vec3): Vec3
   const [x, y, z, w] = q;
   const ix = w * v.x + y * v.z - z * v.y, iy = w * v.y + z * v.x - x * v.z, iz = w * v.z + x * v.y - y * v.x, iw = -x * v.x - y * v.y - z * v.z;
   return vec3(ix * w + iw * -x + iy * -z - iz * -y, iy * w + iw * -y + iz * -x - ix * -z, iz * w + iw * -z + ix * -y - iy * -x);
-}
-
-/** Where a 'gone' radiator cell's panel hangs (ship axes): its middle, her axis direction, out from her axis on the mark's side. */
-export function panelPlace(m: Mark, rad: NonNullable<FxShip['rad']>): { at: Vec3; out: Vec3; w: number } {
-  const cells = Math.max(1, rad.cells), w = (rad.x1 - rad.x0) / cells;
-  const c = Math.min(cells - 1, Math.max(0, m.cell ?? 0));
-  const l = Math.hypot(m.at.y, m.at.z);
-  const out = l > 0.01 ? vec3(0, m.at.y / l, m.at.z / l) : vec3(0, 1, 0);
-  return { at: vec3(rad.x0 + (c + 0.5) * w, out.y * rad.mid, out.z * rad.mid), out, w };
 }
 
 /**
@@ -380,12 +460,15 @@ export function piecesFor(e: MarkEvent, s: FxShip, watch: MarkWatch, seed: numbe
   switch (m.kind) {
     case 'gone': {
       if (!e.fresh || !watch.once(m)) return [];
-      if (m.part === 'radiators' && s.rad) {
-        const p = panelPlace(m, s.rad);
+      const p = m.part === 'radiators' && s.rad ? panelPlace(s.rad, m.cell ?? 0) : null;
+      if (p) {
         const along = rot(s.q, vec3(1, 0, 0)), out = rot(s.q, p.out);
-        const panel = panelPiece({ at: rot(s.q, p.at), n, along, out, w: p.w * 0.96, h: s.rad.h, t: m.t, energy: m.energy, seed, T0: hot ? Math.min(1400, m.glow!) : 0, laser: hot }, D);
+        // Off the wing's face on the blow's side (the wing's own normal, signed toward the mark's).
+        const face = vec3(0, -p.out.z, p.out.y), sgn = face.y * m.n.y + face.z * m.n.z < 0 ? -1 : 1;
+        const fn = rot(s.q, vec3(0, face.y * sgn, face.z * sgn));
+        const panel = panelPiece({ at: rot(s.q, p.at), n: fn, along, out, w: p.w * 0.97, h: p.h * 0.97, t: m.t, energy: m.energy, seed, T0: hot ? Math.min(1100, m.glow!) : 0, laser: hot }, D);
         // The loop broken: its hot coolant sprays out as glowing drops.
-        return [panel, ...sparks('coolant', blow(p.at, m.energy), 10, D)];
+        return [panel, ...sparks('coolant', { ...blow(p.at, m.energy), n: fn }, 10, D)];
       }
       // A sensor head or aerial, a thruster quad's bits, a cell of plate: a few shards.
       const shape = m.part === 'sensors' ? 2 : m.part === 'rcsFore' || m.part === 'rcsAft' ? 3 : 0;

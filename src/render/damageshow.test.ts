@@ -75,7 +75,7 @@ describe('show() marks reach the model through the shader gates', () => {
         const row = new Float32Array(ROW_TEXELS * 4);
         packDamageRow({ marks: h.list }, 1e6, null, row);
         h.list.forEach((m, i) => {
-          if (onPanels(m, { x0: 0, x1: 1, cells: 1 })) return; // a radiator panel gone: drawn by cell on the panels, not cast
+          if (onPanels(m, { x0: 0, x1: 1, cells: 1, wings: [{ x0: 0, x1: 1, ry: 0, rz: 1, dy: 0, dz: 1, h: 1, thick: 0.1 }] })) return; // a radiator panel gone: drawn by cell on the panels, not cast
           let best = 0;
           const why: string[] = [];
           for (const p of samples(m)) {
