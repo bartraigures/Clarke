@@ -7,12 +7,23 @@
 // station docking pilot's final approach, simpler: round her to the spot's
 // side if need be, to a gate GATE m out along the spot's normal, then in at
 // a crawl. Thrusters only, fixed ticks of DOCK_TICK (as dockpilot.ts).
+// Stations round her parent are kept clear of by their real shape (turning
+// parts swept): starting close by one (just undocked) she backs straight out
+// first, without turning till her ends cannot swing into it, to the margin
+// (sim/nearhop.ts STATION_MARGIN, less if the other ship lies closer in), then
+// goes round it by waypoints beside it when the straight way is not clear.
 import { vec3, type Vec3 } from './kepler';
 import { qrotate, type Quat } from './quat';
 import type { Ship } from './ship';
 import { DOCK_TICK, GATE, thrustToward, turnToward } from './dockpilot';
 import { CLAMP_ON, capsuleOf, hullSpot, judgeClampOn, judgeShipDock, measureClamp, portSpot, type ClampContact, type ClampSpot } from './boarding';
 import { CAPTURE } from './docking';
+import { layout, stationClearance } from './collision';
+import { isCarrier } from './carrier';
+import { stationReach } from './porttrack';
+import { STATION_MARGIN, stationState, stationsRound } from './nearhop';
+import { isVisitor, RAMA_REACH } from './rama';
+import type { Body } from './system';
 
 /** The other ship at t, in the flying ship's parent's frame: her centre, velocity and (held) attitude. */
 export type PoseFn = (t: number) => { r: Vec3; v: Vec3; q: Quat };
@@ -70,7 +81,103 @@ export function contactNow(ship: Ship, m: ClampMount, pose: PoseFn, spot: ClampS
   return measureClamp(f.tip, f.axis, f.vel, sp.at, sp.n, sp.vel, Math.abs((len(ship.w) * 180) / Math.PI - sp.turn));
 }
 
-export type ClampPhase = 'round' | 'gate' | 'final' | 'latched';
+export type ClampPhase = 'out' | 'round' | 'gate' | 'final' | 'latched';
+
+// ---------- keeping clear of stations ----------
+// Stations are met by their real shape (sim/collision.ts stationClearance), not a sphere: a ship just undocked sits
+// within a few metres of the hub, inside any sphere round it. Their turning rings and spokes are taken as swept (the
+// least clearance over a third of a turn: three spokes a ring), so a leg is clear whenever she flies it.
+
+/** A station's reach from its centre, m. */
+const reachOf = (st: Body) => (isVisitor(st) ? RAMA_REACH : stationReach(st));
+/**
+ * Clearance from a station's structure with its turning parts swept round (a point from its centre, system axes), m:
+ * the spokes taken as solid discs, so a leg found clear is clear whenever she flies it (sim/collision.ts
+ * stationClearance, the same shapes). Carriers do not turn; a visitor is taken as it is at t.
+ */
+export function sweptClearance(st: Body, pt: Vec3, t: number): number {
+  const far = len(pt) - reachOf(st);
+  if (far > 2 * STATION_MARGIN + 500) return far; // (a lower bound: enough for any margin out there)
+  if (isVisitor(st) || isCarrier(st)) return stationClearance(st, pt.x, pt.y, pt.z, t);
+  const x = pt.z, y = pt.y, z = -pt.x; // into the station's own axes
+  const L = layout(st);
+  let d: number, u: number, p: number, q: number;
+  if (L.design === 'drum') {
+    d = Math.max(Math.hypot(x, y) - 0.98 * L.coreR, Math.abs(z) - L.coreHalf);
+    d = Math.min(d, Math.max(Math.hypot(y, z) - L.axleR, Math.abs(x) - (L.ringX + L.ringWide / 2)));
+    u = x; p = y; q = z;
+  } else {
+    d = Math.max(Math.abs(x) - L.spineWide, Math.abs(y) - L.spineWide, Math.abs(z) - L.spineHalf);
+    d = Math.min(d, Math.max(Math.hypot(x, y) - L.hubR, Math.abs(z) - (L.ringX + L.ringWide / 2 + 0.03 * L.R)));
+    u = z; p = x; q = y;
+  }
+  const rho = Math.hypot(p, q);
+  for (const sign of [1, -1]) {
+    const du = Math.abs(u - sign * L.ringX);
+    const band = Math.max(Math.abs(rho - L.R) - L.ringThick / 2, du - L.ringWide / 2);
+    const spokes = Math.max(rho - L.R, du - L.spoke);
+    d = Math.min(d, band, spokes);
+  }
+  return d;
+}
+/**
+ * A straight leg a-b (from the station's centre) is clear: never within `need` of its structure, and, from a start
+ * closer than that (just undocked), never closer than it has been (the rule of sim/nearhop.ts ClearWalk); towards an
+ * end closer in than `need`, never closer than that end and half the way still to go (in at up to 60 deg).
+ */
+export function legClear(st: Body, a: Vec3, b: Vec3, t: number, need: number): boolean {
+  const d = sub(b, a), l = len(d);
+  let best = sweptClearance(st, a, t) - 1;
+  // Nor, coming up to an end that lies closer in (her, struck on her way to a port), closer than that end.
+  const end = sweptClearance(st, b, t) - 5;
+  for (let s = 0; ; ) {
+    const f = l > 0 ? s / l : 0;
+    const c = sweptClearance(st, vec3(a.x + d.x * f, a.y + d.y * f, a.z + d.z * f), t);
+    const need2 = Math.min(need, Math.max(best, end + 0.5 * (l - s)));
+    if (c < need2) return false;
+    best = Math.max(best, c);
+    if (s >= l) return true;
+    s = Math.min(l, s + Math.max(10, c - need2 + 10));
+  }
+}
+/** Directions round a station for waypoints: its axes, their diagonals and its corners. */
+const AROUND: Vec3[] = (() => {
+  const out: Vec3[] = [];
+  for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++) {
+    if (!x && !y && !z) continue;
+    const l = Math.hypot(x, y, z);
+    out.push(vec3(x / l, y / l, z / l));
+  }
+  return out;
+})();
+/**
+ * The way from a to b round station st (both from its centre): null if the straight leg is clear, else a waypoint (or
+ * two) beside it, the shortest such; undefined if none is found.
+ */
+export function routeRound(st: Body, a: Vec3, b: Vec3, t: number, need: number, keepOut: number): Vec3[] | null | undefined {
+  if (legClear(st, a, b, t, need)) return null;
+  // Far enough out that the chord between neighbouring directions (up to 55 deg apart) stays outside.
+  const Rw = (reachOf(st) + keepOut + 100) / Math.cos((30 * Math.PI) / 180);
+  const W = AROUND.map((d) => vec3(d.x * Rw, d.y * Rw, d.z * Rw));
+  const fromA = W.map((w) => legClear(st, a, w, t, need));
+  const toB = W.map((w) => legClear(st, w, b, t, need));
+  let best: Vec3[] | undefined, bl = Infinity;
+  W.forEach((w, i) => {
+    if (!fromA[i] || !toB[i]) return;
+    const l = len(sub(w, a)) + len(sub(b, w));
+    if (l < bl) { bl = l; best = [w]; }
+  });
+  if (best) return best;
+  W.forEach((w1, i) => {
+    if (!fromA[i]) return;
+    W.forEach((w2, j) => {
+      if (!toB[j] || i === j) return;
+      const l = len(sub(w1, a)) + len(sub(w2, w1)) + len(sub(b, w2));
+      if (l < bl && legClear(st, w1, w2, t, need)) { bl = l; best = [w1, w2]; }
+    });
+  });
+  return best;
+}
 
 /** Something to keep clear of on the way (a station, another ship): its centre now (parent frame), its reach, its name. */
 export interface Obstacle { pos: Vec3; r: number; name: string }
@@ -91,6 +198,10 @@ export class ClampPilot {
   stuck: string | null = null;
   /** The last contact judged (for the panel). */
   last: ClampContact | null = null;
+  /** Clear of the stations she started by (once clear, legs keep the margin). */
+  private cleared = false;
+  /** The way round a station: waypoints from its centre, when planned. */
+  private route: { st: Body; via: Vec3[]; t: number } | null = null;
 
   /**
    * `rule`: 'clamp' (the boarding clamp's capture rule) or 'dock' (port to
@@ -100,6 +211,7 @@ export class ClampPilot {
   constructor(readonly ship: Ship, readonly name: string, readonly length: number, readonly pose: PoseFn, readonly mount: ClampMount, readonly spot: ClampSpot, readonly rule: 'clamp' | 'dock' = 'clamp', readonly o: PilotOpts = { myLength: 100 }) {
     ship.setFree(true);
     ship.controls.hold = true;
+    this.status = `${rule === 'dock' ? 'Docking with' : 'Clamping onto'} ${name}: under way`;
   }
 
   /** Fly to t. Returns true once latched. */
@@ -135,7 +247,7 @@ export class ClampPilot {
     // Errors from her clamp's axis (her +x, her port's, for every class) to where it should point.
     const angle = (Math.acos(clamp(want.x, -1, 1)) * 180) / Math.PI;
     const pitch = (Math.atan2(-want.z, want.x) * 180) / Math.PI, yaw = (Math.atan2(want.y, want.x) * 180) / Math.PI;
-    turnToward(ship, angle, pitch, yaw);
+    let mayTurn = true;
 
     const rel = sub(f.tip, at);
     const along = dot(rel, n);
@@ -178,8 +290,75 @@ export class ClampPilot {
           goal = vec3(her.r.x + g.x * Rg, her.r.y + g.y * Rg, her.r.z + g.z * Rg);
         }
       }
-      // Anything else in the way (stations, other ships): round it, wide.
-      let slow = Infinity, around: string | null = null;
+      // Stations round her parent: by their real shape. Back out first if she starts close by one (just undocked: along
+      // her port's axis, the way the structure falls away fastest), then round it by waypoints beside it if the straight
+      // way is not clear by the margin.
+      let slow = Infinity, around: string | null = null, out: Body | null = null;
+      const myReach = this.myReach;
+      const near: { st: Body; S: Vec3; need: number; c: number }[] = [];
+      for (const st of stationsRound(ship.parent)) {
+        const S = stationState(st, ship.t).r;
+        const rel = sub(ship.r, S);
+        if (len(rel) > reachOf(st) + 30e3) continue;
+        const c = sweptClearance(st, rel, ship.t);
+        // The margin: STATION_MARGIN, less if she (struck close in) or the gate (where her centre will be, square to the
+        // spot) lies nearer than that.
+        const herC = sweptClearance(st, sub(her.r, S), ship.t) - herHalf;
+        const k = GATE + len(this.mount.pos);
+        const gateC0 = sweptClearance(st, vec3(at.x + n.x * k - S.x, at.y + n.y * k - S.y, at.z + n.z * k - S.z), ship.t);
+        const m = clamp(Math.min(herC, gateC0) - myReach - 40, 30, STATION_MARGIN);
+        near.push({ st, S, need: myReach + m, c });
+        // Going round her on the station's side: on the inner sphere, not out into the structure.
+        if (this.phase === 'round' && sweptClearance(st, sub(goal, S), ship.t) < myReach + m) {
+          const gh = sub(goal, her.r), gl = len(gh) || 1;
+          goal = vec3(her.r.x + (gh.x / gl) * R, her.r.y + (gh.y / gl) * R, her.r.z + (gh.z / gl) * R);
+        }
+        slow = Math.min(slow, c - myReach);
+        if (c < myReach + 30) mayTurn = false;
+        // Out first if she starts within the margin, or has drifted well inside it since (then out again to it).
+        if (this.cleared && c < myReach + m - 40) this.cleared = false;
+        if (!this.cleared && c < myReach + m) out = st;
+      }
+      if (!out) this.cleared = true;
+      if (out) {
+        // Straight out: up the gradient of its clearance (at her port, its axis).
+        // Leaning outwards from its centre too, so that between two parts (two rings' rims) she does not hunt to and fro.
+        const e = 2, n0 = near.find((x) => x.st === out)!, r0 = sub(ship.r, n0.S), t0 = ship.t;
+        const cl = (dx: number, dy: number, dz: number) => sweptClearance(out!, vec3(r0.x + dx, r0.y + dy, r0.z + dz), t0);
+        let g = vec3(cl(e, 0, 0) - cl(-e, 0, 0), cl(0, e, 0) - cl(0, -e, 0), cl(0, 0, e) - cl(0, 0, -e));
+        const gl0 = len(g) || 1, rl = len(r0) || 1;
+        g = vec3(g.x / gl0, g.y / gl0, g.z / gl0);
+        const lean = vec3(g.x + (0.5 * r0.x) / rl, g.y + (0.5 * r0.y) / rl, g.z + (0.5 * r0.z) / rl);
+        if (dot(lean, g) > 0.5 * len(lean)) g = lean;
+        const gl = len(g) || 1;
+        goal = vec3(ship.r.x + (g.x / gl) * 200, ship.r.y + (g.y / gl) * 200, ship.r.z + (g.z / gl) * 200);
+        this.phase = 'out';
+        this.route = null;
+      } else {
+        for (const x of near) {
+          const rel = sub(ship.r, x.S), gRel = sub(goal, x.S);
+          // The way is planned every 10 s (an empty list: straight there), and again past each waypoint.
+          let r = this.route?.st === x.st ? this.route : null;
+          if (r && r.via.length && len(sub(rel, r.via[0])) < 80) { r.via.shift(); if (!r.via.length) r = null; }
+          if (!r || ship.t - r.t > 10) {
+            // Tighter margins if none is found at the full one (down to 30 m of her hull's reach).
+            let via: Vec3[] | null | undefined;
+            for (const need of [x.need, (x.need + myReach + 30) / 2, myReach + 30]) {
+              via = routeRound(x.st, rel, gRel, ship.t, need, need - myReach);
+              if (via !== undefined) break;
+            }
+            // None found (it should not happen): straight out from it, and look again from there.
+            const u = len(rel) || 1, far = reachOf(x.st) + 1500;
+            r = this.route = { st: x.st, via: via === undefined ? [vec3((rel.x / u) * far, (rel.y / u) * far, (rel.z / u) * far)] : via ?? [], t: ship.t };
+          }
+          if (r.via.length) {
+            goal = vec3(x.S.x + r.via[0].x, x.S.y + r.via[0].y, x.S.z + r.via[0].z);
+            around = x.st.def.name;
+            break;
+          }
+        }
+      }
+      // Other ships in the way: round them, wide.
       for (const o of this.o.avoid?.(ship.t) ?? []) {
         // Wide of it, but never so wide that the spot itself (her, moored close to a station) is out of bounds.
         const herOff = len(sub(her.r, o.pos)) - herHalf - myHalf - 20;
@@ -202,7 +381,7 @@ export class ClampPilot {
       const clearHer = Math.max(0, dm - herHalf - myHalf);
       const v = Math.min(clamp(0.02 * range, 0.5, 25), Math.sqrt(0.7 * ship.rcsAccel * dl), 0.15 * dl + 0.3, 0.5 + 0.05 * clearHer, 1 + 0.02 * Math.max(0, slow));
       if (dl > 1e-6) { vWant.x = (d.x / dl) * v; vWant.y = (d.y / dl) * v; vWant.z = (d.z / dl) * v; }
-      this.status = `${this.rule === 'dock' ? 'Docking with' : 'Clamping onto'} ${this.name}: ${around ? `round ${around}` : this.phase === 'round' ? 'round to the spot\'s side' : 'to the gate'}, ${range < 1000 ? `${range.toFixed(0)} m` : `${(range / 1e3).toFixed(1)} km`}`;
+      this.status = `${this.rule === 'dock' ? 'Docking with' : 'Clamping onto'} ${this.name}: ${this.phase === 'out' && out ? `backing out from ${out.def.name}` : around ? `round ${around}` : this.phase === 'round' ? 'round to the spot\'s side' : 'to the gate'}, ${range < 1000 ? `${range.toFixed(0)} m` : `${(range / 1e3).toFixed(1)} km`}`;
     }
     if (this.phase === 'final') {
       const k = Math.min(0.3, 0.3 / Math.max(off, 1e-6));
@@ -213,6 +392,17 @@ export class ClampPilot {
       vWant.x -= n.x * closing; vWant.y -= n.y * closing; vWant.z -= n.z * closing;
       this.status = `${this.rule === 'dock' ? 'Docking with' : 'Clamping onto'} ${this.name}: final approach, ${Math.max(0, along).toFixed(1)} m`;
     }
+    // Turning swings her ends: not while she lies close by a station's structure (just undocked); her attitude held.
+    if (mayTurn) turnToward(ship, angle, pitch, yaw); else turnToward(ship, 0, 0, 0);
     thrustToward(ship, vec3(vWant.x - relVel.x, vWant.y - relVel.y, vWant.z - relVel.z));
+  }
+
+  /** Her hull's furthest reach from her centre, m. */
+  private get myReach(): number {
+    const h = this.ship.hullSpheres;
+    if (!h?.length) return this.o.myLength / 2;
+    let r = 0;
+    for (const s of h) r = Math.max(r, len(s.at) + s.r);
+    return r;
   }
 }

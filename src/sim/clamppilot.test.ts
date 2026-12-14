@@ -14,6 +14,10 @@ import { lookAlong } from './npcloose';
 import { CAPTURE } from './docking';
 import { Fleet } from './fleet';
 import { createEconomy } from './trade';
+import { stationPorts, undock } from './docking';
+import { collide, stationClearance } from './collision';
+import { stationState } from './nearhop';
+import { mooring, stationGeo } from './porttrack';
 
 const T0 = 8.1e8;
 
@@ -227,4 +231,94 @@ describe('the clamp autopilot keeps clear of other things', () => {
     expect(said).toBe(true);
     expect(least).toBeGreaterThan(300 + myL / 2);
   });
+});
+
+describe('the clamp autopilot from a station port', () => {
+  // The case seen in the browser: the privateer just undocked from High Dock (5 s off her port at 0.2 m/s),
+  // the struck brig moored in the roads on the station's far side, about 4.6 km off; flown in frames as at warp x10
+  // and x100, with the station's collision check (sim/collision.ts collide) after every frame as the game does.
+  const cases: [number, number, number][] = [[0, 0, 10], [3, 1, 100], [14, 2, 10], [20, 3, 100]];
+  for (const [portIx, pick, warp] of cases) {
+    it(`port ${portIx + 1}, mooring on the far side (${pick}), warp x${warp}: backs out, goes round High Dock, latches, never touches it`, () => {
+      const sys = new System(SOL);
+      sys.update(T0);
+      const earth = sys.get('earth'), hd = sys.get('highdock');
+      const ship = new Ship(earth, { ...hd.def.elements! }, T0);
+      fitClass(ship, SHIP_CLASSES.privateer);
+      const port = stationPorts(hd)[portIx];
+      Fleet.dockAt(ship, hd, port);
+      sys.update(T0);
+      undock(ship);
+      ship.advance(T0 + 5);
+      const st = (t: number) => stationState(hd, t);
+      // Moorings on the far side of the station from her port, the pick-th farthest about 4-6 km off.
+      const geo = stationGeo(hd);
+      const far = geo.moorDirs.map((_, m) => mooring(geo, m).M)
+        .map((M) => ({ M, d: Math.hypot(M.x - port.pos.x, M.y - port.pos.y, M.z - port.pos.z) }))
+        .sort((a, b) => b.d - a.d);
+      const M = far[pick * 3].M;
+      const q = lookAlong(vec3(0.3, 1, -0.2));
+      const pose = (t: number) => { const s = st(t); return { r: vec3(s.r.x + M.x, s.r.y + M.y, s.r.z + M.z), v: { ...s.v }, q }; };
+      const L = SHIP_CLASSES.brig.length, myL = SHIP_CLASSES.privateer.length;
+      const p0 = pose(ship.t);
+      const range0 = Math.hypot(p0.r.x - ship.r.x, p0.r.y - ship.r.y, p0.r.z - ship.r.z);
+      expect(range0).toBeGreaterThan(4000);
+      const mount = SHIP_CLASSES.privateer.port;
+      const spot = chooseSpot(L, true, true, intoHer(ship.r, p0.r, q));
+      const pilot = new ClampPilot(ship, 'City of Bullialdus', L, pose, mount, spot, 'clamp', { myLength: myL });
+      let t = ship.t, done = false, hits = 0, least = Infinity, status = '', sawOut = false, sawRound = false, outFor = 0;
+      const frame = warp / 60;
+      while (t < T0 + 3 * 3600 && !done && !ship.crashed) {
+        t += frame;
+        done = pilot.flyTo(t);
+        if (!status) status = pilot.status;
+        if (pilot.status.includes('backing out from High Dock')) sawOut = true;
+        if (pilot.status.includes('round High Dock')) sawRound = true;
+        if (collide(ship, hd)) hits++;
+        if (sawOut && pilot.phase !== 'out' && pilot.phase !== 'final' && !done) outFor = outFor || ship.t - T0;
+        if (outFor) least = Math.min(least, stationClearance(hd, ship.r.x - st(ship.t).r.x, ship.r.y - st(ship.t).r.y, ship.r.z - st(ship.t).r.z, ship.t));
+      }
+      expect(status).not.toBe('');
+      expect(hits).toBe(0);
+      expect(ship.hull).toBe(1);
+      expect(pilot.stuck).toBeNull();
+      expect(done).toBe(true);
+      expect(sawOut).toBe(true);
+      expect(sawRound).toBe(true);
+      expect(outFor).toBeLessThan(300); // backed out to the margin in a few minutes
+      expect(least).toBeGreaterThan(300); // and never back within 300 m of the structure after that
+      expect(t - T0).toBeLessThan(3600);
+    });
+  }
+
+  for (const [from, to] of [[0, 6], [2, 18]] as const) {
+    it(`port ${from + 1} to a brig struck close in on port ${to + 1}'s line: latches without touching the station`, () => {
+      const sys = new System(SOL);
+      sys.update(T0);
+      const earth = sys.get('earth'), hd = sys.get('highdock');
+      const ship = new Ship(earth, { ...hd.def.elements! }, T0);
+      fitClass(ship, SHIP_CLASSES.privateer);
+      const ports = stationPorts(hd);
+      Fleet.dockAt(ship, hd, ports[from]);
+      undock(ship);
+      ship.advance(T0 + 5);
+      const P = ports[to], q = lookAlong(vec3(-P.axis.x, -P.axis.y, -P.axis.z)); // bow in, as she came
+      const M = vec3(P.pos.x + P.axis.x * 350, P.pos.y + P.axis.y * 350, P.pos.z + P.axis.z * 350);
+      const pose = (t: number) => { const s = stationState(hd, t); return { r: vec3(s.r.x + M.x, s.r.y + M.y, s.r.z + M.z), v: { ...s.v }, q }; };
+      const L = SHIP_CLASSES.brig.length;
+      const spot = chooseSpot(L, true, true, intoHer(ship.r, pose(ship.t).r, q));
+      const pilot = new ClampPilot(ship, 'Kestrel', L, pose, SHIP_CLASSES.privateer.port, spot, 'clamp', { myLength: SHIP_CLASSES.privateer.length });
+      let t = ship.t, done = false, hits = 0;
+      while (t < T0 + 3 * 3600 && !done && !ship.crashed) {
+        t += 100 / 60;
+        done = pilot.flyTo(t);
+        const h = collide(ship, hd);
+        if (h) hits++;
+      }
+      expect(hits).toBe(0);
+      expect(ship.hull).toBe(1);
+      expect(pilot.stuck).toBeNull();
+      expect(done).toBe(true);
+    });
+  }
 });

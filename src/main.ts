@@ -6031,8 +6031,8 @@ function clampOn(id?: string): string {
   return boardSay(`Clamping onto ${npcLabel(s)}'s ${spot.kind === 'port' ? 'port' : 'hull'}: the autopilot has her (Clamp on again: stop)`, 6000);
 }
 /**
- * The clamp and ship-docking pilots' figures: her own length, and what to keep clear of on the way (stations round
- * her parent within 30 km, the ships the near field flies and your own lying free nearby; not the one she goes to).
+ * The clamp and ship-docking pilots' figures: her own length, and what to keep clear of on the way (besides the stations,
+ * which the pilot meets by their shape: a visitor round her parent within 30 km, the ships the near field flies and your own lying free nearby; not the one she goes to).
  */
 function pilotOpts(skip: string): PilotOpts {
   return {
@@ -6040,7 +6040,8 @@ function pilotOpts(skip: string): PilotOpts {
     avoid: () => {
       const P = ship.parent, out: Obstacle[] = [];
       const near = (x: number, y: number, z: number, r: number) => Math.hypot(x - ship.r.x, y - ship.r.y, z - ship.r.z) < 30e3 + r;
-      for (const st of visitors.length ? [...stations, ...visitors] : stations) {
+      // Stations and carriers the pilot keeps clear of by their real shape itself (sim/clamppilot.ts); a visitor by its reach.
+      for (const st of visitors) {
         if (st.parent !== P) continue;
         const x = st.pos.x - P.pos.x, y = st.pos.y - P.pos.y, z = st.pos.z - P.pos.z;
         if (near(x, y, z, st.def.radius)) out.push({ pos: vec3(x, y, z), r: st.def.radius, name: st.def.name });
