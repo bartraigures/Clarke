@@ -12,10 +12,17 @@
 // first, without turning till her ends cannot swing into it, to the margin
 // (sim/nearhop.ts STATION_MARGIN, less if the other ship lies closer in), then
 // goes round it by waypoints beside it when the straight way is not clear.
+// Started while closing fast (a rendezvous not yet finished), she brakes first
+// (phase 'brake': nose against the relative motion, the main drive and the
+// thrusters together) and never closes on the other ship's hull faster than the
+// thrusters can stop in half the room; if no braking she can do would stop her
+// short of that hull, the pilot refuses to start (stuck says why) and leaves her
+// as she was, for the autopilot that was flying her to finish its hold.
 import { vec3, type Vec3 } from './kepler';
 import { qrotate, type Quat } from './quat';
 import type { Ship } from './ship';
-import { DOCK_TICK, GATE, thrustToward, turnToward } from './dockpilot';
+import { DOCK_TICK, GATE, MAX_TURN, thrustToward, turnToward } from './dockpilot';
+import type { HullSphere } from './hulls';
 import { CLAMP_ON, capsuleOf, hullSpot, judgeClampOn, judgeShipDock, measureClamp, portSpot, type ClampContact, type ClampSpot } from './boarding';
 import { CAPTURE } from './docking';
 import { layout, stationClearance } from './collision';
@@ -81,7 +88,7 @@ export function contactNow(ship: Ship, m: ClampMount, pose: PoseFn, spot: ClampS
   return measureClamp(f.tip, f.axis, f.vel, sp.at, sp.n, sp.vel, Math.abs((len(ship.w) * 180) / Math.PI - sp.turn));
 }
 
-export type ClampPhase = 'out' | 'round' | 'gate' | 'final' | 'latched';
+export type ClampPhase = 'brake' | 'out' | 'round' | 'gate' | 'final' | 'latched';
 
 // ---------- keeping clear of stations ----------
 // Stations are met by their real shape (sim/collision.ts stationClearance), not a sphere: a ship just undocked sits
@@ -187,7 +194,16 @@ export interface PilotOpts {
   myLength: number;
   /** What else to keep clear of at t. */
   avoid?: (t: number) => Obstacle[];
+  /** The other ship's hull (her axes): her real shape for the stopping margin; else her capsule (sim/boarding.ts). */
+  herHull?: readonly HullSphere[];
 }
+
+/** Least room kept from her hull when stopping, m. */
+export const STOP_MARGIN = 5;
+/** Relative speed above which she always brakes first (the pilot itself flies at most 25 m/s), m/s. */
+const BRAKE_ABOVE = 27;
+/** Braking ends below this relative speed, m/s. */
+const BRAKE_DONE = 0.8;
 
 export class ClampPilot {
   phase: ClampPhase = 'gate';
@@ -209,24 +225,110 @@ export class ClampPilot {
    * `mount` is then her own port.
    */
   constructor(readonly ship: Ship, readonly name: string, readonly length: number, readonly pose: PoseFn, readonly mount: ClampMount, readonly spot: ClampSpot, readonly rule: 'clamp' | 'dock' = 'clamp', readonly o: PilotOpts = { myLength: 100 }) {
+    // Closing too fast to stop short of her hull: refused, her controls untouched (the caller keeps its autopilot).
+    const no = this.refusal();
+    if (no) { this.stuck = this.status = no; return; }
+    // A burn in progress (the autopilot's) ends: from here this pilot flies her.
+    ship.burn = null;
+    ship.armed = false;
     ship.setFree(true);
     ship.controls.hold = true;
     this.status = `${rule === 'dock' ? 'Docking with' : 'Clamping onto'} ${name}: under way`;
   }
 
+  private get verb(): string {
+    return this.rule === 'dock' ? 'Docking with' : 'Clamping onto';
+  }
+
+  /**
+   * Her hull's clearance from a point (my centre, parent frame), less my hull's reach, m: by her hull's spheres if
+   * known, else her capsule; and the way out from her hull there (unit).
+   */
+  gapAt(p: Vec3, her: { r: Vec3; q: Quat }): { clear: number; u: Vec3 } {
+    const mine = this.myReach;
+    let best = Infinity, u = vec3(1, 0, 0);
+    const take = (c: Vec3, r: number) => {
+      const d = sub(p, c), l = len(d), g = l - r;
+      if (g < best) { best = g; u = l > 1e-9 ? vec3(d.x / l, d.y / l, d.z / l) : vec3(1, 0, 0); }
+    };
+    const hull = this.o.herHull;
+    if (hull?.length) {
+      for (const s of hull) {
+        const c = qrotate(her.q, s.at, vec3());
+        // A turning part (a ring's spheres) sweeps round her axis: met where it comes nearest.
+        if (s.spin !== undefined) {
+          const rho = Math.hypot(s.at.y, s.at.z);
+          const pin = intoHer(p, her.r, her.q), pr = Math.hypot(pin.y, pin.z) || 1;
+          const a = qrotate(her.q, vec3(s.at.x, (pin.y / pr) * rho, (pin.z / pr) * rho), vec3());
+          take(vec3(her.r.x + a.x, her.r.y + a.y, her.r.z + a.z), s.r);
+        } else take(vec3(her.r.x + c.x, her.r.y + c.y, her.r.z + c.z), s.r);
+      }
+    } else {
+      const cap = capsuleOf(this.length);
+      const pin = intoHer(p, her.r, her.q);
+      const a = qrotate(her.q, vec3(clamp(pin.x, -cap.half, cap.half), 0, 0), vec3());
+      take(vec3(her.r.x + a.x, her.r.y + a.y, her.r.z + a.z), cap.r);
+    }
+    return { clear: best - mine, u };
+  }
+
+  /**
+   * A stop from now, braked as the brake phase brakes (turning her nose against the relative motion while the
+   * thrusters push, then the main drive too), the other ship's motion taken as straight relative to hers: the least
+   * clearance from her hull on the way, m, and the stop's length, m, and time, s.
+   */
+  stopForecast(t = this.ship.t): { least: number; now: number; speed: number; dist: number; time: number } {
+    const ship = this.ship, her = this.pose(t);
+    const vr = sub(ship.v, her.v), speed = len(vr);
+    const now = this.gapAt(ship.r, her).clear;
+    if (speed < 0.05) return { least: now, now, speed, dist: 0, time: 0 };
+    const dir = vec3(vr.x / speed, vr.y / speed, vr.z / speed);
+    const nose = qrotate(ship.q, vec3(1, 0, 0), vec3());
+    const theta = Math.acos(clamp(-dot(nose, dir), -1, 1));
+    const alpha = ship.rcsAngular;
+    const aMain = !ship.driveOut && ship.dvLeft > 0 ? ship.accelNow : 0;
+    let turnT = Infinity;
+    if (aMain > 0 && alpha > 0) {
+      turnT = Math.sqrt(theta * alpha) > MAX_TURN ? theta / MAX_TURN + MAX_TURN / alpha : 2 * Math.sqrt(theta / alpha);
+      turnT += 2; // the throttle opens within 10 deg, after the turn has settled
+    }
+    const a1 = 0.9 * ship.rcsAccel, a2 = a1 + (Number.isFinite(turnT) ? 0.8 * aMain : 0);
+    if (!(a1 > 0) && !(a2 > a1)) return { least: -Infinity, now, speed, dist: Infinity, time: Infinity };
+    // Stepped (the clearance sampled every h s, h small enough that she moves at most 2 m between samples).
+    let v = speed, s = 0, time = 0, least = now;
+    for (let i = 0; i < 20000 && v > 0; i++) {
+      const a = time < turnT ? a1 : a2;
+      const h = Math.min(Math.max(0.05, 2 / v), a > 0 ? v / a : 1);
+      s += v * h - 0.5 * a * h * h;
+      v = Math.max(0, v - a * h);
+      time += h;
+      least = Math.min(least, this.gapAt(vec3(ship.r.x + dir.x * s, ship.r.y + dir.y * s, ship.r.z + dir.z * s), her).clear);
+    }
+    return { least, now, speed, dist: s, time };
+  }
+
+  /** Why the pilot cannot start now (closing too fast to stop short of her hull), or null. */
+  refusal(): string | null {
+    const f = this.stopForecast();
+    if (f.speed < 0.3 || f.least >= Math.min(STOP_MARGIN, f.now - 0.5)) return null;
+    const what = this.rule === 'dock' ? 'dock' : 'Clamp on';
+    return `Closing on ${this.name} at ${f.speed.toFixed(f.speed < 10 ? 1 : 0)} m/s, ${Math.max(0, f.now).toFixed(0)} m off her hull: too fast to stop short of her (a stop takes about ${f.dist.toFixed(0)} m). Brake first, or let Go to finish its hold, then ${what}`;
+  }
+
   /** Fly to t. Returns true once latched. */
   flyTo(t: number): boolean {
     const ship = this.ship;
+    if (this.stuck) return false;
     while (ship.t < t && this.phase !== 'latched' && !ship.crashed) {
       const dry = ship.thrustRefusal();
-      if (dry) { this.stuck = this.status = `Clamping stopped: ${dry}`; this.letGo(); return false; }
+      if (dry) { this.stuck = this.status = `${this.rule === 'dock' ? 'Docking' : 'Clamping'} stopped: ${dry}`; this.letGo(); return false; }
       this.decide();
       ship.advance(Math.min(t, ship.t + DOCK_TICK));
       const c = (this.last = contactNow(ship, this.mount, this.pose, this.spot));
       const j = this.rule === 'dock' ? judgeShipDock(c) : judgeClampOn(c, this.spot.kind);
       if (j.result === 'latched') { this.phase = 'latched'; this.status = this.rule === 'dock' ? `Docked with ${this.name}` : `Clamped onto ${this.name}`; }
       else if (j.result === 'hard') { this.bumps++; this.phase = 'gate'; }
-      if (this.bumps > 3) { this.stuck = this.status = `Clamping stopped: struck ${this.name} ${this.bumps} times`; this.letGo(); return false; }
+      if (this.bumps > 3) { this.stuck = this.status = `${this.rule === 'dock' ? 'Docking' : 'Clamping'} stopped: struck ${this.name} ${this.bumps} times`; this.letGo(); return false; }
     }
     if (this.phase === 'latched') this.letGo();
     return this.phase === 'latched';
@@ -236,10 +338,40 @@ export class ClampPilot {
     const c = this.ship.controls;
     c.thrust.x = c.thrust.y = c.thrust.z = 0;
     c.torque.x = c.torque.y = c.torque.z = 0;
+    c.main = 0;
+  }
+
+  /**
+   * Braking: her nose turned against the relative motion, the thrusters pushing against it all the while and the
+   * main drive too once she points within 10 deg (throttled to stop in about two seconds).
+   */
+  private brake(her: { r: Vec3; v: Vec3; q: Quat }, vr: Vec3, speed: number, clear: number): void {
+    const ship = this.ship;
+    const dir = vec3(-vr.x / speed, -vr.y / speed, -vr.z / speed);
+    const want = qrotate([-ship.q[0], -ship.q[1], -ship.q[2], ship.q[3]], dir, vec3());
+    const angle = (Math.acos(clamp(want.x, -1, 1)) * 180) / Math.PI;
+    turnToward(ship, angle, (Math.atan2(-want.z, want.x) * 180) / Math.PI, (Math.atan2(want.y, want.x) * 180) / Math.PI);
+    const aMain = !ship.driveOut && ship.dvLeft > 0 ? ship.accelNow : 0;
+    ship.controls.main = aMain > 0 && angle < 10 && speed > 1.5 ? clamp(speed / (2 * aMain), 0, 1) : 0;
+    thrustToward(ship, vec3(-vr.x, -vr.y, -vr.z));
+    const range = len(sub(ship.r, her.r));
+    this.status = `${this.verb} ${this.name}: braking, ${speed.toFixed(speed < 10 ? 1 : 0)} m/s, ${clear < 1000 ? `${Math.max(0, clear).toFixed(0)} m` : `${(clear / 1e3).toFixed(1)} km`} off her hull (${range < 1000 ? `${range.toFixed(0)} m` : `${(range / 1e3).toFixed(1)} km`})`;
   }
 
   private decide(): void {
     const ship = this.ship, her = this.pose(ship.t);
+    // First of all: not closing on her faster than she can stop. Closing faster than the thrusters stop in half the
+    // room to her hull (or above anything this pilot flies), she brakes till nearly still, then carries on.
+    const vr0 = sub(ship.v, her.v), speed0 = len(vr0);
+    const gap = this.gapAt(ship.r, her);
+    const closing0 = -dot(vr0, gap.u);
+    const vHull = Math.sqrt(Math.max(0, ship.rcsAccel * (gap.clear - 15)));
+    if (this.phase !== 'final' && this.phase !== 'brake' && (speed0 > BRAKE_ABOVE || closing0 > Math.max(2, vHull) + 0.5)) this.phase = 'brake';
+    if (this.phase === 'brake') {
+      if (speed0 > BRAKE_DONE) return this.brake(her, vr0, speed0, gap.clear);
+      this.phase = 'gate'; // still enough: on as usual (round or to the gate, decided afresh below)
+    }
+    ship.controls.main = 0;
     const f = clampFace(ship, this.mount);
     const { at, n, vel: spotVel } = spotAt(this.pose, this.spot, ship.t);
     // Turn: her clamp's axis straight into the skin (along -n).
@@ -381,6 +513,9 @@ export class ClampPilot {
       const clearHer = Math.max(0, dm - herHalf - myHalf);
       const v = Math.min(clamp(0.02 * range, 0.5, 25), Math.sqrt(0.7 * ship.rcsAccel * dl), 0.15 * dl + 0.3, 0.5 + 0.05 * clearHer, 1 + 0.02 * Math.max(0, slow));
       if (dl > 1e-6) { vWant.x = (d.x / dl) * v; vWant.y = (d.y / dl) * v; vWant.z = (d.z / dl) * v; }
+      // Never in towards her hull faster than the thrusters stop in 40% of the room (the round and the gate keep away).
+      const vIn = -dot(vWant, gap.u), inCap = Math.max(0.3, Math.sqrt(Math.max(0, 0.8 * ship.rcsAccel * (gap.clear - 10))));
+      if (vIn > inCap) { const k = vIn - inCap; vWant.x += gap.u.x * k; vWant.y += gap.u.y * k; vWant.z += gap.u.z * k; }
       this.status = `${this.rule === 'dock' ? 'Docking with' : 'Clamping onto'} ${this.name}: ${this.phase === 'out' && out ? `backing out from ${out.def.name}` : around ? `round ${around}` : this.phase === 'round' ? 'round to the spot\'s side' : 'to the gate'}, ${range < 1000 ? `${range.toFixed(0)} m` : `${(range / 1e3).toFixed(1)} km`}`;
     }
     if (this.phase === 'final') {

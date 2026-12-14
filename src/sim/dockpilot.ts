@@ -28,7 +28,7 @@ export const DOCK_TICK = 0.25;
 /** How far out along the port's axis the final approach begins, m. */
 export const GATE = 40;
 /** Fastest the ship is allowed to turn, rad/s. */
-const MAX_TURN = 0.05;
+export const MAX_TURN = 0.05;
 
 const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
 

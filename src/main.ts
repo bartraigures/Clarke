@@ -186,7 +186,7 @@ import { buildStrip } from './render/strip';
 import { WING_CLASSES, wingEnvelope } from './sim/wing';
 import { onStrip, stripFor, wingSiteRefusal, lineUp, type Strip } from './sim/strips';
 import { aimAt, resolveShips, sweepShips, type HullBody, type Lying, type RelMotion, type ShipBlow, type ShipContact } from './sim/shiphit';
-import { hullReach } from './sim/hulls';
+import { hullReach, type HullSphere } from './sim/hulls';
 import { playerAtPort } from './sim/harbour';
 import { buildHulkModel, createCombatView, type CombatDraw } from './render/combat';
 import { createCombatPanel, estimateParts } from './ui/combat';
@@ -6134,14 +6134,18 @@ function clampOnOwn(fs: FleetShip): string {
   const pose = fleetPose(fs, state.t);
   const range = Math.hypot(pose.r.x - ship.r.x, pose.r.y - ship.r.y, pose.r.z - ship.r.z);
   if (range > CLAMP_REACH) return boardSay(`${fs.name} is ${fmtDist(range)} off: go to her first (Go to, Your ships), then Clamp on`, 7000);
+  const spot = ownSpot(fs, pose);
+  // Closing too fast to stop short of her: refused, and whatever flies her now goes on (sim/clamppilot.ts refusal).
+  const p = new ClampPilot(ship, fs.name, SHIP_CLASSES[fs.cls].length, (t) => fleetPose(fs, t), clampMount(), spot, 'clamp', pilotOpts(fs.id, fleet.hullOf(fs)));
+  if (p.stuck) return boardSay(p.stuck, 8000);
   stopDocking();
   stopSurface();
   flight.on = false;
   auto.target = null;
   ship.nodes = [];
   ship.armed = false;
-  const spot = ownSpot(fs, pose);
-  clampPilot = { id: fs.id, own: true, p: new ClampPilot(ship, fs.name, SHIP_CLASSES[fs.cls].length, (t) => fleetPose(fs, t), clampMount(), spot, 'clamp', pilotOpts(fs.id)) };
+  ship.burn = null;
+  clampPilot = { id: fs.id, own: true, p };
   state.warp = 0;
   return boardSay(`Clamping onto ${fs.name}'s ${spot.kind === 'port' ? 'port' : 'hull'} to take her in tow: the autopilot has her (Clamp on again: stop)`, 6000);
 }
@@ -6178,14 +6182,17 @@ function clampOn(id?: string | number): string {
   const pose = herPose(s, state.t)!;
   const range = Math.hypot(pose.r.x - ship.r.x, pose.r.y - ship.r.y, pose.r.z - ship.r.z);
   if (range > 5000) return boardSay(`${npcLabel(s)} is ${fmtDist(range)} off: go to her first (the autopilot holds a few hundred metres off), then Clamp on`, 7000);
+  const spot = spotFor(s, pose);
+  const p = new ClampPilot(ship, npcLabel(s), NPC_CLASSES[s.cls].length, (t) => herPose(s, t)!, clampMount(), spot, 'clamp', pilotOpts(s.id, hullFor(s.cls)));
+  if (p.stuck) return boardSay(p.stuck, 8000);
   stopDocking();
   stopSurface();
   flight.on = false;
   auto.target = null;
   ship.nodes = [];
   ship.armed = false;
-  const spot = spotFor(s, pose);
-  clampPilot = { id: s.id, p: new ClampPilot(ship, npcLabel(s), NPC_CLASSES[s.cls].length, (t) => herPose(s, t)!, clampMount(), spot, 'clamp', pilotOpts(s.id)) };
+  ship.burn = null;
+  clampPilot = { id: s.id, p };
   state.warp = 0;
   return boardSay(`Clamping onto ${npcLabel(s)}'s ${spot.kind === 'port' ? 'port' : 'hull'}: the autopilot has her (Clamp on again: stop)`, 6000);
 }
@@ -6193,9 +6200,10 @@ function clampOn(id?: string | number): string {
  * The clamp and ship-docking pilots' figures: her own length, and what to keep clear of on the way (besides the stations,
  * which the pilot meets by their shape: a visitor round her parent within 30 km, the ships the near field flies and your own lying free nearby; not the one she goes to).
  */
-function pilotOpts(skip: string): PilotOpts {
+function pilotOpts(skip: string, herHull?: readonly HullSphere[]): PilotOpts {
   return {
     myLength: flownClass().length,
+    herHull,
     avoid: () => {
       const P = ship.parent, out: Obstacle[] = [];
       const near = (x: number, y: number, z: number, r: number) => Math.hypot(x - ship.r.x, y - ship.r.y, z - ship.r.z) < 30e3 + r;
@@ -6388,25 +6396,31 @@ function dockWithShip(id?: string): string {
   const c = id ? list.find((x) => x.id === id) : list[0];
   if (!c) return id ? `${id} is not a ship you can dock with within 5 km (she must hold still, have struck, or coast on her passage)` : 'No ship to dock with within 5 km';
   const mount = clampMount();
-  let pose: PoseFn, cls: ClassId, name: string;
+  let pose: PoseFn, cls: ClassId, name: string, hull: readonly HullSphere[];
   if (c.kind === 'fleet') {
     const fs = fleet.byId(c.id)!;
     pose = (t) => fleetPose(fs, t);
     cls = fs.cls;
     name = fs.name;
+    hull = fleet.hullOf(fs);
   } else {
     const s = npcOf(c.id)!;
     pose = (t) => herPose(s, t) ?? coastingPose(s, t)!;
     cls = s.cls as ClassId;
     name = npcLabel(s);
+    hull = hullFor(s.cls);
   }
+  // Closing too fast to stop short of her (a rendezvous still braking): refused, the autopilot left to finish its hold.
+  const p = new ClampPilot(ship, name, SHIP_CLASSES[cls].length, pose, mount, portOf2(cls), 'dock', pilotOpts(c.id, hull));
+  if (p.stuck) return boardSay(p.stuck, 8000);
   stopDocking();
   stopSurface();
   flight.on = false;
   auto.target = null;
   ship.nodes = [];
   ship.armed = false;
-  shipDockPilot = { kind: c.kind, id: c.id, p: new ClampPilot(ship, name, SHIP_CLASSES[cls].length, pose, mount, portOf2(cls), 'dock', pilotOpts(c.id)) };
+  ship.burn = null;
+  shipDockPilot = { kind: c.kind, id: c.id, p };
   state.warp = 0;
   return boardSay(`Docking with ${name}'s port: the autopilot has her (g: cancel)`, 6000);
 }

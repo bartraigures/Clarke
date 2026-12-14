@@ -7,7 +7,8 @@ import { Ship } from './ship';
 import { SOL } from './sol';
 import { System } from './system';
 import { SHIP_CLASSES, fitClass } from './shipclass';
-import { ClampPilot, chooseSpot, contactNow, intoHer } from './clamppilot';
+import { ClampPilot, STOP_MARGIN, chooseSpot, contactNow, intoHer } from './clamppilot';
+import { hullFor } from './hulls';
 import { CLAMP_ON, capsuleOf, judgeClampOn, judgeShipDock, measureClamp } from './boarding';
 import { qrotate, type Quat } from './quat';
 import { lookAlong } from './npcloose';
@@ -321,4 +322,82 @@ describe('the clamp autopilot from a station port', () => {
       expect(done).toBe(true);
     });
   }
+});
+
+// Browser bug of 2026-12-14: docking started at 750 m while the rendezvous autopilot still closed fast drove the
+// Packet into the other ship and wrecked both. Now she brakes first (nose against the motion, main drive and
+// thrusters), never closes on her hull faster than she can stop, and refuses outright if no stop is short enough.
+describe('started while closing fast', () => {
+  function fast(closing: number, noseAway: boolean, rule: 'dock' | 'clamp' = 'dock') {
+    const sys = new System(SOL);
+    sys.update(T0);
+    const earth = sys.get('earth');
+    const el: Elements = { a: 6.9e6, e: 0.002, i: 0.5, lan: 0.1, argp: 0, M0: 0, epoch: T0 };
+    const pose = (t: number) => { const r = vec3(), v = vec3(); stateAt(el, earth.def.mu, t, r, v); return { r, v, q: lookAlong(v) }; };
+    const p0 = pose(T0);
+    const ship = new Ship(earth, { ...el }, T0);
+    fitClass(ship, SHIP_CLASSES.packet);
+    const ax = qrotate(p0.q, vec3(1, 0, 0), vec3());
+    // 750 m out ahead of her bow (a little off her line), closing on her straight.
+    ship.place(earth, vec3(p0.r.x + ax.x * 750 + 25, p0.r.y + ax.y * 750, p0.r.z + ax.z * 750 - 15), vec3(p0.v.x - ax.x * closing, p0.v.y - ax.y * closing, p0.v.z - ax.z * closing), T0);
+    // Nose away from her (as a braking burn leaves her) or towards her.
+    ship.q = noseAway ? lookAlong(ax) : lookAlong(vec3(-ax.x, -ax.y, -ax.z));
+    ship.setFree(true);
+    const L = SHIP_CLASSES.brig.length;
+    const spot = rule === 'dock' ? { kind: 'port' as const, pos: { ...SHIP_CLASSES.brig.port.pos }, n: { ...SHIP_CLASSES.brig.port.axis } } : chooseSpot(L, false, true, intoHer(ship.r, p0.r, p0.q));
+    const mount = SHIP_CLASSES.packet.port;
+    const pilot = new ClampPilot(ship, 'Kestrel', L, pose, mount, spot, rule, { myLength: SHIP_CLASSES.packet.length, herHull: hullFor('brig') });
+    return { ship, pose, pilot, mount, spot };
+  }
+
+  for (const [closing, noseAway, rule] of [[40, true, 'dock'], [60, true, 'dock'], [8, false, 'dock'], [30, true, 'clamp']] as const) {
+    it(`${rule === 'dock' ? 'docks' : 'clamps on'} from 750 m closing at ${closing} m/s, nose ${noseAway ? 'away from' : 'towards'} her: brakes first, never touches her hull, no hull lost`, () => {
+      const { ship, pose, pilot, mount, spot } = fast(closing, noseAway, rule);
+      expect(pilot.stuck).toBeNull();
+      let t = T0, done = false, least = Infinity, braked = false;
+      while (t < T0 + 3 * 3600 && !done && !ship.crashed) {
+        t += 0.5;
+        done = pilot.flyTo(t);
+        if (pilot.phase === 'brake') braked = true;
+        if (pilot.phase !== 'final' && !done) least = Math.min(least, pilot.gapAt(ship.r, pose(ship.t)).clear);
+      }
+      expect(braked).toBe(closing > 10);
+      expect(ship.crashed).toBe(false);
+      expect(ship.hull).toBe(1);
+      expect(least).toBeGreaterThan(STOP_MARGIN);
+      expect(pilot.stuck).toBeNull();
+      expect(done).toBe(true);
+      expect(pilot.bumps).toBe(0);
+      const c = contactNow(ship, mount, pose, spot);
+      expect((rule === 'dock' ? judgeShipDock(c) : judgeClampOn(c, spot.kind)).result).toBe('latched');
+      expect(ship.controls.main).toBe(0);
+    });
+  }
+
+  it('refuses when no stop is short enough (nose towards her at 40 m/s from 750 m), leaving her controls and burn alone', () => {
+    const { ship, pilot } = fast(40, false);
+    expect(pilot.stuck).toMatch(/too fast to stop short of her/);
+    expect(pilot.stuck).toMatch(/40 m\/s/);
+    expect(pilot.flyTo(T0 + 10)).toBe(false);
+    expect(ship.t).toBe(T0); // nothing flown
+  });
+
+  it('takes over from a burn in progress (the autopilot\'s) when she can stop', () => {
+    const sys = new System(SOL);
+    sys.update(T0);
+    const earth = sys.get('earth');
+    const el: Elements = { a: 6.9e6, e: 0.002, i: 0.5, lan: 0.1, argp: 0, M0: 0, epoch: T0 };
+    const pose = (t: number) => { const r = vec3(), v = vec3(); stateAt(el, earth.def.mu, t, r, v); return { r, v, q: lookAlong(v) }; };
+    const p0 = pose(T0);
+    const ship = new Ship(earth, { ...el }, T0);
+    fitClass(ship, SHIP_CLASSES.packet);
+    ship.place(earth, vec3(p0.r.x + 2000, p0.r.y, p0.r.z), { ...p0.v }, T0);
+    ship.burn = { dir: vec3(1, 0, 0), remaining: 50 };
+    ship.armed = true;
+    const spot = { kind: 'port' as const, pos: { ...SHIP_CLASSES.brig.port.pos }, n: { ...SHIP_CLASSES.brig.port.axis } };
+    const pilot = new ClampPilot(ship, 'Kestrel', SHIP_CLASSES.brig.length, pose, SHIP_CLASSES.packet.port, spot, 'dock', { myLength: SHIP_CLASSES.packet.length });
+    expect(pilot.stuck).toBeNull();
+    expect(ship.burn).toBeNull();
+    expect(ship.armed).toBe(false);
+  });
 });
