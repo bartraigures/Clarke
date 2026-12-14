@@ -7,3 +7,4 @@ CLAUDE.md
 
 # KTX encoder (local tool, not committed)
 tools/ktx/
+__pycache__/
