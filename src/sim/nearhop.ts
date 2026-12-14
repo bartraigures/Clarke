@@ -62,12 +62,38 @@ export interface Clearance {
   t: number;
   /** The path keeps the rule (never closer than min(margin, the most it has been)). */
   ok: boolean;
+  /** The other ship it would come too near (an obstacle's name), if that was the breach. */
+  ship?: string | null;
+}
+
+/** Kept between a ship's path and another ship's hull, m. */
+export const SHIP_MARGIN = 100;
+
+/** Another ship to keep clear of: where she is (relative to the stations' parent) at t, and how far her hull reaches. */
+export interface Obstacle {
+  name: string;
+  reach: number;
+  at: (t: number) => { r: Vec3; v: Vec3 };
+}
+
+/** A ship lying still beside a station (docked, moored, a wreck at its port): moves with it. */
+export function stillBeside(st: Body, r: Vec3, t0: number): (t: number) => { r: Vec3; v: Vec3 } {
+  const S = stationState(st, t0), off = sub(r, S.r);
+  return (t) => { const s = stationState(st, t); return { r: add(s.r, off), v: s.v }; };
+}
+
+/** A ship coasting round P from (r, v) at t0. */
+export function coasting(P: Body, r: Vec3, v: Vec3, t0: number): (t: number) => { r: Vec3; v: Vec3 } {
+  const el = elementsFromState(r, v, P.def.mu, t0);
+  return (t) => { const a = vec3(), b = vec3(); stateAt(el, P.def.mu, t, a, b); return { r: a, v: b }; };
 }
 
 /** A running check fed with points of a path in time order. */
 export class ClearWalk {
   least = Infinity;
   station: Body | null = null;
+  /** The other ship (an obstacle's name) the path would come too near, if that was the breach. */
+  ship: string | null = null;
   t = NaN;
   ok = true;
   private best = -Infinity;
@@ -76,7 +102,12 @@ export class ClearWalk {
   private readonly rim: number[];
   private readonly sr = vec3();
   private readonly sv = vec3();
-  constructor(readonly stations: readonly Body[], readonly margin = STATION_MARGIN) {
+  /** Other ships to keep clear of (her own fleet, ships lying in the roads, wrecks), each with its own best-so-far. */
+  readonly obstacles: readonly Obstacle[];
+  private readonly obBest: number[];
+  constructor(readonly stations: readonly Body[], readonly margin = STATION_MARGIN, obstacles: readonly Obstacle[] = []) {
+    this.obstacles = obstacles;
+    this.obBest = obstacles.map(() => -Infinity);
     this.reach = stations.map((s) => stationReach(s));
     this.rim = stations.map((s) => (isCarrier(s) ? 0 : wheelRate(s) * s.def.radius));
   }
@@ -102,6 +133,16 @@ export class ClearWalk {
       if (this.ok && c < Math.min(this.margin, this.best) - 25) { this.ok = false; this.station = st; this.t = t; }
     }
     if (cmin > this.best) this.best = cmin;
+    // Other ships: never back in closer than min(SHIP_MARGIN, the most she has been from each) past its hull.
+    for (let i = 0; i < this.obstacles.length; i++) {
+      const o = this.obstacles[i];
+      const p = o.at(t);
+      const c = Math.hypot(r.x - p.r.x, r.y - p.r.y, r.z - p.r.z) - o.reach;
+      const vr = Math.max(0.1, Math.hypot(v.x - p.v.x, v.y - p.v.y, v.z - p.v.z));
+      step = Math.min(step, Math.max(0.2, (0.5 * Math.max(c, 5)) / vr));
+      if (this.ok && c < Math.min(SHIP_MARGIN, this.obBest[i]) - 10) { this.ok = false; this.t = t; this.station = null; this.ship = o.name; }
+      if (c > this.obBest[i]) this.obBest[i] = c;
+    }
     return step;
   }
 
@@ -119,7 +160,7 @@ export class ClearWalk {
   }
 
   result(): Clearance {
-    return { least: this.least, station: this.station, t: this.t, ok: this.ok };
+    return { least: this.least, station: this.station, t: this.t, ok: this.ok, ship: this.ship };
   }
 }
 
@@ -221,6 +262,8 @@ export interface HopAsk {
   lead?: number;
   /** Filled with why candidates were turned down (for tests and messages). */
   why?: string[];
+  /** Other ships to keep clear of. */
+  obstacles?: readonly Obstacle[];
   /** The station whose roads these are (for waypoints round it); else the nearest round P. */
   station?: Body | null;
 }
@@ -267,7 +310,7 @@ export function planHop(o: HopAsk): Hop | null {
     // A hop is a few metres a second: anything more is the long way round (or no hop), and burns long enough to bend the path are not impulses.
     if (!(dv <= HOP_MOST_DV) || burns.some((b) => len(b.dv) / Math.max(1e-6, o.accel) > HOP_LONGEST_BURN)) { o.why?.push(`dv ${dv.toFixed(0)}`); return; }
     if (best && dv >= best.dv) return;
-    const walk = new ClearWalk(stations, margin);
+    const walk = new ClearWalk(stations, margin, o.obstacles ?? []);
     walk.coast(o.r0, o.v0, o.t0, t1, mu);
     legs.forEach((L, i) => walk.coast(L.a, sols[i].v1, L.ta, L.tb, mu));
     // And a few minutes held at the goal (it moves with the station: clear if the goal point is).
@@ -301,7 +344,17 @@ export function planHop(o: HopAsk): Hop | null {
   const away = sub(r1, S.r);
   const leave = len(away) > 1 ? unit(away) : up;
   const dirs = [up, mul(up, -1), out, mul(out, -1), ahead, mul(ahead, -1)];
-  const routes: { d: Vec3; at: number }[][] = [[{ d: leave, at: 0.5 }], ...dirs.map((d) => [{ d, at: 0.5 }]), ...dirs.map((d) => [{ d: leave, at: 0.3 }, { d, at: 0.65 }])];
+  // Lying against another ship (a wreck at the next port): leave away from her too.
+  let shy = vec3();
+  for (const ob of o.obstacles ?? []) {
+    const p = ob.at(t1).r, d = sub(r1, p);
+    if (len(d) < ob.reach + 3 * SHIP_MARGIN) shy = add(shy, unit(d));
+  }
+  const leaves = len(shy) > 0 ? [leave, unit(add(leave, unit(shy))), unit(add(leave, mul(unit(shy), 2)))] : [leave];
+  const routes: { d: Vec3; at: number }[][] = [
+    ...leaves.map((l) => [{ d: l, at: 0.5 }]), ...dirs.map((d) => [{ d, at: 0.5 }]),
+    ...leaves.flatMap((l) => dirs.map((d) => [{ d: l, at: 0.3 }, { d, at: 0.65 }])),
+  ];
   for (const T of times) {
     for (const route of routes) {
       const t2 = t1 + T, g = o.goal(t2);
