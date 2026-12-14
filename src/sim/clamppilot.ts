@@ -25,6 +25,7 @@ import { DOCK_TICK, GATE, MAX_TURN, thrustToward, turnToward } from './dockpilot
 import type { HullSphere } from './hulls';
 import { CLAMP_ON, capsuleOf, hullSpot, judgeClampOn, judgeShipDock, measureClamp, portSpot, type ClampContact, type ClampSpot } from './boarding';
 import { CAPTURE } from './docking';
+import { autoDockRefusal, thrustersTooWeak } from './damage';
 import { layout, stationClearance } from './collision';
 import { isCarrier } from './carrier';
 import { stationReach } from './porttrack';
@@ -309,6 +310,9 @@ export class ClampPilot {
 
   /** Why the pilot cannot start now (closing too fast to stop short of her hull), or null. */
   refusal(): string | null {
+    // A port whose latches will not hold (port to port), or thrusters too weak to fly her in (sim/damage.ts).
+    const parts = this.rule === 'dock' ? autoDockRefusal(this.ship.parts) : thrustersTooWeak(this.ship.parts);
+    if (parts) return parts;
     const f = this.stopForecast();
     if (f.speed < 0.3 || f.least >= Math.min(STOP_MARGIN, f.now - 0.5)) return null;
     const what = this.rule === 'dock' ? 'dock' : 'Clamp on';
@@ -322,6 +326,16 @@ export class ClampPilot {
     while (ship.t < t && this.phase !== 'latched' && !ship.crashed) {
       const dry = ship.thrustRefusal();
       if (dry) { this.stuck = this.status = `${this.rule === 'dock' ? 'Docking' : 'Clamping'} stopped: ${dry}`; this.letGo(); return false; }
+      // Damage on the way in (her port, or thrusters too weak): brake nearly to rest against her, then hand back saying why.
+      const no = this.rule === 'dock' ? autoDockRefusal(ship.parts) : thrustersTooWeak(ship.parts);
+      if (no) {
+        const her = this.pose(ship.t), vr = sub(ship.v, her.v), sp = len(vr);
+        if (sp <= BRAKE_DONE) { this.stuck = this.status = `${this.rule === 'dock' ? 'Docking' : 'Clamping'} stopped: ${no}`; this.letGo(); return false; }
+        this.brake(her, vr, sp, this.gapAt(ship.r, her).clear);
+        this.status = `${this.verb} ${this.name}: thrusters or port failing, braking to a stop`;
+        ship.advance(Math.min(t, ship.t + DOCK_TICK));
+        continue;
+      }
       this.decide();
       ship.advance(Math.min(t, ship.t + DOCK_TICK));
       const c = (this.last = contactNow(ship, this.mount, this.pose, this.spot));

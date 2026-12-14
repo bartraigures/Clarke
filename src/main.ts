@@ -79,7 +79,7 @@ import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
 import { climbCheck, collapseHeight, giantReadout, heightOfBar, stillAir } from './sim/giant';
 import { GOODS, REACTION_MAX, addSites, signOnFee, dvSpentAt, sell as tradeSell, type GoodId, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { ARMS, armById, armsOf, armsSoldAt, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
-import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo, type Conditions, type PartLayout } from './sim/damage';
+import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, autoDockRefusal, dockRefusal, driveFactor, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo, type Conditions, type PartLayout } from './sim/damage';
 import { HEAT_SHOWN, WEAPON_LIMIT, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
 import { setArms } from './render/ships/raiderkit';
 import { buildPacketArms } from './render/ships/packetarms';
@@ -3344,7 +3344,9 @@ let docking: DockPilot | CradlePilot | null = null;
 
 function startDocking(station: Body) {
   if (ship.burn || ship.crashed || ship.docked) return;
-  const broken = dockRefusal(ship.parts) ?? ship.thrustRefusal(); // (a tender's thrusters feed from either tank: ship.ts THRUSTER_VE)
+  // The latches, thrusters strong enough to fly her in (sim/damage.ts autoDockRefusal), and something to push with
+  // (a tender's thrusters feed from either tank: ship.ts THRUSTER_VE). Refused: she stays holding station where she is.
+  const broken = autoDockRefusal(ship.parts) ?? ship.thrustRefusal();
   if (broken) return void say(broken, 7000);
   auto.target = null;
   ship.nodes = [];
@@ -11325,8 +11327,8 @@ renderer.setAnimationLoop(() => {
         say(`${pin} latched onto ${fleet.current.name}'s cradle: aboard ${fleet.current.name}`, 7000);
       } else say(dockedNote());
     }
-    if (docking instanceof DockPilot && docking.stuck) {
-      // Her tanks ran dry on the way in: the pilot gives her back, saying why.
+    if (docking?.stuck) {
+      // Her tanks ran dry, or her thrusters or port failed, on the way in: the pilot gives her back, saying why.
       const why = docking.stuck;
       stopDocking();
       state.warp = 0;

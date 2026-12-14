@@ -256,6 +256,31 @@ export function dockRefusal(c: Conditions): string | null {
   return c.port < PORT_MIN ? `Docking port damaged (${Math.round(c.port * 100)}%): the latches will not hold. A yard can repair it` : null;
 }
 
+/**
+ * Least share of the thrusters' authority (rcsFactor) the docking autopilots
+ * fly in with. Below it (both clusters nearly gone, the cold-gas reserve
+ * only) a stop from the slowest useful closing speed takes hundreds of metres
+ * and a turn minutes: the pilots refuse, and stop if it happens on the way in.
+ * A hand pilot may still try.
+ */
+export const AUTO_DOCK_RCS = 0.2;
+
+/**
+ * Why no docking autopilot (station port, cradle, another ship's port) may fly
+ * her in now, from her parts: the port's latches, or thrusters too weak to
+ * fly an approach safely. Null: she may.
+ */
+export function autoDockRefusal(c: Conditions): string | null {
+  return dockRefusal(c) ?? thrustersTooWeak(c);
+}
+
+/** Why her thrusters are too weak for an autopilot to fly her close to a station or a ship (AUTO_DOCK_RCS), or null. */
+export function thrustersTooWeak(c: Conditions): string | null {
+  const f = rcsFactor(c);
+  if (f >= AUTO_DOCK_RCS) return null;
+  return `Thrusters at ${Math.round(f * 100)}% (fore ${Math.round(c.rcsFore * 100)}%, aft ${Math.round(c.rcsAft * 100)}%): too weak to fly her in by autopilot. She holds off; fly her in by hand (r), or a yard can repair them`;
+}
+
 /** Lives lost to crew-deck damage (a condition loss), from a crew of `crew`. Fractions add up across hits. */
 export const casualtiesFrom = (crew: number, crewLoss: number): number => Math.max(0, crew * CASUALTY_RATE * crewLoss);
 

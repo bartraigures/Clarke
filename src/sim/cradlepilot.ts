@@ -13,7 +13,7 @@
 //
 // The cradle moves: the host may be coasting on her rails, holding station or
 // docked at a station; it is measured afresh at every decision.
-import { dockRefusal } from './damage';
+import { autoDockRefusal } from './damage';
 import { vec3, stateAt, type Vec3 } from './kepler';
 import { qrotate, type Quat } from './quat';
 import { CAPTURE, portOf, type Approach } from './docking';
@@ -118,7 +118,7 @@ export function sweptClearance(station: Body, p: Vec3): number {
 export function cradleRefusal(pin: Ship, host: Ship, hostName: string): string | null {
   if (pin.docked || pin.landed || pin.habitat) return 'She must be flying free';
   if (pin.crashed) return 'Wrecked';
-  const port = dockRefusal(pin.parts);
+  const port = autoDockRefusal(pin.parts); // the latches, and thrusters strong enough to fly her in
   if (port) return port;
   if (host.crashed) return `${hostName} is a wreck`;
   if (host.landed || host.habLanded) return `${hostName} is on the ground: her cradles are for spaceflight`;
@@ -138,6 +138,8 @@ export class CradlePilot {
   status = '';
   /** Hard contacts so far (the cradle, or a station); each one sends her back out to try again. */
   bumps = 0;
+  /** Why she gave up (damage on the way in: her port or thrusters, sim/damage.ts autoDockRefusal), or null while flying. */
+  stuck: string | null = null;
   /** Waypoints still to pass on the way to the axis, from the cradle, system axes. */
   route: Vec3[] = [];
   /** How far out along the axis the way in is clear, m. */
@@ -183,6 +185,22 @@ export class CradlePilot {
     const ship = this.ship;
     while (ship.t < t && this.phase !== 'docked' && !ship.crashed) {
       this.host.advance(ship.t);
+      // Damage on the way in: brake to rest against the cradle, then hand her back saying why.
+      const no = autoDockRefusal(ship.parts) ?? ship.thrustRefusal();
+      if (no) {
+        const v = cradleFix(ship, this.host, this.slot).relVel;
+        const c = ship.controls;
+        c.torque.x = c.torque.y = c.torque.z = 0;
+        if (Math.hypot(v.x, v.y, v.z) < 0.05 || ship.thrustRefusal()) {
+          this.stuck = this.status = `Docking stopped: ${no}`;
+          this.letGo();
+          return false;
+        }
+        this.status = `Docking on ${this.hostName}'s cradle: thrusters or port failing, braking to a stop`;
+        thrustToward(ship, vec3(-v.x, -v.y, -v.z));
+        ship.advance(Math.min(t, ship.t + DOCK_TICK));
+        continue;
+      }
       this.decide();
       ship.advance(Math.min(t, ship.t + DOCK_TICK));
       this.host.advance(ship.t);

@@ -11,13 +11,14 @@
 // then tracks the moving point over the port on the port's line, matching its
 // motion (thrusting toward the axis to keep pace round the circle) and, with
 // attitude hold set to match the spin, its roll; then comes straight down.
-import { dockRefusal } from './damage';
+import { autoDockRefusal } from './damage';
 import { vec3, type Vec3 } from './kepler';
-import { CAPTURE, approach, contact, portNow, stationPorts, type Approach, type Port } from './docking';
+import { CAPTURE, approach, contact, portNow, portOf, stationPorts, type Approach, type Port } from './docking';
 import { RAMA_HULL, RAMA_OMEGA, RAMA_TOP, isVisitor, spinVector, visitorBasis } from './rama';
 import { qrotate, type Quat } from './quat';
 import { carrier, isCarrier } from './carrier';
-import { alongRings, collide, fromRings, fromStation, layout, toStation } from './collision';
+import { alongRings, collide, fromRings, fromStation, layout, stationClearance, toStation } from './collision';
+import { hullFor, hullReach } from './hulls';
 import type { Ship } from './ship';
 import type { Body } from './system';
 
@@ -29,6 +30,10 @@ export const DOCK_TICK = 0.25;
 export const GATE = 40;
 /** Fastest the ship is allowed to turn, rad/s. */
 export const MAX_TURN = 0.05;
+/** Room kept between her hull's reach (from her centre) and the station's structure on the way in, m. */
+export const HULL_ROOM = 15;
+/** Seconds allowed to notice and start braking, in the stopping check. */
+const REACT = 2;
 
 const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
 
@@ -44,7 +49,8 @@ export class DockPilot {
   /** `port`: the station's port to use (as stationPorts numbers them from 0); by default the nearest. */
   constructor(readonly ship: Ship, readonly station: Body, port?: number | null) {
     if (ship.parent !== station.parent) throw new Error('Docking needs the ship and station to orbit the same body');
-    const broken = dockRefusal(ship.parts);
+    // A port whose latches will not hold, or thrusters too weak to fly her in safely (sim/damage.ts).
+    const broken = autoDockRefusal(ship.parts);
     if (broken) throw new Error(broken);
     const dry = ship.thrustRefusal();
     if (dry) throw new Error(dry);
@@ -68,6 +74,18 @@ export class DockPilot {
         this.letGo();
         return false;
       }
+      // Damage on the way in (a hit to the port or the thrusters): stop where she is and hand her back.
+      const no = autoDockRefusal(ship.parts);
+      if (no) {
+        if (this.brakeToStop()) {
+          this.stuck = this.status = `Docking stopped: ${no}`;
+          this.letGo();
+          return false;
+        }
+        ship.advance(Math.min(t, ship.t + DOCK_TICK));
+        if (collide(ship, this.station)) this.bumps++;
+        continue;
+      }
       this.decide();
       ship.advance(Math.min(t, ship.t + DOCK_TICK));
       const hit = contact(ship, this.station, this.port);
@@ -81,6 +99,110 @@ export class DockPilot {
     }
     if (this.phase === 'docked' || ship.crashed) this.letGo();
     return this.phase === 'docked';
+  }
+
+  /** Brake to rest against the station on whatever thrusters she has. True once (nearly) at rest. */
+  private brakeToStop(): boolean {
+    const ap = approach(this.ship, this.station, this.port);
+    const v = ap.relVel;
+    this.status = `Docking at ${this.station.def.name}: thrusters or port failing, braking to a stop`;
+    if (Math.hypot(v.x, v.y, v.z) < 0.05) return true;
+    this.ship.controls.torque.x = this.ship.controls.torque.y = this.ship.controls.torque.z = 0;
+    this.push(vec3(-v.x, -v.y, -v.z));
+    return false;
+  }
+
+  /** Her hull's reach from her centre, m. */
+  private get reach(): number {
+    return hullReach(this.ship.hullSpheres ?? hullFor('packet'));
+  }
+
+  /**
+   * Her centre from the station's centre (system axes) when her port is at
+   * `nose` (from the station's centre), as she lies now.
+   */
+  private centreAt(nose: Vec3): Vec3 {
+    const a = qrotate(this.ship.q, portOf(this.ship).pos, vec3());
+    return vec3(nose.x - a.x, nose.y - a.y, nose.z - a.z);
+  }
+
+  /**
+   * True if flying her port straight from `a` to `b` (both from the
+   * station's port P, system axes), lying as she lies now, keeps her whole
+   * hull HULL_ROOM clear of the station's structure (its rings as they turn
+   * taken where they are: the transit keeps out of their sweep anyway).
+   */
+  wayClear(a: Vec3, b: Vec3): boolean {
+    const P = this.port.pos;
+    const c0 = this.centreAt(vec3(P.x + a.x, P.y + a.y, P.z + a.z));
+    return this.march(c0, vec3(b.x - a.x, b.y - a.y, b.z - a.z), 1, this.reach + HULL_ROOM, false);
+  }
+
+  /**
+   * March her centre from `c0` (from the station's centre) along `dir * len`
+   * (dir need not be unit; len in its units), stepping by the clearance
+   * itself (stationClearance never overstates the distance to the structure).
+   * False if it comes within `need` of the structure (with `closing`: only
+   * where nearer than at the start, so a ship already close and moving out
+   * is let be).
+   */
+  private march(c0: Vec3, dir: Vec3, len: number, need: number, closing: boolean): boolean {
+    const st = this.station, t = this.ship.t;
+    const m = Math.hypot(dir.x, dir.y, dir.z) * len;
+    if (!(m > 0)) return true;
+    const ux = (dir.x * len) / m, uy = (dir.y * len) / m, uz = (dir.z * len) / m;
+    const now = stationClearance(st, c0.x, c0.y, c0.z, t);
+    for (let s = 0, k = 0; k < 400; k++) {
+      const c = stationClearance(st, c0.x + ux * s, c0.y + uy * s, c0.z + uz * s, t);
+      if (c <= need && (!closing || c < now - 0.01)) return false;
+      if (s >= m) return true;
+      s = Math.min(m, s + Math.max(2, c - need));
+    }
+    return true;
+  }
+
+  /**
+   * True if, braking now with the thrusters she has left, she would come to
+   * rest with her hull still clear of the structure (her motion against the
+   * station taken as straight). Speeds and the stopping room go with her
+   * thrusters' share, so damage on the way in is felt at once.
+   */
+  canStopClear(ap: Approach): boolean {
+    const v = ap.relVel, speed = Math.hypot(v.x, v.y, v.z);
+    if (speed < 0.05) return true;
+    const a = 0.7 * this.ship.rcsAccel;
+    const stop = a > 0 ? (speed * speed) / (2 * a) + speed * REACT : Infinity;
+    const P = this.port.pos;
+    const c0 = this.centreAt(vec3(P.x + ap.rel.x, P.y + ap.rel.y, P.z + ap.rel.z));
+    return this.march(c0, v, Math.min(stop, 5000) / speed, this.reach + 5, true);
+  }
+
+  /**
+   * A point (from the station's port, system axes) on the way round the
+   * station's still structure to the side the port faces, at her own
+   * distance along the rings' axis: straight out first if she is close in,
+   * then round by at most 50 degrees at a time.
+   */
+  private roundPoint(here: Vec3): Vec3 {
+    const st = this.station, L = layout(st), P = this.port.pos;
+    const nr = alongRings(st, toStation(this.port.axis));
+    const np = nr.y, nq = nr.z, nm = Math.hypot(np, nq) || 1;
+    const ux = np / nm, uy = nq / nm;
+    // The still structure's widest reach from the rings' axis, in the stretch she is in.
+    const across = L.design === 'drum' ? Math.hypot(L.coreR, L.coreHalf) : Math.SQRT2 * L.spineWide;
+    const rgo = across + this.reach + 200;
+    const rho = Math.hypot(here.y, here.z);
+    let dx = rho > 1 ? here.y / rho : ux, dy = rho > 1 ? here.z / rho : uy;
+    let r = Math.max(rho, rgo);
+    if (rho < rgo - 30) r = rgo + 30; // straight out from the axis first
+    else {
+      const ang = Math.atan2(dx * uy - dy * ux, dx * ux + dy * uy); // from where she is round to the port's side
+      const step = Math.abs(ang) <= 0.87 ? ang : Math.sign(ang) * 0.87;
+      const c = Math.cos(step), sn = Math.sin(step);
+      [dx, dy] = [dx * c - dy * sn, dx * sn + dy * c];
+    }
+    const g = fromStation(fromRings(st, vec3(here.x, dx * r, dy * r)));
+    return vec3(g.x - P.x, g.y - P.y, g.z - P.z);
   }
 
   /** Hand the controls back, thrusters off. */
@@ -146,10 +268,11 @@ export class DockPilot {
       const portU = alongRings(this.station, toStation(P)).x;
       const rho = Math.hypot(here.y, here.z);
       const outside = L.R + L.ringThick / 2 + 300;
-      // Clear of the rings' sweep: between them on a drum station, beyond them on a spine.
+      // Clear of the rings' sweep: between them on a drum station, beyond them on a spine, and
+      // there at the port's own end (a spine's bays are at both ends: the way between passes the rings).
       const clear = L.design === 'drum'
         ? Math.abs(here.x) < L.ringX - L.ringWide / 2 - 150
-        : Math.abs(here.x) > L.ringX + L.ringWide / 2 + 150;
+        : Math.abs(here.x) > L.ringX + L.ringWide / 2 + 150 && Math.sign(here.x) === Math.sign(portU);
       if (!clear) {
         let goal: Vec3;
         if (rho < outside) {
@@ -165,8 +288,15 @@ export class DockPilot {
         // In the gap: aim at a point on the port's axis as high as we are far off it,
         // which brings the ship in down a wide cone, clear of the core's edge.
         const h = Math.max(GATE, off);
-        gx = n.x * h; gy = n.y * h; gz = n.z * h;
-        atGate = off <= GATE;
+        const cone = vec3(n.x * h, n.y * h, n.z * h);
+        if (this.wayClear(ap.rel, cone)) {
+          gx = cone.x; gy = cone.y; gz = cone.z;
+          atGate = off <= GATE;
+        } else {
+          // The straight way passes the spine or the core (a bay on its far side): round it first.
+          const g = this.roundPoint(here);
+          gx = g.x; gy = g.y; gz = g.z;
+        }
       }
       }
       const dx = gx - ap.rel.x, dy = gy - ap.rel.y, dz = gz - ap.rel.z;
@@ -177,6 +307,8 @@ export class DockPilot {
       const limit = clamp(0.02 * ap.range, 0.5, 25);
       const v = Math.min(limit, Math.sqrt(0.7 * ship.rcsAccel * d), 0.15 * d + 0.3 * (atGate ? 0 : 1));
       if (d > 1e-6) { want.x = (dx / d) * v; want.y = (dy / d) * v; want.z = (dz / d) * v; }
+      // Last guard: if she could not stop short of the structure on the thrusters she has now, stop first.
+      if (!this.canStopClear(ap)) want.x = want.y = want.z = 0;
       this.status = ap.range > 150
         ? `Docking at ${name}, bay ${this.port.name}: closing, ${ap.range < 1000 ? `${ap.range.toFixed(0)} m` : `${(ap.range / 1e3).toFixed(1)} km`} out`
         : `Docking at ${name}, bay ${this.port.name}: lining up`;
