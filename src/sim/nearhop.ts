@@ -18,7 +18,8 @@
 //    keep-out (margin) along the line from the station's centre.
 import { elementsFromState, stateAt, vec3, type Elements, type Vec3 } from './kepler';
 import { lambert } from './lambert';
-import { stationClearance } from './collision';
+import { stationClearance, wheelRate } from './collision';
+import { isCarrier } from './carrier';
 import { stationReach } from './porttrack';
 import type { ManeuverNode } from './ship';
 import type { Body } from './system';
@@ -27,6 +28,10 @@ import type { Body } from './system';
 export const STATION_MARGIN = 500;
 /** Within this of a station, the meeting is flown as a hop in its roads (not a transfer), m. */
 export const HOP_RANGE = 60e3;
+/** Most Δv a hop may take, all burns, m/s. */
+export const HOP_MOST_DV = 150;
+/** Longest burn in a hop, s (its burns are planned as impulses). */
+export const HOP_LONGEST_BURN = 30;
 /** Time between planning a hop and its first burn, s. */
 export const HOP_LEAD = 60;
 
@@ -67,10 +72,13 @@ export class ClearWalk {
   ok = true;
   private best = -Infinity;
   private readonly reach: number[];
+  /** How fast the station's turning parts move at their rims (rings and spokes sweep past a point), m/s. */
+  private readonly rim: number[];
   private readonly sr = vec3();
   private readonly sv = vec3();
   constructor(readonly stations: readonly Body[], readonly margin = STATION_MARGIN) {
     this.reach = stations.map((s) => stationReach(s));
+    this.rim = stations.map((s) => (isCarrier(s) ? 0 : wheelRate(s) * s.def.radius));
   }
 
   /**
@@ -86,7 +94,8 @@ export class ClearWalk {
       const d = Math.hypot(dx, dy, dz);
       const far = d - this.reach[i];
       const c = far > 2 * this.margin + 200 ? far : stationClearance(st, dx, dy, dz, t);
-      const vr = Math.max(0.1, Math.hypot(v.x - this.sv.x, v.y - this.sv.y, v.z - this.sv.z));
+      // Within the rings' reach their rims move past at rim speed: step short enough that a spoke cannot jump the point.
+      const vr = Math.max(0.1, Math.hypot(v.x - this.sv.x, v.y - this.sv.y, v.z - this.sv.z)) + (d < this.reach[i] + this.margin ? this.rim[i] : 0);
       step = Math.min(step, Math.max(0.2, (0.5 * Math.max(c, 5)) / vr));
       if (c < cmin) cmin = c;
       if (c < this.least) { this.least = c; if (this.ok) { this.station = st; this.t = t; } }
@@ -210,6 +219,8 @@ export interface HopAsk {
   by?: number;
   margin?: number;
   lead?: number;
+  /** Filled with why candidates were turned down (for tests and messages). */
+  why?: string[];
   /** The station whose roads these are (for waypoints round it); else the nearest round P. */
   station?: Body | null;
 }
@@ -242,8 +253,10 @@ export function planHop(o: HopAsk): Hop | null {
     // Velocities on each leg, burns between them.
     const sols: { v1: Vec3; v2: Vec3 }[] = [];
     for (const L of legs) {
+      // (Both move on round the body the while: the way round is hers, prograde. Near half an orbit apart
+      // the transfer's plane is undefined: those flight times are left out below.)
       const s = lambert(L.a, L.b, L.tb - L.ta, mu, N);
-      if (!s || !Number.isFinite(s.v1.x)) return;
+      if (!s || !Number.isFinite(s.v1.x)) { o.why?.push('no transfer'); return; }
       sols.push(s);
     }
     const burns: { t: number; dv: Vec3 }[] = [{ t: legs[0].ta, dv: sub(sols[0].v1, v1) }];
@@ -251,6 +264,8 @@ export function planHop(o: HopAsk): Hop | null {
     const last = legs[legs.length - 1];
     burns.push({ t: last.tb, dv: sub(last.vb, sols[sols.length - 1].v2) });
     const dv = burns.reduce((s, b) => s + len(b.dv), 0);
+    // A hop is a few metres a second: anything more is the long way round (or no hop), and burns long enough to bend the path are not impulses.
+    if (!(dv <= HOP_MOST_DV) || burns.some((b) => len(b.dv) / Math.max(1e-6, o.accel) > HOP_LONGEST_BURN)) { o.why?.push(`dv ${dv.toFixed(0)}`); return; }
     if (best && dv >= best.dv) return;
     const walk = new ClearWalk(stations, margin);
     walk.coast(o.r0, o.v0, o.t0, t1, mu);
@@ -259,17 +274,21 @@ export function planHop(o: HopAsk): Hop | null {
     const g = o.goal(last.tb + 300);
     walk.point(last.tb + 300, g.r, g.v);
     const clear = walk.result();
-    if (!clear.ok) return;
+    if (!clear.ok) { o.why?.push(`${legs.length} legs ${legs[legs.length - 1].tb - legs[0].ta}s: ${clear.station?.def.name} at ${(clear.t - o.t0).toFixed(0)} s, least ${clear.least.toFixed(0)} m`); return; }
     const nodes = burns.filter((b) => len(b.dv) > 1e-3).map((b, i) => inertial(i === 0 ? b.t : b.t - half(len(b.dv)), b.dv));
     best = { nodes, t1, t2: last.tb, dv, via: legs.length > 1 ? legs[0].b : null, clear };
   };
-  const times = (o.times ?? TIMES).filter((T) => !o.by || t1 + T <= o.by);
+  // Mean motion round P where she is: flight times near half an orbit (or a whole one) leave Lambert's plane undefined.
+  const n0 = Math.sqrt(mu / len(r1) ** 3);
+  const awkward = (T: number) => { const a = (n0 * T) % (2 * Math.PI); return Math.abs(a - Math.PI) < 0.35 || a < 0.02 || a > 2 * Math.PI - 0.35; };
+  const times = (o.times ?? TIMES).filter((T) => (!o.by || t1 + T <= o.by) && !awkward(T));
   for (const T of times) {
     const t2 = t1 + T, g = o.goal(t2);
     consider([{ a: r1, ta: t1, b: g.r, tb: t2, vb: g.v }]);
   }
   if (best) return best;
-  // Via a waypoint beside the station: out, above, below, ahead, behind, either side.
+  // Via waypoints beside the station: straight out from its centre through where she starts (off a port, its line
+  // out is clear), and/or one above, below, outside, inside, ahead or behind it; each a burn.
   let st = o.station ?? null;
   if (!st) {
     let bd = Infinity;
@@ -279,16 +298,23 @@ export function planHop(o: HopAsk): Hop | null {
   const S = stationState(st, t1);
   const R = stationReach(st) + margin + 1500;
   const up = unit(normal(S.r, S.v)), out = unit(S.r), ahead = unit(cross(up, out));
+  const away = sub(r1, S.r);
+  const leave = len(away) > 1 ? unit(away) : up;
   const dirs = [up, mul(up, -1), out, mul(out, -1), ahead, mul(ahead, -1)];
+  const routes: { d: Vec3; at: number }[][] = [[{ d: leave, at: 0.5 }], ...dirs.map((d) => [{ d, at: 0.5 }]), ...dirs.map((d) => [{ d: leave, at: 0.3 }, { d, at: 0.65 }])];
   for (const T of times) {
-    for (const d of dirs) {
-      for (const share of [0.5]) {
-        const tw = t1 + share * T, t2 = t1 + T;
-        const Sw = stationState(st, tw);
-        const w = add(Sw.r, mul(d, R));
-        const g = o.goal(t2);
-        consider([{ a: r1, ta: t1, b: w, tb: tw, vb: Sw.v }, { a: w, ta: tw, b: g.r, tb: t2, vb: g.v }]);
+    for (const route of routes) {
+      const t2 = t1 + T, g = o.goal(t2);
+      const legs: { a: Vec3; ta: number; b: Vec3; tb: number; vb: Vec3 }[] = [];
+      let a = r1, ta = t1;
+      for (const w of route) {
+        const tw = t1 + w.at * T, Sw = stationState(st, tw);
+        const p = add(Sw.r, mul(w.d, R));
+        legs.push({ a, ta, b: p, tb: tw, vb: Sw.v });
+        a = p; ta = tw;
       }
+      legs.push({ a, ta, b: g.r, tb: t2, vb: g.v });
+      consider(legs);
     }
   }
   return best;
@@ -308,4 +334,21 @@ export function nearestStation(P: Body, r: Vec3, t: number): { station: Body; d:
     if (!best || d < best.d) best = { station: s, d };
   }
   return best;
+}
+
+/**
+ * A massless Body on the orbit through (r, v) round P at t (one per P, reused):
+ * Ship.holdStation(b, 0) at any time puts her on that orbit, so that she is at
+ * (r, v) at t exactly. Holding a point that moves with a station (not on an
+ * orbit of its own) is a fresh fit each frame, for the time the frame ends.
+ */
+const pointBodies = new Map<Body, Body>();
+export function pointBody(P: Body, r: Vec3, v: Vec3, t: number): Body {
+  const def = { id: 'hold:point', name: 'hold point', kind: 'ship' as const, parent: P.def.id, mu: 0, radius: 1, color: 0xffffff, elements: elementsFromState(r, v, P.def.mu, t) };
+  let b = pointBodies.get(P);
+  if (!b) { b = { def, parent: P, children: [], orbitMu: P.def.mu, soi: 0, pos: vec3(), vel: vec3(), relPos: vec3(), relVel: vec3() }; pointBodies.set(P, b); }
+  b.def = def;
+  Object.assign(b.relPos, r);
+  Object.assign(b.relVel, v);
+  return b;
 }
