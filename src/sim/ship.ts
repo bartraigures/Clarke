@@ -423,6 +423,18 @@ export interface DualDrive {
   idleKg: number;
 }
 
+/**
+ * A two-tank ship's manoeuvring thrusters are plumbed to both tanks (2026-12-14:
+ * a tender at Jove Roads with her hydrogen spent could not dock on her water).
+ * They burn the active tank as before; with it dry they draw on the other,
+ * heating it in the same caloric heaters as the wet drive. Their exhaust speed
+ * on each tank's propellant, m/s: hydrogen 10 km/s (as the wet drive); water
+ * at the same temperature goes as 1/sqrt(molar mass), 10 x sqrt(2.016/18.015)
+ * = 3.3 km/s (the torch's 10,000 km/s needs the main nozzle's magnetic field,
+ * which thrusters have not). Keyed by tank: 'wet' holds hydrogen, 'torch' water.
+ */
+export const THRUSTER_VE: Record<DriveMode, number> = { wet: 1e4, torch: 1e4 * Math.sqrt(2.016 / 18.015) };
+
 /** With the legs stowed she comes down on her drive bell's rim, 56.25 m aft of her origin. */
 export const BELLY_GEAR: Gear = { foot: 56.25, span: 9 };
 /** How far forward of her origin the tip of her nose is, m (the docking collar). */
@@ -827,6 +839,40 @@ export class Ship {
     return Math.max(0, this.dvCapacity - this.dvSpent);
   }
 
+  /**
+   * Can her thrusters push: propellant in the active tank, or (a two-tank
+   * ship: THRUSTER_VE) in the other.
+   */
+  get thrustersFed(): boolean {
+    return this.dvLeft > 0 || (this.dual !== null && this.dual.idleKg > 1e-6);
+  }
+
+  /** Why she cannot manoeuvre at all (no propellant for drive or thrusters anywhere), or null. */
+  thrustRefusal(): string | null {
+    if (this.thrustersFed) return null;
+    return this.dual ? 'Both tanks dry (hydrogen and water): nothing for her thrusters, she cannot manoeuvre' : 'Tanks dry: nothing for her thrusters, she cannot manoeuvre';
+  }
+
+  /**
+   * Charge a step of `dt` s at drive share `main` and thruster share `rcs`
+   * (m/s^2) to her tanks: the active tank's delta-v, as always; a two-tank
+   * ship's thrusters, with the active tank dry, burn the idle tank's
+   * propellant by the rocket equation at THRUSTER_VE, never below empty.
+   */
+  private spendPush(main: number, rcs: number, dt: number): void {
+    const tw = this.dual;
+    if (!tw || this.dvLeft > 0 || rcs <= 0 || !(dt > 0)) {
+      this.dvSpent += (main + rcs) * dt;
+      if (tw && this.dvSpent > this.dvCapacity) this.dvSpent = this.dvCapacity; // (the last drop: no negative tank)
+      return;
+    }
+    const other: DriveMode = tw.mode === 'wet' ? 'torch' : 'wet';
+    const m = this.dryKg + this.loadKg + this.clampMass + tw.idleKg;
+    const kg = Math.min(tw.idleKg, m * (1 - Math.exp(-(rcs * dt) / THRUSTER_VE[other])));
+    tw.idleKg = Math.max(0, tw.idleKg - kg);
+    this.retank(0);
+  }
+
   /** Propellant remaining as a fraction of full tanks, by mass (rocket equation). */
   get propellant(): number {
     const full = 1 - Math.exp(-this.dvCapacity / this.exhaustVelocity);
@@ -842,11 +888,16 @@ export class Ship {
     }
   }
 
-  /** Fill one tank of a two-mode drive (a cloud station's gas works fills the hydrogen), the other kept to the gram. Returns the kg put in. */
-  fillTank(mode: DriveMode): number {
+  /**
+   * Fill one tank of a two-mode drive (a cloud station's gas works fills the
+   * hydrogen; station fuel, sim/loading.ts dualFuel), to `toKg` (default full;
+   * never down), the other kept to the gram. Returns the kg put in.
+   */
+  fillTank(mode: DriveMode, toKg?: number): number {
     const tw = this.dual;
     if (!tw) return 0;
-    const full = tw.drives[mode].fullKg;
+    const cap = tw.drives[mode].fullKg;
+    const full = Math.max(tw.mode === mode ? this.activeKg : tw.idleKg, Math.min(cap, toKg ?? cap));
     if (tw.mode === mode) {
       const had = this.activeKg;
       if (full - had < 1e-6) return 0;
@@ -855,6 +906,7 @@ export class Ship {
       return full - had;
     }
     const had = tw.idleKg;
+    if (full - had < 1e-6) return 0;
     tw.idleKg = full;
     this.retank(this.activeKg);
     this.version++;
@@ -1111,7 +1163,7 @@ export class Ship {
     const level = Math.hypot(thrust.x, thrust.y, thrust.z);
     let rcs = 0;
     rcsDir.x = rcsDir.y = rcsDir.z = 0;
-    if (level > 0 && this.dvLeft > 0) {
+    if (level > 0 && this.thrustersFed) {
       qrotate(this.q, thrust, rcsDir);
       rcsDir.x /= level; rcsDir.y /= level; rcsDir.z /= level;
       rcs = this.rcsAccel * Math.min(1, level) * (fine ? 0.1 : 1);
@@ -1157,7 +1209,7 @@ export class Ship {
     const e = this.pushNow();
     habStep(d, p, v, push0, nose0, this.dragMass, h, vec3(pushDir.x * e.a, pushDir.y * e.a, pushDir.z * e.a), noseDir);
     this.t += h;
-    this.dvSpent += (main + rcs) * h;
+    this.spendPush(main, rcs, h);
     stateAt(d.elements!, b.orbitMu, this.t, habC.r, habC.v);
     this.r.x = habC.r.x + p.x; this.r.y = habC.r.y + p.y; this.r.z = habC.r.z + p.z;
     this.v.x = habC.v.x + v.x; this.v.y = habC.v.y + v.y; this.v.z = habC.v.z + v.z;
@@ -1253,7 +1305,7 @@ export class Ship {
     const { thrust, fine } = this.controls;
     const level = Math.hypot(thrust.x, thrust.y, thrust.z);
     let rcs = 0;
-    if (level > 0 && this.dvLeft > 0) {
+    if (level > 0 && this.thrustersFed) {
       qrotate(this.q, thrust, rcsDir);
       rcsDir.x /= level; rcsDir.y /= level; rcsDir.z /= level;
       rcs = this.rcsAccel * Math.min(1, level) * (fine ? 0.1 : 1);
@@ -1273,7 +1325,7 @@ export class Ship {
     if (ground && cap > 0.05 && this.groundClearance(ground) < 5000) cap = 0.05;
     const t0 = this.t;
     thrustAdvance(this, pushDir, a, Infinity, Math.min(dtMax, cap));
-    this.dvSpent += (main + rcs) * (this.t - t0);
+    this.spendPush(main, rcs, this.t - t0);
     if (ground) this.checkGround(ground);
     else if (belowSurface(this.parent.def, this.r)) {
       this.crashed = true;
@@ -1916,7 +1968,7 @@ export class Ship {
       const dv = c.main * dt;
       this.burn.remaining -= dv;
       this.dvSpent += dv;
-    } else this.dvSpent += (c.main + c.rcs) * dt;
+    } else this.spendPush(c.main, c.rcs, dt);
     const s1 = sampleAt(ctx, c.att, c.push, this.r, this.v, airS1);
     if (c.att.trim) this.q = quatOf(s1.nose, s1.z);
     const d = skinStepAll(ctx, this.skin, s0, s1, dt);

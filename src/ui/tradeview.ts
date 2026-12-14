@@ -1,7 +1,7 @@
 // What the station services panel shows, as plain text and data: formatting,
 // the market table's rows, quote lines and the hint lines. No DOM here, so it
 // can be tested on its own; src/ui/trade.ts puts it on the page.
-import type { FuelQuote, MarketView, RepairQuote, SellHint, TradeIdea, TradeResult, Trend, WaterQuote } from '../sim/trade';
+import type { DualFuelQuote, FuelQuote, MarketView, TankFill, RepairQuote, SellHint, TradeIdea, TradeResult, Trend, WaterQuote } from '../sim/trade';
 import { fmtDuration } from './format';
 
 /** Whole credits, grouped: "12,345 cr". */
@@ -75,6 +75,18 @@ export function fuelLine(q: FuelQuote, what: string): { ok: boolean; text: strin
   if (q.to - q.from < 1e-6) return { ok: false, text: 'Tanks are full' };
   const stuff = q.reactionTonnes > 0 ? `${fmtTonnes(q.reactionTonnes)} t reaction mass` : `${fmtTonnes(q.caloricTonnes)} t caloric`;
   const body = `${what}: ${(q.from * 100).toFixed(1)}% → ${(q.to * 100).toFixed(1)}%, ${stuff}, ${fmtCr(q.cost)}`;
+  return q.ok ? { ok: true, text: body } : { ok: false, text: q.reason ?? body };
+}
+
+/** A two-tank ship's fuel line (the tender: sim/trade.ts dualFuelQuote): what each tank gets, and the bill. */
+export function dualFuelLine(q: DualFuelQuote, what: string): { ok: boolean; text: string } {
+  const { wet, torch } = q.tanks;
+  if (wet.toKg - wet.fromKg < 1 && torch.toKg - torch.fromKg < 1) return { ok: false, text: 'Tanks are full' };
+  const t = (kg: number) => fmtTonnes(kg / 1000);
+  const part = (name: string, f: TankFill, stuff: string) =>
+    f.toKg - f.fromKg < 1 ? `${name} full` : `${name} ${t(f.fromKg)} → ${t(f.toKg)} t (${stuff}, ${fmtCr(f.cost)})`;
+  const body = `${what}: ${part('hydrogen', wet, `${fmtTonnes(wet.reactionTonnes)} t off the water market`)}; ` +
+    `${part('water', torch, `${fmtTonnes(torch.caloricTonnes)} t caloric`)}; ${fmtCr(q.cost)}`;
   return q.ok ? { ok: true, text: body } : { ok: false, text: q.reason ?? body };
 }
 

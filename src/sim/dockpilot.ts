@@ -38,12 +38,16 @@ export class DockPilot {
   readonly port: Port;
   /** Hard contacts so far; each one sends the ship back out to try again. */
   bumps = 0;
+  /** Why she gave up (her tanks ran dry on the way in: Ship.thrustRefusal), or null while flying. */
+  stuck: string | null = null;
 
   /** `port`: the station's port to use (as stationPorts numbers them from 0); by default the nearest. */
   constructor(readonly ship: Ship, readonly station: Body, port?: number | null) {
     if (ship.parent !== station.parent) throw new Error('Docking needs the ship and station to orbit the same body');
     const broken = dockRefusal(ship.parts);
     if (broken) throw new Error(broken);
+    const dry = ship.thrustRefusal();
+    if (dry) throw new Error(dry);
     const ports = stationPorts(station);
     this.port = port != null && ports[port] ? ports[port] : approach(ship, station).port;
     ship.setFree(true);
@@ -57,6 +61,13 @@ export class DockPilot {
   flyTo(t: number): boolean {
     const ship = this.ship;
     while (ship.t < t && this.phase !== 'docked' && !ship.crashed) {
+      const dry = ship.thrustRefusal();
+      if (dry) {
+        // Nothing left to push with: say so and hand her back, not hang on a thruster that gives nothing.
+        this.stuck = this.status = `Docking stopped: ${dry}`;
+        this.letGo();
+        return false;
+      }
       this.decide();
       ship.advance(Math.min(t, ship.t + DOCK_TICK));
       const hit = contact(ship, this.station, this.port);

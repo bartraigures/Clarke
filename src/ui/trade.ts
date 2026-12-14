@@ -24,7 +24,7 @@
 import type { Ship } from '../sim/ship';
 import {
   GOODS, PACKET_TANK, accountSummary, bestSells, bestTrades, buy, buyRepair, marketView, maxBuy, quoteBuy, quoteSell,
-  buyPartRepair, partRepairQuote, repairQuote, sell, type Economy, type GoodId, type WaterQuote,
+  buyPartRepair, dualFuelQuote, partRepairQuote, repairQuote, sell, type DualFuelQuote, type Economy, type GoodId, type WaterQuote,
 } from '../sim/trade';
 import { SUBSYSTEMS, isSubId, partLines } from '../sim/damage';
 import { shipFuel, type HullTanks } from '../sim/loading';
@@ -37,7 +37,7 @@ import { BOARD_HEADINGS, boardCells, priceBoard, type BoardPlace, type BoardSort
 import { addTipSource, installTips } from './tips';
 import { TRADE_TIP_HEADINGS, TRADE_TIP_IDS, tradeTipSource } from './tradetips';
 import {
-  fmtCr, fmtTonnes, fuelLine, marketRows, repairLine, sellHintLines, tradeIdeaLines, tradeLine, waterLine, type RouteIdea,
+  dualFuelLine, fmtCr, fmtTonnes, fuelLine, marketRows, repairLine, sellHintLines, tradeIdeaLines, tradeLine, waterLine, type RouteIdea,
 } from './tradeview';
 
 export interface TradeHooks {
@@ -199,6 +199,23 @@ export function createTradeUi(hooks: TradeHooks) {
   }
 
   const fuelTarget = (plus: boolean) => (plus ? Math.min(1, ship.propellant + 0.1) : 1);
+  /**
+   * A two-tank ship (the tender): station fuel fills both tanks, each priced
+   * for its drive (sim/trade.ts dualFuelQuote); committed, the tanks are
+   * filled. Null for a one-tank ship (shipFuel, as before).
+   */
+  const dualFuel = (stationId: string, plus: boolean, commit: boolean): DualFuelQuote | null => {
+    const tk = ship.tanks, d = ship.dual;
+    if (!tk || !d) return null;
+    const q = dualFuelQuote(hooks.econ(), stationId, hooks.now(), {
+      wet: { ...tk.wet, ve: d.drives.wet.ve }, torch: { ...tk.torch, ve: d.drives.torch.ve },
+    }, plus ? 0.1 : undefined, commit);
+    if (commit && q.ok) {
+      ship.fillTank('wet', q.tanks.wet.toKg);
+      ship.fillTank('torch', q.tanks.torch.toKg);
+    }
+    return q;
+  };
   /** Lander water to buy, tonnes: a tenth of the tanks, or the rest of them. */
   const waterMore = (plus: boolean) => {
     const w = hooks.landerWater?.();
@@ -227,6 +244,8 @@ export function createTradeUi(hooks: TradeHooks) {
     if (id === 'trade-water10' || id === 'trade-waterfill') return waterQuote(id, false);
     if (id === 'trade-fuel10' || id === 'trade-fuelfill') {
       const plus = id === 'trade-fuel10';
+      const dq = dualFuel(at.id, plus, false);
+      if (dq) return dualFuelLine(dq, plus ? 'Fuel +10% each tank' : 'Fill both tanks');
       return fuelLine(shipFuel(econ, at.id, t, ship, fuelTarget(plus), false, hooks.hull?.()), plus ? 'Fuel +10%' : 'Fill');
     }
     const no = refusal(id);
@@ -275,10 +294,14 @@ export function createTradeUi(hooks: TradeHooks) {
       last = q.ok ? { ok: true, text: fit ? `Fitted ${GRAPPLE.name} for ${fmtCr(q.credits)}; now ${fmtCr(q.balance)}` : `Grapple taken off; the yard paid ${fmtCr(q.credits)}; now ${fmtCr(q.balance)}` } : { ok: false, text: q.reason ?? 'Not possible' };
     } else if (id === 'trade-fuel10' || id === 'trade-fuelfill') {
       const plus = id === 'trade-fuel10';
-      const q = shipFuel(econ, at.id, t, ship, fuelTarget(plus), true, hooks.hull?.());
-      const m = fuelLine(q, plus ? 'Bought fuel' : 'Filled');
-      if (q.ok && q.caloricTonnes > 0) ship.dvSpent = q.dvSpent;
-      last = m;
+      const dq = dualFuel(at.id, plus, true);
+      if (dq) last = dualFuelLine(dq, plus ? 'Bought fuel' : 'Filled');
+      else {
+        const q = shipFuel(econ, at.id, t, ship, fuelTarget(plus), true, hooks.hull?.());
+        const m = fuelLine(q, plus ? 'Bought fuel' : 'Filled');
+        if (q.ok && q.caloricTonnes > 0) ship.dvSpent = q.dvSpent;
+        last = m;
+      }
     } else if (id.startsWith('trade-reppart-')) {
       const part = id.slice('trade-reppart-'.length);
       if (isSubId(part)) {
@@ -457,8 +480,14 @@ export function createTradeUi(hooks: TradeHooks) {
     }
 
     // Ship services.
+    const tk = ship.tanks, dfill = tk ? dualFuel(at.id, false, false) : null;
     const fill = shipFuel(econ, at.id, t, ship, 1, false, hooks.hull?.());
-    fuelOut.innerHTML = `Fuel <b>${(ship.propellant * 100).toFixed(1)}%</b>   Δv left ${fmtSpeed(ship.dvLeft)}   ` +
+    if (tk && dfill) {
+      const t1 = (kg: number) => fmtTonnes(kg / 1000);
+      const full = dfill.tanks.wet.toKg - dfill.tanks.wet.fromKg < 1 && dfill.tanks.torch.toKg - dfill.tanks.torch.fromKg < 1;
+      fuelOut.innerHTML = `Hydrogen <b>${t1(tk.wet.kg)} / ${t1(tk.wet.fullKg)} t</b>   water <b>${t1(tk.torch.kg)} / ${t1(tk.torch.fullKg)} t</b>   ` +
+        (full ? 'tanks full' : dfill.ok ? `fill both ${fmtCr(dfill.cost)}` : esc(dfill.reason ?? ''));
+    } else fuelOut.innerHTML = `Fuel <b>${(ship.propellant * 100).toFixed(1)}%</b>   Δv left ${fmtSpeed(ship.dvLeft)}   ` +
       (fill.to - fill.from < 1e-6 ? 'tanks full' : fill.ok ? `fill ${fmtCr(fill.cost)}` : esc(fill.reason ?? ''));
     const lw = hooks.landerWater?.();
     waterRow.style.display = lw && lw.capacity > 0 ? '' : 'none';

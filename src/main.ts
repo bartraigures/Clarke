@@ -3132,7 +3132,7 @@ let docking: DockPilot | CradlePilot | null = null;
 
 function startDocking(station: Body) {
   if (ship.burn || ship.crashed || ship.docked) return;
-  const broken = dockRefusal(ship.parts);
+  const broken = dockRefusal(ship.parts) ?? ship.thrustRefusal(); // (a tender's thrusters feed from either tank: ship.ts THRUSTER_VE)
   if (broken) return void say(broken, 7000);
   auto.target = null;
   ship.nodes = [];
@@ -9701,6 +9701,13 @@ renderer.setAnimationLoop(() => {
         afterSwitch();
         say(`${pin} latched onto ${fleet.current.name}'s cradle: aboard ${fleet.current.name}`, 7000);
       } else say(dockedNote());
+    }
+    if (docking instanceof DockPilot && docking.stuck) {
+      // Her tanks ran dry on the way in: the pilot gives her back, saying why.
+      const why = docking.stuck;
+      stopDocking();
+      state.warp = 0;
+      say(why, 10000);
     }
     if (docking?.phase === 'docked' || ship.crashed) docking = null;
   } else if (surface) {

@@ -912,6 +912,77 @@ export function buyFuel(econ: Economy, stationId: string, t: number, tank: Tank,
   return q;
 }
 
+/** One tank of a two-tank ship (the tender: ship.ts DualDrive): propellant aboard and full, kg, and its drive's exhaust speed, m/s. */
+export interface TankLevel { kg: number; fullKg: number; ve: number }
+/** What one tank gets: kg before and after, the caloric and reaction mass bought for it, tonnes, and its share of the bill. */
+export interface TankFill { fromKg: number; toKg: number; caloricTonnes: number; reactionTonnes: number; cost: number }
+export interface DualFuelQuote {
+  ok: boolean;
+  reason?: string;
+  tanks: { wet: TankFill; torch: TankFill };
+  caloricTonnes: number;
+  reactionTonnes: number;
+  cost: number;
+}
+
+/**
+ * Station fuel for a two-tank ship (the tender), filling BOTH tanks: each
+ * full (`step` undefined) or up by `step` of its own capacity. Each tank is
+ * priced as fuelQuote prices a drive of its exhaust speed, so a tender pays
+ * what a one-tank ship with that drive would:
+ *  - the wet tank (hydrogen, 10 km/s, below REACTION_MAX) buys its reaction
+ *    mass off the water market tonne for tonne, as the landers' reaction mass
+ *    (at a giant's port the water market stands for the giant's hydrogen:
+ *    trade.ts PROFILES joveroads), plus its caloric at caloricFraction(10
+ *    km/s): a few grams;
+ *  - the torch tank (water, 10,000 km/s) buys caloric at 2% of the water's
+ *    mass, its reaction mass thrown in, as the Packet's torch.
+ * The caloric (and the reaction mass) for both tanks is bought in one lot
+ * along the market's price curve; each tank's share of the bill is in
+ * proportion to what it takes. commit: the stock falls and the purse pays;
+ * the caller fills the tanks (Ship.fillTank) to each toKg.
+ */
+export function dualFuelQuote(econ: Economy, stationId: string, t: number, tanks: { wet: TankLevel; torch: TankLevel }, step?: number, commit = false): DualFuelQuote {
+  const fill = (k: TankLevel): TankFill => {
+    const fromKg = Math.max(0, Math.min(k.fullKg, k.kg));
+    const toKg = step === undefined ? k.fullKg : Math.min(k.fullKg, fromKg + step * k.fullKg);
+    const tn = Math.max(0, toKg - fromKg) / 1000;
+    return { fromKg, toKg: Math.max(fromKg, toKg), caloricTonnes: tn * caloricFraction(k.ve), reactionTonnes: k.ve <= REACTION_MAX ? tn : 0, cost: 0 };
+  };
+  const wet = fill(tanks.wet), torch = fill(tanks.torch);
+  const caloricTonnes = wet.caloricTonnes + torch.caloricTonnes, reactionTonnes = wet.reactionTonnes + torch.reactionTonnes;
+  const base = { tanks: { wet, torch }, caloricTonnes, reactionTonnes, cost: 0 };
+  const p = stationProfile(econ, stationId);
+  if (!p) return { ...base, ok: false, reason: 'No fuel here' };
+  const gi = GOOD_INDEX.get('caloric')!, wi = GOOD_INDEX.get('water')!;
+  if (!p.goods[gi].traded) return { ...base, ok: false, reason: `${p.name} sells no caloric` };
+  if (reactionTonnes > 0 && !p.goods[wi].traded) return { ...base, ok: false, reason: `${p.name} sells no reaction mass (no water market)` };
+  if (caloricTonnes <= 0 && reactionTonnes <= 0) return { ...base, ok: true };
+  const S = stockAt(econ, p, gi, t);
+  if (caloricTonnes > S) return { ...base, ok: false, reason: `Only ${tonnes(S)} t of caloric here; that needs ${tonnes(caloricTonnes)} t` };
+  const calCost = caloricTonnes > 0 ? buyCost(pricing(p, gi, t), S, caloricTonnes) : 0;
+  let resCost = 0;
+  if (reactionTonnes > 0) {
+    const W = stockAt(econ, p, wi, t);
+    if (reactionTonnes > W) return { ...base, ok: false, reason: `Only ${tonnes(W)} t of reaction mass here; that needs ${tonnes(reactionTonnes)} t` };
+    resCost = buyCost(pricing(p, wi, t), W, reactionTonnes);
+  }
+  const share = (f: TankFill) =>
+    (caloricTonnes > 0 ? (calCost * f.caloricTonnes) / caloricTonnes : 0) + (reactionTonnes > 0 ? (resCost * f.reactionTonnes) / reactionTonnes : 0);
+  const cost = Math.ceil(calCost) + Math.ceil(resCost);
+  wet.cost = Math.round(share(wet));
+  torch.cost = cost - wet.cost;
+  const q = { ...base, cost };
+  if (cost > econ.account.credits) return { ...q, ok: false, reason: `Fuel costs ${cr(cost)}; you have ${cr(econ.account.credits)}` };
+  if (commit) {
+    const st = touch(econ, p, t);
+    st.stock[gi] -= caloricTonnes;
+    st.stock[wi] -= reactionTonnes;
+    econ.account.credits -= cost;
+  }
+  return { ...q, ok: true };
+}
+
 /** Buying water into a ship's lander tanks (sim/shipclass.ts landerWater). */
 export interface WaterQuote {
   ok: boolean;
