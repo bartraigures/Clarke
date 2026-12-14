@@ -462,6 +462,99 @@ export function ablatorTile(seed = 61, size = 512): Tile {
   return t;
 }
 
+/**
+ * Armour plate, 4 m square (the whaler's head and jaws): heavy plates 2 m by
+ * 1.33 m in three staggered rows, each a little proud or sunk and its own
+ * shade of grey, joined by bevelled seams 2 cm wide packed with FROST (pale
+ * and rough where the dark gap would be). Big bolt heads at each plate's
+ * corners and mid-edges; the face scuffed along u and PITTED by small
+ * impacts (craters a few mm to 4 cm, dark floors, raised rims of bright
+ * bared metal); the plate edges CHIPPED (A channel: bare metal shows through
+ * where wear reaches it).
+ */
+export function armourTile(seed = 71, size = 1024): Tile {
+  const M = 4, NX = 2, NY = 3, W = M / NX, H = M / NY;
+  const t = newTile(size, M);
+  const r = rng(seed);
+  const n = NX * NY;
+  const tone = new Float32Array(n), lift = new Float32Array(n), gloss = new Float32Array(n), tiltU = new Float32Array(n), tiltV = new Float32Array(n);
+  for (let k = 0; k < n; k++) {
+    tone[k] = (r() - 0.5) * 0.12;
+    lift[k] = (r() - 0.5) * 0.003;
+    gloss[k] = (r() - 0.5) * 0.14;
+    tiltU[k] = (r() - 0.5) * 0.0015;
+    tiltV[k] = (r() - 0.5) * 0.0015;
+  }
+  const px = M / size;
+  const grain = fbm(128, 2, seed + 1);
+  const mott = fbm(8, 4, seed + 2);
+  const scuff = fbm(6, 3, seed + 3, 14); // streaks along u
+  const chipF = fbm(32, 3, seed + 4);
+  const mottC = coarseField(size, size, 4, mott);
+  // Impact pits, stamped onto the tile (wrapping): radius, depth, and the rim they throw up.
+  const pit = new Float32Array(size * size), rimB = new Float32Array(size * size), floor = new Float32Array(size * size);
+  for (let k = 0; k < 260; k++) {
+    const pu = r() * M, pv = r() * M;
+    const rad = 0.004 + 0.036 * r() ** 3; // mostly small
+    const depth = rad * (0.08 + 0.07 * r());
+    const reach = Math.ceil((rad * 1.6) / px);
+    const cx = pu / px, cy = pv / px;
+    for (let dy = -reach; dy <= reach; dy++) {
+      for (let dx = -reach; dx <= reach; dx++) {
+        const X = Math.floor(cx) + dx, Y = Math.floor(cy) + dy;
+        const d = Math.hypot((X + 0.5 - cx) * px, (Y + 0.5 - cy) * px) / rad;
+        if (d > 1.6) continue;
+        const i = ((Y % size) + size) % size * size + (((X % size) + size) % size);
+        // A bowl inside, a low rim just outside, fading out by 1.6 radii.
+        const bowl = d < 1 ? -(1 - d * d) : 0.25 * Math.max(0, 1 - Math.abs(d - 1.15) / 0.45);
+        pit[i] += bowl * depth;
+        if (d < 1) floor[i] = Math.max(floor[i], 1 - d);
+        if (d > 0.85 && d < 1.35) rimB[i] = Math.max(rimB[i], 1 - Math.abs(d - 1.1) / 0.25);
+      }
+    }
+  }
+  const BOLT = 0.022, BOLT_IN = 0.07;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = (x + 0.5) * px, v = (y + 0.5) * px;
+      const j = Math.floor(v / H), off = (j % NY) * (W / NY) + W / 6; // each row set across a third of a plate
+      const uu = (((u - off) % M) + M) % M;
+      const ii = Math.floor(uu / W);
+      const k = (j % NY) * NX + (ii % NX);
+      const du = uu - ii * W, dv = v - j * H;
+      const d = Math.min(du, W - du, dv, H - dv);
+      // Seam: a 4 mm gap with a 10 mm bevel either side, packed with frost.
+      const gap = 1 - sstep(0.004, 0.007, d);
+      const bevel = 1 - sstep(0.007, 0.017, d);
+      // Bolt heads: corners and mid-edges, inset.
+      let bolt = 0;
+      for (const bu of [BOLT_IN, W / 2, W - BOLT_IN]) {
+        for (const bv of [BOLT_IN, H - BOLT_IN]) {
+          const br = Math.hypot(du - bu, dv - bv);
+          if (br < BOLT) bolt = Math.max(bolt, br < BOLT * 0.55 ? 1 : 0.7);
+        }
+      }
+      const i = y * size + x;
+      const gr = grain(u / M, v / M), sc = scuff(u / M, v / M), m = mottC[i];
+      let ht = lift[k] + tiltU[k] * (du / W - 0.5) + tiltV[k] * (dv / H - 0.5);
+      ht += (m - 0.5) * 0.0015 + (gr - 0.5) * 0.00025 + pit[i];
+      ht -= bevel * 0.002 * (1 - d / 0.017) + gap * 0.002;
+      ht += bolt * 0.004;
+      // Chips: near a plate's edge, where the noise says so (not in the frosty gap).
+      const chip = (1 - sstep(0.012, 0.06, d)) * (chipF(u / M, v / M) > 0.62 ? 1 : 0) * (1 - gap);
+      ht -= chip * 0.0012;
+      t.height[i] = ht;
+      const frost = gap * (0.75 + 0.25 * gr);
+      const shade = tone[k] + (m - 0.5) * 0.22 + (sc - 0.5) * 0.16 + (gr - 0.5) * 0.06;
+      t.mask[i * 4] = sat(0.5 * (1 + shade - bevel * (1 - gap) * 0.12 - floor[i] * 0.35 + rimB[i] * 0.08 - bolt * 0.04) * (1 - frost) + frost * 0.82);
+      t.mask[i * 4 + 1] = sat(0.5 + gloss[k] + (sc - 0.5) * 0.25 + frost * 0.35 + floor[i] * 0.1 - rimB[i] * 0.12);
+      t.mask[i * 4 + 2] = sat(1 - bevel * (1 - gap) * 0.35 - floor[i] * 0.3);
+      t.mask[i * 4 + 3] = sat(Math.max(chip * 1.3, rimB[i] * 0.9, bolt * 0.55, (1 - sstep(0.012, 0.03, d)) * (1 - gap) * 0.55) * (0.55 + 0.7 * gr) - 0.12);
+    }
+  }
+  return t;
+}
+
 /** Tangent-space normal map (RGBA, +Y = +v) from a tile's height, wrapping at the edges. */
 export function heightToNormal(t: Tile, gain = 1): Uint8Array {
   const { size, height } = t;
@@ -503,7 +596,7 @@ export function dataTexture(data: Uint8Array, w: number, h: number, o: { srgb?: 
   return releaseTextureAfterUpload(t); // never painted again: the pixels go once on the GPU
 }
 
-export type DetailKind = 'plating' | 'machinery' | 'foil' | 'radiator' | 'tiles' | 'ablator';
+export type DetailKind = 'plating' | 'machinery' | 'foil' | 'radiator' | 'tiles' | 'ablator' | 'armour';
 export interface Detail { mask: THREE.DataTexture; normal: THREE.DataTexture; metres: number }
 
 const details = new Map<DetailKind, Detail>();
@@ -511,7 +604,7 @@ const details = new Map<DetailKind, Detail>();
 export function detail(kind: DetailKind): Detail {
   let d = details.get(kind);
   if (d) return d;
-  const t = kind === 'plating' ? platingTile() : kind === 'machinery' ? machineryTile() : kind === 'foil' ? foilTile() : kind === 'tiles' ? shieldTile() : kind === 'ablator' ? ablatorTile() : radiatorTile();
+  const t = kind === 'plating' ? platingTile() : kind === 'machinery' ? machineryTile() : kind === 'foil' ? foilTile() : kind === 'tiles' ? shieldTile() : kind === 'ablator' ? ablatorTile() : kind === 'armour' ? armourTile() : radiatorTile();
   const gain = kind === 'foil' ? 0.6 : kind === 'tiles' ? 0.7 : 1;
   d = {
     mask: dataTexture(maskBytes(t), t.size, t.size, { name: `${kind}-mask` }),

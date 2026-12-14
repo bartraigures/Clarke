@@ -31,9 +31,10 @@ import { WASTE, heatClassOf, type HeatClass } from './heat';
 import { hullFor, type HullSphere } from './hulls';
 import { HULL_CRUSH_BAR } from './giant';
 import { GIG } from './wing';
+import { WHALER, WHALER_FIGURES, WHALER_LAYOUT, WHALER_PORT } from './whaler';
 import { MERCHANTS, type MerchantId } from './merchants';
 
-export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'privateer' | 'lugger' | 'tender' | 'gig' | MerchantId;
+export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'whaler' | 'privateer' | 'lugger' | 'tender' | 'gig' | MerchantId;
 
 /** A hull sphere for collisions (sim/hulls.ts): centre in ship axes, m, and radius, m. */
 export type { HullSphere } from './hulls';
@@ -57,6 +58,14 @@ export interface ShipClass {
    * Bought at a station like fuel; real mass while aboard. 0: none.
    */
   landerWater: number;
+  /**
+   * Bulk water tanks, tonnes: the whaler's harvest (sim/fleet.ts FleetShip.bulk
+   * holds the level). Apart from the hold and its market; real mass while
+   * aboard. Unset: none.
+   */
+  waterTanks?: number;
+  /** Blow energy on her armoured faces is divided by this (the whaler's 5; stage H3 of docs/harvester.md). Unset: none. */
+  armour?: number;
   /** Unladen tanks, full: delta-v and exhaust speed. */
   tank: Tank;
   /** Main drive acceleration with full tanks and an empty hold, m/s^2. */
@@ -589,6 +598,32 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     crew: 40,
     price: BARQUE_FIGURES.price, hirePerDay: null,
   },
+  whaler: {
+    // docs/harvester.md; her layout and figures in sim/whaler.ts.
+    id: 'whaler', name: 'Whaler',
+    blurb: 'Ring harvest vessel: 260 m, an armoured head 64 m wide whose lower jaw drops to open a 56 m by 20 m mouth behind two ranks of screen bars; ' +
+      'crushers, a melt plant and 30,000 t of water tanks; a crew of 30. 9,700 t dry with her ice armour belt, 60 MN: 0.42 g and 4,160 km/s empty, ' +
+      '0.14 g and 1,190 km/s with her tanks full. A 100 t hold. Never lands; rides an Indiaman\'s great berth between the stars.',
+    length: WHALER.length, radius: 140,
+    dryTonnes: WHALER_FIGURES.dryTonnes, holdTonnes: WHALER_FIGURES.holdTonnes, landerWater: 0, waterTanks: WHALER_FIGURES.waterTonnes,
+    tank: {
+      dvCapacity: WHALER_FIGURES.exhaustVelocity * Math.log((WHALER_FIGURES.dryTonnes + WHALER_FIGURES.propellantTonnes) / WHALER_FIGURES.dryTonnes),
+      dvSpent: 0, exhaustVelocity: WHALER_FIGURES.exhaustVelocity,
+    },
+    accel: WHALER_FIGURES.thrust / ((WHALER_FIGURES.dryTonnes + WHALER_FIGURES.propellantTonnes) * 1000), fixedThrust: false,
+    // Thruster quads at the head's four corners and round the drive, on a 15,000-45,000 t hull: slow to move and slower to turn.
+    rcsAccel: WHALER_FIGURES.rcsAccel, rcsAngular: WHALER_FIGURES.rcsAngular,
+    // No legs; set down (by hand, against the rules) she would stand on her bell, and break.
+    legs: null, belly: { foot: -WHALER.stern, span: 6 }, noseTip: WHALER_PORT.pos.x, port: WHALER_PORT,
+    // A grapple for pieces too big to bite (docs 10.7); no mining gear: her mouth is her mining gear.
+    fits: { gear: false, grapple: true }, cradles: [], airRating: 'thin',
+    cradleRefusal: 'A whaler is 260 m and 14,700 t fuelled: no cradle takes her',
+    landRefusal: 'A whaler never lands: 260 m of armoured head, tanks and truss, no legs',
+    yardMinRadius: 1500, greatBerth: true,
+    armour: WHALER_FIGURES.armour,
+    crew: WHALER_FIGURES.crew,
+    price: WHALER_FIGURES.price, hirePerDay: null,
+  },
   privateer: {
     // docs/privateer.md 3.1; her layout and the reasoning in sim/raiders.ts.
     id: 'privateer', name: 'Privateer',
@@ -792,7 +827,8 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0, cap?
 }
 
 /** Where a class's parts are (sim/damage.ts): the Packet's own, others strung along their length. */
-export const partLayoutOf = (c: ShipClass): PartLayout => (c.id === 'packet' ? PACKET_LAYOUT : layoutForHull(c.length, c.noseTip, c.port.pos));
+export const partLayoutOf = (c: ShipClass): PartLayout =>
+  c.id === 'packet' ? PACKET_LAYOUT : c.id === 'whaler' ? WHALER_LAYOUT : layoutForHull(c.length, c.noseTip, c.port.pos);
 
 /** A class's heat figures (sim/heat.ts): her radiators, and her drive's heat at full thrust. */
 export function heatOf(c: ShipClass): HeatClass {
