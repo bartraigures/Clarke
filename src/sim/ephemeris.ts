@@ -20,20 +20,15 @@
 //             Earth = barycentre - Moon (geocentric) x m_Moon / (m_Earth + m_Moon),
 //             and the Moon, a child of the Earth, comes out right too.
 //   Moon      lunar.ts (Meeus ch. 47, ELP-2000/82 truncated).
-//   Galilean  Lieske's E5 theory as Meeus ch. 44 gives it (mean longitudes,
-//             perijoves and nodes with their rates, the largest periodic
-//             terms in longitude, latitude and radius).
-//   others    Mean elements at J2000 (JPL/SSD planetary satellite mean
-//             elements) about each moon's Laplace plane, with the node and
-//             periapsis turning at the rate the planet's oblateness (J2)
-//             gives. See sol.ts for the numbers and their sources.
+//   other moons  fitted to JPL's satellite ephemerides (satEph below;
+//             the numbers in moonfits.ts, made by tools/astro/fitmoons.py).
 //
 // Time: TT (timescale.ts).
 
-import { stateAtAnomaly, solveKepler, wrapPi, type Elements, type Ephemeris, type Vec3, elementsFromState } from './kepler';
+import { stateAtAnomaly, solveKepler, wrapPi, type Elements, type Ephemeris, type Vec3 } from './kepler';
 import { MOON_MASS_FRACTION, moonGeocentric, moonMeanElements } from './lunar';
-import { apply3, eclipticDateToJ2000, EQ_TO_ECL, mul3, rotX, rotZ, type Mat3 } from './astro';
-import { ttCenturies, ttDays } from './timescale';
+import { apply3, EQ_TO_ECL, mul3, rotX, rotZ, type Mat3 } from './astro';
+import { gameTimeOfTT, ttCenturies, ttDays } from './timescale';
 
 const D = Math.PI / 180;
 const AU = 1.495978707e11;
@@ -63,13 +58,37 @@ function rowElements(r: PlanetRow, T: number): { el: Elements } {
   return { el: { a, e, i: I, lan: node, argp: peri - node, M0: wrapPi(L - peri), epoch: 0 } };
 }
 
-/** A planet on JPL's elements with their rates (heliocentric, m and m/s). */
-export function jplPlanet(row: PlanetRow): Ephemeris {
+/**
+ * Corrections to a Table 1 planet (moonfits.ts PLANET_CORR, fitted by
+ * tools/astro/fitplanets.py to JPL Horizons DE441, 1969-2030): rows of
+ * [P days, radius C, S, along-track C, S, normal C, S], each a fraction of
+ * the distance times cos / sin (2 pi T / P), T days TT from the fit epoch.
+ * They are the planets' pulls on each other, which Table 1's straight-line
+ * rates leave out.
+ */
+export type PlanetCorr = [number, number, number, number, number, number, number][];
+
+/** A planet on JPL's elements with their rates, and corrections if given (heliocentric, m and m/s). */
+export function jplPlanet(row: PlanetRow, corr?: PlanetCorr): Ephemeris {
   // Position from the elements of date; velocity its centred difference over a minute (the two-body velocity misses
   // the elements' own turning by up to a centimetre a second, enough to show against the positions).
   const state = withVelocity((t: number, pos: Vec3) => {
     const { el } = rowElements(row, ttCenturies(t));
     stateAtAnomaly(el, 1, solveKepler(el.M0, el.e), pos);
+    if (!corr) return;
+    const T = ttDays(t) - FIT_EPOCH_DAYS;
+    let dr = 0, dl = 0, db = 0;
+    for (const [P, rc, rs, lc, ls, bc, bs] of corr) {
+      const w = (2 * Math.PI * T) / P, c = Math.cos(w), s = Math.sin(w);
+      dr += rc * c + rs * s; dl += lc * c + ls * s; db += bc * c + bs * s;
+    }
+    const r = Math.hypot(pos.x, pos.y, pos.z);
+    const si = Math.sin(el.i), n = { x: Math.sin(el.lan) * si, y: -Math.cos(el.lan) * si, z: Math.cos(el.i) };
+    const u = { x: pos.x / r, y: pos.y / r, z: pos.z / r };
+    const tv = { x: n.y * u.z - n.z * u.y, y: n.z * u.x - n.x * u.z, z: n.x * u.y - n.y * u.x };
+    pos.x += r * (dr * u.x + dl * tv.x + db * n.x);
+    pos.y += r * (dr * u.y + dl * tv.y + db * n.y);
+    pos.z += r * (dr * u.z + dl * tv.z + db * n.z);
   }, 60);
   return {
     state,
@@ -79,6 +98,9 @@ export function jplPlanet(row: PlanetRow): Ephemeris {
   };
 }
 
+// PLANET_CORR.emb (22" -> 7") is fitted but not applied yet: moving the Earth by its few thousand km flips the
+// outcome of pairsafe.test.ts's Saturn-to-Earth pair flight (the pair autopilot is that sensitive to the start;
+// at T0 +/- a day or two it fails either way). Turn it on with the pair autopilot looked at.
 const emb = jplPlanet(JPL_TABLE1.emb);
 const mB = { x: 0, y: 0, z: 0 }, mBv = { x: 0, y: 0, z: 0 };
 
@@ -152,164 +174,106 @@ export function planeAxes(raDeg: number, decDeg: number): Mat3 {
   return mul3(EQ_TO_ECL, mul3(rotZ((raDeg + 90) * D), rotX((90 - decDeg) * D)));
 }
 
-// ------------------------------------------------------------------ Galilean moons
-
-// Lieske E5 (Meeus 1998 ch. 44, CHECK). t: days TT from JDE 2443000.5. Angles deg.
-const E5_EPOCH = 2443000.5 - 2451545.0; // days from J2000
-/** Jupiter's equatorial radius as the theory's unit, km: from the four mean distances 421,700, 671,034, 1,070,412 and 1,882,709 km (CHECK). */
-const E5_RADIUS = 71416;
-
-interface E5 { l: number[]; pi: number[]; om: number[]; psi: number; G: number; Gp: number; Pi: number; phi: number }
-function e5Args(t: number): E5 {
-  const l = [106.07719 + 203.48895579 * t, 175.73161 + 101.374724735 * t, 120.55883 + 50.317609207 * t, 84.44459 + 21.571071177 * t];
-  const pi = [97.0881 + 0.16138586 * t, 154.8663 + 0.04726307 * t, 188.184 + 0.00712734 * t, 335.2868 + 0.00184 * t];
-  const om = [312.3346 - 0.13279386 * t, 100.4411 - 0.03263064 * t, 119.1942 - 0.00717703 * t, 322.6186 - 0.00175934 * t];
-  const Gam = 0.33033 * Math.sin((163.679 + 0.0010512 * t) * D) + 0.03439 * Math.sin((34.486 - 0.0161731 * t) * D);
-  return {
-    l, pi, om,
-    psi: 316.5182 - 0.00000208 * t,
-    G: 30.23756 + 0.0830925701 * t + Gam,
-    Gp: 31.97853 + 0.0334597339 * t,
-    Pi: 13.469942,
-    phi: 199.6766 + 0.1737919 * t,
-  };
-}
-const sd = (x: number) => Math.sin(x * D), cd = (x: number) => Math.cos(x * D);
-
-/** Longitude (deg, from the B1950 equinox along the ecliptic to Jupiter's equator's node, then along the equator), latitude (rad) and radius (km) of moon k. */
-function e5Moon(k: number, t: number): { L: number; B: number; r: number; psi: number } {
-  const { l, pi, om, psi, G, Gp, Pi, phi } = e5Args(t);
-  const [l1, l2, l3, l4] = l, [p1, p2, p3, p4] = pi, [w1, w2, w3, w4] = om;
-  let S = 0, X = 0, Bs = 0, a = 0;
-  if (k === 0) {
-    S = 0.47259 * sd(2 * (l1 - l2)) - 0.03478 * sd(p3 - p4) + 0.01081 * sd(l2 - 2 * l3 + p3) + 0.00738 * sd(phi) + 0.00713 * sd(l2 - 2 * l3 + p2)
-      - 0.00674 * sd(p1 + p3 - 2 * Pi - 2 * G) + 0.00666 * sd(l2 - 2 * l3 + p4) + 0.00445 * sd(l1 - p3) - 0.00354 * sd(l1 - l2) + 0.00317 * sd(2 * psi - 2 * Pi);
-    a = 5.90569;
-    X = -0.0041339 * cd(2 * (l1 - l2)) - 0.0000387 * cd(l1 - p3) - 0.0000214 * cd(l1 - p4) + 0.000017 * cd(l1 - l2);
-  } else if (k === 1) {
-    S = 1.06476 * sd(2 * (l2 - l3)) + 0.04256 * sd(l1 - 2 * l2 + p3) + 0.03581 * sd(l2 - p3) + 0.02395 * sd(l1 - 2 * l2 + p4) + 0.01984 * sd(l2 - p4)
-      - 0.01778 * sd(phi) + 0.01654 * sd(l2 - p2) + 0.01334 * sd(l2 - 2 * l3 + p2) + 0.01294 * sd(p3 - p4) - 0.01142 * sd(l2 - l3) - 0.01057 * sd(G)
-      - 0.00775 * sd(2 * (psi - Pi)) + 0.00524 * sd(2 * (l1 - l2)) - 0.0046 * sd(l1 - l3) + 0.00316 * sd(psi - 2 * G + w3 - 2 * Pi);
-    a = 9.39657;
-    X = 0.0093848 * cd(l1 - l2) - 0.0003116 * cd(l2 - p3) - 0.0001744 * cd(l2 - p4) - 0.0001442 * cd(l2 - p2) + 0.0000553 * cd(l2 - l3) + 0.0000523 * cd(l1 - l3);
-  } else if (k === 2) {
-    S = 0.1649 * sd(l3 - p3) + 0.09081 * sd(l3 - p4) - 0.06907 * sd(l2 - l3) + 0.03784 * sd(p3 - p4) + 0.01846 * sd(2 * (l3 - l4)) - 0.0134 * sd(G)
-      - 0.01014 * sd(2 * (psi - Pi)) + 0.00704 * sd(l2 - 2 * l3 + p3) - 0.0062 * sd(l2 - 2 * l3 + p2) - 0.00541 * sd(l3 - l4) + 0.00381 * sd(l2 - 2 * l3 + p4)
-      + 0.00235 * sd(psi - w3) + 0.00198 * sd(psi - w4) + 0.00176 * sd(phi) + 0.0013 * sd(3 * (l3 - l4)) + 0.00125 * sd(l1 - l3) - 0.00119 * sd(5 * Gp - 2 * G + 52.225);
-    a = 14.98832;
-    X = -0.0014388 * cd(l3 - p3) - 0.0007919 * cd(l3 - p4) + 0.0006342 * cd(l2 - l3) - 0.0001761 * cd(2 * (l3 - l4)) + 0.0000294 * cd(l3 - l4);
-  } else {
-    S = 0.84287 * sd(l4 - p4) + 0.03431 * sd(p4 - p3) - 0.03305 * sd(2 * (psi - Pi)) - 0.03211 * sd(G) - 0.01862 * sd(l4 - p3) + 0.01186 * sd(psi - w4)
-      + 0.00623 * sd(l4 + p4 - 2 * G - 2 * Pi) + 0.00387 * sd(2 * (l4 - p4)) - 0.00284 * sd(5 * Gp - 2 * G + 52.225) - 0.00234 * sd(2 * (psi - p4))
-      - 0.00223 * sd(l3 - l4) - 0.00208 * sd(l4 - Pi) + 0.00178 * sd(psi + w4 - 2 * p4) + 0.00134 * sd(p4 - Pi) + 0.00125 * sd(2 * (l4 - G - Pi));
-    a = 26.36273;
-    X = -0.0073546 * cd(l4 - p4) + 0.0001621 * cd(l4 - p3) + 0.0000974 * cd(l3 - l4) - 0.0000543 * cd(l4 + p4 - 2 * Pi - 2 * G);
-  }
-  const L = l[k] + S;
-  if (k === 0) Bs = 0.0006393 * sd(L - w1) + 0.0001825 * sd(L - w2) + 0.0000329 * sd(L - w3) - 0.0000311 * sd(L - psi);
-  else if (k === 1) Bs = 0.0081004 * sd(L - w2) + 0.0004512 * sd(L - w3) - 0.0003284 * sd(L - psi) + 0.000116 * sd(L - w4);
-  else if (k === 2) Bs = 0.0032402 * sd(L - w3) - 0.0016911 * sd(L - psi) + 0.0006847 * sd(L - w4) - 0.0002797 * sd(L - w2);
-  else Bs = -0.0076579 * sd(L - psi) + 0.0044134 * sd(L - w4) - 0.0005112 * sd(L - w3) + 0.0000773 * sd(L + psi - 2 * Pi - 2 * G);
-  return { L, B: Math.atan(Bs), r: a * (1 + X) * E5_RADIUS * 1e3, psi };
-}
+// ------------------------------------------------------------------ moons
 
 /**
- * From Jupiter's equator to the game's frame (Meeus ch. 44): the theory's
- * axes have x at the node of Jupiter's equator on its orbit (longitude psi,
- * counted along the B1950 ecliptic to the orbit's node, then along the
- * orbit), the equator inclined I = 3.120262 deg to the orbit; the orbit's
- * node and inclination on the B1950 ecliptic are Meeus's ch. 31 elements of
- * date at B1950 (100.464441 + 1.0209550 T..., 1.303270 - 0.0054966 T...,
- * CHECK). Rz(node) Rx(incl) Rz(psi - node) Rx(I), then precessed from B1950.
+ * A moon's orbit fitted to JPL's own ephemeris (tools/astro/fitmoons.py: JPL
+ * Horizons vectors, 2024-2031 every 2 days, from JPL's satellite
+ * ephemerides mar099, jup365/jup347, sat441, ura184, nep098,
+ * plu060; generated into moonfits.ts). The form, the one fitmoons.py fits:
+ *
+ *   in the axes of a reference plane (pole: J2000 right ascension and
+ *   declination; x at its ascending node on the ICRF equator; the moon's
+ *   Laplace plane, or for Himalia and Nereid the ecliptic):
+ *     e-vector (e cos peri, e sin peri) turning at periRate, inclination
+ *     vector tan(i/2) (cos node, sin node) turning at nodeRate, mean
+ *     longitude lam + n T; each plus periodic terms (kind, period P days,
+ *     C cos(2 pi T / P) + S sin(2 pi T / P)): 'l' in the mean longitude
+ *     (deg), 'k' 'h' in the e-vector, 'q' 'p' in the inclination vector;
+ *     the Kepler ellipse of those, then 'a' terms scale the radius and 'b'
+ *     terms move it along the orbit's normal (times a).
+ *   T: days TT from the fit epoch.
+ *
+ * The periodic terms stand in for the resonances (Io-Europa-Ganymede,
+ * Mimas-Tethys, Enceladus-Dione, Titan-Hyperion), the neighbours' pulls
+ * (the Uranian moons) and the Sun's (Iapetus, Himalia, Nereid). Their
+ * periods are the true ones (fitmoons.py places a peak that the 2-day
+ * sampling folds onto a slower one at the moon's own frequency
+ * combination). Errors against JPL over 2024-2031: astrofixture.test.ts.
+ * Outside the fitted years the mean motions and rates carry on; terms of
+ * period longer than the span (Mimas's 70.8-year libration) are least sure.
  */
-const B1950 = (2433282.4235 - 2451545.0) / 36525;
-const JUP_ORBIT_B1950 = {
-  node: (100.464441 + 1.020955 * B1950 + 0.00040117 * B1950 ** 2) * D,
-  incl: (1.30327 - 0.0054966 * B1950 + 0.00000465 * B1950 ** 2) * D,
-};
-function jupiterEquatorToGame(psiDeg: number, IDeg: number): Mat3 {
-  const { node, incl } = JUP_ORBIT_B1950;
-  return mul3(eclipticDateToJ2000(B1950), mul3(rotZ(node), mul3(rotX(incl), mul3(rotZ(psiDeg * D - node), rotX(IDeg * D)))));
-}
-let jupRotDay = NaN, jupRot: Mat3 = [];
-
-function galileanPlace(k: number): (t: number, out: Vec3) => void {
-  return (t, out) => {
-    const d = ttDays(t), te = d - E5_EPOCH;
-    const m = e5Moon(k, te);
-    const u = (m.L - m.psi) * D, cb = Math.cos(m.B);
-    out.x = m.r * Math.cos(u) * cb; out.y = m.r * Math.sin(u) * cb; out.z = m.r * Math.sin(m.B);
-    // The frame moves by thousandths of a degree a century: remade once a game day.
-    const day = Math.floor(d);
-    if (day !== jupRotDay) { jupRotDay = day; jupRot = jupiterEquatorToGame(m.psi, 3.120262 + 0.0006 * ((day - B1950 * 36525) / 36525)); }
-    apply3(jupRot, out, out);
-  };
-}
-
-const E5_N = [203.48895579, 101.374724735, 50.317609207, 21.571071177];
-/** Mean eccentricities (forced for Io and Europa) and inclinations to Jupiter's equator, deg (CHECK: JPL/SSD mean elements). */
-const E5_E = [0.0041, 0.0094, 0.0013, 0.0074], E5_I = [0.036, 0.466, 0.177, 0.192];
-
-/** Io, Europa, Ganymede, Callisto (k = 0..3), jovicentric. */
-export function galileanEph(k: number): Ephemeris {
-  const state = withVelocity(galileanPlace(k), 20);
-  const n = (E5_N[k] * D) / DAYS;
-  return {
-    state,
-    // The theory's mean orbit: mean longitude, perijove and node on Jupiter's equator, the mean e and i.
-    mean: (t, mu) => {
-      const te = ttDays(t) - E5_EPOCH, g = e5Args(te), psi = g.psi;
-      const lan = (g.om[k] - psi) * D, peri = (g.pi[k] - psi) * D, lam = (g.l[k] - psi) * D;
-      const local: Elements = { a: Math.cbrt(mu / (n * n)), e: E5_E[k], i: E5_I[k] * D, lan, argp: peri - lan, M0: wrapPi(lam - peri), epoch: t };
-      const d = ttDays(t);
-      return elementsInFrame(jupiterEquatorToGame(psi, 3.120262 + 0.0006 * ((d - B1950 * 36525) / 36525)), local);
-    },
-    refresh: 0.5 * DAYS,
-  };
-}
-
-// ------------------------------------------------------------------ other moons
-
-/**
- * A moon on mean elements about its Laplace plane, with the node regressing
- * and the periapsis advancing at the first-order rate from the planet's J2:
- * k = 3/2 n J2 (R/a)^2 (both, opposite ways). Its mean longitude runs at the
- * observed rate n, so the J2 rate does not touch where along the orbit it is.
- */
-export interface SatMean {
-  /** km */ a: number; e: number;
-  /** Argument of periapsis, mean anomaly, inclination, node (deg) at J2000 (TDB), in the Laplace plane counted from its node on the ICRF equator. */
-  w: number; M: number; i: number; node: number;
-  /** Mean motion (of the mean longitude), deg/day. */
-  n: number;
-  /** The Laplace plane's pole, J2000 RA and Dec (deg). */
+export interface SatFit {
+  /** Semi-major axis (mean distance), km. */
+  a: number;
+  e: number;
+  /** Longitude of periapsis (node + argument), inclination, node, mean longitude, all deg at the epoch in the plane's axes. */
+  peri: number; i: number; node: number; lam: number;
+  /** Mean motion and the turning of the periapsis and node, deg/day. */
+  n: number; periRate: number; nodeRate: number;
+  /** The reference plane's pole, J2000 RA and Dec, deg. */
   pole: [number, number];
-  /** The planet's J2 and the radius it is given for, m. Absent: no precession. */
-  j2?: [number, number];
+  terms?: [string, number, number, number][];
 }
 
-export function satEph(s: SatMean): Ephemeris {
+/** The fits' epoch: JD 2461589.0 TT (2027-07-02 12:00 TT), in days from J2000.0. */
+export const FIT_EPOCH_DAYS = 2461589.0 - 2451545.0;
+
+interface SatLocal { k: number; h: number; q: number; p: number; lam: number; rad: number; lat: number }
+
+function satLocal(s: SatFit, T: number, withTerms: boolean, out: SatLocal): SatLocal {
+  const e = s.e, peri = s.peri * D + s.periRate * D * T;
+  const ti = Math.tan((s.i * D) / 2), node = s.node * D + s.nodeRate * D * T;
+  out.k = e * Math.cos(peri); out.h = e * Math.sin(peri);
+  out.q = ti * Math.cos(node); out.p = ti * Math.sin(node);
+  out.lam = (s.lam + s.n * T) * D; out.rad = 0; out.lat = 0;
+  if (withTerms && s.terms) for (const [what, P, C, S] of s.terms) {
+    const w = (2 * Math.PI * T) / P, v = C * Math.cos(w) + S * Math.sin(w);
+    switch (what) {
+      case 'l': out.lam += v * D; break;
+      case 'k': out.k += v; break;
+      case 'h': out.h += v; break;
+      case 'q': out.q += v; break;
+      case 'p': out.p += v; break;
+      case 'a': out.rad += v; break;
+      case 'b': out.lat += v; break;
+    }
+  }
+  return out;
+}
+
+/** Elements (in the plane's axes) of a SatLocal; a in m. */
+function localElements(l: SatLocal, aM: number, epoch: number): Elements {
+  const e = Math.min(Math.hypot(l.k, l.h), 0.99), peri = Math.atan2(l.h, l.k);
+  const i = 2 * Math.atan(Math.hypot(l.q, l.p)), node = Math.atan2(l.p, l.q);
+  return { a: aM, e, i, lan: node, argp: peri - node, M0: wrapPi(l.lam - peri), epoch };
+}
+
+/** A moon on its fitted orbit (relative to its planet, m and m/s). */
+export function satEph(s: SatFit): Ephemeris {
   const P = planeAxes(s.pole[0], s.pole[1]);
   const n = (s.n * D) / DAYS;
-  const k = s.j2 ? 1.5 * n * s.j2[0] * (s.j2[1] / (s.a * 1e3)) ** 2 : 0; // rad/s
-  const lam0 = (s.node + s.w + s.M) * D, peri0 = (s.node + s.w) * D;
-  const muEff = n * n * (s.a * 1e3) ** 3;
-  const local = (t: number): Elements => {
-    const T = ttDays(t) * DAYS;
-    const node = s.node * D - k * T, peri = peri0 + k * T, lam = lam0 + n * T;
-    return { a: s.a * 1e3, e: s.e, i: s.i * D, lan: node, argp: peri - node, M0: wrapPi(lam - peri), epoch: 0 };
+  const L: SatLocal = { k: 0, h: 0, q: 0, p: 0, lam: 0, rad: 0, lat: 0 };
+  const tmp = { x: 0, y: 0, z: 0 };
+  const place = (t: number, out: Vec3) => {
+    satLocal(s, ttDays(t) - FIT_EPOCH_DAYS, true, L);
+    const el = localElements(L, s.a * 1e3, 0);
+    stateAtAnomaly(el, 1, solveKepler(el.M0, el.e), tmp);
+    if (L.rad || L.lat) {
+      // Along the normal: Rz(node) Rx(i) z = (sin node sin i, -cos node sin i, cos i).
+      const f = 1 + L.rad, b = L.lat * s.a * 1e3, si = Math.sin(el.i);
+      tmp.x = tmp.x * f + b * Math.sin(el.lan) * si;
+      tmp.y = tmp.y * f - b * Math.cos(el.lan) * si;
+      tmp.z = tmp.z * f + b * Math.cos(el.i);
+    }
+    apply3(P, tmp, out);
   };
-  const tmp = { x: 0, y: 0, z: 0 }, tmv = { x: 0, y: 0, z: 0 };
-  const state = (t: number, pos: Vec3, vel?: Vec3) => {
-    const el = local(t);
-    stateAtAnomaly(el, muEff, solveKepler(el.M0, el.e), tmp, vel ? tmv : undefined);
-    apply3(P, tmp, pos);
-    if (vel) apply3(P, tmv, vel);
-  };
+  const L0: SatLocal = { ...L };
   return {
-    state,
-    // Its mean orbit at t, with the semi-major axis that gives n under mu (what Kepler code expects).
-    mean: (t, mu) => elementsInFrame(P, { ...local(t), a: Math.cbrt(mu / (n * n)), epoch: t }),
+    // Velocity by a centred difference over 20 s: the periodic terms move it too.
+    state: withVelocity(place, 20),
+    // Its mean orbit at t (no periodic terms), with the semi-major axis that gives n under mu (what Kepler code expects).
+    mean: (t, mu) => elementsInFrame(P, localElements(satLocal(s, ttDays(t) - FIT_EPOCH_DAYS, false, L0), Math.cbrt(mu / (n * n)), t)),
     refresh: Math.max(0.25 * DAYS, Math.min(30 * DAYS, (2 * Math.PI / n) / 4)),
   };
 }
@@ -330,16 +294,25 @@ export function withEph(el: Elements, eph: Ephemeris): Elements {
 
 /**
  * A moon too small to be orbited (no sphere of influence: Phobos, Deimos,
- * Amalthea, Mimas) on a plain Kepler ellipse from its mean elements, with the
- * semi-major axis that gives its observed mean motion under point-mass
- * gravity (as ships feel it), and no turning of node or apse: a ship holding
- * station beside it rides a plain ellipse and must stay with it. Costs the
- * position up to about e a + i a (Phobos ~300 km, Mimas ~8,000 km) as the
- * real node and apse turn.
+ * Amalthea, Mimas) on a plain Kepler ellipse: its fitted orbit as it is at the
+ * fit epoch (2027-07-02), periodic terms in longitude included there, with
+ * the semi-major axis that gives that mean motion under point-mass gravity
+ * (as ships feel it), and no turning of node or apse: a ship holding station
+ * beside it rides a plain ellipse and must stay with it. Exact at the epoch;
+ * away from it the real node and apse turn (Phobos's in about 2.3 years:
+ * up to ~600 km off by mid-2026 or mid-2028), and Mimas's 70.8-year
+ * libration bends its longitude (thousands of km within a few years).
+ * astrocompare.test.ts prints the figures.
  */
-export function satKepler(s: SatMean, orbitMu: number): Elements {
-  const n = (s.n * D) / DAYS, a = Math.cbrt(orbitMu / (n * n)) / 1e3;
-  const p = { x: 0, y: 0, z: 0 }, v = { x: 0, y: 0, z: 0 };
-  satEph({ ...s, a, j2: undefined }).state(0, p, v);
-  return elementsFromState(p, v, orbitMu, 0); // (the state at game time 0: satEph turns it into TT itself)
+export function satKepler(s: SatFit, orbitMu: number): Elements {
+  // The slow terms (periods over 20 orbits: Mimas's libration) as they are at the epoch, in value and slope; the
+  // quick ones average out.
+  const slow = (s.terms ?? []).filter(([, P]) => Math.abs(P) > (20 * 360) / s.n);
+  const L: SatLocal = { k: 0, h: 0, q: 0, p: 0, lam: 0, rad: 0, lat: 0 };
+  satLocal({ ...s, terms: slow }, 0, true, L);
+  let ndeg = s.n;
+  for (const [what, P, , S] of slow) if (what === 'l') ndeg += (S * 2 * Math.PI) / P;
+  const n = (ndeg * D) / DAYS;
+  const el = localElements(L, Math.cbrt(orbitMu / (n * n)), gameTimeOfTT(2451545.0 + FIT_EPOCH_DAYS));
+  return elementsInFrame(planeAxes(s.pole[0], s.pole[1]), el);
 }

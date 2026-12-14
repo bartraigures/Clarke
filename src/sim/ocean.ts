@@ -65,7 +65,7 @@ export const RULE = {
    * and dissipates more the thicker it is). Calibrated so that Europa's shell
    * comes out at 20 km (oceanRule on Sol's Europa: ocean.test.ts).
    */
-  tidal: 0.1111, // (recalibrated 2026-12-13: Europa now has its real mean e, 0.0094, from the E5 theory; was 0.009)
+  tidal: 0.1132, // (recalibrated 2026-12-14: Europa's mean e from the orbit fitted to JPL, 0.0093; was 0.1111 with E5's 0.0094)
   /** No ocean where the surface is at or above this, K (no shell). */
   Tmelt: 273,
   /** A thin spot (as at Enceladus's south pole) where tides make at least this share of the heat: shellMin = h * thinFrac over `thinRadius` R of arc. */

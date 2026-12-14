@@ -20,7 +20,7 @@
 // announced to the end of 2026; the CGPM decided in 2022 to let UTC and UT1
 // drift further apart by 2035).
 
-/** TAI - UTC, s, from each date (game seconds since J2000 UTC). CHECK: IERS Bulletin C (leap second history). */
+/** TAI - UTC, s, from each date (game seconds since J2000 UTC). Checked 2026-12-14 against IERS Leap_Second.dat (Bulletin C 72, July 2026: no new leap second; file valid to 2027-06-28). */
 const LEAPS: [number, number][] = [
   [1972, 1, 10], [1972, 7, 11], [1973, 1, 12], [1974, 1, 13], [1975, 1, 14], [1976, 1, 15], [1977, 1, 16],
   [1978, 1, 17], [1979, 1, 18], [1980, 1, 19], [1981, 7, 20], [1982, 7, 21], [1983, 7, 22], [1985, 7, 23],
@@ -59,6 +59,14 @@ export const ttCenturies = (t: number): number => ttSeconds(t) / 3155760000;
 
 /** Days of UT1 (taken as UTC) since JD 2451545.0 UT1, for the Earth's turning. */
 export const ut1Days = (t: number): number => t / 86400;
+
+/** Game time of a Julian date in TT (the inverse of ttSeconds). */
+export function gameTimeOfTT(jd: number): number {
+  const s = (jd - 2451545.0) * 86400;
+  let t = s - 69.184;
+  for (let k = 0; k < 3; k++) t = s - ttMinusUtc(t);
+  return t;
+}
 
 /** Julian date (UTC) of a game time. */
 export const julianDateUtc = (t: number): number => 2451545.0 + t / 86400;

@@ -7,7 +7,6 @@ import { utc, ttMinusUtc } from './timescale';
 import { gmst } from './astro';
 import { moonSpherical } from './lunar';
 import { bodyFrame, fixedDir, fromFixedAxes } from './surface';
-import { galileanEph } from './ephemeris';
 import type { Vec3 } from './kepler';
 
 const sys = new System(SOL);
@@ -207,7 +206,7 @@ describe('the Galilean moons', () => {
   it("keep the Laplace resonance: Io - 3 Europa + 2 Ganymede = 180 deg (mean longitudes; true ones swing a few deg)", () => {
     const t = utc(2026, 12, 13), J = sys.get('jupiter');
     sys.update(t);
-    const L = [0, 1, 2].map((k) => { const p = { x: 0, y: 0, z: 0 }; galileanEph(k).state(t, p); return lon(p); });
+    const L = ['io', 'europa', 'ganymede'].map((id) => lon(sys.get(id).relPos));
     expect(Math.abs(wrap(L[0] - 3 * L[1] + 2 * L[2] - Math.PI)) / D).toBeLessThan(5);
     expect(J.children.some((c) => c.def.id === 'io')).toBe(true);
   });

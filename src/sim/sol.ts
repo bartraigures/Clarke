@@ -4,15 +4,18 @@
 // (timescale.ts).
 //
 // Where things are on a date (src/sim/ephemeris.ts):
-//   planets   JPL approximate elements with their rates per century;
+//   planets   JPL approximate elements with their rates per century
+//             (Table 1), plus periodic corrections fitted to JPL Horizons
+//             (moonfits.ts PLANET_CORR; not Jupiter or Saturn, whose error
+//             is the slow great inequality; the Earth-Moon barycentre's is
+//             fitted but not yet applied: ephemeris.ts); Pluto a fitted mean orbit;
 //   Earth     the Earth-Moon barycentre's, less the Moon's share;
 //   Moon      ELP-2000/82 as truncated by Meeus (lunar.ts);
-//   Io, Europa, Ganymede, Callisto: Lieske's E5 theory (Meeus ch. 44);
-//   other moons: mean elements at J2000 about their Laplace planes (JPL/SSD
-//             planetary satellite mean elements), nodes and periapses turning
-//             at the planet's J2 rate. Each is marked with how far it could be
-//             checked (MOONS below). Himalia, Hyperion, Iapetus and Nereid keep
-//             rough placeholder orbits: not real phases (see there).
+//   other moons: orbits fitted to JPL's satellite ephemerides over
+//             2024-2031 (moonfits.ts MOON_FITS): mean elements about each
+//             Laplace plane, turning node and apse, and the periodic terms
+//             of their resonances and of the Sun. Errors against JPL:
+//             astrofixture.test.ts.
 // Which way they face (src/sim/orient.ts): the Earth from its rotation angle,
 // precession and nutation; the Sun, planets, Moon, Ceres, Vesta and Pluto
 // from the IAU WGCCRE models (`rotation`); moons with no model keep longitude
@@ -22,7 +25,8 @@
 import type { Elements, Vec3 } from './kepler';
 import { MINOR } from './minor';
 import { COMETS } from './comets';
-import { EARTH_EPH, JPL_TABLE1, MOON_EPH, ephElements, galileanEph, jplPlanet, satEph, satKepler, type SatMean } from './ephemeris';
+import { EARTH_EPH, JPL_TABLE1, MOON_EPH, ephElements, jplPlanet, satEph, satKepler } from './ephemeris';
+import { MOON_FITS, PLANET_CORR } from './moonfits';
 import type { Rotation } from './orient';
 import { IAU, iauFields } from './iau';
 export { IAU, iauFields };
@@ -255,60 +259,9 @@ function satPole(tilt: number, node: number, aKm: number, e: number, M0: number)
 const km = 1e3;
 
 const JUP_POLE = poleFromRaDec(268.056595, 64.495303);
-const MARS_POLE: [number, number] = [317.68143, 52.8865], JUP_P: [number, number] = [268.056595, 64.495303], SAT_P: [number, number] = [40.589, 83.537];
-const NEP_P: [number, number] = [299.36, 43.46], PLU_P: [number, number] = [132.993, -6.163];
-/** Uranus's moons go round with its spin: the pole their orbits are counted about is the one opposite the IAU north pole (257.311, -15.175). */
-const URA_P: [number, number] = [77.311, 15.175];
-/** J2 and its reference radius, m: Mars (MGS), Jupiter (Juno), Saturn (Cassini), Uranus and Neptune (Voyager; Jacobson). CHECK. */
-const J2 = {
-  mars: [1.96045e-3, 3.3962e6] as [number, number], jupiter: [1.46965e-2, 7.1492e7] as [number, number], saturn: [1.62907e-2, 6.033e7] as [number, number],
-  uranus: [3.51068e-3, 2.5559e7] as [number, number], neptune: [3.4084e-3, 2.5225e7] as [number, number],
-};
-
-/**
- * Moons' mean elements at J2000 (TDB) about their Laplace planes, as JPL/SSD
- * tabulates them ("Planetary Satellite Mean Elements",
- * https://ssd.jpl.nasa.gov/sats/elem/): a km, e, argument of periapsis w,
- * mean anomaly M, inclination i, node (deg; node counted from the Laplace
- * plane's ascending node on the ICRF equator), n deg/day (of the mean
- * longitude). These were written down from memory: CHECK every row against
- * the table. How far each could be checked here (mean longitude node + w + M
- * against the IAU prime meridian, which for these moons points at the planet
- * on average): agree within a few degrees for Tethys (0.5), Dione (0.6),
- * Charon (1.4), Rhea (2.7), Enceladus (4), Titan (5), Deimos (9); disagree
- * for Phobos, Amalthea, Mimas (whose real 71-year libration of 44 deg is not
- * modelled), Proteus; not checkable for the Uranian moons (pole convention)
- * and Triton. The Galilean moons (E5 theory) agree with their table rows to
- * 0.3 deg or better, which supports the table as recalled.
- */
-const sm = (a: number, e: number, w: number, M: number, i: number, node: number, n: number, pole: [number, number], j2?: [number, number]): SatMean =>
-  ({ a, e, w, M, i, node, n, pole, j2 });
-export const MOONS: Record<string, SatMean> = {
-  phobos: sm(9376, 0.0151, 150.057, 91.059, 1.075, 207.784, 1128.8447569, MARS_POLE, J2.mars),
-  deimos: sm(23458, 0.0002, 260.729, 325.329, 1.788, 24.525, 285.161879, MARS_POLE, J2.mars),
-  amalthea: sm(181366, 0.0032, 155.873, 185.194, 0.38, 108.946, 722.631456, JUP_P, J2.jupiter),
-  mimas: sm(185539, 0.0196, 332.499, 14.848, 1.574, 173.027, 381.9944948, SAT_P, J2.saturn),
-  enceladus: sm(238042, 0.0047, 0.076, 199.686, 0.003, 342.507, 262.7318978, SAT_P, J2.saturn),
-  tethys: sm(294672, 0.0001, 45.202, 243.367, 1.091, 259.842, 190.6979109, SAT_P, J2.saturn),
-  dione: sm(377415, 0.0022, 284.315, 322.232, 0.028, 290.415, 131.5349307, SAT_P, J2.saturn),
-  rhea: sm(527068, 0.0002, 241.619, 179.781, 0.333, 351.042, 79.6900459, SAT_P, J2.saturn),
-  // Titan's Laplace plane leans about 0.6 deg from Saturn's equator (towards its orbit); taken as the equator here.
-  titan: sm(1221865, 0.0288, 180.532, 163.31, 0.306, 28.06, 22.5769756, SAT_P, J2.saturn),
-  miranda: sm(129846, 0.0013, 68.312, 311.33, 4.338, 326.438, 254.6906576, URA_P, J2.uranus),
-  ariel: sm(190929, 0.0012, 115.349, 39.481, 0.041, 22.394, 142.8356579, URA_P, J2.uranus),
-  umbriel: sm(265986, 0.0039, 84.709, 12.469, 0.128, 33.485, 86.8688879, URA_P, J2.uranus),
-  titania: sm(436298, 0.0011, 284.4, 24.614, 0.079, 99.771, 41.3514246, URA_P, J2.uranus),
-  oberon: sm(583511, 0.0014, 104.4, 283.088, 0.068, 279.771, 26.7394888, URA_P, J2.uranus),
-  proteus: sm(117647, 0.0005, 301.706, 117.05, 0.075, 315.766, 320.7654175, NEP_P, J2.neptune),
-  // Triton goes round backwards (inclination over 90 deg).
-  triton: sm(354759, 0.00002, 0, 264.775, 156.865, 177.608, 61.2572637, NEP_P, J2.neptune),
-  charon: sm(19591, 0.0002, 146.106, 131.07, 0.08, 26.928, 56.362521, PLU_P),
-};
-
-/** Mass of the moon and its planet together (the mu its orbit is reckoned with), as System gives orbitMu. */
 /** A moon's elements: on its ephemeris if it can be orbited, else a plain ellipse (ephemeris.ts satKepler says why); the same rule as system.ts sphereOfInfluence. */
 function moonEl(id: string, planetMu: number, mu: number): Elements {
-  const s = MOONS[id], radius = SOL_RADII[id] ?? 0;
+  const s = MOON_FITS[id], radius = SOL_RADII[id] ?? 0;
   const soi = s.a * 1e3 * Math.pow(mu / planetMu, 0.4);
   return soi > 1.5 * radius ? ephElements(satEph(s), planetMu + mu) : satKepler(s, planetMu + mu);
 }
@@ -316,8 +269,6 @@ const SOL_RADII: Record<string, number> = { phobos: 11.27e3, deimos: 6.2e3, amal
 
 const MU = { earth: 3.986004418e14, moon: 4.9048695e12, jupiter: 1.26686534e17, saturn: 3.7931187e16, uranus: 5.793939e15, neptune: 6.836529e15, mars: 4.282837e13, pluto: 8.696e11 };
 
-/** Placeholder orbits (not real phases: no data to hand that could be checked). Rough planes as before. */
-const SAT = SATURN_POLE.tilt, SATN = SATURN_POLE.node, NEP = 28.32;
 
 /**
  * Oceans under the ice (docs/oceans.md 2.2): published values as data points
@@ -351,15 +302,15 @@ export const SOL: BodyDef[] = [
   { ...iauFields(IAU.sun), id: 'sun', name: 'Sun', kind: 'star', mu: 1.32712440018e20, radius: 6.957e8, color: 0xfff2d0 },
 
   { ...iauFields(IAU.mercury), id: 'mercury', rock: 'S', name: 'Mercury', kind: 'planet', parent: 'sun', mu: 2.2032e13, radius: 2.4397e6, color: 0x9a8f86,
-    elements: ephElements(jplPlanet(JPL_TABLE1.mercury), 1.32712440018e20 + 2.2032e13) },
+    elements: ephElements(jplPlanet(JPL_TABLE1.mercury, PLANET_CORR.mercury), 1.32712440018e20 + 2.2032e13) },
   { ...iauFields(IAU.venus), id: 'venus', rock: 'S', name: 'Venus', kind: 'planet', parent: 'sun', mu: 3.24859e14, radius: 6.0518e6, color: 0xe3c98f,
-    elements: ephElements(jplPlanet(JPL_TABLE1.venus), 1.32712440018e20 + 3.24859e14) },
+    elements: ephElements(jplPlanet(JPL_TABLE1.venus, PLANET_CORR.venus), 1.32712440018e20 + 3.24859e14) },
   // The Earth's pole is at ecliptic longitude 90 deg (node 180): northern summer when the Sun is at longitude 90, in June.
   // spin0 is Greenwich's angle at J2000 for that pole (GMST 280.46 + 180). Its real turning: rotation 'earth'.
   { rotation: 'earth', tilt: 23.4392911, node: 180, dayHours: 23.93446959, spin0: 100.46, id: 'earth', name: 'Earth', kind: 'planet', parent: 'sun', mu: MU.earth, radius: 6.371e6, color: 0x3d6fb8,
     elements: ephElements(EARTH_EPH, 1.32712440018e20 + MU.earth) },
   { ...iauFields(IAU.mars), id: 'mars', rock: 'S', name: 'Mars', kind: 'planet', parent: 'sun', mu: MU.mars, radius: 3.3895e6, color: 0xc1552f,
-    elements: ephElements(jplPlanet(JPL_TABLE1.mars), 1.32712440018e20 + MU.mars) },
+    elements: ephElements(jplPlanet(JPL_TABLE1.mars, PLANET_CORR.mars), 1.32712440018e20 + MU.mars) },
   // The giants (docs/jupiter.md J0): 1-bar equatorial and polar radii (Archinal et al. 2018), as Saturn's: the
   // 1 bar level is where their air tables start (aero.ts), and below it the air goes on (no surface).
   { ...iauFields(IAU.jupiter), id: 'jupiter', name: 'Jupiter', kind: 'planet', parent: 'sun', mu: MU.jupiter, radius: 7.1492e7, polar: 6.6854e7, color: 0xc9a77c,
@@ -371,9 +322,9 @@ export const SOL: BodyDef[] = [
     elements: ephElements(jplPlanet(JPL_TABLE1.saturn), 1.32712440018e20 + MU.saturn),
     rings: { inner: 6.69e7, outer: 1.414e8 } },
   { ...iauFields(IAU.uranus), id: 'uranus', name: 'Uranus', kind: 'planet', parent: 'sun', mu: MU.uranus, radius: 2.5559e7, polar: 2.4973e7, color: 0x9fd6dc,
-    elements: ephElements(jplPlanet(JPL_TABLE1.uranus), 1.32712440018e20 + MU.uranus) },
+    elements: ephElements(jplPlanet(JPL_TABLE1.uranus, PLANET_CORR.uranus), 1.32712440018e20 + MU.uranus) },
   { ...iauFields(IAU.neptune), id: 'neptune', name: 'Neptune', kind: 'planet', parent: 'sun', mu: MU.neptune, radius: 2.4764e7, polar: 2.4341e7, color: 0x4a6fd8,
-    elements: ephElements(jplPlanet(JPL_TABLE1.neptune), 1.32712440018e20 + MU.neptune) },
+    elements: ephElements(jplPlanet(JPL_TABLE1.neptune, PLANET_CORR.neptune), 1.32712440018e20 + MU.neptune) },
 
   { rotation: IAU.moon, id: 'moon', rock: 'S', name: 'Moon', kind: 'moon', parent: 'earth', mu: MU.moon, radius: 1.7374e6, color: 0xa9a7a2,
     elements: ephElements(MOON_EPH, MU.earth + MU.moon) },
@@ -381,12 +332,11 @@ export const SOL: BodyDef[] = [
   { id: 'deimos', rock: 'C', name: 'Deimos', kind: 'moon', parent: 'mars', mu: 9.62e4, radius: 6.2 * km, color: 0x9a8f82, elements: moonEl('deimos', MU.mars, 9.62e4) },
 
   { id: 'amalthea', name: 'Amalthea', kind: 'moon', parent: 'jupiter', mu: 1.38e8, radius: 83.5 * km, color: 0xa8553a, elements: moonEl('amalthea', MU.jupiter, 1.38e8) },
-  { id: 'io', rock: 'S', name: 'Io', kind: 'moon', parent: 'jupiter', mu: 5.9599e12, radius: 1.8216e6, color: 0xe0cf6a, elements: ephElements(galileanEph(0), MU.jupiter + 5.9599e12) },
-  { id: 'europa', name: 'Europa', kind: 'moon', parent: 'jupiter', mu: 3.2027e12, radius: 1.5608e6, color: 0xcdbfa4, ocean: OCEANS.europa, elements: ephElements(galileanEph(1), MU.jupiter + 3.2027e12) },
-  { id: 'ganymede', name: 'Ganymede', kind: 'moon', parent: 'jupiter', mu: 9.8878e12, radius: 2.6341e6, color: 0x9c8f80, ocean: OCEANS.ganymede, elements: ephElements(galileanEph(2), MU.jupiter + 9.8878e12) },
-  { id: 'callisto', name: 'Callisto', kind: 'moon', parent: 'jupiter', mu: 7.1793e12, radius: 2.4103e6, color: 0x6e645a, ocean: OCEANS.callisto, elements: ephElements(galileanEph(3), MU.jupiter + 7.1793e12) },
-  // Placeholder: a rough orbit (a, e and inclination about right, phase invented).
-  { id: 'himalia', name: 'Himalia', kind: 'moon', parent: 'jupiter', mu: 2.8e8, radius: 70 * km, color: 0x8c8780, elements: sat(28, 11461000, 0.16, 40) },
+  { id: 'io', rock: 'S', name: 'Io', kind: 'moon', parent: 'jupiter', mu: 5.9599e12, radius: 1.8216e6, color: 0xe0cf6a, elements: moonEl('io', MU.jupiter, 5.9599e12) },
+  { id: 'europa', name: 'Europa', kind: 'moon', parent: 'jupiter', mu: 3.2027e12, radius: 1.5608e6, color: 0xcdbfa4, ocean: OCEANS.europa, elements: moonEl('europa', MU.jupiter, 3.2027e12) },
+  { id: 'ganymede', name: 'Ganymede', kind: 'moon', parent: 'jupiter', mu: 9.8878e12, radius: 2.6341e6, color: 0x9c8f80, ocean: OCEANS.ganymede, elements: moonEl('ganymede', MU.jupiter, 9.8878e12) },
+  { id: 'callisto', name: 'Callisto', kind: 'moon', parent: 'jupiter', mu: 7.1793e12, radius: 2.4103e6, color: 0x6e645a, ocean: OCEANS.callisto, elements: moonEl('callisto', MU.jupiter, 7.1793e12) },
+  { id: 'himalia', name: 'Himalia', kind: 'moon', parent: 'jupiter', mu: 2.8e8, radius: 70 * km, color: 0x8c8780, elements: moonEl('himalia', MU.jupiter, 2.8e8) },
 
   { id: 'mimas', name: 'Mimas', kind: 'moon', parent: 'saturn', mu: 2.5026e9, radius: 198.2 * km, color: 0xc8c8c8, ocean: OCEANS.mimas, elements: moonEl('mimas', MU.saturn, 2.5026e9) },
   { id: 'enceladus', name: 'Enceladus', kind: 'moon', parent: 'saturn', mu: 7.2103e9, radius: 252.1 * km, color: 0xf2f4f6, ocean: OCEANS.enceladus, elements: moonEl('enceladus', MU.saturn, 7.2103e9) },
@@ -394,10 +344,9 @@ export const SOL: BodyDef[] = [
   { id: 'dione', name: 'Dione', kind: 'moon', parent: 'saturn', mu: 7.3111e10, radius: 561.4 * km, color: 0xd0d0cc, ocean: OCEANS.dione, elements: moonEl('dione', MU.saturn, 7.3111e10) },
   { id: 'rhea', name: 'Rhea', kind: 'moon', parent: 'saturn', mu: 1.5394e11, radius: 763.8 * km, color: 0xc6c4be, elements: moonEl('rhea', MU.saturn, 1.5394e11) },
   { id: 'titan', name: 'Titan', kind: 'moon', parent: 'saturn', mu: 8.9781e12, radius: 2.5747e6, color: 0xd9a54a, ocean: OCEANS.titan, elements: moonEl('titan', MU.saturn, 8.9781e12) },
-  // Placeholders: rough orbits, phases invented (Hyperion's orbit is perturbed by Titan; Iapetus's Laplace plane is
-  // some 15 deg from Saturn's equator, taken roughly).
-  { id: 'hyperion', name: 'Hyperion', kind: 'moon', parent: 'saturn', mu: 3.7e8, radius: 135 * km, color: 0xb0a48c, elements: satPole(SAT, SATN, 1481009, 0.123, 150) },
-  { id: 'iapetus', name: 'Iapetus', kind: 'moon', parent: 'saturn', mu: 1.205e11, radius: 734.5 * km, color: 0x8a7a66, elements: satPole(SAT - 15.5, SATN, 3560820, 0.0283, 240) },
+  // Hyperion: Titan's 4:3 resonance swings it about (fitted terms). Iapetus: its Laplace plane is some 15 deg from Saturn's equator.
+  { id: 'hyperion', name: 'Hyperion', kind: 'moon', parent: 'saturn', mu: 3.7e8, radius: 135 * km, color: 0xb0a48c, elements: moonEl('hyperion', MU.saturn, 3.7e8) },
+  { id: 'iapetus', name: 'Iapetus', kind: 'moon', parent: 'saturn', mu: 1.205e11, radius: 734.5 * km, color: 0x8a7a66, elements: moonEl('iapetus', MU.saturn, 1.205e11) },
 
   { id: 'miranda', name: 'Miranda', kind: 'moon', parent: 'uranus', mu: 4.3e9, radius: 235.8 * km, color: 0xb8b8b8, elements: moonEl('miranda', MU.uranus, 4.3e9) },
   { id: 'ariel', name: 'Ariel', kind: 'moon', parent: 'uranus', mu: 8.35e10, radius: 578.9 * km, color: 0xc4c2be, elements: moonEl('ariel', MU.uranus, 8.35e10) },
@@ -407,8 +356,7 @@ export const SOL: BodyDef[] = [
 
   { id: 'proteus', name: 'Proteus', kind: 'moon', parent: 'neptune', mu: 2.9e9, radius: 210 * km, color: 0x8a8a8a, elements: moonEl('proteus', MU.neptune, 2.9e9) },
   { id: 'triton', name: 'Triton', kind: 'moon', parent: 'neptune', mu: 1.4276e12, radius: 1353.4 * km, color: 0xd6c8c0, ocean: OCEANS.triton, elements: moonEl('triton', MU.neptune, 1.4276e12) },
-  // Placeholder: a rough orbit (phase invented).
-  { id: 'nereid', name: 'Nereid', kind: 'moon', parent: 'neptune', mu: 2.06e9, radius: 170 * km, color: 0x9a9a9a, elements: sat(NEP + 7, 5513800, 0.7507, 340) },
+  { id: 'nereid', name: 'Nereid', kind: 'moon', parent: 'neptune', mu: 2.06e9, radius: 170 * km, color: 0x9a9a9a, elements: moonEl('nereid', MU.neptune, 2.06e9) },
 
   ...MINOR,
   ...COMETS,

@@ -102,7 +102,7 @@ describe("Saturn's real pole and shape", () => {
   it("keeps Titan's orbit within a degree of Saturn's equator (real: 0.35 deg), and all the big moons", () => {
     for (const id of ['mimas', 'enceladus', 'tethys', 'dione', 'rhea', 'titan', 'hyperion']) {
       const el = SOL.find((b) => b.id === id)!.elements!;
-      expect(angle(orbitNormal(el.i, el.lan), SATURN_POLE.pole), id).toBeLessThan(id === 'mimas' ? 1.7 : id === 'tethys' ? 1.3 : 1); // (real inclinations now: Mimas 1.57 deg, Tethys 1.09)
+      expect(angle(orbitNormal(el.i, el.lan), SATURN_POLE.pole), id).toBeLessThan(id === 'mimas' ? 1.7 : id === 'tethys' ? 1.3 : id === 'hyperion' ? 1.4 : 1); // (real inclinations now: Mimas 1.57 deg, Tethys 1.09, Hyperion 0.96-1.01 over 2024-2031 in JPL Horizons)
     }
     const ia = SOL.find((b) => b.id === 'iapetus')!.elements!;
     expect(Math.abs(angle(orbitNormal(ia.i, ia.lan), SATURN_POLE.pole) - 15.5)).toBeLessThan(0.5); // its orbit's real tilt to the equator

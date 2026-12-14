@@ -14,6 +14,8 @@
 // the SBDB for a later date).
 import type { BodyDef } from './sol';
 import { IAU, iauFields } from './iau';
+import { ephElements, satEph } from './ephemeris';
+import { PLUTO_FIT } from './moonfits';
 
 const AU = 1.495978707e11;
 const D = Math.PI / 180;
@@ -46,7 +48,9 @@ export const MINOR: BodyDef[] = [
   { id: 'davida', rock: 'C', name: 'Davida', kind: 'asteroid', parent: 'sun', mu: 2.5e+09, radius: 135200, color: 0x6e6964, dayHours: 5.1297,
     elements: { a: 3.161792846903028 * AU, e: 0.1893732654213308, i: 15.94980163416854 * D, lan: 107.5541377792688 * D, argp: 336.5298509620977 * D, M0: 70.43603818535601 * D, epoch: 834235200.0 } },
   { id: 'pluto', rock: 'C', name: 'Pluto', kind: 'dwarf', parent: 'sun', mu: 8.696e+11, radius: 1.1883e+06, color: 0xc9b59a, ...iauFields(IAU.pluto),
-    elements: { a: 39.58862938517124 * AU, e: 0.2518378778576892, i: 17.14771140999114 * D, lan: 110.2923840543057 * D, argp: 113.7090015158565 * D, M0: 38.68366347318184 * D, epoch: 522158400.0 } },
+    // Pluto: a mean orbit fitted to JPL Horizons over 1969-2030 (moonfits.ts PLUTO_FIT; 30" instead of the
+    // osculating set's 10').
+    elements: ephElements(satEph(PLUTO_FIT), 1.32712440018e20 + 8.696e11) },
   { id: 'haumea', rock: 'C', name: 'Haumea', kind: 'dwarf', parent: 'sun', mu: 2.674e+11, radius: 780000, color: 0xcfcac4, dayHours: 3.9154,
     elements: { a: 43.06029023650952 * AU, e: 0.1944430148898797, i: 28.20847393040364 * D, lan: 121.7860561329425 * D, argp: 240.6905472508661 * D, M0: 223.2104118812299 * D, epoch: 834235200.0 } },
   { id: 'quaoar', rock: 'C', name: 'Quaoar', kind: 'dwarf', parent: 'sun', mu: 8e+10, radius: 545000, color: 0xa87860, dayHours: 8.84,

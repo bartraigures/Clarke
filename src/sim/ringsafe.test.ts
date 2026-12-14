@@ -197,7 +197,9 @@ describe('leaving Saturn from below or among the rings', () => {
     const sys = world();
     const ship = packet(sys, 'saturn', SAT.radius + lowestOrbit(SAT).height + 500e3);
     const f = fly(ship, 'titan', 'now');
-    expect(f.log).toMatch(/Climbing clear of the rings/);
+    // The guard acts only where the direct course would cross the rings, which depends on where Titan is (its
+    // real orbit since 2026-12-14): if it did not, the course must cross no ring material at all.
+    if (!/Climbing clear of the rings/.test(f.log)) expect(f.worst.loss, f.log).toBe(0);
     expect(f.status, f.log).toBe('arrived');
     expect(f.worst.loss, `${f.worst.where}\n${f.log}`).toBeLessThan(PLAN_LOSS);
   }, 600000);
@@ -212,7 +214,9 @@ describe('leaving Saturn from below or among the rings', () => {
     fitClass(ship, SHIP_CLASSES.packet);
     applyClassLoad(ship, SHIP_CLASSES.packet, 0);
     const f = fly(ship, 'titan', 'now');
-    expect(f.log).toMatch(/Leaving the rings/);
+    // The guard acts only where the direct course would cross the rings, which depends on where Titan is (its
+    // real orbit since 2026-12-14): if it did not, the course must cross no ring material at all.
+    if (!/Leaving the rings/.test(f.log)) expect(f.worst.loss, f.log).toBe(0);
     expect(f.status, f.log).toBe('arrived');
     expect(f.worst.loss, `${f.worst.where}\n${f.log}`).toBeLessThan(PLAN_LOSS);
   }, 600000);
