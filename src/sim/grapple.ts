@@ -102,6 +102,9 @@ export interface Grapple {
   blurb: string;
 }
 
+/** Classes whose grapple is built in, not a fitting: the hoy (asteroid tug). main.ts keeps one fitted and the yard will not take it off. */
+export const GRAPPLE_BUILT_IN: ReadonlySet<string> = new Set(['hoy']);
+
 export const GRAPPLE: Grapple = {
   id: 'grapple',
   name: 'Rock grapple',
@@ -151,6 +154,7 @@ export function fitGrapple(econ: Economy, stationId: string, commit = true, g: G
   const a = econ.account;
   const no = (reason: string): GrappleDeal => ({ ok: false, reason, credits: 0, balance: a.credits });
   if (!grappleSoldAt(econ, stationId)) return no('No yard here fits a grapple');
+  if (a.grappleBuiltIn && !a.grapple) a.grapple = g.id; // a tug's own, put back free
   if (a.grapple) return no(`${grappleById(a.grapple)?.name ?? 'A grapple'} is already fitted`);
   if (Object.values(a.arms ?? {}).includes('clamp')) return no('The nose takes the rock grapple or the boarding clamp, not both: take the clamp off first');
   if (g.price > a.credits) return no(`${g.name} costs ${g.price.toLocaleString('en-GB')} cr; you have ${Math.round(a.credits).toLocaleString('en-GB')} cr`);
@@ -165,6 +169,7 @@ export function fitGrapple(econ: Economy, stationId: string, commit = true, g: G
 export function removeGrapple(econ: Economy, stationId: string, commit = true): GrappleDeal {
   const a = econ.account, g = grappleById(a.grapple);
   if (!g) return { ok: false, reason: 'No grapple fitted', credits: 0, balance: a.credits };
+  if (a.grappleBuiltIn) return { ok: false, reason: 'Her grapple is built in: a tug is made round it', credits: 0, balance: a.credits };
   if (!grappleSoldAt(econ, stationId)) return { ok: false, reason: 'No yard here takes a grapple', credits: 0, balance: a.credits };
   const pay = Math.round(g.price * g.resale);
   if (commit) {

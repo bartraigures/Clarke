@@ -567,6 +567,8 @@ export interface Account {
   gear: string | null;
   /** Fitted rock grapple (src/sim/grapple.ts GRAPPLE's id), or null/absent. A separate fitting at the nose: it goes with the mining gear. */
   grapple?: string | null;
+  /** The flown class has the grapple built in (the hoy, an asteroid tug): it cannot be taken off. Set each frame by main.ts; not saved. */
+  grappleBuiltIn?: boolean;
   /** Fitted arms (src/sim/arms.ts): hardpoint id to item id. Their mass counts in the ship's (mining.ts shipLoad). */
   arms?: Record<string, string>;
 }

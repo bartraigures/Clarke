@@ -87,7 +87,7 @@ import { MINING_GEAR, gradeAt, rockOf, bestRefinery, gearById, gearSoldAt, holdS
 import { createMiningPanel } from './ui/mining';
 import { buildMiningRig, setRigDeploy } from './render/ships/miningrig';
 import {
-  GRAPPLE, GRAPPLE_RIG, clampRefusal, equatorPoint, grappleDockRefusal, grappleById, isPushDirName, movedRocks, polePoint, pushPhase, pushWindow, rockMass,
+  GRAPPLE, GRAPPLE_BUILT_IN, GRAPPLE_RIG, clampRefusal, equatorPoint, grappleDockRefusal, grappleById, isPushDirName, movedRocks, polePoint, pushPhase, pushWindow, rockMass,
   G as GRAV, type PushDirName,
 } from './sim/grapple';
 import {
@@ -7460,8 +7460,12 @@ function clampedRockKg(): number {
 }
 /** Each frame, after the ship has moved. */
 function grappleTick(): void {
+  // A hoy is an asteroid tug: her grapple is built in (her own clamp gear on the model), so one taken as a prize has it too.
+  const builtIn = GRAPPLE_BUILT_IN.has(fleet.current.cls);
+  econ.account.grappleBuiltIn = builtIn;
+  if (builtIn && !econ.account.grapple) econ.account.grapple = GRAPPLE.id;
   ship.grapple = grappleById(econ.account.grapple);
-  grappleModel.visible = !!ship.grapple;
+  grappleModel.visible = !!ship.grapple && !builtIn; // the Packet's boom grapple; the hoy's clamps are part of her model
   setGrappleDeploy(grappleModel, ship.grappleDeployed); // stowed along her shoulders, or out on its booms (sim/grapple.ts grapplePose)
   const id = ship.clampedTo?.def.id ?? '';
   if (id !== lastClamp) {
@@ -8396,7 +8400,7 @@ const grappleApi = {
   },
   /** Fit the grapple for nothing (testing). */
   fit: () => ((econ.account.grapple = GRAPPLE.id), (ship.grapple = GRAPPLE), cargoChanged(), `${GRAPPLE.name} fitted (${GRAPPLE.mass} t)`),
-  unfit: () => (ship.clampedTo ? 'Let go first' : ((econ.account.grapple = null), (ship.grapple = null), cargoChanged(), 'Grapple removed')),
+  unfit: () => (econ.account.grappleBuiltIn ? 'Her grapple is built in' : ship.clampedTo ? 'Let go first' : ((econ.account.grapple = null), (ship.grapple = null), cargoChanged(), 'Grapple removed')),
   /** The clamping autopilot: to a point (degrees), coming down the radial line through it. */
   clampAt: (lat: number, lon: number) => clampAtPoint(lat, lon),
   /** The clamping autopilot: to the squarest face beside a pole (1 north, -1 south; default the nearer), down the spin axis. */
@@ -10752,8 +10756,10 @@ function boulderTick(): void {
     dropBoulder(b);
   }
   const tonnes = (fb: { boulder: { mass: number } }) => Math.round(fb.boulder.mass / 1000).toLocaleString('en-GB');
-  boulderRows = !econ.account.grapple ? [] : near.slice(0, 8).map((x) => ({
-    id: x.fb.def.id, text: `${x.fb.def.name}  ${x.fb.def.rock}  ${tonnes(x.fb)} t  ${fmtDist(Math.max(0, x.distance - x.fb.def.radius))}`,
+  // Listed with or without a grapple: she can go and look, or mine it; clamping needs the grapple (the row says so).
+  const bare = econ.account.grapple ? '' : '  (no grapple: fit one at a yard to clamp)';
+  boulderRows = near.slice(0, 8).map((x, i) => ({
+    id: x.fb.def.id, text: `${x.fb.def.name}  ${x.fb.def.rock}  ${tonnes(x.fb)} t  ${fmtDist(Math.max(0, x.distance - x.fb.def.radius))}${i === 0 ? bare : ''}`,
   }));
 }
 // Going to a boulder: hops (sim/boulderfield.ts planHop) until she is beside its berth, then station holding.
