@@ -20,6 +20,8 @@
 import * as THREE from 'three/webgpu';
 import { releaseTextureAfterUpload } from './release';
 import { clamp, float, mix, normalMap, smoothstep, texture, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { damageLook } from './damageskin';
+import { PART_ATTR, PART_UNKNOWN, hintedPart, partIndex } from './parttags';
 
 /** A colour as a constant shader vec3 (linear). */
 const col = (c: THREE.ColorRepresentation) => {
@@ -560,6 +562,8 @@ export interface SurfaceSpec {
    * cold (and in previews) the panels are plain dark grey.
    */
   emissive?: [THREE.ColorRepresentation, number];
+  /** Draw a ship's hull damage on it (render/damageskin.ts; default true: costs one uniform test where there is none). */
+  damage?: boolean;
 }
 
 /**
@@ -583,20 +587,38 @@ export function surface(s: SurfaceSpec): THREE.MeshStandardNodeMaterial {
   let albedo = base.rgb.mul(tint).mul(mask.r.mul(2)).mul(mix(float(1), mask.b, 0.6));
   albedo = mix(albedo, albedo.mul(vec3(0.5, 0.46, 0.4)), dirt.mul(0.7));
   albedo = mix(albedo, col(s.bare ?? 0x8a8b8d), wear);
-  m.colorNode = vec4(albedo, 1);
-  m.roughnessNode = mix(clamp(mask.g.sub(0.5).mul(0.6).add(s.roughness).add(dirt.mul(0.2)).add(big.b.sub(0.5).mul(0.12)), 0.04, 1), float(0.4), wear);
-  m.metalnessNode = mix(float(s.metalness), float(0.9), wear);
-  m.normalNode = normalMap(texture(d.normal, tuv), vec2(s.normalScale ?? 1, s.normalScale ?? 1));
-  m.aoNode = mix(float(1), mask.b, 0.8);
+  const roughness = mix(clamp(mask.g.sub(0.5).mul(0.6).add(s.roughness).add(dirt.mul(0.2)).add(big.b.sub(0.5).mul(0.12)), 0.04, 1), float(0.4), wear);
+  const metalness = mix(float(s.metalness), float(0.9), wear);
+  const normal = normalMap(texture(d.normal, tuv), vec2(s.normalScale ?? 1, s.normalScale ?? 1));
+  const ao = mix(float(1), mask.b, 0.8);
+  let emissive = null;
   if (s.emissive && s.detail === 'radiator') {
     // Only the tubes glow, and only while hot: a uniform panel-wide glow read as a red slab in sunlight.
     const tubes = clamp(mask.a.mul(1 / 0.3), 0, 1);
-    m.emissiveNode = col(s.emissive[0]).mul(s.emissive[1]).mul(tubes).mul(radiatorHeat);
+    emissive = col(s.emissive[0]).mul(s.emissive[1]).mul(tubes).mul(radiatorHeat);
     m.userData.hotGlow = s.emissive;
   } else if (s.emissive) {
     m.emissive = new THREE.Color(s.emissive[0]);
     m.emissiveIntensity = s.emissive[1];
   }
+  if (s.damage === false) {
+    m.colorNode = vec4(albedo, 1);
+    m.roughnessNode = roughness;
+    m.metalnessNode = metalness;
+    m.normalNode = normal;
+    m.aoNode = ao;
+    if (emissive) m.emissiveNode = emissive;
+  } else {
+    // Hull damage (render/damageskin.ts): worked out once, in the colour (built first), and read by the rest.
+    const dmg = damageLook(s.detail === 'radiator');
+    m.colorNode = vec4(dmg.albedo(albedo, mask.b), 1);
+    m.roughnessNode = dmg.roughness(roughness);
+    m.metalnessNode = dmg.metalness(metalness);
+    m.normalNode = dmg.normal(normal);
+    m.aoNode = dmg.ao(ao);
+    m.emissiveNode = dmg.emissive(emissive);
+  }
+  m.userData.detail = s.detail;
   m.userData.tile = d.metres;
   m.userData.previewColor = s.atlas ? 0xffffff : s.color;
   if (s.atlas) {
@@ -833,6 +855,10 @@ export function bake(root: THREE.Object3D, metresPerUnit: number, skip: THREE.Ob
       }
       geo.setAttribute('uv', new THREE.BufferAttribute(uvA, 2));
     }
+    // Part tag (render/parttags.ts): what the builder said of this mesh or a group above it, carried through the merge.
+    const hint = hintedPart(m, root);
+    if (hint) geo.setAttribute(PART_ATTR, new THREE.BufferAttribute(new Uint8Array(geo.attributes.position.count).fill(partIndex(hint)), 1));
+    else if (m.geometry.attributes[PART_ATTR] && !m.geometry.index) geo.setAttribute(PART_ATTR, (m.geometry.attributes[PART_ATTR] as THREE.BufferAttribute).clone());
     if (!groups.has(mat)) groups.set(mat, []);
     groups.get(mat)!.push(geo);
     m.removeFromParent();
@@ -852,9 +878,12 @@ export function bake(root: THREE.Object3D, metresPerUnit: number, skip: THREE.Ob
     for (const g of geos) count += g.attributes.position.count;
     const pos = new Float32Array(count * 3), nor = new Float32Array(count * 3), uvs = new Float32Array(count * 2);
     const uv1 = hasUv1 ? new Float32Array(count * 2) : null;
+    const tagged = geos.some((g) => g.attributes[PART_ATTR]);
+    const part = tagged ? new Uint8Array(count).fill(PART_UNKNOWN) : null;
     let at = 0;
     for (const g of geos) {
       const k = g.attributes.position.count;
+      if (part && g.attributes[PART_ATTR]) part.set(g.attributes[PART_ATTR].array as Uint8Array, at);
       pos.set(g.attributes.position.array as Float32Array, at * 3);
       nor.set(g.attributes.normal.array as Float32Array, at * 3);
       if (g.attributes.uv) uvs.set(g.attributes.uv.array as Float32Array, at * 2);
@@ -867,6 +896,7 @@ export function bake(root: THREE.Object3D, metresPerUnit: number, skip: THREE.Ob
     merged.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
     merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
     if (uv1) merged.setAttribute('uv1', new THREE.BufferAttribute(uv1, 2));
+    if (part) merged.setAttribute(PART_ATTR, new THREE.BufferAttribute(part, 1));
     merged.computeBoundingSphere();
     merged.computeBoundingBox();
     const mesh = new THREE.Mesh(merged, mat);

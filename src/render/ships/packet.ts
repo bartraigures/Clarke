@@ -16,6 +16,8 @@
 // lands on her tail, so aft is down), and pitting on the nose. Everything
 // else is merged into one mesh per material; the portholes are instanced.
 import * as THREE from 'three/webgpu';
+import { tagParts } from '../parttags';
+import { PACKET_LAYOUT } from '../../sim/damage';
 import { releaseGeometryAfterUpload, releaseTextureAfterUpload } from '../release';
 import {
   Lattice, Raster, bake, coarseField, bellMaterial, chamferBox, glass, glow, hazardMaterial, revolve, rng, rodMesh, stencilText, surface,
@@ -532,7 +534,9 @@ function portholes(g: THREE.Group, k: Mats, seed: number, glassMat: THREE.Materi
 
 export function buildPacket(opts: PacketOptions = {}): THREE.Group {
   // Its vertex arrays are let go once it is drawn (render/release.ts: never changed or read back).
-  return releaseGeometryAfterUpload(buildPacketModel(opts));
+  const g = buildPacketModel(opts);
+  tagParts(g, PACKET_LAYOUT); // every vertex's part (render/parttags.ts), for the damage looks
+  return releaseGeometryAfterUpload(g);
 }
 function buildPacketModel(opts: PacketOptions = {}): THREE.Group {
   const accent = opts.accent ?? '#d4502a';

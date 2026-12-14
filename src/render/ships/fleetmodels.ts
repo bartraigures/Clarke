@@ -3,7 +3,8 @@
 // Every model is a group in metres (scaled by its SCALE, 2.5, like buildPacket)
 // with +X forward, so main.ts places them all alike.
 import * as THREE from 'three/webgpu';
-import type { ClassId } from '../../sim/shipclass';
+import { SHIP_CLASSES, partLayoutOf, type ClassId } from '../../sim/shipclass';
+import { tagParts } from '../parttags';
 import { CRADLE } from '../../sim/fleet';
 import { buildPacket, SCALE } from './packet';
 import { buildTug } from './tug';
@@ -53,6 +54,11 @@ export function buildCradle(): THREE.Group {
  * (render/ships/npckit.ts seedOf her NPC id), so a prize looks as she did.
  */
 export function buildShipModel(cls: ClassId, seed = 1): THREE.Group {
+  const g = buildClassModel(cls, seed);
+  tagParts(g, partLayoutOf(SHIP_CLASSES[cls])); // every vertex's part (render/parttags.ts), for the damage looks
+  return g;
+}
+function buildClassModel(cls: ClassId, seed: number): THREE.Group {
   if (cls === 'brig') return buildBrig({ seed });
   if (cls === 'transport') return buildTransport({ seed });
   if (cls === 'sloop') return buildSloop({ seed });

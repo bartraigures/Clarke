@@ -173,7 +173,9 @@ import { cargoAboard, courtRuling, courtValue, crewRefusal, fullComplement, plan
 import { ClampPilot, chooseSpot, clampFace, contactNow, intoHer, type ClampMount, type Obstacle, type PilotOpts, type PoseFn } from './sim/clamppilot';
 import type { BoardView } from './ui/combat';
 import { HULK_MASS, HULK_PREFIX, hulkMarks, hulkState, knockHulk, makeHulk, placeHulk, strikeHulk, type Hulk } from './sim/hulk';
-import { MARK_KINDS, glowAt, ringMarks, testMark, weathered, type MarkKind } from './sim/hitmarks';
+import { GLOW, HOLE_SIZE, MARK_KINDS, addMark, coolRate, dentSize, glowAt, hullPoint, markRoll, ringMarks, testMark, toShipAxes, weathered, type Mark, type MarkKind } from './sim/hitmarks';
+import { damageStats, flushDamage, setDamage, tuneDamage } from './render/damageskin';
+import { DAMAGE_LOOK } from './render/damagelook';
 // Winged flight (docs/wings.md W0-W2): a test craft for the console, space.wings, before the gig is a class.
 import { createWingTest } from './wingtest';
 import { createGig, spot as gigSpot } from './gigflight';
@@ -1666,7 +1668,10 @@ const wells = new Map<string, Well>();
 // glinting anywhere. Only while the player is in Sol; back after a long
 // absence, the queue starts again rather than replaying years.
 const traffic = new Traffic({ sys, ports: solPorts(sys, knownSites()), econ: () => econ, t: state.t });
-const trafficView = createTrafficView({ traffic, scene, layer: labelLayer, pick: (s) => focusNpc(s), near: () => nearField.ships() });
+const trafficView = createTrafficView({
+  traffic, scene, layer: labelLayer, pick: (s) => focusNpc(s), near: () => nearField.ships(),
+  damage: (s) => { const l = loose.get(s); return l ? { marks: l.marks, parts: l.parts } : null; }, // a struck ship's marks on her model (render/damageskin.ts)
+});
 // Stage N2 (sim/nearfield.ts): ships within a few hundred km fly real port tracks, at real ports and pads;
 // traffic.where places them there. The models read nearField.ships() (position, attitude, drive).
 const nearField = new NearField(traffic);
@@ -5431,6 +5436,86 @@ function damageHud(lines: string[]): void {
   }
   if (worst.length) lines.push(`damage  ${worst.map((p) => `${SUB_NAMES[p].toLowerCase()} <b>${Math.round(ship.parts[p] * 100)}%</b>`).join('   ')}${driveFactor(ship.parts) <= 0 ? '   <b>NO DRIVE</b>' : ''}${ship.casualties >= 1 ? `   ${Math.floor(ship.casualties)} of ${ship.crew} crew lost` : ''}`);
 }
+/**
+ * Hull damage drawn (docs/damage-visuals.md D1, render/damageskin.ts): each ship drawn hands her marks and parts to
+ * her model each frame (the traffic's struck ships in render/traffic.ts); ships not drawn give their rows back.
+ */
+function hullLookTick(): void {
+  const t = state.t;
+  setDamage(shipView.object, { marks: ship.marks, parts: ship.parts }, t, fleet.current.cls);
+  for (const [id, fv] of fleetViews) {
+    const fs = fleet.byId(id);
+    if (fs && fv.view.object.visible) setDamage(fv.view.object, { marks: fs.ship.marks, parts: fs.ship.parts }, t, fs.cls);
+  }
+  for (const { h, view } of hulks) setDamage(view.object, { marks: h.marks, parts: h.parts }, t);
+  flushDamage();
+}
+/** Her sunlit flank, in her axes (unit, across her): where space.damage.show puts its marks and view looks. */
+let damageFlank: Vec3 | null = null;
+function sunFlank(): Vec3 {
+  const p = shipTarget.pos;
+  let sun: Vec3 | null = null;
+  try { sun = sys.get('sun').pos; } catch { sun = null; }
+  const d = sun ? toShipAxes(vec3(sun.x - p.x, sun.y - p.y, sun.z - p.z), ship.q) : vec3(0, 1, 0);
+  const f = vec3(0, d.y, d.z), l = Math.hypot(f.y, f.z);
+  return l > 1e-6 * Math.hypot(d.x, d.y, d.z) && l > 0 ? vec3(0, f.y / l, f.z / l) : vec3(0, 1, 0);
+}
+/** Test hook body: marks on her sunlit flank (space.damage.show). */
+function showDamage(kind: string, count: number): string {
+  const h = ship.marksOn(), t = state.t, F = (damageFlank = sunFlank());
+  const L = SHIP_CLASSES[fleet.current.cls].length;
+  const seed = h.list.length * 31 + 7;
+  const roll = (k: number): [number, number, number] => [0.5, 0.35 + 0.3 * markRoll(seed, k, 1), 0.35 + 0.3 * markRoll(seed, k, 2)];
+  const place = (part: Mark['part'], along: number, k: number) => hullPoint(h.hull, h.layout, part, F, roll(k), along);
+  const made: Mark[] = [];
+  const add = (m: Mark) => made.push(addMark(h.list, m));
+  const base = (part: Mark['part'], along: number, k: number) => { const p = place(part, along, k); return { p, m: { part, at: p.at, n: p.n, t, energy: 1e8, harm: 0.01, hits: 1 } }; };
+  const along = (k: number) => (k - (count - 1) / 2) * Math.max(2.5, 0.05 * L);
+  const one: Record<string, (k: number) => void> = {
+    scorch: (k) => add({ kind: 'scorch', ...base('hold', along(k), k).m, size: 3 }),
+    dent: (k) => { const { p, m } = base('crew', along(k), k); add({ kind: 'dent', ...m, depth: 0.35, size: dentSize(0.35, p.r) }); },
+    hole: (k) => add({ kind: 'hole', ...base(k % 2 ? 'hold' : 'crew', along(k), k).m, size: HOLE_SIZE, ...(k === 0 ? { glow: GLOW.hole, cool: coolRate(10) } : {}) }),
+    cut: (k) => {
+      const { m } = base('hold', along(k), k);
+      const n = m.n, tx = vec3(1 - n.x * n.x, -n.x * n.y, -n.x * n.z), tl = Math.hypot(tx.x, tx.y, tx.z) || 1;
+      const c = vec3(n.y * tx.z - n.z * tx.y, n.z * tx.x - n.x * tx.z, n.x * tx.y - n.y * tx.x);
+      const len = 3.5;
+      const to = vec3(m.at.x + (tx.x / tl) * len + (c.x / tl) * 0.15 * len, m.at.y + (tx.y / tl) * len + (c.y / tl) * 0.15 * len, m.at.z + (tx.z / tl) * len + (c.z / tl) * 0.15 * len);
+      // The first still cutting (white-hot), the others cut a while ago (cooled dull orange, then dark).
+      add({ kind: 'cut', ...m, to, size: 0.1, glow: GLOW.cut, cool: coolRate(10), t: t - [0, 20, 90, 600][k % 4] });
+    },
+    pits: (k) => add({ kind: 'pits', ...base('tanks', along(k), k).m, size: 3.5 }),
+    heat: (k) => add({ kind: 'heat', ...base('structure', 0, k).m, size: 0.6 * L, face: 'side', glow: k ? 0 : 1100, cool: coolRate(5) }),
+    gone: (k) => add({ kind: 'gone', ...base('radiators', 0, k).m, size: 1, cell: 2 * k + 3 }),
+    patch: (k) => add({ kind: 'patch', ...base('crew', along(k), k).m, size: 1.6, was: 'hole', t: t - k * 60 * 86400 }),
+  };
+  if (kind !== 'all') {
+    const f = one[kind];
+    if (!f) return `No kind ${kind} (all, ${Object.keys(one).join(', ')})`;
+    for (let k = 0; k < count; k++) f(k);
+  } else {
+    one.scorch(0); one.dent(1); one.hole(0); one.hole(2); one.hole(3); one.cut(0); one.cut(2);
+    one.pits(3); one.gone(0); one.gone(1); one.gone(2); one.patch(0); one.patch(2);
+  }
+  return `${made.length} marks on her sunlit flank (${h.list.length} in all); space.damage.view() to look`;
+}
+/** Test hook body: the camera close on her flank (the one show() marked, else the sunlit one), the Sun behind the eye. */
+function viewDamage(dist?: number): string {
+  setFocus(shipTarget);
+  const L = SHIP_CLASSES[fleet.current.cls].length;
+  state.dist = dist ?? Math.max(20, Math.min(90, 0.42 * L));
+  const F = qrotate(ship.q, damageFlank ?? sunFlank(), vec3()), nose = qrotate(ship.q, vec3(1, 0, 0), vec3());
+  const p = shipTarget.pos;
+  let s = vec3(0, 0, 0);
+  try { const sp = sys.get('sun').pos, l = Math.hypot(sp.x - p.x, sp.y - p.y, sp.z - p.z); s = vec3((sp.x - p.x) / l, (sp.y - p.y) / l, (sp.z - p.z) / l); } catch { /* no Sun here */ }
+  const d0 = vec3(F.x + 0.45 * s.x + 0.2 * nose.x, F.y + 0.45 * s.y + 0.2 * nose.y, F.z + 0.45 * s.z + 0.2 * nose.z), l = Math.hypot(d0.x, d0.y, d0.z);
+  const d = vec3(d0.x / l, d0.y / l, d0.z / l);
+  const a = viewAxes;
+  const [x, y, z] = a ? [dot3(d, a.e), dot3(d, a.n), dot3(d, a.u)] : [d.x, d.y, d.z];
+  state.yaw = Math.atan2(y, x);
+  state.pitch = Math.asin(Math.max(-1, Math.min(1, z)));
+  return `looking at her flank from ${state.dist.toFixed(0)} m`;
+}
 /** window.space.damage: her parts and heat, for the console and test scripts. */
 const damageApi = {
   /** Every part's condition and effect, the hull figure, crew, and the heat store. */
@@ -5483,6 +5568,17 @@ const damageApi = {
   },
   /** Test hook: clear her marks. */
   clearMarks: () => { ship.marks.length = 0; return 'marks cleared'; },
+  /**
+   * Test hook (D1): marks on her sunlit flank: a representative set ('all'), or `n` of one kind
+   * (scorch, dent, hole, cut, pits, heat, gone, patch). No damage is done. Then space.damage.view().
+   */
+  show: (kind = 'all', n = 4) => showDamage(kind, Math.max(1, Math.min(16, Math.floor(n)))),
+  /** Test hook (D1): the camera close on her marked (or sunlit) flank, `dist` m off (default about 0.4 of her length). */
+  view: (dist?: number) => viewDamage(dist),
+  /** The damage look's tunables (render/damagelook.ts DAMAGE_LOOK), live: tune({ glowGain: 2, soot: [0.05, 0.04, 0.03] }). */
+  tune: (set: Parameters<typeof tuneDamage>[0] = {}) => tuneDamage(set),
+  /** Damage drawing: atlas rows in use, her row, her radiator panels' span (for the cells shown missing). */
+  look: () => ({ ...damageStats(shipView.object), defaults: Object.keys(DAMAGE_LOOK).length }),
   /** Repair a part (or everything) at the yard she is docked at, paying for it. */
   repair: (part?: string) => {
     const st = ship.docked?.station;
@@ -11114,6 +11210,7 @@ renderer.setAnimationLoop(() => {
 
   dressActive(dt); // the flown ship's model, if she is not a Packet
   reentry.update(reentryInput(), camera); // re-entry glow from her heat rates and skin (render/reentry.ts)
+  hullLookTick(); // hull damage on every ship drawn (render/damageskin.ts)
   if (starMap.open) {
     fx.plain();
     starMap.render(dt);

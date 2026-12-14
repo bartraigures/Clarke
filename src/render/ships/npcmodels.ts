@@ -18,6 +18,8 @@ import { buildCutter, cutterVariant } from './cutter';
 import { buildShipModel } from './fleetmodels';
 import { far, farFrom, setNpcLod } from './npckit';
 import { bake } from '../hullkit';
+import { tagParts } from '../parttags';
+import { layoutForHull } from '../../sim/damage';
 
 export { setNpcLod, seedOf } from './npckit';
 
@@ -43,10 +45,9 @@ const seedKey = (o: Record<string, unknown>) => Object.entries(o).filter(([k]) =
 export function buildNpcModel(cls: NpcClassId, seed: number): THREE.Group {
   const m = NPC_CLASSES[cls].model;
   if (own(m)) {
-    if (m === 'brig') return buildBrig({ seed });
-    if (m === 'transport') return buildTransport({ seed });
-    if (m === 'sloop') return buildSloop({ seed });
-    return buildCutter({ seed });
+    const g = m === 'brig' ? buildBrig({ seed }) : m === 'transport' ? buildTransport({ seed }) : m === 'sloop' ? buildSloop({ seed }) : buildCutter({ seed });
+    tagParts(g, layoutForHull(NPC_CLASSES[cls].length, NPC_CLASSES[cls].nose)); // as sim/npcloose.ts npcLayout: her parts by vertex (render/parttags.ts)
+    return g;
   }
   // A player's class: her own model as the near detail, and a plain tapered prism of her length far off.
   const L = NPC_CLASSES[m].length;

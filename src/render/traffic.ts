@@ -19,6 +19,8 @@
 // Positions come from the voyage records (src/sim/traffic.ts): a rough pass
 // over the whole fleet a few frames at a time picks who is near or burning,
 // and those are placed exactly every frame.
+import { setDamage } from './damageskin';
+import type { DamageSource } from './damagelook';
 import * as THREE from 'three/webgpu';
 import { abs, exp, float, length, smoothstep, uv, vec3 as tvec3, vec4 } from 'three/tsl';
 import type { Vec3 } from '../sim/kepler';
@@ -46,6 +48,8 @@ export interface TrafficViewHooks {
   pick(s: NpcShip): void;
   /** The ships the near field flies now (sim/nearfield.ts ships()): each is drawn with her model. */
   near?: () => NearShip[];
+  /** Her hull's marks and parts (a ship struck: sim/npcloose.ts), drawn on her model (render/damageskin.ts); null if sound. */
+  damage?: (s: NpcShip) => DamageSource | null;
 }
 
 /** Shown name: her class in lower case and her name ("brig Mary Tregarthen"). */
@@ -208,6 +212,7 @@ export function createTrafficView(h: TrafficViewHooks) {
         keep.add(n.id);
         const d = placeModel(it.model, n.pos, n.q, cam);
         show(it, d, n.drive ? Math.max(0.05, n.throttle) : 0, dt, camera);
+        if (it.model.visible) setDamage(it.model, h.damage?.(n.ship) ?? null, t); // her own marks, though the model is shared
       }
       // The marked ship, if not promoted: under way within 300 km, nose along her path or her thrust.
       const m = this.marked;
@@ -222,6 +227,7 @@ export function createTrafficView(h: TrafficViewHooks) {
           it.model.position.set(x, y, z);
           if (heading(m, t, burning)) it.model.quaternion.setFromUnitVectors(xAxis, dir);
           show(it, d, burning ? 1 : 0, dt, camera);
+          if (it.model.visible) setDamage(it.model, h.damage?.(m) ?? null, t);
         }
       }
       pool.keepOnly(keep);

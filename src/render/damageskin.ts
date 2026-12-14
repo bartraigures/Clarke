@@ -1,0 +1,503 @@
+// Hull damage you can see (docs/damage-visuals.md stage D1): the GPU half.
+//
+// Every hull-kit surface (render/hullkit.ts surface(): plating, machinery,
+// foil, radiators) draws a ship's marks (sim/hitmarks.ts) the same way on
+// every class: scorched and blistered paint going brown-black, laser slots
+// with a molten lip glowing as it cools, slug holes with petalled torn metal
+// round a dark hole, dents and buckled plating (in the shading: the normal is
+// bent by the dent's slope), canister pits, heat tint, missing radiator
+// panels, and fresh patches weathering back. Below 70% the structure's
+// plating goes wavy between its frames.
+//
+// Data: one shared float atlas (render/damagelook.ts: a row a ship, her
+// marks, her structure's condition and buckets along her length). A drawn
+// ship's model root carries a skin (setDamage, each frame she is drawn):
+// her row, and her axes. Per-object uniforms (the row; the mesh's matrix
+// into her axes in metres; her turn) let models that share materials and
+// geometry (pooled NPC clones) each show their own damage. A ship with no
+// marks has no row: her fragments skip the whole look on one uniform test.
+//
+// Marks are cast onto the model along their normals (they sit on the class's
+// hull spheres, which are not the model's skin): a surface facing the mark,
+// within a few metres below or above its point, takes it, by distance in the
+// mark's plane. Glow: skinEmission (render/reentrymath.ts) of the mark's
+// temperature now (packed each frame while any glows: it cools exactly as
+// hitmarks.ts glowAt has it), into the emissive, so bloom picks it up.
+//
+// The atlas is our own and changes: never passed to render/release.ts.
+import * as THREE from 'three/webgpu';
+import * as TSL from 'three/tsl';
+import {
+  ATLAS_ROWS, BUCKETS, BUCKET_COL, DAMAGE_LOOK, EXTRA_COL, RADIATORS, ROW_TEXELS, SLOTS, damageSignature, needsRow, packDamageRow,
+  type DamageLook, type DamageSource, type RadiatorSpan,
+} from './damagelook';
+import { skinEmission } from './reentrymath';
+import { ARMOUR } from '../sim/combat';
+
+// The node graph below is untyped (three's TSL typings fight swizzles and mixed vector widths).
+/* eslint-disable @typescript-eslint/no-explicit-any */
+const {
+  Fn, If, Loop, abs, atan, cameraViewMatrix, clamp, cos, cross, dot, exp, float, floor, fract, int, ivec2, length, materialEmissive, max, mix,
+  mx_noise_float, normalLocal, normalize, positionLocal, pow, property, renderGroup, select, sin, smoothstep, sqrt, step, textureLoad, uniform, varying, vec2, vec3, vec4,
+} = TSL as any;
+
+// ------------------------------------------------------------------ data
+
+const atlasData = new Float32Array(ROW_TEXELS * ATLAS_ROWS * 4);
+const atlas = new THREE.DataTexture(atlasData, ROW_TEXELS, ATLAS_ROWS, THREE.RGBAFormat, THREE.FloatType);
+atlas.minFilter = atlas.magFilter = THREE.NearestFilter;
+atlas.generateMipmaps = false;
+atlas.name = 'damage-atlas';
+atlas.needsUpdate = true;
+
+/** Glow colour times brightness by temperature (skinEmission), GLOW_T0 + GLOW_STEP per texel. */
+const GLOW_T0 = 600, GLOW_STEP = 25, GLOW_N = 128;
+const glowData = new Float32Array(GLOW_N * 4);
+for (let i = 0; i < GLOW_N; i++) {
+  const e = skinEmission(GLOW_T0 + i * GLOW_STEP);
+  glowData.set([e[0], e[1], e[2], 1], i * 4);
+}
+const glowTex = new THREE.DataTexture(glowData, GLOW_N, 1, THREE.RGBAFormat, THREE.FloatType);
+glowTex.minFilter = glowTex.magFilter = THREE.NearestFilter;
+glowTex.generateMipmaps = false;
+glowTex.name = 'damage-glow';
+glowTex.needsUpdate = true;
+
+interface Skin {
+  root: THREE.Object3D;
+  row: number;
+  sig: number;
+  hot: boolean;
+  patches: boolean;
+  packedAt: number;
+  touched: number;
+  rad: RadiatorSpan | null;
+  radKey: unknown;
+  /** World (camera-relative) to her axes in metres; her turn in the world. */
+  inv: THREE.Matrix4;
+  rot: THREE.Matrix4;
+}
+const skins = new WeakMap<THREE.Object3D, Skin>();
+const meshSkin = new WeakMap<THREE.Object3D, Skin>();
+const withRows = new Set<Skin>();
+const freeRows: number[] = Array.from({ length: ATLAS_ROWS }, (_, i) => ATLAS_ROWS - 1 - i);
+let frameNo = 1;
+let dirty = false;
+/** Patches weather slowly: their rows are packed again after this much game time, s. */
+const WEATHER_STEP = 86400;
+
+function skinOf(o: THREE.Object3D): Skin | null {
+  const c = meshSkin.get(o);
+  if (c) return c;
+  for (let p: THREE.Object3D | null = o; p; p = p.parent) {
+    const s = skins.get(p);
+    if (s) { meshSkin.set(o, s); return s; }
+  }
+  return null;
+}
+
+// ------------------------------------------------------------------ uniforms
+
+type Frame = { object?: THREE.Object3D | null };
+/** Her row in the atlas, or -1 (no damage drawn): per object. */
+const uRow = uniform(-1).onObjectUpdate((f: Frame) => {
+  const s = f.object ? skinOf(f.object) : null;
+  return s && s.row >= 0 ? s.row : -1;
+});
+const toShipM = new THREE.Matrix4();
+/** The mesh's own frame to her axes, metres: per object (only worked out for a ship with a row). */
+const uToShip = uniform(new THREE.Matrix4()).onObjectUpdate((f: Frame) => {
+  const s = f.object ? skinOf(f.object) : null;
+  if (!s || s.row < 0) return undefined;
+  return toShipM.multiplyMatrices(s.inv, f.object!.matrixWorld);
+});
+/** Her turn in the (camera-relative) world: per object. */
+const uShipRot = uniform(new THREE.Matrix4()).onObjectUpdate((f: Frame) => {
+  const s = f.object ? skinOf(f.object) : null;
+  return s && s.row >= 0 ? s.rot : undefined;
+});
+
+/** The tunables as uniforms (space.damage.tune sets both). */
+type U = { [K in keyof DamageLook]: any };
+const U = {} as U;
+for (const [k, v] of Object.entries(DAMAGE_LOOK)) {
+  // Shared by every draw (the render group), not copied into each object's uniforms.
+  (U as Record<string, any>)[k] = (Array.isArray(v) ? uniform(new THREE.Vector3(v[0], v[1], v[2])) : uniform(v as number)).setGroup(renderGroup);
+}
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const u = (k: keyof DamageLook): any => U[k];
+
+// ------------------------------------------------------------------ the shader
+
+// What the marks do to a fragment, worked out once (in the colour) and read by the other outputs.
+const P_ = {
+  soot: property('float', 'dmgSoot'),
+  burn: property('float', 'dmgBurn'),
+  bare: property('float', 'dmgBare'),
+  hole: property('float', 'dmgVoid'),
+  patch: property('float', 'dmgPatch'),
+  oil: property('float', 'dmgOil'),
+  tint: property('vec4', 'dmgTint'),
+  glow: property('vec3', 'dmgGlow'),
+  grad: property('vec3', 'dmgGrad'),
+};
+
+// Her axes at the fragment (from the vertex stage): position in metres, and the surface's normal.
+const vShipPos = varying(uToShip.mul(vec4(positionLocal, 1)).xyz, 'dmgPos');
+const vShipNor = varying(uToShip.mul(vec4(normalLocal, 0)).xyz, 'dmgNor');
+
+const hash = (p: any, k: any) => fract(sin(dot(p, vec2(127.1, 311.7)).add(k)).mul(43758.5453));
+const lut = (T: any) => textureLoad(glowTex, ivec2(int(clamp(T.sub(GLOW_T0).div(GLOW_STEP), 0, GLOW_N - 1)), int(0))).xyz;
+const smax = (p: any, x: any) => p.assign(max(p, x));
+
+/** A hole's look (a slug's, or a part's cell gone): dark core, torn lip, soot. `petals` 0 for a burnt-out ragged edge. */
+function holeLook(o: { w: any; r: any; R: any; ang: any; ph: any; qh: any; th: any; P: any; T: any; petals: number }) {
+  const { w, r, R, ang, ph, qh, th, P, T } = o;
+  const nz = mx_noise_float(P.mul(float(6).div(max(R, 0.05))));
+  const m = o.petals || 9;
+  const pr = cos(ang.mul(m).add(ph)).mul(0.5).add(0.5);
+  const rc = R.mul(nz.mul(0.18).add(0.8)).toVar();
+  const lipR = rc.add(R.mul(u('holeLip').sub(0.8)).mul(pow(pr, 1.5)).mul(nz.mul(0.25).add(0.75)).mul(o.petals ? 1 : 0.35));
+  const core = float(1).sub(smoothstep(rc.mul(0.92), rc, r));
+  const lip = smoothstep(rc.mul(0.92), rc, r).mul(float(1).sub(smoothstep(lipR.mul(0.85), lipR.add(0.002), r))).toVar();
+  smax(P_.hole, w.mul(core));
+  smax(P_.bare, w.mul(lip).mul(o.petals ? 0.9 : 0.4));
+  // Petals bend out: slope down and away, twisted.
+  if (o.petals) P_.grad.addAssign(w.mul(lip).mul(qh.mul(u('petalSlope').mul(pr).negate()).add(th.mul(u('petalSlope').mul(0.6).mul(sin(ang.mul(m).add(ph)))))));
+  const xs = r.div(R.mul(u('holeScorch'))).mul(nz.mul(0.3).add(1));
+  smax(P_.soot, w.mul(float(1).sub(lip)).mul(float(1).sub(core)).mul(float(1).sub(smoothstep(0.12, 1, xs))).mul(0.85));
+  smax(P_.burn, w.mul(smoothstep(0.55, 1, xs).sub(smoothstep(1, 1.45, xs))).mul(0.5));
+  const e = exp(r.sub(rc).div(R.mul(u('holeGlow'))).pow(2).negate());
+  P_.glow.addAssign(lut(T).mul(w.mul(e)).mul(u('glowGain')));
+}
+
+/** One mark (its four texels, its index) on this fragment: into the P_ properties. */
+function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx: any; radOn: any; isRad: boolean }) {
+  const { P, Ns, t0, t1, t2, t3, idx } = o;
+  const at = t0.xyz, size = t0.w, n = normalize(t1.xyz), kp = t1.w;
+  const part = floor(kp.div(16).add(0.01));
+  const kind = kp.sub(part.mul(16));
+  const to = t2.xyz, ext = t2.w, T = t3.x, wea = t3.y, harm = t3.z;
+  const R = max(size.mul(0.5), 0.005).toVar();
+  const rel = P.sub(at).toVar();
+  const along = dot(rel, n).toVar();
+  const q = rel.sub(n.mul(along)).toVar();
+  const r = length(q).toVar();
+  // The plane's axes, one along her hull where it can be: patches square to her frames, angles for petals and creases.
+  const t1v = normalize(select(abs(n.x).lessThan(0.9), cross(n, vec3(1, 0, 0)), cross(n, vec3(0, 1, 0)))).toVar();
+  const t2v = cross(n, t1v).toVar();
+  const pu = dot(q, t1v).toVar(), pv = dot(q, t2v).toVar();
+  const qh = q.div(max(r, 1e-4)).toVar();
+  const th = cross(n, qh).toVar();
+  const ang = atan(pv, pu).toVar();
+  const ph = fract(sin(idx.mul(7.31).add(at.x.mul(1.7)).add(at.y)).mul(43758.5453)).mul(6.2832).toVar();
+  const facing = smoothstep(u('facing'), u('facing').add(0.25), dot(Ns, n));
+  const depthW = smoothstep(u('projectDepth').negate(), u('projectDepth').mul(-0.7), along).mul(float(1).sub(smoothstep(u('projectUp').mul(0.6), u('projectUp'), along)));
+  const w = facing.mul(depthW).toVar();
+  const isK = (k: number) => kind.greaterThan(k - 0.5).and(kind.lessThan(k + 0.5));
+
+  // gone: a radiator panel missing (by cell, across the panels on her side), else a part's cell burnt out.
+  const panel = part.greaterThan(RADIATORS - 0.5).and(part.lessThan(RADIATORS + 0.5)).and(o.radOn.greaterThan(0.5));
+  If(isK(6), () => {
+    if (o.isRad) {
+      If(panel, () => {
+        const dx = abs(P.x.sub(at.x));
+        const ayz = vec2(at.y, at.z), pyz = vec2(P.y, P.z);
+        const side = select(length(ayz).lessThan(0.01), float(1), smoothstep(-0.2, 0.2, dot(normalize(ayz), pyz.div(max(length(pyz), 1e-3)))));
+        smax(P_.hole, side.mul(float(1).sub(smoothstep(R.mul(0.9), R, dx))));
+        smax(P_.soot, side.mul(smoothstep(R.mul(0.9), R, dx).sub(smoothstep(R, R.add(0.35), dx))).mul(0.9));
+      });
+    }
+    If(panel.not(), () => holeLook({ w, r, R, ang, ph, qh, th, P, T, petals: 0 }));
+  });
+
+  // Cheap gate: facing, within the projection's depth, and near enough in the plane (a cut is measured along its slot below).
+  const near = isK(3).or(isK(5)).or(r.lessThan(R.mul(5).add(0.5)));
+  If(w.greaterThan(0.001).and(near), () => {
+    // scorch: brown-black core, rusty fringe, streaked along a seeded direction, ragged.
+    If(isK(0), () => {
+      const sd = cos(ph).mul(pu).add(sin(ph).mul(pv)), sp = sin(ph).negate().mul(pu).add(cos(ph).mul(pv));
+      const nz = mx_noise_float(P.mul(float(2.5).div(max(R, 0.3))));
+      const x = length(vec2(sd.div(u('streak')), sp)).div(R).mul(nz.mul(0.35).add(1));
+      smax(P_.soot, w.mul(float(1).sub(smoothstep(u('scorchCore'), 1, x))).mul(u('scorchStrength')));
+      smax(P_.burn, w.mul(smoothstep(u('scorchCore').mul(0.8), 1, x).sub(smoothstep(1, u('scorchReach'), x))).mul(0.8));
+    })
+    // dent: a dish with radial creases (shading only), paint cracked on the ridges.
+      .ElseIf(isK(1), () => {
+        const d = ext.mul(u('dentGain'));
+        const x = clamp(r.div(R), 0, 1);
+        const inside = step(r, R);
+        const dh = d.mul(4).mul(x).mul(float(1).sub(x.mul(x))).div(R);
+        const m = u('creases');
+        const c = sin(ang.mul(m).add(ph));
+        const cr = d.mul(u('crease'));
+        const hr = cr.mul(c).mul(float(1).sub(x.mul(2))).mul(4).div(R);
+        const ht = cr.mul(m).mul(cos(ang.mul(m).add(ph))).mul(x).mul(float(1).sub(x)).mul(4).div(max(r, 0.05));
+        P_.grad.addAssign(w.mul(inside).mul(qh.mul(dh.add(hr)).add(th.mul(ht))));
+        smax(P_.bare, w.mul(inside).mul(smoothstep(0.8, 1, abs(c))).mul(x.mul(float(1).sub(x)).mul(4)).mul(clamp(d.div(0.25), 0, 1)).mul(0.45));
+        smax(P_.soot, w.mul(inside).mul(float(1).sub(x)).mul(0.12));
+      })
+      // hole: a slug's, petalled.
+      .ElseIf(isK(2), () => holeLook({ w, r, R, ang, ph, qh, th, P, T, petals: 6 }))
+      // cut: the slot, its molten lip (glowing in beads while hot, dark after), a soot band, a brown edge.
+      .ElseIf(isK(3), () => {
+        const seg = to.sub(at);
+        const L2 = dot(seg, seg);
+        const tt = clamp(dot(rel, seg).div(max(L2, 1e-6)), 0, 1);
+        const c0 = rel.sub(seg.mul(tt));
+        const c = c0.sub(n.mul(dot(c0, n)));
+        const dc = length(c).toVar();
+        const s = tt.mul(sqrt(L2));
+        const nz = mx_noise_float(P.mul(9));
+        const W = u('cutWidth').mul(nz.mul(0.25).add(1)).toVar();
+        const slot = float(1).sub(smoothstep(W.mul(0.7), W, dc));
+        const lip = smoothstep(W.mul(0.7), W, dc).mul(float(1).sub(smoothstep(W.add(u('cutEdge').mul(0.5)), W.add(u('cutEdge')), dc))).toVar();
+        const beads = sin(s.mul(u('cutBeads')).mul(6.2832).add(nz.mul(4))).mul(0.45).add(0.55);
+        smax(P_.hole, w.mul(slot));
+        smax(P_.soot, w.mul(lip).mul(0.95));
+        const sw = u('cutScorch').mul(nz.mul(0.4).add(1));
+        smax(P_.soot, w.mul(exp(dc.div(sw).pow(2).negate())).mul(0.8));
+        smax(P_.burn, w.mul(exp(dc.sub(sw.mul(1.4)).div(sw.mul(0.6)).pow(2).negate())).mul(0.55));
+        P_.glow.addAssign(lut(T).mul(w.mul(lip).mul(beads)).mul(u('glowGain')));
+        P_.grad.addAssign(w.mul(lip).mul(c.div(max(dc, 1e-4))).mul(float(1).sub(smoothstep(W, W.add(u('cutEdge')), dc).mul(2))).mul(0.5));
+      })
+      // pits: a speckle of small holes with bright rims over a sooted patch.
+      .ElseIf(isK(4), () => {
+        const nz = mx_noise_float(P.mul(1.3));
+        const inR = float(1).sub(smoothstep(0.6, 1, r.div(R).mul(nz.mul(0.25).add(1)))).toVar();
+        smax(P_.soot, w.mul(inR).mul(nz.mul(0.15).add(0.4)));
+        const g = vec2(pu, pv).div(u('pitCell'));
+        const cell = floor(g), f = fract(g);
+        const k = idx.mul(13.1);
+        const off = vec2(hash(cell.add(1.3), k), hash(cell.add(7.9), k)).mul(0.5).add(0.25);
+        const pr = u('pitRadius').mul(hash(cell.add(4.1), k).add(0.5));
+        const dp = length(f.sub(off)).mul(u('pitCell'));
+        const present = step(float(1).sub(u('pitDensity').mul(inR)), hash(cell, k));
+        const pit = present.mul(float(1).sub(smoothstep(pr.mul(0.6), pr, dp)));
+        const ring = present.mul(smoothstep(pr.mul(0.6), pr, dp).sub(smoothstep(pr, pr.mul(1.8), dp)));
+        smax(P_.hole, w.mul(pit).mul(0.95));
+        smax(P_.bare, w.mul(ring).mul(0.7));
+        P_.glow.addAssign(lut(T).mul(w.mul(pit).mul(0.8)).mul(u('glowGain')));
+      })
+      // heat: temper colours over the face that ran hot (straw to blue), glowing while it cools.
+      .ElseIf(isK(5), () => {
+        const x = r.div(R);
+        const wf = smoothstep(0.25, 0.75, dot(Ns, n));
+        const amt = wf.mul(float(1).sub(smoothstep(0.55, 1, x))).mul(u('heatStrength')).mul(clamp(harm.mul(20).add(0.35), 0, 1)).toVar();
+        const nz = mx_noise_float(P.mul(0.4));
+        const colr = mix(u('straw'), u('blue'), smoothstep(-0.2, 0.4, nz));
+        If(amt.greaterThan(P_.tint.w), () => { P_.tint.assign(vec4(colr, amt)); });
+        P_.glow.addAssign(lut(T).mul(amt.mul(0.6)).mul(u('glowGain')));
+      })
+      // patch: a fresh plate square to her frames, seams and fasteners, weathering back.
+      .ElseIf(isK(7), () => {
+        const fresh = float(1).sub(wea);
+        const d = max(abs(pu), abs(pv));
+        const inside = float(1).sub(smoothstep(R.sub(0.006), R, d));
+        smax(P_.patch, w.mul(inside).mul(mix(u('patchFloor'), float(1), fresh)));
+        smax(P_.soot, w.mul(float(1).sub(smoothstep(0, u('patchSeam'), abs(d.sub(R))))).mul(0.55));
+        const e = abs(d.sub(R.sub(u('fastenerInset'))));
+        const alongB = select(abs(pu).greaterThan(abs(pv)), pv, pu);
+        const fp = fract(alongB.div(u('fastenerPitch'))).sub(0.5);
+        const fd = length(vec2(fp.mul(u('fastenerPitch')), e));
+        smax(P_.bare, w.mul(inside).mul(float(1).sub(smoothstep(0.005, 0.009, fd))).mul(mix(float(0.25), float(0.7), fresh)));
+      });
+  });
+}
+
+/** The loop over the marks reaching this fragment's bucket, and the structure's waves: fills P_. Returns dmgSoot. */
+function makeRun(isRad: boolean) {
+  return Fn(() => {
+    P_.soot.assign(0); P_.burn.assign(0); P_.bare.assign(0); P_.hole.assign(0); P_.patch.assign(0); P_.oil.assign(0);
+    P_.tint.assign(vec4(0)); P_.glow.assign(vec3(0)); P_.grad.assign(vec3(0));
+    If(uRow.greaterThanEqual(0), () => {
+      const row = int(uRow).toVar();
+      const P = vec3(vShipPos).toVar();
+      const Ns = normalize(vShipNor).toVar();
+      const ex = textureLoad(atlas, ivec2(int(EXTRA_COL), row)).toVar();
+      const rx = textureLoad(atlas, ivec2(int(EXTRA_COL + 1), row)).toVar();
+      const b = int(clamp(floor(P.x.sub(ex.y).mul(ex.z)), 0, BUCKETS - 1)).toVar();
+      Loop(SLOTS, ({ i }: { i: any }) => {
+        const q4 = i.div(4);
+        const comp = i.sub(q4.mul(4));
+        const bt = textureLoad(atlas, ivec2(int(BUCKET_COL).add(b.mul(SLOTS / 4)).add(q4), row)).toVar();
+        const idx = select(comp.equal(0), bt.x, select(comp.equal(1), bt.y, select(comp.equal(2), bt.z, bt.w))).toVar();
+        If(idx.greaterThanEqual(0), () => {
+          const base = int(idx).mul(4).toVar();
+          const t0 = textureLoad(atlas, ivec2(base, row)).toVar();
+          const t1 = textureLoad(atlas, ivec2(base.add(1), row)).toVar();
+          const t2 = textureLoad(atlas, ivec2(base.add(2), row)).toVar();
+          const t3 = textureLoad(atlas, ivec2(base.add(3), row)).toVar();
+          markLook({ P, Ns, t0, t1, t2, t3, idx, radOn: rx.w, isRad });
+        });
+      });
+      // The structure below oilStart: plating wavy between its frames (oil-canning), seams opening.
+      const k = clamp(u('oilStart').sub(ex.w).div(u('oilStart')), 0, 1).toVar();
+      If(k.greaterThan(0), () => {
+        const F = u('oilFreq');
+        const ax = P.x.mul(F), ay = P.y.mul(F).mul(1.13).add(1.7), az = P.z.mul(F).mul(0.91).add(0.4);
+        const g = vec3(cos(ax).mul(sin(ay)).mul(sin(az)), sin(ax).mul(cos(ay)).mul(sin(az)).mul(1.13), sin(ax).mul(sin(ay)).mul(cos(az)).mul(0.91)).mul(u('oilSlope')).mul(k);
+        P_.grad.addAssign(g);
+        P_.oil.assign(k);
+      });
+      // Only the slope along the surface bends the normal.
+      P_.grad.assign(P_.grad.sub(Ns.mul(dot(P_.grad, Ns))));
+    });
+    return P_.soot;
+  });
+}
+
+const runs = new Map<boolean, any>();
+
+/**
+ * The damage look for a hull-kit surface: each takes the surface's own value
+ * and returns it with the damage applied. `albedo` must go into the colour
+ * (built first: it runs the marks' loop that the others read).
+ */
+export function damageLook(isRadiator: boolean) {
+  let run = runs.get(isRadiator);
+  if (!run) runs.set(isRadiator, (run = makeRun(isRadiator)));
+  const r = run;
+  return {
+    /**
+     * Albedo: burn, heat tint, patch, torn metal, soot, holes; seams open with a failing structure (`cavity`: the
+     * tile's B). It holds the marks' loop (the colour is built before the other outputs, which read what it left).
+     */
+    albedo: (a: any, cavity: any) => {
+      const soot = r(); // the loop: emitted here, before this expression is assigned
+      let c = mix(a, u('burn'), P_.burn);
+      c = mix(c, P_.tint.xyz.mul(max(max(a.x, a.y), a.z).mul(0.6).add(0.4)), P_.tint.w);
+      c = mix(c, u('patch'), P_.patch);
+      c = mix(c, u('bare'), P_.bare);
+      c = mix(c, u('soot'), soot);
+      c = mix(c, u('void'), P_.hole);
+      return c.mul(mix(float(1), cavity.mul(cavity), P_.oil.mul(0.6)));
+    },
+    roughness: (x: any) => mix(mix(mix(mix(x, float(0.5), P_.patch), float(0.32), P_.bare), float(0.9), P_.soot), float(1), P_.hole),
+    metalness: (x: any) => mix(mix(mix(mix(x, float(0.05), P_.patch), float(0.92), P_.bare), float(0.05), P_.soot), float(0), P_.hole),
+    ao: (x: any) => x.mul(float(1).sub(P_.hole.mul(0.95))),
+    /** The (view-space) normal bent by the marks' slopes. */
+    normal: (nView: any) => normalize(vec3(nView).sub(cameraViewMatrix.mul(uShipRot.mul(vec4(P_.grad, 0))).xyz)),
+    emissive: (base: any) => vec3(base ?? materialEmissive).add(P_.glow),
+  };
+}
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
+// ------------------------------------------------------------------ feeding it
+
+const _p = new THREE.Vector3(), _q = new THREE.Quaternion(), _s = new THREE.Vector3(), _one = new THREE.Vector3(1, 1, 1);
+const _box = new THREE.Box3(), _m = new THREE.Matrix4();
+
+/** Her radiator panels' span along her axis, from the visible radiator surfaces under root (null: none). */
+function radiatorSpan(s: Skin): RadiatorSpan | null {
+  let x0 = Infinity, x1 = -Infinity;
+  s.root.traverseVisible((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const mat = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as THREE.Material | undefined;
+    if (mat?.userData?.detail !== 'radiator' || !mesh.geometry?.boundingBox) return;
+    _box.copy(mesh.geometry.boundingBox).applyMatrix4(_m.multiplyMatrices(s.inv, mesh.matrixWorld));
+    x0 = Math.min(x0, _box.min.x);
+    x1 = Math.max(x1, _box.max.x);
+  });
+  return x1 > x0 ? { x0, x1, cells: ARMOUR.radiators.cells } : null;
+}
+
+function freeRow(s: Skin): void {
+  if (s.row < 0) return;
+  freeRows.push(s.row);
+  s.row = -1;
+  withRows.delete(s);
+}
+
+/**
+ * Each frame a ship is drawn, after her model is placed: her marks and parts
+ * (null: none) at game time `now`. `key` (her class, say) says when the
+ * model's radiator panels may have changed. A ship with nothing to show
+ * gives her row back.
+ */
+export function setDamage(root: THREE.Object3D, src: DamageSource | null, now: number, key: unknown = null): void {
+  let s = skins.get(root);
+  if (!s) {
+    s = { root, row: -1, sig: NaN, hot: false, patches: false, packedAt: -Infinity, touched: 0, rad: null, radKey: undefined, inv: new THREE.Matrix4(), rot: new THREE.Matrix4() };
+    skins.set(root, s);
+  }
+  s.touched = frameNo;
+  if (!needsRow(src)) { freeRow(s); return; }
+  if (s.row < 0) {
+    const row = freeRows.pop();
+    if (row === undefined) return; // the atlas is full: drawn sound
+    s.row = row;
+    s.sig = NaN;
+    withRows.add(s);
+  }
+  root.updateWorldMatrix(true, false);
+  root.matrixWorld.decompose(_p, _q, _s);
+  s.inv.compose(_p, _q, _one).invert();
+  s.rot.makeRotationFromQuaternion(_q);
+  if (s.radKey !== key || s.radKey === undefined) {
+    root.updateMatrixWorld(true);
+    s.rad = radiatorSpan(s);
+    s.radKey = key;
+    s.sig = NaN;
+  }
+  const sig = damageSignature(src!);
+  if (sig === s.sig && !s.hot && !(s.patches && Math.abs(now - s.packedAt) > WEATHER_STEP)) return;
+  const out = atlasData.subarray(s.row * ROW_TEXELS * 4, (s.row + 1) * ROW_TEXELS * 4);
+  const r = packDamageRow(src!, now, s.rad, out);
+  s.sig = sig;
+  s.hot = r.hot;
+  s.patches = r.patches;
+  s.packedAt = now;
+  dirty = true;
+}
+
+/** Stop drawing damage on this model (it is gone, or no longer a ship). */
+export function dropDamage(root: THREE.Object3D): void {
+  const s = skins.get(root);
+  if (s) freeRow(s);
+}
+
+/** Once a frame, before the render: rows of ships not drawn this frame go back; the atlas goes up if anything changed. */
+export function flushDamage(): void {
+  for (const s of [...withRows]) if (s.touched !== frameNo) freeRow(s);
+  if (dirty) { atlas.needsUpdate = true; dirty = false; }
+  frameNo++;
+}
+
+/** Live tuning (space.damage.tune): the look's values now, after setting any given. Rows are packed again (reaches may change). */
+export function tuneDamage(set: Partial<Record<keyof DamageLook, number | [number, number, number]>> = {}): DamageLook {
+  for (const [k, v] of Object.entries(set)) {
+    if (!(k in DAMAGE_LOOK)) continue;
+    const key = k as keyof DamageLook;
+    const cur = DAMAGE_LOOK[key];
+    if (Array.isArray(cur) && Array.isArray(v) && v.length === 3) {
+      (DAMAGE_LOOK as Record<string, unknown>)[key] = [v[0], v[1], v[2]];
+      (U[key].value as THREE.Vector3).set(v[0], v[1], v[2]);
+    } else if (typeof cur === 'number' && typeof v === 'number' && Number.isFinite(v)) {
+      (DAMAGE_LOOK as Record<string, unknown>)[key] = v;
+      U[key].value = v;
+    }
+  }
+  for (const s of withRows) s.sig = NaN;
+  return JSON.parse(JSON.stringify(DAMAGE_LOOK));
+}
+
+/** For space.damage: rows in use, and a model's row (or -1). */
+export function damageStats(root?: THREE.Object3D): { rows: number; of: number; row: number | null; radiators: RadiatorSpan | null } {
+  const s = root ? skins.get(root) : undefined;
+  return { rows: withRows.size, of: ATLAS_ROWS, row: s ? s.row : null, radiators: s?.rad ?? null };
+}
+
+/** Test hooks: the atlas row of a model, and the per-object row lookup as the shader gets it. */
+export const _test = {
+  rowData: (root: THREE.Object3D) => {
+    const s = skins.get(root);
+    return s && s.row >= 0 ? atlasData.slice(s.row * ROW_TEXELS * 4, (s.row + 1) * ROW_TEXELS * 4) : null;
+  },
+  rowFor: (o: THREE.Object3D) => {
+    const s = skinOf(o);
+    return s && s.row >= 0 ? s.row : -1;
+  },
+  atlas,
+};
