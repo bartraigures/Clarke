@@ -49,11 +49,20 @@ gives Apollo 15: LM 26.13239 N 3.63330 E -1931 m, ALSEP 26.13406 N 3.62991 E, PS
 - `SiteData.channels`: a trough along a polyline (width rim to rim, depth, floor width, eased in at the ends), pressed
   into the physics' ground with the craters (`site.ts channelHeight`). Hadley Rille: 1.2 km wide, 350 m deep, a sketched
   line through Stations 9A, 10 and Elbow. Its walls are smoothstep-shaped: steepest about 45 deg (real: about 25-30).
+- One adjuster for physics and drawing: `heritageAdjuster(body, plain ground)` (sites' levels, craters, channels) is what
+  `withHeritage` lays over the physics' ground, and `landings.ts groundAdjust` hands the same function to the drawn
+  terrain patch (`PatchOptions.adjust`, applied at each lattice vertex before the rim eases into the globe), so the rocks,
+  the eye height, the terrain shadows and the disc rims all follow it. Before this the patch had none of it (only the
+  discs showed craters; levels and the rille were missing outside them). The far globe (about 3.8 km a vertex) still
+  cannot show the rille: it appears within the patch, about 20 km round the point below.
+- `parkingSpot(site, ground)` (index.ts, `PARKING`): where `space.apollo.view` sets the ship down: from 2.3 km west, then
+  other bearings and ranges up to 4.6 km, outside every zone (+200 m), no channel within 250 m, slope under 8 deg over 20
+  and 60 m. Apollo 15's lands 2.3 km at bearing 330 (west is the rille's floor); the others still 2.3 km west.
 - `geom.ts`: `navPoints` (LRV navigation readouts: bearing to the LM, km), `LRV_CONTACTS`, `LRV_RUTS`.
 
 ## Apollo 15-17 views
 
-`space.apollo.view(name)`: `falcon`, `rover15-tv`, `alsep15`, `rille-rim` (Apollo 15); `orion`, `rover16-vip`,
+`space.apollo.view(name)`: `falcon`, `rover15-tv`, `alsep15`, `rille-rim` (into the rille from the east rim), `rille-north` (along it from the rim), `rille-floor` (on its floor) (Apollo 15); `orion`, `rover16-vip`,
 `alsep16`, `uvc` (Apollo 16); `challenger`, `rover17-vip`, `alsep17`, `sep17`, `lsg`, `tge` (Apollo 17); and one per
 object (`rover15`, `lrrr15`, `flag16`, ...), or `apollo15` etc. for the descent stage.
 

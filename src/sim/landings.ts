@@ -25,7 +25,7 @@ import {
 import type { Body } from './system';
 import { rockGround, rockRange } from './rockground';
 import { rockMake } from './rockshape';
-import { withHeritage } from './heritage';
+import { heritageAdjuster } from './heritage';
 import { deckOf, judgeDeck } from './aerostat';
 import { SUTTON_GRAVES, airOf, density, steadyLimit, suttonGraves } from './aero';
 import { attachHeightMap, attachUnitMap, descentOptions, groundFor, isLumpy, judgeTouchdown, landability, surfaceAt, terrainRangeOf, worldOf, type AirRating, type Landability, type SurfaceInfo, type World } from './worldground';
@@ -89,7 +89,7 @@ export function generatedGround(def: BodyDef): Ground | null {
   return g;
 }
 
-const mapGrounds = new Map<string, { map: HeightMap; sites: SurfaceSite[]; units?: UnitMap; ground: Ground }>();
+const mapGrounds = new Map<string, { map: HeightMap; sites: SurfaceSite[]; units?: UnitMap; ground: Ground; adjust: ((lat: number, lon: number, g: number) => number) | null }>();
 /**
  * The physics' ground of a height-map body (the Moon) once its map is in:
  * the map interpolated smoothly plus seeded small craters and roughness, on
@@ -107,9 +107,19 @@ export function heightMapGround(def: BodyDef, map: HeightMap, units?: UnitMap): 
   if (units) attachUnitMap(def.id, units);
   attachHeightMap(def.id, map);
   // The heritage sites' craters (Tranquility Base's Little West, Surveyor crater, ...), pressed in (sim/heritage/index.ts).
-  const ground = withHeritage(def.id, groundFor(def, sites));
-  mapGrounds.set(def.id, { map, sites, units, ground });
+  const plain = groundFor(def, sites), adjust = heritageAdjuster(def.id, plain);
+  const ground: Ground = adjust ? (lat, lon) => adjust(lat, lon, plain(lat, lon)) : plain;
+  mapGrounds.set(def.id, { map, sites, units, ground, adjust });
   return ground;
+}
+
+/**
+ * What heightMapGround lays over the lattice (the heritage sites' levels,
+ * craters and channels), for the drawn terrain patch (PatchOptions.adjust):
+ * undefined until the body's map is in, or for a body without any.
+ */
+export function groundAdjust(bodyId: string): ((lat: number, lon: number, g: number) => number) | undefined {
+  return mapGrounds.get(bodyId)?.adjust ?? undefined;
 }
 
 const infos = new Map<string, { w: World | null; f: (lat: number, lon: number) => SurfaceInfo }>();

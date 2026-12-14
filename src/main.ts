@@ -122,7 +122,7 @@ import {
 import { PAD_USE, PARKED, SurfacePilot, autopilotRefusal, choosePad, landHereTarget, noFreePad, padFor, parkedAt, type SurfaceTarget } from './sim/surfacepilot';
 import { aimBaseSolar, buildBase, groundColour, setBaseNight } from './render/base';
 // Landing on every airless body: generated ground and bases (sim/landings.ts, sim/worldground.ts, render/worldrelief.ts).
-import { HEIGHT_MAP_BODIES, descentFor, generatedGround, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, surfaceInfo, usesHeightMap } from './sim/landings';
+import { HEIGHT_MAP_BODIES, descentFor, generatedGround, groundAdjust, heightMapGround, knownSites, landingRule, registerSites, siteById, sitesOn, surfaceInfo, usesHeightMap } from './sim/landings';
 import { attachUnitMap, attachedUnitMap, paintedTypeOf, reliefRadius, worldOf, seaAt, seaColour, siteMarket, systemSites, SITE_MOVES, type GeneratedSite, type Material } from './sim/worldground';
 import { LIQUIDS, UNIT_MAP_BODIES, liquidFor, normalReflectance, unitAt, unitMapOf, type UnitMap } from './sim/liquid';
 import { PATCH, globeJob, globeMask, patchCentre, patchJob, reliefSphere, type TerrainPatch } from './render/worldrelief';
@@ -142,7 +142,7 @@ import { createLandingDisplay, padMarks } from './ui/landing';
 // The heritage sites: Tranquility Base, Apollo 12 and 14 as they are now (sim/heritage, render/heritage.ts).
 import { EAGLE, TRANQUILITY, type LocalFrame } from './sim/apollo11';
 import {
-  SITES, eyeAwayFromSun, findView, siteSun, heritageCaution, heritageNear, heritageObstacle, heritageOn, inHeritageDisc, nearestSite, siteById as heritageSite, viewNames, type HeritageSite,
+  SITES, eyeAwayFromSun, findView, siteSun, heritageCaution, heritageNear, heritageObstacle, heritageOn, inHeritageDisc, nearestSite, parkingSpot, siteById as heritageSite, viewNames, type HeritageSite,
 } from './sim/heritage';
 import { siteTable } from './render/apollo11';
 import { flagSunFrom } from './render/heritagemodels';
@@ -3595,6 +3595,8 @@ function updatePatch(): void {
         globeSegments: !k.fixed && k.relief && k.mesh.geometry === k.relief ? { w: seg, h: seg / 2 } : undefined,
         detail: { lat: closeUp.anchor.lat, lon: closeUp.anchor.lon, period: DETAIL_PERIOD },
         secondary: style.secondaryMaterial,
+        // The heritage sites' levels, craters and channels, as the physics' ground has them (sim/landings.ts groundAdjust).
+        adjust: groundAdjust(b.def.id),
       }),
     };
   }
@@ -4522,8 +4524,8 @@ const apolloApi = {
    * experiments, tv, little-west, run, prints, prints-run, jettison, blast, overview, or any object id), any site's object id
    * (surveyor3, alsep12, met, golf-ball-1, ...), a site's own views (surveyor-crater, intrepid-surveyor, overview12, alsep14,
    * met-tracks, golf, overview14, ...), a site id for its descent stage (apollo12, apollo14), or 'site:name' (apollo12:flag12).
-   * If the ship is not landed within 5 km of that site she is first set down 2.3 km west of it, outside the protected zone (a debug
-   * move). A view that would look into the sun is turned round its subject (`asIs` true: as written). null: the usual camera.
+   * If the ship is not landed within 5 km of that site she is first set down near it (a debug move): 2.3 km west, or the nearest
+   * spot round it outside every protected zone, clear of channels and on gentle ground (sim/heritage parkingSpot). A view that would look into the sun is turned round its subject (`asIs` true: as written). null: the usual camera.
    */
   view: (name: string | null = 'eagle', asIs = false): string => {
     if (name === null) {
@@ -4548,10 +4550,12 @@ const apolloApi = {
         const m = toOrbit('moon', 50, 120);
         if (ship.parent !== moon) return m;
       }
+      // The nearest clear, gentle spot outside every zone, from 2.3 km west round (sim/heritage parkingSpot: not in a rille).
+      const g = groundFor(moon)!, at = parkingSpot(site, g);
+      if (!at) return `No clear level ground found within 5 km of ${site.name}`;
       stopSurface();
       auto.target = null;
       ship.nodes = [];
-      const at = site.latLon(-2300, 0), g = groundFor(moon)!;
       ship.land({ body: 'moon', lat: at.lat, lon: at.lon, groundRadius: g(at.lat, at.lon), height: ship.gearNow.foot, q: UPRIGHT });
       ship.gear = true;
     }

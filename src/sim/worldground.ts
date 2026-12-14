@@ -1792,6 +1792,13 @@ export interface PatchOptions {
   detail?: DetailFrame;
   /** The material that counts as the body's second ground (PatchData.ground x). */
   secondary?: Material | null;
+  /**
+   * Changes laid over the lattice ground, as the physics' ground has them
+   * (sim/landings.ts groundAdjust: the heritage sites' levels, craters and
+   * channels): (lat, lon, lattice radius) -> radius. Applied at each vertex
+   * before the rim eases into the globe.
+   */
+  adjust?: (lat: number, lon: number, r: number) => number;
 }
 
 /** A tangent frame on the body for detail coordinates: east and north metres from (lat, lon), taken modulo `period`. */
@@ -1870,6 +1877,7 @@ export function patchShape(def: BodyDef, lat: number, lon: number, opts: PatchOp
     globe = segs ? (la, lo) => meshGroundRadius(la, lo, cvr, segs.w, segs.h) : (la, lo) => cvr(((((lo + 180) / 360) % 1) + 1) % 1, (la + 90) / 180);
   }
   const apronDist = aprons.map((p) => rangeBearing(clat, clon, p.lat, p.lon, R).range);
+  const adjust = opts.adjust;
   const rawCache = new Map<number, number>();
   /** Lattice ground at (i, j), eased to the globe outwards, lowered on aprons: the same at every level. */
   const raw = (i: number, j: number): number => {
@@ -1880,6 +1888,7 @@ export function patchShape(def: BodyDef, lat: number, lon: number, opts: PatchOp
     if (v !== undefined) return v;
     const la = -90 + jj * Lt.dlat, lo = -180 + i * Lt.dlon;
     v = lattice(i, jj);
+    if (adjust) v = adjust(la, lo, v);
     const cl = Math.cos(la * D);
     const dx = cl * Math.cos(lo * D), dy = cl * Math.sin(lo * D), dz = Math.sin(la * D);
     const c = dx * U[0] + dy * U[1] + dz * U[2];

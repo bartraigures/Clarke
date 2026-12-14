@@ -226,6 +226,8 @@ export const APOLLO15: SiteData = {
     'rover15-tv': { eye: [LRV.x + 6, LRV.y - 5, 1.7], look: [LRV.x, LRV.y, 0.8], what: 'the rover at its last parking, looking back towards Falcon' },
     alsep15: { eye: [CS.x + 12, CS.y - 10, 2.2], look: [CS.x - 8, CS.y, 0.3], what: 'the Apollo 15 ALSEP, the LRRR beyond' },
     'rille-rim': { eye: [ST10[0] + 60, ST10[1], 2], look: [ST10[0] - 600, ST10[1], -300], what: 'Hadley Rille from its east rim near Station 10 (outside the drawn discs: the patch shows it)' },
+    'rille-north': { eye: [ST10[0] + 40, ST10[1] - 250, 3], look: [ST10[0] - 600, ST10[1] + 3000, -200], what: 'along Hadley Rille northwards from its east rim near Station 9A' },
+    'rille-floor': { eye: [ST10[0] - 600, ST10[1] + 200, 1.8], look: [ST10[0] - 600, ST10[1] + 2500, 20], what: 'on the floor of Hadley Rille, its walls either side, looking north' },
   },
   sources: [
     'LROC "Coordinates of lunar anthropogenic targets" (28 July 2016); Wagner et al., Icarus 283 (2017) 92-103',

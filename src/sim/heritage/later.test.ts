@@ -5,12 +5,13 @@
 // @ts-expect-error Node's own module; the project does not otherwise need Node's type definitions.
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { heightMapGround } from '../landings';
+import { groundAdjust, heightMapGround, sitesOn } from '../landings';
+import { patchShape } from '../worldground';
 import { SOL } from '../sol';
 import { System } from '../system';
 import { rangeBearing, type HeightMap } from '../surface';
 import { LRV_CONTACTS as MODEL_WHEELS } from '../../render/lrv';
-import { siteById } from './index';
+import { SITES, parkingSpot, siteById } from './index';
 import { LRV_CONTACTS, MOON_R, navPoints } from './geom';
 import { channelHeight, seat } from './site';
 
@@ -126,5 +127,43 @@ describe('rover ruts', () => {
     expect(at(10, -0.915)).toBeLessThan(0.93);
     expect(at(10, 0)).toBe(1);
     expect(at(10, 3)).toBe(1);
+  });
+});
+
+describe('Hadley Rille drawn, and parking clear of it', () => {
+  it('the drawn terrain patch has the rille the physics has (PatchOptions.adjust), easing to the globe at its rim', () => {
+    const adjust = groundAdjust('moon');
+    expect(adjust).toBeDefined();
+    const ch = A15.data.channels![0];
+    const mid = { x: ch.path[1][0], y: ch.path[1][1] + 300 };
+    const ll = A15.latLon(mid.x, mid.y);
+    const plain = patchShape(moon.def, ll.lat, ll.lon, { sites: sitesOn('moon') });
+    const shape = patchShape(moon.def, ll.lat, ll.lon, { sites: sitesOn('moon'), adjust });
+    for (const [dx, dy] of [[0, 0], [0, 2000], [0, -1500], [600, 0]]) {
+      const p = A15.latLon(mid.x + dx, mid.y + dy);
+      // Drawn as the physics has it, to a few metres (the drawn triangles are 20-320 m here).
+      const drawn = shape.radiusAt(p.lat, p.lon), phys = GROUND(p.lat, p.lon);
+      expect(Math.abs(drawn - phys), `${dx},${dy}`).toBeLessThan(dx || dy ? 40 : 3);
+    }
+    // The floor ~350 m under the plain ground; the plain patch (no adjust) has no rille.
+    const f = A15.latLon(mid.x, mid.y), rim = A15.latLon(mid.x + 900, mid.y);
+    expect(shape.radiusAt(rim.lat, rim.lon) - shape.radiusAt(f.lat, f.lon)).toBeGreaterThan(250);
+    expect(Math.abs(plain.radiusAt(rim.lat, rim.lon) - plain.radiusAt(f.lat, f.lon))).toBeLessThan(100);
+  });
+
+  it('every site finds a parking spot: outside every zone, clear of channels, on gentle ground', () => {
+    for (const site of SITES.filter((s) => s.data.body === 'moon')) {
+      const p = parkingSpot(site, GROUND);
+      expect(p, site.id).not.toBeNull();
+      const r = Math.hypot(p!.x, p!.y);
+      expect(r).toBeGreaterThan(site.keepOut);
+      expect(r).toBeLessThan(5e3);
+      for (const s of SITES) if (s.data.body === 'moon') expect(s.fromCentre(p!.lat, p!.lon).range).toBeGreaterThan(s.keepOut);
+      expect(A15.channelsAt(A15.xy(p!.lat, p!.lon).x, A15.xy(p!.lat, p!.lon).y)).toBeGreaterThan(-0.5);
+    }
+    // At Apollo 15, 2.3 km west is the rille's floor: she goes elsewhere.
+    expect(A15.channelsAt(-2300, 0)).toBeLessThan(-100);
+    const p15 = parkingSpot(A15, GROUND)!;
+    expect(Math.hypot(p15.x + 2300, p15.y)).toBeGreaterThan(100);
   });
 });

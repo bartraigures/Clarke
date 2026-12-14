@@ -57,25 +57,37 @@ export function heritageRelief(bodyId: string, lat: number, lon: number): number
   return h;
 }
 
-/** A ground with every site's level (SiteData.level) and craters on that body (a body with none: returned as it is). */
-export function withHeritage(bodyId: string, ground: Ground): Ground {
+/**
+ * Every site's level (SiteData.level), craters and channels on that body laid
+ * over a ground: `(lat, lon, g)` with g the plain ground's radius there gives
+ * the radius as the sites make it (null: a body without sites). `base` is the
+ * plain ground (asked once per site, under its descent stage). The physics'
+ * ground (withHeritage) and the drawn terrain patch (PatchOptions.adjust) both
+ * use it, so what is drawn is what is landed on.
+ */
+export function heritageAdjuster(bodyId: string, base: Ground): ((lat: number, lon: number, g: number) => number) | null {
   const on = heritageOn(bodyId);
-  if (!on.length) return ground;
+  if (!on.length) return null;
   const g0 = new Map<HeritageSite, number>();
-  return (lat, lon) => {
-    let g = ground(lat, lon);
+  return (lat, lon, g) => {
     for (const s of on) {
       if (!s.close(lat, lon)) continue;
       let b = 0;
       if (s.data.level) {
         const c = g0.get(s);
-        if (c === undefined) g0.set(s, (b = ground(s.lat, s.lon)));
+        if (c === undefined) g0.set(s, (b = base(s.lat, s.lon)));
         else b = c;
       }
       g = s.adjust(lat, lon, g, b);
     }
     return g;
   };
+}
+
+/** A ground with every site's level (SiteData.level), craters and channels on that body (a body with none: returned as it is). */
+export function withHeritage(bodyId: string, ground: Ground): Ground {
+  const adj = heritageAdjuster(bodyId, ground);
+  return adj ? (lat, lon) => adj(lat, lon, ground(lat, lon)) : ground;
 }
 
 /** Inside any site's finely drawn disc (generated rocks are kept out: they would sit on the lattice, not on the craters). */
@@ -102,6 +114,64 @@ export function heritageObstacle(bodyId: string, lat: number, lon: number): stri
     if (s.data.body !== bodyId) continue;
     const o = s.obstacle(lat, lon);
     if (o) return o;
+  }
+  return null;
+}
+
+/** What parkingSpot asks of a place to set a ship down. */
+export const PARKING = {
+  /** Ranges tried from the descent stage, m, nearest first (all within the 5 km a view counts as near). */
+  ranges: [2300, 2800, 3400, 4000, 4600],
+  /** Bearings tried at each range, deg from west: west first, then either side of it in turn. */
+  turns: [0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180],
+  /** Steepest ground under and round her, deg (over 20 m and over 60 m). */
+  maxSlope: 8,
+  /** Clear of any channel: no deeper than this, m, within `channelClear` m. */
+  channelDepth: 1,
+  channelClear: 250,
+  /** Clear of every site's zone by this much, m. */
+  zoneMargin: 200,
+};
+
+/**
+ * Where to set a ship down near a site to look at it (space.apollo.view):
+ * the nearest spot round its descent stage, starting 2.3 km west, outside
+ * every site's protected zone on that body, clear of channels (a rille's
+ * floor or walls) and on ground less steep than PARKING.maxSlope. Offsets
+ * (x east, y north, m) and latitude and longitude; null if nothing fits.
+ */
+export function parkingSpot(site: HeritageSite, ground: Ground): { x: number; y: number; lat: number; lon: number } | null {
+  const body = site.data.body, P = PARKING;
+  const others = SITES.filter((s) => s.data.body === body);
+  const D = Math.PI / 180;
+  const slopeOver = (x: number, y: number, d: number): number => {
+    const h = (dx: number, dy: number) => {
+      const ll = site.latLon(x + dx, y + dy);
+      return ground(ll.lat, ll.lon);
+    };
+    const gx = (h(d, 0) - h(-d, 0)) / (2 * d), gy = (h(0, d) - h(0, -d)) / (2 * d);
+    return Math.atan(Math.hypot(gx, gy)) / D;
+  };
+  const inChannel = (lat: number, lon: number): boolean => {
+    for (const s of others) {
+      if (!s.data.channels?.length || !s.close(lat, lon, 1.5)) continue;
+      const p = s.xy(lat, lon);
+      for (let k = 0; k <= 8; k++) {
+        const a = (k * 45) * D, r = k ? P.channelClear : 0;
+        if (s.channelsAt(p.x + r * Math.sin(a), p.y + r * Math.cos(a)) < -P.channelDepth) return true;
+      }
+    }
+    return false;
+  };
+  for (const range of P.ranges) {
+    for (const turn of P.turns) {
+      const b = (270 + turn) * D, x = range * Math.sin(b), y = range * Math.cos(b);
+      const { lat, lon } = site.latLon(x, y);
+      if (others.some((s) => s.fromCentre(lat, lon).range < s.keepOut + P.zoneMargin)) continue;
+      if (inChannel(lat, lon)) continue;
+      if (slopeOver(x, y, 20) > P.maxSlope || slopeOver(x, y, 60) > P.maxSlope) continue;
+      return { x, y, lat, lon };
+    }
   }
   return null;
 }
