@@ -25,21 +25,24 @@ for (const line of text.split('\n')) {
  *   Moon       Meeus's truncated ELP-2000/82 (about 10").
  *   planets    JPL Table 1 plus fitted corrections; the Earth, Jupiter and Saturn Table 1
  *              alone (its great-inequality error, 400-600"); Pluto a mean orbit.
- *   moons      fitted orbits (ephemeris.ts satEph), except the four too small to
- *              orbit (Phobos, Deimos, Amalthea, Mimas), which ride a frozen
- *              Kepler ellipse exact at 2027-07-02 (ephemeris.ts satKepler).
+ *   moons      fitted orbits (ephemeris.ts satEph; rows from 2024-2031 and from
+ *              2000-2010 and 2040-2050, all inside the fitted 2000-2050), except
+ *              the four too small to orbit (Phobos, Deimos, Amalthea, Mimas),
+ *              which ride a frozen Kepler ellipse exact at 2027-07-02
+ *              (ephemeris.ts satKepler): decades away their node and apse have
+ *              turned (Mimas: anywhere on its orbit).
  */
 const LIMITS: Record<string, { km: number; as?: number }> = {
   moon: { km: 30, as: 15 },
   earth: { km: 25000, as: 34 }, mercury: { km: 2800, as: 9 }, venus: { km: 4600, as: 8.5 }, mars: { km: 14000, as: 12 },
   jupiter: { km: 1.9e6, as: 490 }, saturn: { km: 5.6e6, as: 830 }, uranus: { km: 1.25e6, as: 80 }, neptune: { km: 1.1e6, as: 17 },
   pluto: { km: 1.8e6, as: 70 },
-  phobos: { km: 750 }, deimos: { km: 320 }, amalthea: { km: 5400 }, mimas: { km: 28000 },
-  io: { km: 11 }, europa: { km: 450 }, ganymede: { km: 135 }, callisto: { km: 36 }, himalia: { km: 8500 },
-  enceladus: { km: 105 }, tethys: { km: 13 }, dione: { km: 95 }, rhea: { km: 77 }, titan: { km: 22 },
-  hyperion: { km: 4800 }, iapetus: { km: 190 },
-  ariel: { km: 95 }, umbriel: { km: 20 }, titania: { km: 185 }, oberon: { km: 66 }, miranda: { km: 6 },
-  triton: { km: 2 }, nereid: { km: 12700 }, proteus: { km: 45 }, charon: { km: 1 },
+  phobos: { km: 950 }, deimos: { km: 1900 }, amalthea: { km: 22000 }, mimas: { km: 330000 },
+  io: { km: 8 }, europa: { km: 24 }, ganymede: { km: 50 }, callisto: { km: 31 }, himalia: { km: 3300 },
+  enceladus: { km: 17 }, tethys: { km: 10 }, dione: { km: 9 }, rhea: { km: 13 }, titan: { km: 15 },
+  hyperion: { km: 2150 }, iapetus: { km: 49 },
+  ariel: { km: 17 }, umbriel: { km: 9.5 }, titania: { km: 105 }, oberon: { km: 44 }, miranda: { km: 5.5 },
+  triton: { km: 2.3 }, nereid: { km: 380 }, proteus: { km: 4.2 }, charon: { km: 0.6 },
 };
 
 describe('the sky against JPL Horizons (committed sample)', () => {

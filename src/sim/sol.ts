@@ -12,7 +12,7 @@
 //   Earth     the Earth-Moon barycentre's, less the Moon's share;
 //   Moon      ELP-2000/82 as truncated by Meeus (lunar.ts);
 //   other moons: orbits fitted to JPL's satellite ephemerides over
-//             2024-2031 (moonfits.ts MOON_FITS): mean elements about each
+//             2000-2050 (moonfits.ts MOON_FITS): mean elements about each
 //             Laplace plane, turning node and apse, and the periodic terms
 //             of their resonances and of the Sun. Errors against JPL:
 //             astrofixture.test.ts.
