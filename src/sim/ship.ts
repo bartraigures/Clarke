@@ -608,6 +608,12 @@ export class Ship {
    * the landing and lift-off autopilots refuse while it is set.
    */
   carrying: string | null = null;
+  /**
+   * Why she cannot sail for want of hands, or null (src/sim/fleet.ts keeps it,
+   * sim/prize.ts crewRefusal): standing on the ground, her drive will not lift
+   * her off while it is set (main.ts refuses undocking and the autopilots too).
+   */
+  shortHanded: string | null = null;
   /** Set for a ship never built to stand on a world (the barque; sim/shipclass.ts landRefusal): the landing autopilots refuse, and a touchdown wrecks her. */
   noLanding: string | null = null;
   /** Too big for a carrier's ordinary berths: she docks only at its great berths (sim/carrier.ts). */
@@ -1579,7 +1585,7 @@ export class Ship {
 
   /** While landed: is the drive pushing her up harder than the body pulls her down? (Never when clamped nose-first: her drive then pushes her into the rock.) */
   private liftsOff(): boolean {
-    if (!this.landed || this.landed.clamped || this.dvLeft <= 0) return false;
+    if (!this.landed || this.landed.clamped || this.dvLeft <= 0 || this.shortHanded) return false;
     const rm = Math.hypot(this.r.x, this.r.y, this.r.z);
     const up = noseOf(this.q);
     const along = (up.x * this.r.x + up.y * this.r.y + up.z * this.r.z) / rm;

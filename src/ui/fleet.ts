@@ -8,6 +8,8 @@
 // Element ids, for driving it from a script:
 //   #fleet (the panel), #fleet-close, #fleet-note (the last result)
 //   buttons carry data-act (fly, view, rename, launch, refuel, stow, abandon, buy, hire, sell, scrap, settle) and data-i or data-cls (buy and hire).
+//   Hands, for a ship lying at a station or base with a market: data-act sign (one), signsail (enough to sail),
+//   signfull (to her full complement), payoff (one; no refund).
 //   Rovers (sim/rovers.ts): data-act rdrive, rdeploy, rstow, rleave, rview, rsell (data-i: the rover's index) and rbuy (data-cls).
 import { fmtCr } from './tradeview';
 
@@ -39,6 +41,11 @@ export interface FleetRow {
   prize?: boolean;
   hands?: number;
   needs?: number;
+  /** Her full complement (crew and prize-crew berths). */
+  full?: number;
+  /** The station or base with a market where she lies (hands can be signed on there), and the fee per hand. */
+  port?: string | null;
+  fee?: number;
   /** A prize in tow of the flown ship: offer "hand over" (at a station) and "let go". */
   towed?: boolean;
   /** A prize that could sail for a station (offer "sail" with a station chosen in the hook). */
@@ -106,9 +113,16 @@ export function fleetHtml(rows: FleetRow[], yard: YardView | null, rovers: Rover
       r.wreck && !r.active && !r.owed ? btn('abandon', 'abandon', 'Leave the wreck where she lies: off your list, for nothing') : '',
       r.prize && !r.active ? btn('crew+', '+hand', 'Send a hand from the flown ship to her prize crew') + btn('crew-', '-hand', 'Bring a hand of her prize crew back to the flown ship') : '',
       r.towed ? btn('handover', 'hand over', 'At a station (within 5 km, 5 m/s, or docked): berth her there') + btn('letgo', 'let go', 'Let go of her: she drifts on her own orbit') : '',
+      r.port && !r.wreck && r.full !== undefined && r.hands !== undefined ? [
+        r.hands < r.full ? btn('sign', '+hand', `Sign on a hand at ${r.port}: ${fmtCr(r.fee ?? 0)}`) : '',
+        r.needs !== undefined && r.hands < r.needs ? btn('signsail', 'crew to sail', `Sign on ${r.needs - r.hands} hands at ${r.port}, enough to sail: ${fmtCr((r.fee ?? 0) * (r.needs - r.hands))}`) : '',
+        r.hands < r.full ? btn('signfull', 'crew to full', `Sign on ${r.full - r.hands} hands at ${r.port}, her full complement: ${fmtCr((r.fee ?? 0) * (r.full - r.hands))}`) : '',
+        r.hands > 0 ? btn('payoff', 'pay off', 'Pay off a hand (no refund of the fee)') : '',
+      ].filter(Boolean).join(' ') : '',
       r.sail ? btn('sail', 'sail', 'Her prize crew sails her to the nearest station with a market (a fast leg on her own tanks)') : '',
     ].filter(Boolean).join(' ');
-    const crew = r.hands !== undefined ? `<br><span class="dim">${r.prize ? 'PRIZE: ' : ''}${r.hands} hands${r.needs ? ` (sails with ${r.needs})` : ''}</span>` : '';
+    const short = r.hands !== undefined && r.needs !== undefined && r.hands < r.needs && !r.wreck;
+    const crew = r.hands !== undefined ? `<br><span class="${short ? 'bad' : 'dim'}">${r.prize ? 'PRIZE: ' : ''}${r.hands}${r.full ? `/${r.full}` : ''} hands${r.needs ? ` (sails with ${r.needs})` : ''}${short ? ': short' : ''}${r.port && r.fee ? `; ${fmtCr(r.fee)} a hand here` : ''}</span>` : '';
     out.push(`<tr${r.active ? ' class="on"' : ''}><td class="name">${esc(r.name)}${r.hired ? ' (hired)' : ''}${crew}</td><td>${esc(r.cls)}</td><td class="name">${esc(r.where)}</td>` +
       `<td>${(r.fuel * 100).toFixed(0)}%</td><td>${t(r.cargo)}/${t(r.hold)} t</td><td>${(r.hull * 100).toFixed(0)}%</td><td>${acts}</td></tr>`);
   }

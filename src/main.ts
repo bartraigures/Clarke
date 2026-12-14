@@ -77,7 +77,7 @@ import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
 import { climbCheck, collapseHeight, giantReadout, heightOfBar, stillAir } from './sim/giant';
-import { GOODS, REACTION_MAX, addSites, dvSpentAt, sell as tradeSell, type GoodId, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
+import { GOODS, REACTION_MAX, addSites, signOnFee, dvSpentAt, sell as tradeSell, type GoodId, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { ARMS, armById, armsOf, armsSoldAt, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
 import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo, type Conditions, type PartLayout } from './sim/damage';
 import { HEAT_SHOWN, WEAPON_LIMIT, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
@@ -169,7 +169,7 @@ import { stationReach } from './sim/porttrack';
 import { C_LIGHT, DRONE, Fight, LASER, SLUG, TICK, presentedSize, type CombatTarget, type HeatPort, type StateFn } from './sim/combat';
 import { LooseShips, lookAlong, npcDriveShare, npcLayout, type LooseShip } from './sim/npcloose';
 import { Boarding, CLAMP_ON, HAIL_EVERY, boardersFrom, boardingOdds, judgeClampOn, judgeShipDock, minCrew, prizeCargo, strikesAtHail, strikesWhenDisabled, surrenderOdds, type BoardingSnap, type ClampSpot } from './sim/boarding';
-import { cargoAboard, courtRuling, courtValue, crewRefusal, fullComplement, planSail, sailState, type PrizeInfo } from './sim/prize';
+import { cargoAboard, courtRuling, courtValue, fullComplement, planSail, sailState, type PrizeInfo } from './sim/prize';
 import { ClampPilot, chooseSpot, clampFace, contactNow, intoHer, type ClampMount, type Obstacle, type PilotOpts, type PoseFn } from './sim/clamppilot';
 import { CLAMP_REACH, PORT_SOUND, latchOwn, letGoText, ownClampCandidates, ownClampRefusal } from './sim/reclamp';
 import type { BoardView } from './ui/combat';
@@ -1609,6 +1609,30 @@ let econ = createEconomy();
 /** The ships owned (src/sim/fleet.ts): `ship` is the one flown; her class sets her drive, tanks, legs and port (src/sim/shipclass.ts). */
 const fleet = new Fleet(ship, () => econ.account, (id) => bodyById(id)); // (a boulder is brought into the world if a ship is at one)
 const flownClass = () => SHIP_CLASSES[fleet.current.cls];
+// Hands (sim/fleet.ts signOn): signed on where a ship lies with a market, the station she is docked at
+// (riding a docked host's cradle counts) or the base she stands at; the fee per hand is the port's (sim/trade.ts signOnFee).
+fleet.portOf = (fs) => {
+  const st = fleet.stationOf(fs);
+  if (st) return isVisitor(st) || !econ.sites.has(st.def.id) ? null : { id: st.def.id, name: st.def.name };
+  if (fs === fleet.current) {
+    const m = ship.landed ? landedMarket() : null;
+    return m && econ.sites.has(m.id) ? { id: m.id, name: m.name } : null;
+  }
+  const L = fs.ship.landed;
+  if (!L || L.clamped || L.deck) return null;
+  const site = baseAt(L.lat, L.lon, L.body, sitesOn(L.body));
+  return site && econ.sites.has(site.id) ? { id: site.id, name: site.name } : null;
+};
+fleet.feeAt = (id) => signOnFee(econ, id);
+/**
+ * The flown ship short of hands, docked or standing on the ground: why she
+ * cannot leave (sim/fleet.ts crewShort: sign on more at station services), or
+ * null. Undocking, lifting off, launching and the autopilots all ask it.
+ */
+function crewHold(): string | null {
+  if (ship.crashed || !(ship.docked || (ship.landed && !ship.landed.clamped))) return null;
+  return fleet.crewShort(fleet.current);
+}
 
 // ---------- the gig: a winged craft of the fleet (src/gigflight.ts; docs/wings.md W3-W4) ----------
 /** A ship class's wings (sim/wing.ts), or null for the rocket ships. */
@@ -1803,6 +1827,8 @@ function flyToNpc(id: string, mode: PlanMode = 'now'): string {
   if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
   if (clampHold || clampPilot) return say('The boarding clamp is in use: Release first (u)'), 'Clamped';
   if (ship.burn) return say('Burning: wait for the burn to finish'), 'Burning';
+  const short = crewHold();
+  if (short) return say(short, 9000), short;
   if (ship.landed) {
     const m = climbToOrbit();
     if (!surface) return m;
@@ -2886,6 +2912,8 @@ const plan = createPlanPanel(ship, {
   warpToBurn: () => (state.warp = WARPS.length - 1),
   destinations: destinationList(),
   setCourse: (index, mode, arrival) => {
+    const short = crewHold(); // short of hands in port: sign on more first
+    if (short) return void say(short, 9000);
     // Stars, and orders for a carrier: Fast is flat out; the others hold to half light speed.
     const sites = landingSites(); // surface sites come after the bodies
     const nShips = destinations.length + sites.length + starOrders.length; // then your own ships
@@ -3063,6 +3091,8 @@ function goToSite(site: SurfaceSite, mode: PlanMode) {
   const noDeck = deck ? deckRefusal(ship, deck) : null;
   if (noDeck) return void say(noDeck, 9000);
   const arrival = { altitude: siteOrbit(site), land: site.id };
+  const short = crewHold();
+  if (short) return void say(short, 9000);
   if (away()) {
     if (cross.carrier) return void say('Berthed on a carrier under way: choose a star, Sol, or stop');
     return comeInTo(body, mode, arrival);
@@ -3478,6 +3508,8 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
   if (key === 'f') return void (flight.lights = !flight.lights);
   if (key === 'u' && ship.docked && away()) return say('Stay berthed: the carrier is away from her parking orbit');
   if (key === 'u' && ship.docked) {
+    const short = crewHold();
+    if (short) return say(short, 9000);
     undock(ship);
     flight.on = true;
     return say('Undocked');
@@ -4075,6 +4107,8 @@ function startSurface(make: () => SurfacePilot): string {
   if (cross.ship) return say('In star flight: come in to an orbit first'), 'In star flight';
   if (ship.burn) return say('Burning: wait for the burn to finish'), 'Burning';
   if (ship.docked) return say('Undock first'), 'Docked';
+  const short = crewHold();
+  if (short) return say(short, 9000), short;
   stopDocking();
   stopSurface();
   auto.target = null;
@@ -4200,6 +4234,8 @@ function climbToOrbit(heightKm?: number): string {
   const below = belowDecks();
   if (below) return below;
   if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
+  const short = crewHold();
+  if (short) return say(short, 9000), short;
   // In a giant's deep air (no ground): the free-air autopilot climbs her out (sim/giantpilot.ts).
   if (inDeepAir() || (ship.landed && airOf(ship.parent.def)?.bottomless)) return giantClimb(heightKm);
   const body = surfOf(ship.parent);
@@ -4209,6 +4245,8 @@ function climbToOrbit(heightKm?: number): string {
 /** Lift off by hand: hand control, the drive at half again her weight; the pilot takes it from there. */
 function liftOffByHand(): void {
   if (!ship.landed || belowDecks()) return;
+  const short = crewHold();
+  if (short) return void say(short, 9000);
   stopSurface();
   setFlight(true);
   const rm = Math.hypot(ship.r.x, ship.r.y, ship.r.z), g = ship.parent.def.mu / (rm * rm);
@@ -4241,6 +4279,8 @@ function surfaceKey(key: string, shift: boolean): boolean {
   }
   if (key === '=' || key === '+' || key === '-' || key === '_' || key === 'z' || key === 'x') {
     if (!flight.on) return say('Main drive: take hand control first (r)'), true;
+    const short = key !== 'x' && key !== '-' && key !== '_' ? crewHold() : null; // her drive will not lift her (ship.ts shortHanded)
+    if (short && ship.landed) return say(short, 9000), true;
     const c = ship.controls, step = (shift ? 0.01 : 0.05) * (key === '-' || key === '_' ? -1 : 1);
     c.main = key === 'z' ? 1 : key === 'x' ? 0 : Math.min(1, Math.max(0, Math.round((c.main + step) * 100) / 100));
     return true;
@@ -5291,6 +5331,13 @@ const tradeUi = createTradeUi({
     }));
   },
   courtAct: (i, act) => courtAct(i, act),
+  // Hands (sim/fleet.ts signOn): the flown ship's, signed on or paid off here.
+  hands: () => {
+    const c = fleet.crew(fleet.current);
+    return { hands: c.hands, min: c.min, full: c.full, fee: c.fee, port: c.port };
+  },
+  signOn: (n, commit) => signOnHands(fleet.active, n, commit),
+  payOff: (n, commit) => payOffHands(fleet.active, n, commit),
   econ: () => econ,
   now: () => state.t,
   ship,
@@ -6900,7 +6947,7 @@ function sailPrize(i: number, stationId?: string): string {
   if (!fs || fs === fleet.current) return 'Choose another ship of yours';
   if (fs.tow) return `${fs.name} is in tow: let go of her first`;
   if (fs.carriedBy || fs.ship.landed || fs.ship.crashed) return `${fs.name} cannot sail from where she is`;
-  const few = crewRefusal(fs.name, fleet.handsOf(fs), SHIP_CLASSES[fs.cls]);
+  const few = fleet.crewShort(fs); // (in port: sign on hands there)
   if (few) return few;
   const ports = traffic.ports.filter((p) => p.kind === 'station' && p.market);
   const here = fs.ship.docked?.station;
@@ -6941,6 +6988,35 @@ function prizesAt(station: Body): { i: number; fs: FleetShip }[] {
   return fleet.prizes().filter(({ fs }) => fs.ship.docked?.station === station || (fs.tow?.by === fleet.current.id && ship.docked?.station === station));
 }
 /** The prize court's actions (station services). */
+/**
+ * Sign on n hands for fleet ship i where she lies (sim/fleet.ts signOn; the
+ * flown ship from station services, any ship in port from the fleet panel),
+ * or quote it (commit false). What it says, and whether it went.
+ */
+function signOnHands(i: number, n: number, commit = true): { ok: boolean; text: string } {
+  const fs = fleet.ships[i];
+  if (!fs) return { ok: false, text: 'No such ship' };
+  const d = fleet.signOn(i, n, commit);
+  if (!d.ok) return { ok: false, text: d.reason ?? 'Not possible' };
+  const c = fleet.crew(fs), hands = (k: number) => `${k} hand${k === 1 ? '' : 's'}`;
+  if (!commit) return { ok: true, text: `Sign on ${hands(d.n)} for ${fs.name} at ${fmtCr(d.fee)} each: ${fmtCr(d.credits)}; she would have ${c.hands + d.n} (sails with ${c.min}, full ${c.full})` };
+  return { ok: true, text: `Signed on ${hands(d.n)} for ${fs.name}: ${fmtCr(d.credits)}; she has ${c.hands} (sails with ${c.min}, full ${c.full}); now ${fmtCr(econ.account.credits)}${c.short ? '' : c.hands - d.n < c.min ? '. Enough to sail' : ''}` };
+}
+/** Pay off (discharge) n hands from fleet ship i in port: no refund. Commit false: quote. */
+function payOffHands(i: number, n: number, commit = true): { ok: boolean; text: string } {
+  const fs = fleet.ships[i];
+  if (!fs) return { ok: false, text: 'No such ship' };
+  const c0 = fleet.crew(fs), k = Math.min(Math.floor(n), c0.hands);
+  if (!commit) {
+    if (!c0.port) return { ok: false, text: `${fs.name} is not at a station or base with a market: hands are paid off in port` };
+    if (!(k >= 1)) return { ok: false, text: c0.hands ? 'Choose a number of hands, one at least' : `${fs.name} has no hands aboard` };
+    return { ok: true, text: `Pay off ${k} hand${k === 1 ? '' : 's'} from ${fs.name} (no refund): she would have ${c0.hands - k}${c0.hands - k < c0.min ? `, too few to sail (${c0.min})` : ''}` };
+  }
+  const d = fleet.payOff(i, n);
+  if (!d.ok) return { ok: false, text: d.reason ?? 'Not possible' };
+  const c = fleet.crew(fs);
+  return { ok: true, text: `Paid off ${d.n} hand${d.n === 1 ? '' : 's'} from ${fs.name}: she has ${c.hands}${c.short ? `, too few to sail (${c.min})` : ''}` };
+}
 function courtAct(i: number, act: 'cargo' | 'sell' | 'keep'): string {
   const st = ship.docked?.station, fs = fleet.ships[i];
   if (!st || !fs?.prize) return 'Not a prize here';
@@ -8388,8 +8464,9 @@ function switchShip(i: number): string {
     afterClimb = null;
   }
   afterSwitch();
-  const m = `Aboard ${fleet.current.name}: ${fleet.where(fleet.current)}`;
-  say(m);
+  const short = fleet.crewShort(fleet.current); // boarded short-handed in port: she sails once more hands are signed on
+  const m = `Aboard ${fleet.current.name}: ${fleet.where(fleet.current)}${short ? `. ${short}` : ''}`;
+  say(m, short ? 9000 : undefined);
   // Away from a wreck: saving resumes, and the wreck is recorded where she lies (sim/fleet.ts rescue).
   if (fromWreck) autosave();
   return m;
@@ -8494,8 +8571,8 @@ function renameShip(i: number, name: string): string {
 function launchLander(i?: number): string {
   const k = i ?? fleet.ships.findIndex((s) => s.carriedBy === fleet.current.id);
   if (k < 0) return 'Nothing on her cradle';
-  const no = leaveRefusal();
-  if (no) return no;
+  const no = leaveRefusal() ?? fleet.crewShort(fleet.ships[k]);
+  if (no) return say(no, 9000), no;
   const r = fleet.launch(k);
   if (typeof r === 'string') return say(r, 6000), r;
   const m = switchShip(r);
@@ -8553,6 +8630,8 @@ function goToShip(i: number, mode: PlanMode = 'now', arrival: ArrivalChoice = {}
   const fs = fleet.ships[i];
   if (!fs) return 'No such ship';
   if (fs === fleet.current) return say('That is the ship you are aboard'), 'Aboard her';
+  const short = crewHold();
+  if (short) return say(short, 9000), short;
   const g: ShipGoal = shipGoal(fleet, fs);
   if (g.kind === 'none') return say(g.reason), g.reason;
   if (g.ship === fleet.current) return say(`${fs.name} is on your own cradle`), 'On your cradle';
@@ -8782,6 +8861,14 @@ function fleetAct(act: string, i: number, cls: string): string {
     if (!fs || fs === fleet.current) return 'Choose another ship of yours';
     return fleet.sendCrew(act === 'crew+' ? fleet.current : fs, act === 'crew+' ? fs : fleet.current, 1) ?? `${fs.name}: ${fleet.handsOf(fs)} hands; ${fleet.current.name}: ${fleet.handsOf(fleet.current)}`;
   }
+  // Hands, signed on where she lies (sim/fleet.ts signOn).
+  if (act === 'sign' || act === 'signsail' || act === 'signfull' || act === 'payoff') {
+    const fs = fleet.ships[i];
+    if (!fs) return 'No such ship';
+    const c = fleet.crew(fs);
+    const n = act === 'signsail' ? c.min - c.hands : act === 'signfull' ? c.full - c.hands : 1;
+    return (act === 'payoff' ? payOffHands(i, 1) : signOnHands(i, n)).text;
+  }
   if (act === 'handover') return handOver();
   if (act === 'letgo') return release();
   if (act === 'sail') return sailPrize(i);
@@ -8894,6 +8981,12 @@ const fleetApi = {
   settle: (i: number) => settleWreck(i),
   /** Hire a lander: 'lander' (a pinnace, the default) or 'lighter'. */
   hire: (cls?: string) => hireLander(cls),
+  /** Hands (sim/fleet.ts signOn): ship i's (default the flown) hands, sailing minimum, full complement, port and fee per hand here. */
+  crew: (i?: number) => { const fs = i === undefined ? fleet.current : fleet.ships[i]; return fs ? fleet.crew(fs) : null; },
+  /** Sign on n hands for ship i where she lies (a station or base with a market), at its fee: what it says. */
+  signOn: (i: number, n: number) => signOnHands(i, n).text,
+  /** Pay off n hands from ship i in port (no refund). */
+  payOff: (i: number, n: number) => payOffHands(i, n).text,
   launch: (i?: number) => launchLander(i),
   /** Refuel the pinnace on a cradle (default: the flown ship's) from the water in her host's hold, up to `tonnes` (default: full). */
   refuelFromHost: (i?: number, tonnes?: number) => refuelFromHost(i, tonnes),

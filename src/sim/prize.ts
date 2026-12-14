@@ -71,10 +71,19 @@ export function handsAboard(hands: number | null | undefined, c: { crew: number;
   return Math.max(0, Math.floor((hands ?? fullComplement(c)) - casualties + 1e-9));
 }
 
-/** Why a ship with these hands cannot sail, or null. */
-export function crewRefusal(name: string, aboard: number, c: { crew: number; name: string }): string | null {
+/**
+ * Why a ship with these hands cannot sail, or null. `port`: the station or
+ * base with a market where she lies (hands can be signed on there, sim/fleet.ts
+ * signOn); without one, a prize crew from another of your ships.
+ */
+export function crewRefusal(name: string, aboard: number, c: { crew: number; name: string }, port?: string | null): string | null {
   const need = minCrew(c.crew);
-  return aboard < need ? `${name} has ${aboard} hand${aboard === 1 ? '' : 's'} aboard; a ${c.name.toLowerCase()} needs ${need} to sail: put a prize crew aboard` : null;
+  if (aboard >= need) return null;
+  const more = need - aboard;
+  const fix = port
+    ? `sign on ${more} more at ${port}'s station services (b, or the fleet panel, 6)`
+    : 'put a prize crew aboard, or bring her to a station and sign on hands there';
+  return `${name} has ${aboard} hand${aboard === 1 ? '' : 's'} aboard; a ${c.name.toLowerCase()} needs ${need} to sail: ${fix}`;
 }
 
 /** A stand-in body moving on an orbit round `parent` (a prize's start point, as a Port's body). */
