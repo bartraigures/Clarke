@@ -69,7 +69,8 @@ for (const site of SITES) {
         if (deep) expect(low).toBeCloseTo(-deep, 1);
         else {
           expect(low, obj.id).toBeLessThan(obj.kind === 'descent-stage' ? 0.06 : 0.045);
-          expect(low, obj.id).toBeGreaterThan(-0.06);
+          // (A leaning descent stage's footpads, tilted with it, dip their rims a little.)
+          expect(low, obj.id).toBeGreaterThan(obj.tilt ? -0.2 : -0.06);
         }
       });
     }

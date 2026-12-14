@@ -42,7 +42,9 @@ export interface SiteObjectData {
    * 'armrest', 'packet', 'alscc', 'swc-staff', 'scrap', 'surveyor',
    * 'alsep-central', 'rtg', 'pse', 'lsm', 'sws', 'side', 'ccig', 'cplee',
    * 'mortar', 'subpallet', 'geophone-flag', 'met', 'sband', 'golf-ball',
-   * or any kind registered later.
+   * 'lrv', 'hfe', 'hfe-probe', 'uvc', 'battery', 'lsg', 'leam', 'lace',
+   * 'sep-transmitter', 'sep-reel', 'geophone-module', 'lrrr-300', 'tool',
+   * 'figurine', 'tge', or any kind registered later.
    */
   kind: string;
   /** Where it stands, m east and north of the descent stage's centre. */
@@ -62,6 +64,14 @@ export interface SiteObjectData {
   obstacle?: number;
   /** Steepest ground it may stand on, deg (tests; default 6). */
   maxTilt?: number;
+  /**
+   * A measured lean, imposed instead of the plane through the ground under its
+   * contacts: `deg` off vertical, leaning down towards bearing `toward`. It is
+   * set as low as it goes with no contact below the ground (the lowest-lying
+   * contact touches; the others may stand clear, as Apollo 15's forward pad
+   * did).
+   */
+  tilt?: { deg: number; toward: number };
   /** Where the position comes from. */
   source: string;
   /** Not measured: placed by estimate. */
@@ -109,6 +119,28 @@ export interface TrailData {
   width: number;
   /** Albedo factor at its middle (e.g. 0.9). */
   albedo: number;
+  /**
+   * Wheel ruts instead of one strip: two darker lines `gauge` m apart (a
+   * rover's tread), each `width` m wide, centred on the path; `width` above
+   * is then how far either side the trail is looked for (gauge / 2 + width).
+   */
+  ruts?: { gauge: number; width: number };
+  source?: string;
+}
+
+/**
+ * A long channel pressed into the ground (a rille): a trough along a
+ * polyline, `width` m rim to rim, `depth` m deep, its floor `floor` m wide,
+ * the walls a smooth fall between; its depth eases in over `taper` m at
+ * either end of the line (the line is a sketch of a longer feature).
+ */
+export interface ChannelData {
+  name: string;
+  path: [number, number][];
+  width: number;
+  depth: number;
+  floor: number;
+  taper: number;
   source?: string;
 }
 
@@ -182,6 +214,8 @@ export interface SiteData {
   discs: DiscData[];
   objects: SiteObjectData[];
   craters: CraterData[];
+  /** Long channels (rilles) pressed in like the craters (optional). */
+  channels?: ChannelData[];
   /** Lay the ground round the site to its measured elevations (optional). */
   level?: LevelData;
   walks: WalkData[];

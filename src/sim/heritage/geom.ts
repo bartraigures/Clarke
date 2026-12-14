@@ -79,3 +79,21 @@ export function rng(seed: number) {
 export function offsetOf(lat0: number, lon0: number, lat: number, lon: number, R: number): { x: number; y: number } {
   return { x: (lon - lon0) * D * R * Math.cos(lat0 * D), y: (lat - lat0) * D * R };
 }
+
+/**
+ * Points from a rover's navigation readouts: each (bearing TO the descent
+ * stage, deg; range to it, km), as the crews read them out (the Apollo 15-17
+ * LRV navigation system). The point lies the opposite way; m east, north.
+ */
+export function navPoints(readings: readonly (readonly [number, number])[]): [number, number][] {
+  return readings.map(([b, km]) => {
+    const p = out((b + 180) % 360, km * 1000);
+    return [Math.round(p.x), Math.round(p.y)];
+  });
+}
+
+/** The wheel contacts of the Lunar Roving Vehicle (wheelbase 2.29 m, tread 1.83 m; render/lrv.ts LRV_CONTACTS). */
+export const LRV_CONTACTS: [number, number][] = [[1.145, 0.915], [1.145, -0.915], [-1.145, -0.915], [-1.145, 0.915]];
+
+/** A rover's wheel ruts as a trail (types.ts TrailData.ruts): 1.83 m gauge, each rut drawn some 0.35 m wide. */
+export const LRV_RUTS = { gauge: 1.83, width: 0.35 } as const;

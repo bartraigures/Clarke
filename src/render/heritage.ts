@@ -30,6 +30,11 @@ import {
   buildAlsepCentral, buildCCIG, buildCPLEE, buildGeophoneFlag, buildGolfBall, buildLSM, buildMET, buildMortar, buildPSE, buildPlaceholder, buildRTG, buildSIDE,
   buildSWS, buildSband, buildStandingFlag, buildSubpallet, buildSurveyor,
 } from './heritagemodels';
+import {
+  buildBattery, buildFigurine, buildGeophoneModule, buildHFE, buildHFEProbe, buildLACE, buildLEAM, buildLRRR300, buildLSG, buildSEPReel, buildSEPTransmitter,
+  buildTGE, buildTool, buildUVC,
+} from './alsepmodels';
+import { buildLRV } from './lrv';
 
 const D = Math.PI / 180;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
@@ -76,6 +81,22 @@ export function modelBuilders(): Map<string, ModelBuilder> {
     ['sband', () => buildSband()],
     ['flag-standing', () => buildStandingFlag()],
     ['golf-ball', () => buildGolfBall()],
+    // Apollo 15-17 (render/lrv.ts, render/alsepmodels.ts).
+    ['lrv', () => buildLRV({ hgaElevation: 60 })],
+    ['hfe', () => buildHFE()],
+    ['hfe-probe', () => buildHFEProbe()],
+    ['uvc', () => buildUVC()],
+    ['battery', () => buildBattery()],
+    ['lsg', () => buildLSG()],
+    ['leam', () => buildLEAM()],
+    ['lace', () => buildLACE()],
+    ['sep-transmitter', () => buildSEPTransmitter()],
+    ['sep-reel', () => buildSEPReel()],
+    ['geophone-module', () => buildGeophoneModule()],
+    ['lrrr-300', () => buildLRRR300()],
+    ['tool', () => buildTool()],
+    ['figurine', () => buildFigurine()],
+    ['tge', () => buildTGE()],
   ]);
   return (builders = b);
 }

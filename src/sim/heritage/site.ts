@@ -4,7 +4,7 @@
 // holds the list. Pure maths, DOM-free.
 import { enu, fixedDir, offsetLatLon, rangeBearing, type Ground } from '../surface';
 import { D, LM, MOON_R, craterHeight, out, rng, rotate, smoothstep } from './geom';
-import type { CraterData, DiscData, SiteData, SiteObjectData, ViewData } from './types';
+import type { ChannelData, CraterData, DiscData, SiteData, SiteObjectData, ViewData } from './types';
 
 /** A local frame on the Moon: east, north, up at (lat, lon), origin at radius r. */
 export interface LocalFrame {
@@ -51,7 +51,14 @@ export function seat(obj: SiteObjectData, groundZ: (x: number, y: number) => num
     return [obj.x + dx, obj.y + dy, groundZ(obj.x + dx, obj.y + dy)] as [number, number, number];
   });
   let b = 0, c = 0, a: number;
-  if (pts.length >= 3) {
+  if (obj.tilt) {
+    // A measured lean: the plane's slope given (down towards `toward`), set as low as it goes with no contact under the ground.
+    const t = Math.tan(obj.tilt.deg * D), s = Math.sin(obj.tilt.toward * D), q = Math.cos(obj.tilt.toward * D);
+    b = -t * s;
+    c = -t * q;
+    a = -Infinity;
+    for (const p of pts) a = Math.max(a, p[2] - b * (p[0] - obj.x) - c * (p[1] - obj.y));
+  } else if (pts.length >= 3) {
     // z = a + b (x - x0) + c (y - y0), least squares.
     let sxx = 0, sxy = 0, syy = 0, sxz = 0, syz = 0, mz = 0;
     for (const p of pts) mz += p[2];
@@ -130,6 +137,30 @@ function toPath(x: number, y: number, path: readonly [number, number][]): number
   return best;
 }
 
+/** Distance from a polyline, and how far along it the nearest point is (m from its start), with its whole length. */
+function alongPath(x: number, y: number, path: readonly [number, number][]): { d: number; s: number; L: number } {
+  let best = Infinity, bs = 0, run = 0;
+  for (let k = 0; k + 1 < path.length; k++) {
+    const [x0, y0] = path[k], [x1, y1] = path[k + 1];
+    const dx = x1 - x0, dy = y1 - y0, L2 = dx * dx + dy * dy, L = Math.sqrt(L2);
+    const t = L2 > 0 ? Math.min(1, Math.max(0, ((x - x0) * dx + (y - y0) * dy) / L2)) : 0;
+    const d = Math.hypot(x - x0 - t * dx, y - y0 - t * dy);
+    if (d < best) { best = d; bs = run + t * L; }
+    run += L;
+  }
+  return { d: best, s: bs, L: run };
+}
+
+/** Height of a channel's relief at (x, y) (0 outside it), m. */
+export function channelHeight(ch: ChannelData, x: number, y: number): number {
+  const { d, s, L } = alongPath(x, y, ch.path);
+  const half = ch.width / 2;
+  if (d >= half) return 0;
+  const ends = smoothstep(0, ch.taper, s) * smoothstep(0, ch.taper, L - s);
+  if (ends <= 0) return 0;
+  return -ch.depth * ends * (1 - smoothstep(ch.floor / 2, half, d));
+}
+
 /** How a view's camera stands back from each kind of object (m), and the height looked at. */
 const VIEW_BACK: Record<string, number> = {
   flag: 4.5, 'flag-standing': 6, psep: 4, tv: 4, lrrr: 3, surveyor: 8, sband: 6, met: 4, 'alsep-central': 4, rtg: 3, pse: 3.5, lsm: 4, sws: 3, side: 3, mortar: 3, subpallet: 3, cplee: 2.5,
@@ -165,6 +196,7 @@ export class HeritageSite {
     let far = 0;
     for (const c of data.craters) far = Math.max(far, Math.hypot(c.x, c.y) + 2.6 * c.radius);
     for (const d of data.discs) far = Math.max(far, Math.hypot(d.x, d.y) + d.radius + 20);
+    for (const ch of data.channels ?? []) for (const [x, y] of ch.path) far = Math.max(far, Math.hypot(x, y) + ch.width);
     if (data.level) far = Math.max(far, data.level.radius + data.level.fade);
     // The level's tilt: least squares through the anchor (elevation differences from it, m per m east and north), damped
     // (ridge) so that points close together cannot make a wild slope across the direction they do not span.
@@ -239,6 +271,14 @@ export class HeritageSite {
       const r = Math.hypot(dx, dy);
       if (r < R) h += craterHeight(c, r);
     }
+    for (const ch of this.data.channels ?? []) h += channelHeight(ch, p.x, p.y);
+    return h;
+  }
+
+  /** The channels' relief at a site offset, m (0 without any). */
+  channelsAt(x: number, y: number): number {
+    let h = 0;
+    for (const ch of this.data.channels ?? []) h += channelHeight(ch, x, y);
     return h;
   }
 
@@ -285,7 +325,12 @@ export class HeritageSite {
     let a = 1;
     for (const t of this.data.trails ?? []) {
       const d = toPath(x, y, t.path);
-      if (d < t.width) a *= 1 - (1 - t.albedo) * (1 - smoothstep(t.width * 0.3, t.width, d));
+      if (d >= t.width) continue;
+      if (t.ruts) {
+        // Two ruts, gauge apart: darkest on each wheel's line.
+        const e = Math.abs(d - t.ruts.gauge / 2), w = t.ruts.width;
+        if (e < w) a *= 1 - (1 - t.albedo) * (1 - smoothstep(w * 0.3, w, e));
+      } else a *= 1 - (1 - t.albedo) * (1 - smoothstep(t.width * 0.3, t.width, d));
     }
     return a;
   }
