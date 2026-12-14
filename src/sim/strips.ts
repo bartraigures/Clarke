@@ -151,13 +151,13 @@ export function stripFor(site: SurfaceSite, def: BodyDef, cls: WingClass = GIG):
   return out;
 }
 
-/** Is a point (lat, lon) on a strip (within its length and width; overruns too)? */
-export function onStrip(s: Strip, site: SurfaceSite, lat: number, lon: number): boolean {
+/** Is a point (lat, lon) on a strip (within its length and width; overruns too), or within `margin` m of it? */
+export function onStrip(s: Strip, site: SurfaceSite, lat: number, lon: number, margin = 0): boolean {
   const { range, bearing } = rangeBearing(site.lat, site.lon, lat, lon, site.groundRadius);
   const e = range * Math.sin(bearing * D) - s.east, n = range * Math.cos(bearing * D) - s.north;
   const ue = Math.sin(s.bearing * D), un = Math.cos(s.bearing * D);
   const along = e * ue + n * un, across = e * un - n * ue;
-  return Math.abs(along) <= s.length / 2 + STRIP.overrun && Math.abs(across) <= s.width / 2;
+  return Math.abs(along) <= s.length / 2 + STRIP.overrun + margin && Math.abs(across) <= s.width / 2 + margin;
 }
 
 /** A strip's threshold to roll from: the end facing into a bearing's opposite (lat, lon of the end, and the heading down the strip, deg). */

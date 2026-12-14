@@ -110,7 +110,7 @@ export const CONTROL_GROUPS: ControlGroup[] = [
       { keys: ['y'], caps: ['Y'], text: 'gig: gear up / down (it stays down with weight on the wheels)' },
       { keys: ['g'], caps: ['G'], text: 'gig: wheel brakes on / off (stopped, throttle closed: she parks)' },
       { keys: ['t'], caps: ['T'], text: 'gig: hold this height, speed and heading (cruise at high warp); again to let go. Any stick key takes her back' },
-      { keys: ['2'], caps: ['2'], text: 'gig: hover here on the fans (below 40 m/s); again: land straight down' },
+      { keys: ['2'], caps: ['2'], text: 'gig: hover on the fans (at speed: first slows to a hover over a point ahead); again: land straight down' },
       { keys: ['u'], caps: ['U'], text: 'gig, parked: lift off on her fans to 30 m' },
       { keys: ['c'], caps: ['C'], text: 'gig: chase camera behind her on / off' },
     ],

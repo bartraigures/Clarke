@@ -3679,7 +3679,7 @@ function updateRocks(): void {
   eyeLocal.copy(p.mesh.position).negate().applyQuaternion(qInv);
   rockLayer.update(b.def, sitesOn(b.def.id), p.shape, [eyeLocal.x, eyeLocal.y, eyeLocal.z]);
   const w = worldOf(b.def);
-  if (w) scrubLayer.update({ id: b.def.id, radius: w.R, seed: w.seed }, groundCover(b.def), sitesOn(b.def.id), p.shape, [eyeLocal.x, eyeLocal.y, eyeLocal.z]);
+  if (w) scrubLayer.update({ id: b.def.id, radius: w.R, seed: w.seed }, groundCover(b.def), sitesOn(b.def.id), p.shape, [eyeLocal.x, eyeLocal.y, eyeLocal.z], undefined, stripAt); // no bushes on the strips
 }
 
 /**
@@ -4509,7 +4509,8 @@ const apolloApi = {
 /** The landing display, when low over known ground (and the docking display is not up). Returns whether it is shown. */
 function drawLanding(showDock: boolean): boolean {
   const h = sread;
-  const show = !showDock && !!h && !starMap.open && (h.altitude < 30e3 || !!ship.landed);
+  // Not for a gig (src/gigflight.ts): the display is a rocket lander's (drive, burn, touchdown rule); her own flight figures are in the HUD.
+  const show = !showDock && !!h && !starMap.open && (h.altitude < 30e3 || !!ship.landed) && !gig.active();
   landDisplay.show(show);
   if (!show || !h) return false;
   const b = surfOf(ship.parent);
@@ -5028,6 +5029,7 @@ const tradeUi = createTradeUi({
   armsClass: () => fleet.current.cls,
   crew: () => ({ crew: flownClass().crew, prizeCrew: flownClass().prizeCrew }),
   landerWater: () => fleet.water(),
+  winged: () => (gig.active() ? { caloricG: gig.caloricG() } : null),
   fillLanderWater: (tonnes, commit) => fleet.fillWater(econ, waterMarket(), state.t, tonnes, commit),
   passage: () => {
     if (away()) return paidPassage ? `Passage paid${cross.dest ? ` to ${cross.dest.name}` : ''}.` : null;
@@ -10215,7 +10217,10 @@ renderer.setAnimationLoop(() => {
   } else if (f === shipTarget && gig.active() && !cross.ship) {
     // A gig (src/gigflight.ts): her flight figures, not an orbit's.
     gig.hud(lines);
-    if (ship.landed) surfaceHud(lines);
+    if (ship.landed && !ship.crashed) {
+      const lp = landedBase(), L = ship.landed;
+      lines.push(`<b>LANDED</b> ${L.deck && lp ? `on the deck of ${lp.site.name}` : lp ? `on ${lp.site.name}` : 'on open ground'}, ${ship.parent.def.name}   ${fmtLatLon(L.lat, L.lon)}${lp ? '   b: station services' : ''}`);
+    }
     damageHud(lines);
     fleetHud(lines);
     if (ship.hull < 1 && !ship.crashed) lines.push(`hull    <b>${(ship.hull * 100).toFixed(0)}%</b>   (repairs at a station's yard)`);

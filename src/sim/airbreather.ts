@@ -54,9 +54,17 @@ export interface FanOut {
   /** The tip-speed cap bound; the Mach fade's share (1: none). */
   capped: boolean;
   fade: number;
+  /**
+   * Air through the ducts, kg/s (rho A (V + vi), 0 when the fans give no
+   * thrust). Air met across the ducts' axis has to be turned through them
+   * and leaves with none of that cross speed: a ram (momentum) drag of
+   * mdot times the cross speed, which wingflight.ts applies (the lift
+   * fans' braking in a transition).
+   */
+  mdot: number;
 }
 
-export const newFanOut = (): FanOut => ({ thrust: 0, heat: 0, shaft: 0, caloric: 0, vi: 0, capped: false, fade: 1 });
+export const newFanOut = (): FanOut => ({ thrust: 0, heat: 0, shaft: 0, caloric: 0, vi: 0, capped: false, fade: 1, mdot: 0 });
 
 /**
  * The fans at a throttle (0..1): rho, T, a the air here; gamma its gas;
@@ -66,7 +74,7 @@ export function fanThrust(e: AirBreatherSpec, gamma: number, rho: number, T: num
   const th = Math.max(0, Math.min(1, throttle));
   out.heat = th * e.heat;
   out.caloric = out.heat / CALORIC_ENERGY;
-  out.thrust = 0; out.vi = 0; out.capped = false; out.fade = 1; out.shaft = 0;
+  out.thrust = 0; out.vi = 0; out.capped = false; out.fade = 1; out.shaft = 0; out.mdot = 0;
   if (!(rho > 0) || th <= 0 || T > e.maxAirT) return out;
   out.shaft = shaftEfficiency(e, gamma, T, M) * out.heat;
   const P = e.fanEff * out.shaft;
@@ -90,6 +98,8 @@ export function fanThrust(e: AirBreatherSpec, gamma: number, rho: number, T: num
   out.fade = fade;
   out.thrust = Tn * fade;
   out.vi = vi;
+  // (Capped, the uncapped vi is kept: a little more air than the cap's thrust would draw.)
+  out.mdot = out.thrust > 0 ? rho * e.area * (V + vi) * fade : 0;
   return out;
 }
 

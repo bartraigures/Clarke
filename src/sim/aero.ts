@@ -929,7 +929,8 @@ export const AIR_RULES = {
   wreck: true,
 };
 
-export const isAirWreck = (what: string | null) => !!what && /^(burnt up|broke up)/.test(what);
+/** A wreck said as a whole phrase ("burnt up in the air of ...", "broke up ...", a winged craft's "crashed: her nose struck ..."), not a place she struck. */
+export const isAirWreck = (what: string | null) => !!what && /^(burnt up|broke up|crashed)/.test(what);
 
 /** Starting (cold) temperature of her skin, K. */
 export const SKIN_COLD = 250;

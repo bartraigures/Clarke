@@ -9,7 +9,8 @@
 // km- and 330 m-noise on the globe's uv, as the shader, so bushes gather where
 // the ground reads as vegetation, and a 40 m clump noise of their own), none
 // on a site's pads or works (onWorks; the rest of its apron is graded ground
-// that keeps its cover), none on steep ground.
+// that keeps its cover) or its strip (sim/strips.ts, from each base's data,
+// with STRIP_CLEAR round it), none on steep ground.
 //
 // DRAWN: SCRUB_SHAPES low-poly lumpy domes (about 80 triangles), one
 // InstancedMesh each, dark olive about the map's own hue, hazed by the air;
@@ -24,6 +25,7 @@ import { bushDensity, uvCells, wrappedNoise, COVER_SCALES, type GroundCover } fr
 import { hash4, remix } from '../sim/paintcore';
 import { rangeBearing, type SurfaceSite } from '../sim/surface';
 import { BASE_KEEPOUT } from '../sim/baseworks';
+import { onStrip, type Strip } from '../sim/strips';
 import type { PatchShape } from '../sim/worldground';
 import { toLatLon } from './rockfield';
 
@@ -132,6 +134,14 @@ export function onWorks(s: SurfaceSite, lat: number, lon: number, R: number): bo
   return false;
 }
 
+/** Margin kept clear of bushes round a strip (and its overruns), m. */
+export const STRIP_CLEAR = 15;
+
+/** Is (lat, lon) on a site's strip, or within STRIP_CLEAR of it? */
+export function onStripClear(strip: Strip | null, s: SurfaceSite, lat: number, lon: number): boolean {
+  return !!strip && onStrip(strip, s, lat, lon, STRIP_CLEAR);
+}
+
 export class ScrubLayer {
   readonly group = new THREE.Group();
   private readonly meshes: { mesh: THREE.InstancedMesh; info: THREE.InstancedBufferAttribute; n: number }[] = [];
@@ -190,9 +200,10 @@ export class ScrubLayer {
 
   /**
    * Each frame with a patch: the body (id, radius, seed), its cover (null:
-   * nothing drawn), its sites, the patch's shape, the eye in the patch's axes.
+   * nothing drawn), its sites, the patch's shape, the eye in the patch's axes;
+   * `stripOf` a site's strip (sim/strips.ts stripFor), kept clear of bushes.
    */
-  update(body: { id: string; radius: number; seed: number }, cover: GroundCover | null, sites: readonly SurfaceSite[], shape: PatchShape, eye: [number, number, number], budget = 2): void {
+  update(body: { id: string; radius: number; seed: number }, cover: GroundCover | null, sites: readonly SurfaceSite[], shape: PatchShape, eye: [number, number, number], budget = 2, stripOf?: (s: SurfaceSite) => Strip | null): void {
     if (!this.enabled || !cover || cover.bushes <= 0) {
       this.group.visible = false;
       if (this.stats.drawn) this.hide();
@@ -215,7 +226,7 @@ export class ScrubLayer {
     if (this.eye && Math.hypot(eye[0] - this.eye[0], eye[1] - this.eye[1], eye[2] - this.eye[2]) < SCRUB_MOVE) return;
     const t0 = performance.now();
     if (!this.nearAt || Math.hypot(eye[0] - this.nearAt[0], eye[1] - this.nearAt[1]) > GATHER_MOVE) {
-      if (!this.gather(body, cover, sites, shape, eye, t0, budget)) {
+      if (!this.gather(body, cover, sites, shape, eye, t0, budget, stripOf)) {
         this.hide();
         return;
       }
@@ -242,7 +253,7 @@ export class ScrubLayer {
   }
 
   /** Walk the cells round the eye (judging new ones within the budget) and keep the bushes near it. False: too high, or off the patch. */
-  private gather(body: { id: string; radius: number; seed: number }, cover: GroundCover, sites: readonly SurfaceSite[], shape: PatchShape, eye: [number, number, number], t0: number, budget: number): boolean {
+  private gather(body: { id: string; radius: number; seed: number }, cover: GroundCover, sites: readonly SurfaceSite[], shape: PatchShape, eye: [number, number, number], t0: number, budget: number, stripOf?: (s: SurfaceSite) => Strip | null): boolean {
     const R = body.radius;
     const ll = toLatLon(shape, eye);
     const ground = shape.radiusAt(ll.lat, ll.lon);
@@ -251,7 +262,8 @@ export class ScrubLayer {
     const reach = Math.sqrt(Math.max(0, SCRUB_REACH ** 2 - height ** 2)) + GATHER_MOVE + 5;
     const dl = SCRUB_CELL / R / D;
     const J0 = Math.floor((ll.lat - reach / R / D) / dl), J1 = Math.floor((ll.lat + reach / R / D) / dl);
-    const near = sites.filter((s) => s.body === body.id && rangeBearing(s.lat, s.lon, ll.lat, ll.lon, R).range < 3000 + reach);
+    const near = sites.filter((s) => s.body === body.id && rangeBearing(s.lat, s.lon, ll.lat, ll.lon, R).range < 3000 + reach)
+      .map((s) => ({ s, strip: stripOf?.(s) ?? null }));
     const keep: Bush[] = [];
     let incomplete = false;
     for (let J = J0; J <= J1; J++) {
@@ -265,7 +277,7 @@ export class ScrubLayer {
         let list = row.get(I);
         if (!list) {
           if (performance.now() - t0 > budget) { incomplete = true; continue; }
-          list = bushesIn(cover, R, body.seed, J, I).filter((b) => !near.some((s) => onWorks(s, b.lat, b.lon, R)));
+          list = bushesIn(cover, R, body.seed, J, I).filter((b) => !near.some(({ s, strip }) => onWorks(s, b.lat, b.lon, R) || onStripClear(strip, s, b.lat, b.lon)));
           if (this.nCells > 60000) { this.cells.clear(); this.nCells = 0; this.cells.set(J, row); }
           row.set(I, list);
           this.nCells++;

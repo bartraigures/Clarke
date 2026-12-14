@@ -695,6 +695,8 @@ export interface Landed {
    * with the station.
    */
   deck?: string;
+  /** A winged craft (src/gigflight.ts): her nacelles' tilt when she was parked, rad (up after a vertical landing). */
+  tilt?: number;
 }
 
 /** Ship axes for standing upright: nose (x) up, port (y) east, roof (z) north. */
