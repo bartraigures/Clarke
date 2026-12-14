@@ -54,6 +54,8 @@ export interface BoardView {
   forecast: { taken: number; repelled: number; scuttled: number; lost: number; boarders: number; defenders: number } | null;
   /** The fight going on: your boarders and her defenders standing, seconds left at most, its last line. */
   fight: { att: number; def: number; left: number; line: string } | null;
+  /** One of your own ships adrift (a prize let go of, a wrecked port or drive): her name; no hail, no boarding. */
+  own?: string;
 }
 
 export interface CombatHooks {
@@ -123,6 +125,11 @@ export function combatHtml(v: CombatView): string {
 /** The boarding lines (stage P3). */
 export function boardHtml(b: BoardView): string {
   const out: string[] = [];
+  if (b.own) {
+    out.push(`<div class="row"><span class="sub">YOUR SHIP</span><span><b>${esc(b.own)}</b> ${esc(b.state)}</span><span class="dim">no boarding: she is yours; Clamp on takes her in tow</span></div>`);
+    out.push(`<div class="row"><span class="sub">CLAMP</span>${b.clampFitted ? `<span>${b.latched ? '<b>LATCHED</b>' : 'on'} ${esc(b.spot)}</span><span class="dim">${esc(b.clamp)}</span>` : '<span class="dim">no boarding clamp fitted (a yard that fits arms fits one)</span>'}</div>`);
+    return out.join('');
+  }
   const hail = b.state === 'struck' || b.state === 'scuttled' ? '' : b.hailIn > 0 ? `next hail in ${Math.ceil(b.hailIn)} s` : 'Hail: she strikes or runs';
   out.push(`<div class="row"><span class="sub">BOARDING</span><span>she is <b>${esc(b.state)}</b></span>${b.state === 'struck' || b.state === 'scuttled' ? '' : `<span>strikes if hailed: <b>${fmtOdds(b.odds)}</b></span>`}<span class="dim">${esc(hail)}${b.hails ? ` (${b.hails} hail${b.hails > 1 ? 's' : ''} so far)` : ''}</span></div>`);
   if (b.reasons.length && b.state !== 'struck') out.push(`<div class="dim">${b.reasons.map(esc).join('; ')}</div>`);

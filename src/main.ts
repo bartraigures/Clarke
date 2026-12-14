@@ -171,6 +171,7 @@ import { LooseShips, lookAlong, npcDriveShare, npcLayout, type LooseShip } from 
 import { Boarding, CLAMP_ON, HAIL_EVERY, boardersFrom, boardingOdds, judgeClampOn, judgeShipDock, minCrew, prizeCargo, strikesAtHail, strikesWhenDisabled, surrenderOdds, type BoardingSnap, type ClampSpot } from './sim/boarding';
 import { cargoAboard, courtRuling, courtValue, crewRefusal, fullComplement, planSail, sailState, type PrizeInfo } from './sim/prize';
 import { ClampPilot, chooseSpot, clampFace, contactNow, intoHer, type ClampMount, type Obstacle, type PilotOpts, type PoseFn } from './sim/clamppilot';
+import { CLAMP_REACH, PORT_SOUND, latchOwn, letGoText, ownClampCandidates, ownClampRefusal } from './sim/reclamp';
 import type { BoardView } from './ui/combat';
 import { HULK_MASS, HULK_PREFIX, hulkMarks, hulkState, knockHulk, makeHulk, placeHulk, strikeHulk, type Hulk } from './sim/hulk';
 import { MARK_KINDS, glowAt, ringMarks, testMark, toShipAxes, weathered, type MarkKind } from './sim/hitmarks';
@@ -5991,7 +5992,8 @@ const combatApi = {
 /** Your clamp holding a ship not yet taken: you ride her (her centre r, attitude q; your origin and attitude in her axes). */
 interface ClampHold { id: string; spot: ClampSpot; pos: [number, number, number]; q: Quat; port?: boolean; willing?: boolean }
 let clampHold: ClampHold | null = null;
-let clampPilot: { id: string; p: ClampPilot } | null = null;
+/** The clamp's autopilot under way: onto an NPC, or (own) onto one of your own ships adrift (sim/reclamp.ts). */
+let clampPilot: { id: string; own?: boolean; p: ClampPilot } | null = null;
 let boardingNow: { id: string; b: Boarding } | null = null;
 /** The last contact judged by hand (for the panel), and the last refusal said (said once). */
 let clampSeen: { id: string; text: string } | null = null;
@@ -6109,11 +6111,67 @@ function spotFor(s: NpcShip, pose: { r: Vec3; q: Quat }): ClampSpot {
   const tip = clampFace(ship, clampMount()).tip;
   return chooseSpot(NPC_CLASSES[s.cls].length, l.struck(state.t), l.parts.port >= 0.4, intoHer(tip, pose.r, pose.q));
 }
+/** Your ships the clamp could take back now (prizes, or a wrecked port or drive), nearest first, within `reach` m. */
+const ownClampable = (reach = CLAMP_REACH) => ownClampCandidates(fleet.ships, fleet.current, ship.parent, (fs) => { const r = fleetPose(fs, state.t).r; return Math.hypot(r.x - ship.r.x, r.y - ship.r.y, r.z - ship.r.z); }, reach);
+/** Why the clamp cannot take this ship of yours now (the same refusals as for an NPC, then hers), or null. */
+function ownClampNo(fs: FleetShip): string | null {
+  if (!clampFitted()) return 'No boarding clamp fitted (a yard that fits arms fits one: 15,000 cr)';
+  if (clampHold) return 'Your clamp holds another ship: Release first';
+  const tw = fleet.towed(fleet.current);
+  if (tw.length) return tw[0] === fs ? `${fs.name} is on your clamp already` : `${tw[0].name} is on the clamp already: hand her over or let her go`;
+  if (ship.docked || ship.landed || ship.crashed) return 'Undock or lift off first';
+  return ownClampRefusal(fs, fleet.current, ship.parent);
+}
+/** The spot on one of your own: her port if it is sound, else her hull nearest your clamp now. */
+function ownSpot(fs: FleetShip, pose: { r: Vec3; q: Quat }): ClampSpot {
+  const tip = clampFace(ship, clampMount()).tip;
+  return chooseSpot(SHIP_CLASSES[fs.cls].length, true, fs.ship.parts.port >= PORT_SOUND, intoHer(tip, pose.r, pose.q));
+}
+/** Clamp on to one of your own ships adrift: the same autopilot; on the latch she goes back in tow. */
+function clampOnOwn(fs: FleetShip): string {
+  const no = ownClampNo(fs);
+  if (no) return boardSay(no, 6000);
+  const pose = fleetPose(fs, state.t);
+  const range = Math.hypot(pose.r.x - ship.r.x, pose.r.y - ship.r.y, pose.r.z - ship.r.z);
+  if (range > CLAMP_REACH) return boardSay(`${fs.name} is ${fmtDist(range)} off: go to her first (Go to, Your ships), then Clamp on`, 7000);
+  stopDocking();
+  stopSurface();
+  flight.on = false;
+  auto.target = null;
+  ship.nodes = [];
+  ship.armed = false;
+  const spot = ownSpot(fs, pose);
+  clampPilot = { id: fs.id, own: true, p: new ClampPilot(ship, fs.name, SHIP_CLASSES[fs.cls].length, (t) => fleetPose(fs, t), clampMount(), spot, 'clamp', pilotOpts(fs.id)) };
+  state.warp = 0;
+  return boardSay(`Clamping onto ${fs.name}'s ${spot.kind === 'port' ? 'port' : 'hull'} to take her in tow: the autopilot has her (Clamp on again: stop)`, 6000);
+}
+/** Latched onto one of your own: she rides you in tow (as after a capture). */
+function latchOwnShip(fs: FleetShip): void {
+  const c = ship.controls;
+  c.thrust.x = c.thrust.y = c.thrust.z = 0;
+  c.torque.x = c.torque.y = c.torque.z = 0;
+  c.main = 0;
+  state.warp = 0;
+  const text = latchOwn(fleet, fs, fleetPose(fs, ship.t).r, fs.ship.q);
+  setFlight(true);
+  boardSay(text, 8000);
+}
+/** Your own ship named for Clamp on: by fleet id ('s3') or index; with nothing named and no NPC to take, the nearest within 5 km. */
+function ownClampTarget(id?: string | number): FleetShip | null {
+  if (typeof id === 'number') return fleet.ships[id] ?? null;
+  if (id !== undefined) return npcOf(id) ? null : fleet.byId(id) ?? null;
+  const s = boardNpc();
+  const npcReady = !!s && !!loose.get(s) && (herState(s) === 'struck' || herState(s) === 'disabled');
+  return npcReady ? null : ownClampable()[0]?.fs ?? null;
+}
 /** Clamp on: the autopilot brings the clamp onto her (within 5 km); again to stop it. */
-function clampOn(id?: string): string {
+function clampOn(id?: string | number): string {
   if (clampPilot) { clampPilot.p.letGo(); clampPilot = null; setFlight(true); return boardSay('Clamping autopilot off: you have control', 4000); }
+  const own = ownClampTarget(id);
+  if (own) return clampOnOwn(own);
+  if (typeof id === 'number') return `No ship ${id} in your fleet`;
   const s = boardNpc(id);
-  if (!s) return 'Target a ship first (9: weapons)';
+  if (!s) return id !== undefined ? `No ship ${id} to clamp onto` : 'Target a ship first (9: weapons), or bring her within 5 km: one of yours adrift (a prize, or a wrecked port or drive)';
   if (clampHold) return clampHold.id === s.id ? `Clamped onto ${npcLabel(s)} already: Board` : 'Your clamp holds another ship: Release first';
   const no = boardClampRefusal(s);
   if (no) return boardSay(no, 6000);
@@ -6183,6 +6241,13 @@ function clampTick(): void {
     else if (sd.p.stuck) { boardSay(sd.p.stuck, 8000); shipDockPilot = null; setFlight(true); }
     return;
   }
+  if (clampPilot?.own) {
+    const fs = fleet.byId(clampPilot.id);
+    if (!fs || ownClampNo(fs)) { clampPilot.p.letGo(); clampPilot = null; setFlight(true); return; }
+    if (clampPilot.p.flyTo(state.t)) { clampPilot = null; latchOwnShip(fs); }
+    else if (clampPilot.p.stuck) { boardSay(clampPilot.p.stuck, 8000); clampPilot = null; setFlight(true); }
+    return;
+  }
   if (clampPilot) {
     const s = npcOf(clampPilot.id);
     if (!s || !loose.get(s) || boardClampRefusal(s)) { clampPilot.p.letGo(); clampPilot = null; setFlight(true); return; }
@@ -6229,6 +6294,19 @@ function boardTick(): void {
       if (j.result === 'latched' && !boardClampRefusal(l.ship)) { latch(l.ship, spot); break; }
       if (j.result === 'refused' && j.reason !== clampSaid) { clampSaid = j.reason ?? ''; say(`Clamp: ${j.reason}`, 3000); }
       break;
+    }
+  }
+  // By hand onto one of your own adrift (sim/reclamp.ts): the clamp's same rule; on the latch she is in tow.
+  if (!clampPilot && !clampHold && !shipDockPilot && clampFitted() && !fleet.towed(fleet.current).length && !ship.docked && !ship.landed && !ship.crashed) {
+    const c0 = ownClampable(300)[0];
+    if (c0) {
+      const fs = c0.fs, pose = fleetPose(fs, ship.t);
+      const spot = ownSpot(fs, pose);
+      const c = contactNow(ship, clampMount(), (t) => fleetPose(fs, t), spot);
+      const j = judgeClampOn(c, spot.kind);
+      // Not while backing away from her (just let go of: the clamp's face is still within reach of her skin).
+      if (j.result === 'latched' && c.closing > -0.02) latchOwnShip(fs);
+      else if (j.result === 'refused' && j.reason !== clampSaid) { clampSaid = j.reason ?? ''; say(`Clamp: ${j.reason}`, 3000); }
     }
   }
   // Ship to ship by hand: her port onto another ship's under the docking latches' rule.
@@ -6282,7 +6360,7 @@ function shipDockCandidates(reach = 5000): { kind: 'npc' | 'fleet'; id: string; 
   const dist = (r: Vec3) => Math.hypot(r.x - ship.r.x, r.y - ship.r.y, r.z - ship.r.z);
   for (const fs of fleet.ships) {
     const o = fs.ship;
-    if (fs === fleet.current || fs.carriedBy || fs.tow || fs.sail || o.docked || o.landed || o.crashed || o.habitat || o.parent !== ship.parent) continue;
+    if (fs === fleet.current || fs.carriedBy || fs.tow || fs.sail || o.docked || o.landed || o.crashed || o.habitat || o.parent !== ship.parent || o.parts.port < PORT_SOUND) continue;
     const d = dist(fleetPose(fs, t).r);
     if (d <= reach) out.push({ kind: 'fleet', id: fs.id, name: fs.name, range: d });
   }
@@ -6398,7 +6476,7 @@ function release(back = 0.3, quiet = false): string {
   }
   const tw = fleet.towed(fleet.current)[0];
   if (tw?.tow?.port) { fleet.releaseTow(tw, back); return boardSay(`Undocked from ${tw.name}: backing apart at ${back} m/s`, 5000); }
-  if (tw) { fleet.releaseTow(tw, back); return boardSay(`Let go of ${tw.name}: she drifts on her own orbit (go back and clamp her again, or send a prize crew to sail her)`, 6000); }
+  if (tw) { fleet.releaseTow(tw, back); return boardSay(letGoText(tw), 8000); }
   return 'Nothing on the clamp';
 }
 /** She is taken: a fleet ship, a prize, in tow on your clamp; out of the traffic for good. */
@@ -6541,7 +6619,7 @@ registerSaveSection('prizes', {
 /** The boarding lines of the weapons panel. */
 function boardView(): BoardView | null {
   const s = boardNpc();
-  if (!s || !traffic.present(s, state.t)) return null;
+  if (!s || !traffic.present(s, state.t)) return ownBoardView();
   const { p } = npcNow(s);
   const range = Math.hypot(p.x - ship.r.x, p.y - ship.r.y, p.z - ship.r.z);
   const o = oddsFor(s, range), l = loose.get(s);
@@ -6557,14 +6635,33 @@ function boardView(): BoardView | null {
     fight: b ? { att: b.att, def: b.def, left: b.ends - state.t, line: b.log[b.log.length - 1]?.text ?? '' } : null,
   };
 }
+/** The clamp's lines for one of your own adrift (being clamped, or the nearest within 5 km), when no NPC is targeted. */
+function ownBoardView(): BoardView | null {
+  const fs = clampPilot?.own ? fleet.byId(clampPilot.id) : ownClampable()[0]?.fs;
+  if (!fs) return null;
+  const why = [fs.prize ? 'a prize' : '', fs.ship.parts.port < PORT_SOUND ? 'port wrecked' : '', fs.ship.accelNow > 0 ? '' : 'drive gives nothing'].filter(Boolean).join(', ');
+  const r = fleetPose(fs, state.t).r;
+  const range = Math.hypot(r.x - ship.r.x, r.y - ship.r.y, r.z - ship.r.z);
+  return {
+    own: fs.name, state: `adrift ${fmtDist(range)} off (${why})`, odds: 0, reasons: [], hailIn: 0, hails: 0,
+    clampFitted: clampFitted(), spot: fs.ship.parts.port >= PORT_SOUND ? 'her port' : 'her hull', latched: false,
+    clamp: clampPilot?.own ? clampPilot.p.status : 'Clamp on (within 5 km: the autopilot), or bring the clamp onto her by hand',
+    forecast: null, fight: null,
+  };
+}
 /** window.space.board: for the console and test scripts. */
 const boardApi = {
   /** Hail her (the target, or by id): she strikes, or refuses and runs. */
   hail: (id?: string) => hailShip(id),
   /** The surrender odds now, and why. */
   odds: (id?: string) => { const s = boardNpc(id); if (!s) return null; const { p } = npcNow(s); return oddsFor(s, Math.hypot(p.x - ship.r.x, p.y - ship.r.y, p.z - ship.r.z)); },
-  /** Clamp on (the autopilot; again: stop). */
-  clamp: (id?: string) => clampOn(id),
+  /** Clamp on (the autopilot; again: stop): an NPC by id ('n12'), one of your own adrift by fleet id ('s3') or index; none: the target, else your nearest adrift. */
+  clamp: (id?: string | number) => clampOn(id),
+  /** Your own ships the clamp could take back in tow now (prizes, or a wrecked port or drive) within 5 km, and why each other one cannot. */
+  clampable: () => fleet.ships.map((fs, i) => {
+    const r = fleetPose(fs, state.t).r;
+    return { i, id: fs.id, name: fs.name, km: +(Math.hypot(r.x - ship.r.x, r.y - ship.r.y, r.z - ship.r.z) / 1e3).toFixed(3), port: +fs.ship.parts.port.toFixed(2), drive: +fs.ship.parts.drive.toFixed(2), no: fs === fleet.current ? 'flown' : ownClampNo(fs) };
+  }),
   board: () => boardShip(),
   release: (back = 0.3) => release(back),
   /** Prizes in tow: berthed at the station within 5 km. */
@@ -6576,7 +6673,7 @@ const boardApi = {
   /** Undock from a ship (as u). */
   undock: () => release(),
   state: () => ({
-    target: boardNpc()?.id ?? null, view: boardView(), clamp: clampHold, dockPilot: shipDockPilot ? { id: shipDockPilot.id, phase: shipDockPilot.p.phase, status: shipDockPilot.p.status, last: shipDockPilot.p.last } : null, pilot: clampPilot ? { id: clampPilot.id, phase: clampPilot.p.phase, status: clampPilot.p.status, bumps: clampPilot.p.bumps } : null,
+    target: boardNpc()?.id ?? null, view: boardView(), clamp: clampHold, dockPilot: shipDockPilot ? { id: shipDockPilot.id, phase: shipDockPilot.p.phase, status: shipDockPilot.p.status, last: shipDockPilot.p.last } : null, pilot: clampPilot ? { id: clampPilot.id, own: !!clampPilot.own, phase: clampPilot.p.phase, status: clampPilot.p.status, bumps: clampPilot.p.bumps } : null,
     boarding: boardingNow ? { id: boardingNow.id, result: boardingNow.b.result, att: boardingNow.b.att, def: boardingNow.b.def, lost: boardingNow.b.lost, herLost: boardingNow.b.herLost, log: boardingNow.b.log.map((x) => x.text) } : null,
     hands: fleet.handsOf(fleet.current), tow: fleet.towed(fleet.current).map((x) => x.name),
   }),
@@ -11607,6 +11704,8 @@ function shipHitTick(): void {
       // A lander coming in to a free cradle, or just launched from one: the cradle's own rules.
       if (cradleGrace(fleet.current, fs) || cradleGrace(fs, fleet.current)) continue;
       if (shipDockPilot?.id === fs.id && Math.hypot(s.v.x - ship.v.x, s.v.y - ship.v.y, s.v.z - ship.v.z) < CLAMP_ON.hard) continue; // her port's own rule
+      // The clamp coming onto one of yours adrift, slower than a collision: the clamp's own rule (sim/reclamp.ts).
+      if (clampFitted() && !clampHold && !fleet.towed(fleet.current).length && Math.hypot(s.v.x - ship.v.x, s.v.y - ship.v.y, s.v.z - ship.v.z) < CLAMP_ON.hard && (clampPilot?.id === fs.id || !ownClampRefusal(fs, fleet.current, ship.parent))) continue;
       hm.t0 = hitPre.t; hm.t1 = t1;
       const hull = fleet.hullOf(fs);
       if (!hitEnd(s.parent, s.r, s.v, myReach + hullReach(hull))) continue;

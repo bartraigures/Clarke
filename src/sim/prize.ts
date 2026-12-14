@@ -96,7 +96,7 @@ export const standInPort = (b: Body): Port => ({ id: b.def.id, name: b.def.name,
  */
 export function planSail(o: { id: string; name: string; frame: Body; r: Vec3; v: Vec3; t: number; accel: number; dvLeft: number; to: Port }):
   { order: SailOrder } | { reason: string } {
-  if (!(o.accel > 0)) return { reason: `${o.name}'s drive gives nothing: she must be towed` };
+  if (!(o.accel > 0)) return { reason: `${o.name}'s drive gives nothing: take her in tow (Clamp on, 9: weapons)` };
   if (o.to.kind !== 'station') return { reason: 'A prize crew sails her to a station' };
   const el = elementsFromState(o.r, o.v, o.frame.def.mu, o.t);
   const a = standInPort(standInBody(`sail:${o.id}`, o.name, o.frame, el));
