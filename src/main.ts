@@ -107,6 +107,8 @@ import { buildRover, poseRover, roverModelClass, roverWheels, setRoverDetail } f
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
 import { isMerchantId } from './sim/merchants';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
+import { clampPoseOf, poseHoyClamp } from './render/ships/tug';
+import { HOY_LEGS, armClearance, gapOf, padGaps, solveClamp, type ClampSolve, type RockSurface } from './sim/clamplegs';
 import { setMouth, setWhalerRadiators } from './render/ships/whaler';
 import { torchKeepOut } from './sim/tender';
 import { GiantPilot, lowPortRadius, type GiantPilotSnap } from './sim/giantpilot';
@@ -8406,6 +8408,8 @@ const grappleApi = {
   /** The clamping autopilot: to the squarest face beside a pole (1 north, -1 south; default the nearer), down the spin axis. */
   clampHere: (pole?: 1 | -1) => clampAtPole(pole),
   release: () => releaseRock(),
+  /** The hoy's clamp legs: each foot's gap to the rock's surface (m), its hold ('wrap' round a small rock, 'flat' on a big one, 'side', 'none'), run-out and hinges. */
+  legs: () => hoyLegReport(),
   /** The clamping autopilot: to a square face near the equator, down the radial line (pushes across the spin axis). */
   clampEquator: () => clampAtEquator(),
   /**
@@ -8592,6 +8596,7 @@ function dressActive(dt: number): void {
   for (const c of packetParts) c.visible = false; // (the rig, grapple and legs are shown by their own code each frame)
   if (cls === 'barque') spinBarqueRing(altModels.get(cls)!.model); // only her habitat ring turns (sim/barque.ts)
   if (cls === 'whaler') dressWhaler(altModels.get(cls)!.model, dt);
+  if (cls === 'hoy') dressHoy(altModels.get(cls)!.model);
   if (hardpointsOf(cls).length) setArms(altModels.get(cls)!.model, econ.account.arms); // the arms fitted (render/ships/raiderkit.ts)
   if (cls === 'lighter' || cls === 'tender') {
     const model = altModels.get(cls)!.model;
@@ -8615,6 +8620,67 @@ function dressActive(dt: number): void {
  * (folded or out, sim/heat.ts) over about 30 s. Real seconds, not game time.
  */
 const whalerPose = { mouth: 0, mouthNow: 0, wingsNow: 1 };
+// The hoy's clamp legs (sim/clamplegs.ts, render/ships/tug.ts): folded back when free, reaching as her grapple is run
+// out, and closed onto the rock's real surface once she is clamped (CLOSE_S, in real time), opening again on release.
+const HOY_CLOSE_S = 4, HOY_OPEN_S = 2.5;
+const hoyClamp = { k: 0, key: '', solve: null as ClampSolve | null, rock: null as Body | null, last: 0, memo: '' };
+/** The rock she is clamped to, in her axes (m from her origin): its centre and its surface radius along any direction (the drawn rock's own mesh for a lumpy one). */
+function rockInShip(rock: Body): RockSurface {
+  const ground = groundFor(rock);
+  const R = rock.def.radius, f = bodyFrame(rock, ship.t);
+  const inv: Quat = [-ship.q[0], -ship.q[1], -ship.q[2], ship.q[3]];
+  const centre = qrotate(inv, vec3(-ship.r.x, -ship.r.y, -ship.r.z), vec3());
+  const w = vec3();
+  return {
+    centre, bound: 2 * R + 100,
+    radiusAt: (d) => {
+      if (!ground) return R;
+      const ll = latLon(toFixedAxes(f, qrotate(ship.q, d, w)));
+      return ground(ll.lat, ll.lon, R);
+    },
+  };
+}
+function dressHoy(model: THREE.Object3D): void {
+  const now = performance.now(), dt = (now - hoyClamp.last) / 1000;
+  hoyClamp.last = now;
+  const rock = ship.clampedTo;
+  const key = rock && ship.landed ? `${rock.def.id}|${ship.landed.lat.toFixed(6)}|${ship.landed.lon.toFixed(6)}` : '';
+  if (rock && key !== hoyClamp.key) {
+    hoyClamp.key = key;
+    hoyClamp.rock = rock;
+    hoyClamp.solve = solveClamp(HOY_LEGS, rockInShip(rock));
+  }
+  if (dt > 1) hoyClamp.k = rock ? 1 : 0; // just shown (loaded, switched to her): as she is, no animation
+  else hoyClamp.k = rock ? Math.min(1, hoyClamp.k + dt / HOY_CLOSE_S) : Math.max(0, hoyClamp.k - dt / HOY_OPEN_S);
+  if (!rock && hoyClamp.k === 0) hoyClamp.key = '', hoyClamp.solve = null, hoyClamp.rock = null;
+  const memo = `${ship.grappleDeployed}|${hoyClamp.k}|${hoyClamp.key}`;
+  if (memo === hoyClamp.memo) return; // unchanged: leave the pieces where they are
+  hoyClamp.memo = memo;
+  poseHoyClamp(model, ship.grappleDeployed, hoyClamp.k, hoyClamp.solve);
+}
+/** For space.grapple.legs(): each foot's gap to the rock's surface as drawn now. */
+function hoyLegReport() {
+  if (fleet.current.cls !== 'hoy') return 'Not flying a hoy';
+  const model = altModels.get('hoy')?.model;
+  const pose = model ? clampPoseOf(model) : null;
+  const rock = ship.clampedTo ?? hoyClamp.rock;
+  if (!pose) return 'No pose yet';
+  const surf = rock ? rockInShip(rock) : null;
+  const r2 = (x: number) => +x.toFixed(3);
+  return {
+    rock: rock?.def.name ?? null, closing: r2(hoyClamp.k), probeM: r2(pose.probe),
+    probeGapM: surf && hoyClamp.solve?.tip ? r2(gapOf(surf, { x: HOY_LEGS.probeX + pose.probe, y: 0, z: 0 })) : null,
+    legs: pose.legs.map((l, i) => {
+      const sol = hoyClamp.solve?.legs[i];
+      const pad = surf ? padGaps(HOY_LEGS, surf, l) : null;
+      return {
+        leg: i, hold: sol?.kind ?? 'none', extM: r2(l.ext), shoulderDeg: +(l.shoulder * 180 / Math.PI).toFixed(1), elbowDeg: +(l.elbow * 180 / Math.PI).toFixed(1),
+        // footGapM: the pad face's centre over the surface (0 = on it); corners low/high; armClearM: the nearest the leg's arm comes to the rock
+        footGapM: pad ? r2(pad.centre) : null, cornersM: pad ? [r2(pad.low), r2(pad.high)] : null, armClearM: surf ? r2(armClearance(HOY_LEGS, surf, l)) : null,
+      };
+    }),
+  };
+}
 function dressWhaler(model: THREE.Object3D, dt: number): void {
   const toward = (now: number, want: number, rate: number) => now + Math.max(-rate * dt, Math.min(rate * dt, want - now));
   whalerPose.mouthNow = dt > 0 ? toward(whalerPose.mouthNow, whalerPose.mouth, 1 / 20) : whalerPose.mouthNow;
