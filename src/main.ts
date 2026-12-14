@@ -2226,6 +2226,7 @@ function passageFare(order: StarOrder, cruise: number): { cost: number; carrier:
 
 /** Give the carrier an order. `cruise` is the fastest speed to use, as a fraction of light speed. */
 function orderCarrier(order: StarOrder, cruise: number): void {
+  if (ship.clampedTo && !cross.ship) return void say(`Clamped to ${ship.clampedTo.def.name}: the rock autopilot goes only within this system. Let go first (u)`, 9000);
   // Passage on a carrier is paid for when she is sent to a star or to Sol; never for Stop or a burn.
   const fare = passageFare(order, cruise);
   if (fare) {
@@ -3133,6 +3134,7 @@ function siteOrbit(site: SurfaceSite): number {
 function goToSite(site: SurfaceSite, mode: PlanMode) {
   const held = clampHoldNote();
   if (held) return void say(held, 10000);
+  if (ship.clampedTo) return void say(`Clamped to ${ship.clampedTo.def.name}: a pair cannot land. Go to a station or an orbit with it, or let go first (u)`, 9000);
   const body = sys.get(site.body);
   // A floating station's deck: landers only (sim/aerostat.ts deckRefusal: torch drives keep out of its air).
   const deck = floatOfSite(site);
@@ -7463,7 +7465,10 @@ function grappleTick(): void {
   // A hoy is an asteroid tug: her grapple is built in (her own clamp gear on the model), so one taken as a prize has it too.
   const builtIn = GRAPPLE_BUILT_IN.has(fleet.current.cls);
   econ.account.grappleBuiltIn = builtIn;
-  if (builtIn && !econ.account.grapple) econ.account.grapple = GRAPPLE.id;
+  if (builtIn && !econ.account.grapple) {
+    econ.account.grapple = GRAPPLE.id;
+    cargoChanged(); // her figures with it (sim/fleet.ts reload: the grapple's mass)
+  }
   ship.grapple = grappleById(econ.account.grapple);
   grappleModel.visible = !!ship.grapple && !builtIn; // the Packet's boom grapple; the hoy's clamps are part of her model
   setGrappleDeploy(grappleModel, ship.grappleDeployed); // stowed along her shoulders, or out on its booms (sim/grapple.ts grapplePose)
@@ -8266,6 +8271,10 @@ let pairPilot: PairPilot | null = null;
 let pairLast: PairPilot | null = null;
 /** The trip last offered: the same button again within a minute flies it. */
 let pairOffer: { key: string; plan: PairPlan; t: number; at: number } | null = null;
+/** The rock's autopilot is changing grip (said once as it starts: pairTick). */
+let pairGripSaid = false;
+/** Mid change of grip she is off the rock, and the rock's autopilot is not saved: a save now would load with the rock let go. */
+const gripNote = () => (pairPilot?.changingGrip ? 'Changing grip on the rock: save once she is clamped on again (a minute or two)' : null);
 const dateOf = (t: number) => new Date((t + J2000_UNIX) * 1000).toISOString().slice(0, 10);
 function stopPairPilot(): void {
   if (pairPilot) {
@@ -8340,7 +8349,15 @@ function startPair(target: Body, opts: PairOptions, plan?: PairPlan): string {
 /** Each frame while the rock's autopilot flies. */
 function pairTick(): void {
   const p = pairPilot!;
-  if (!p.flyTo(state.t)) return;
+  const done = p.flyTo(state.t);
+  // A change of grip lets go of the rock for a short hop round it (sim/pairpilot.ts startGrip): said, so that it is not
+  // taken for the rock falling off (owner, 2026-12-14).
+  if (p.changingGrip !== pairGripSaid) {
+    pairGripSaid = p.changingGrip;
+    if (pairGripSaid) say(`Changing grip on ${ship.parent.def.name}: she lets go for a short hop round the rock and clamps on again for the next push. The rock autopilot still has her`, 12000);
+  }
+  if (!done) return;
+  pairGripSaid = false;
   pairPilot = null;
   pairLast = p;
   ship.advance(state.t); // (done before the frame's end: on to it)
@@ -11450,13 +11467,15 @@ function saveTo(slot: Slot): boolean {
 }
 
 /** Whether an autosave now would be one worth going back to. */
-const goodToSave = () => !ship.crashed && !(ship.nextEvent.kind === 'impact' && !cross.ship && !ship.docked && !ship.landed && !surface);
+const goodToSave = () => !ship.crashed && !gripNote() && !(ship.nextEvent.kind === 'impact' && !cross.ship && !ship.docked && !ship.landed && !surface);
 function autosave() {
   lastAutosave = performance.now();
   if (goodToSave()) saveTo('auto');
 }
 function quickSave() {
   if (ship.crashed) return say(fleet.anySound() ? 'Wrecked: take command of another ship first (6), then save' : 'Wrecked: nothing worth saving. Load a save or start a new game');
+  const grip = gripNote();
+  if (grip) return say(grip, 7000);
   if (saveTo('quick')) say('Quick-saved');
 }
 function newGame() {
@@ -11472,7 +11491,7 @@ function saveTick() {
   }
   if (docked !== wasDocked || isAway !== wasAway || landed !== wasLanded || performance.now() - lastAutosave > AUTOSAVE_MS) autosave();
   wasDocked = docked;
-  wasLanded = landed;
+  if (!gripNote()) wasLanded = landed; // (off the rock for a change of grip: the autosave waits for her to clamp on again)
   wasAway = isAway;
   saveUi.update(ship.crashed, wreckWhat(), ship.crashed ? fleet.rescue() : []);
 }
@@ -11488,7 +11507,7 @@ const saveUi = createSaveUi({
   },
   newGame,
   canLoad: () => saves.has('auto') || saves.has('quick'),
-  snapshot: () => (ship.crashed ? 'Wrecked: nothing worth saving. Take command of another ship (6), or load a save' : snapshotGame()),
+  snapshot: () => (ship.crashed ? 'Wrecked: nothing worth saving. Take command of another ship (6), or load a save' : gripNote() ?? snapshotGame()),
   nameOf: (id) => findBody(id)?.def.name ?? id,
   load: loadSnapshot,
   loadSlot: (slot) => void loadSlot(slot),

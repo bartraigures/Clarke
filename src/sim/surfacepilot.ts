@@ -41,6 +41,7 @@ import {
 import { airFloorAt, airLimits, anchorsHold, descentFor, landingRule, siteById, sitesOn, terrainOf as terrainOfDef } from './landings';
 import { guideHover, type HoverPhase, type HoverPlan } from './rockpilot';
 import { clampRefusal } from './grapple';
+import { hullFor, hullReach } from './hulls';
 import { AIR_RULES, G0, MATERIALS, SUTTON_GRAVES, airOf, density } from './aero';
 import { baseOf, deckOf, deckRefusal, levelOfSite, sideApproach, type DeckLevel, type Float } from './aerostat';
 
@@ -702,7 +703,13 @@ export class SurfacePilot {
    * there (line 'normal': the pair autopilot's choice where that line passes
    * near enough the centre, pairpilot.ts gripPoint).
    */
-  static clamp(ship: Ship, body: Body, target: { lat: number; lon: number }, line: 'radial' | 'axis' | 'normal' = 'radial'): SurfacePilot {
+  /**
+   * Clamp on at (lat, lon), nose first along `line`. `hop`: a change of grip by the rock's autopilot (pairpilot.ts),
+   * starting from the rock's face: a short hop round it, clear of the rock by about her own length, not the
+   * 500 m an approach from afar goes round at (that took a hoy 400 m off a 5 m boulder at 5 m/s, and looked
+   * to the owner, 2026-12-14, exactly like the rock falling off).
+   */
+  static clamp(ship: Ship, body: Body, target: { lat: number; lon: number }, line: 'radial' | 'axis' | 'normal' = 'radial', hop = false): SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
     if (ship.parent !== baseOf(body)) throw new Error(`Not near ${body.def.name}`);
     if (ship.landed?.clamped) throw new Error('Already clamped on: let go first (u)');
@@ -721,7 +728,7 @@ export class SurfacePilot {
     p.aim = aimAt(target.lat, target.lon, ground);
     p.name = resolveTarget(t, body, ship).name;
     p.line = line;
-    p.hover = clampPlan(ship, body, p.aim, ground, line);
+    p.hover = clampPlan(ship, body, p.aim, ground, line, hop);
     p.begin();
     return p;
   }
@@ -1635,9 +1642,19 @@ function hoverPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, climbing: b
  * The clamp plan: as the small-rock landing, but nose down, her grapple's pads
  * (Ship.noseReach forward of her origin) brought down to the aim along `line`.
  */
-function clampPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, line: 'radial' | 'axis' | 'normal'): HoverPlan {
+function clampPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, line: 'radial' | 'axis' | 'normal', hop = false): HoverPlan {
   const p = hoverPlan(ship, body, aim, ground, false);
-  return { ...p, gear: { foot: ship.grappleReach, span: ship.grapple?.padRadius ?? ship.landingGear.span }, noseDown: true, line };
+  const gear = { foot: ship.grappleReach, span: ship.grapple?.padRadius ?? ship.landingGear.span };
+  if (hop) {
+    // A change of grip: round the rock clear of its highest ground by her whole reach from her origin (she may be
+    // broadside to it going round) and a margin, and down from that height over the new grip.
+    const clear = Math.max(HOP_CLEAR.least, hullReach(ship.hullSpheres ?? hullFor('packet')) + HOP_CLEAR.margin);
+    const top = body.def.radius + terrainOf(body).max;
+    return { ...p, gear, noseDown: true, line, safeRadius: Math.min(p.safeRadius, top + clear), hover: Math.min(p.hover, clear) };
+  }
+  return { ...p, gear, noseDown: true, line };
 }
+/** A change of grip's hop (clampPlan hop): at least this far clear of the rock, and her reach plus this margin, m. */
+export const HOP_CLEAR = { least: 40, margin: 25 };
 
 const fmtKm = (m: number) => (m >= 2000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);
