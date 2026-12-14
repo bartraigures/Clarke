@@ -12,7 +12,7 @@ import { Traffic, solPorts, type NpcShip } from './traffic';
 import { NearField } from './nearfield';
 import { inPort, inPortLong, inPortShort, type InPort } from './inport';
 import { mooredPoint, npcGoal, npcReach, NPC_STANDOFF } from './npcmeet';
-import { ClearWalk, HOP_LEAD, STATION_MARGIN, besideStation, clearHoldPoint, planHop, stationState } from './nearhop';
+import { ClearWalk, HOP_LEAD, stillBeside, type Obstacle, STATION_MARGIN, besideStation, clearHoldPoint, planHop, stationState } from './nearhop';
 import { stationClearance } from './collision';
 import { stationPorts } from './docking';
 import { Ship } from './ship';
@@ -240,7 +240,7 @@ describe('clear of stations (sim/nearhop.ts)', () => {
 
 describe('meeting a moored ship as the game flies it (sim/roadsmeet.ts, frame by frame)', () => {
   /** Undocked off High Dock's first port, meet the first ship found lying at a mooring; frames of `frame` s of game time. */
-  function run(frame: number) {
+  function run(frame: number, wreck = false) {
     const w = world(), P = w.sys.get('earth');
     for (let t = T0; t < T0 + 2 * DAY; t += 1800) for (const s of w.traffic.ships) {
       w.nf.harbours.setActive(['highdock'], t);
@@ -252,11 +252,16 @@ describe('meeting a moored ship as the game flies it (sim/roadsmeet.ts, frame by
       const port = stationPorts(w.hd)[0];
       const r0 = vec3(S.r.x + port.pos.x + 60 * port.axis.x, S.r.y + port.pos.y + 60 * port.axis.y, S.r.z + port.pos.z + 60 * port.axis.z);
       const ship = new Ship(P, elementsFromState(r0, vec3(S.v.x + 0.2 * port.axis.x, S.v.y + 0.2 * port.axis.y, S.v.z + 0.2 * port.axis.z), P.def.mu, t), t);
-      const meet = RoadsMeet.plan(ship, g, t)!;
-      if (!meet) { const why: string[] = []; planHop({ P, r0, v0: vec3(ship.v.x, ship.v.y, ship.v.z), t0: t, accel: 9.81, station: w.hd, goal: (tt) => { const p = mooredPoint(g, tt); return { r: p.r, v: p.v }; }, by: g.spell.t1 - 300, why }); const gp = mooredPoint(g, t + 600), S6 = stationState(w.hd, t + 600); throw new Error(`goal from station ${gap(gp.r, S6.r)} her ${gap(gp.her, S6.r)} r0 from S ${gap(r0, S.r)} ${s.id} ${g.at.phase} mooring ${g.at.mooring} stays ${g.at.harbour!.stays.length} A ${g.at.stay!.A - t} D ${g.at.stay!.D - t}\n` + why.slice(0, 3).join('\n')); }
+      // A wreck of her own lying beside her at the port (as in the owner's save): 60 m reach, touching her hull.
+      const ax = port.axis, ref = Math.abs(ax.x) < 0.9 ? vec3(1, 0, 0) : vec3(0, 1, 0);
+      const sd = vec3(ax.y * ref.z - ax.z * ref.y, ax.z * ref.x - ax.x * ref.z, ax.x * ref.y - ax.y * ref.x), sl = Math.hypot(sd.x, sd.y, sd.z);
+      const wr = vec3(r0.x + (90 * sd.x) / sl, r0.y + (90 * sd.y) / sl, r0.z + (90 * sd.z) / sl);
+      const obstacles: Obstacle[] = wreck ? [{ name: 'Privateer 1', reach: 60, at: stillBeside(w.hd, wr, t) }] : [];
+      const meet = RoadsMeet.plan(ship, g, t, obstacles)!;
+      if (!meet) { const why: string[] = []; planHop({ P, r0, v0: vec3(ship.v.x, ship.v.y, ship.v.z), t0: t, accel: 9.81, station: w.hd, goal: (tt) => { const p = mooredPoint(g, tt); return { r: p.r, v: p.v }; }, by: g.spell.t1 - 300, why, obstacles }); const gp = mooredPoint(g, t + 600), S6 = stationState(w.hd, t + 600); throw new Error(`goal from station ${gap(gp.r, S6.r)} her ${gap(gp.her, S6.r)} r0 from S ${gap(r0, S.r)} ${s.id} ${g.at.phase} mooring ${g.at.mooring} stays ${g.at.harbour!.stays.length} A ${g.at.stay!.A - t} D ${g.at.stay!.D - t}\n` + why.slice(0, 40).join('\n')); }
       meet.start(ship);
       const prop0 = ship.propellant;
-      let now = t, held = 0, least = Infinity, ended: string | null = null;
+      let now = t, held = 0, least = Infinity, ended: string | null = null, wreckGap = Infinity;
       const end = Math.min(g.spell.t1 + 3600, t + 2 * DAY);
       while (now < end) {
         // (Small frames through the hop and the first hour beside her, then a warp of 10 min a frame.)
@@ -269,6 +274,7 @@ describe('meeting a moored ship as the game flies it (sim/roadsmeet.ts, frame by
           ship.advance(now - frame + (frame * k) / 4);
           const Sk = stationState(w.hd, ship.t);
           least = Math.min(least, stationClearance(w.hd, ship.r.x - Sk.r.x, ship.r.y - Sk.r.y, ship.r.z - Sk.r.z, ship.t));
+          for (const o of obstacles) { const p = o.at(ship.t).r; wreckGap = Math.min(wreckGap, Math.hypot(ship.r.x - p.x, ship.r.y - p.y, ship.r.z - p.z) - o.reach); }
         }
         if (meet.stage === 'hold') {
           const ip = inPort(w.traffic, w.nf.harbours, s, now);
@@ -279,10 +285,17 @@ describe('meeting a moored ship as the game flies it (sim/roadsmeet.ts, frame by
           }
         }
       }
-      return { held, least, ended, spent: prop0 - ship.propellant, hop: meet.hop, s };
+      return { held, least, ended, spent: prop0 - ship.propellant, hop: meet.hop, s, wreckGap, start: wreck ? Math.hypot(r0.x - wr.x, r0.y - wr.y, r0.z - wr.z) - 60 : Infinity };
     }
     throw new Error('no ship moored for under a day and a half');
   }
+
+  it('with a wreck lying beside her at the port: the hop moves away from it, never back towards it', () => {
+    const r = run(30, true);
+    expect(r.held).toBeGreaterThan(0);
+    expect(r.wreckGap).toBeGreaterThan(r.start - 15);
+    expect(r.least).toBeGreaterThan(30);
+  });
 
   for (const frame of [1, 30, 1667]) {
     it(`hops over and holds beside her at ${frame} s a frame, clear of the station, and lets go when she moves`, () => {

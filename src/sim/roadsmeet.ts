@@ -20,7 +20,7 @@ import type { NpcShip, Traffic } from './traffic';
 import type { Port } from './legestimate';
 import { inPort, inPortLong, inRoads, mooredSpell } from './inport';
 import { mooredPoint, NPC_STANDOFF, type NpcGoal } from './npcmeet';
-import { planHop, pointBody, type Hop } from './nearhop';
+import { planHop, pointBody, type Hop, type Obstacle } from './nearhop';
 
 export interface MeetTick {
   /** Over: the meeting has ended (`why` says why), or carries on. */
@@ -35,8 +35,9 @@ export class RoadsMeet {
   constructor(readonly npc: NpcShip, readonly port: Port, readonly hop: Hop) {}
 
   /** Plan the hop from her state now; null if no clear way to the NPC is found. */
-  static plan(flown: Ship, g: NpcGoal & { kind: 'moored' }, t: number): RoadsMeet | null {
+  static plan(flown: Ship, g: NpcGoal & { kind: 'moored' }, t: number, obstacles: readonly Obstacle[] = [], why?: string[]): RoadsMeet | null {
     const hop = planHop({
+      obstacles, why,
       P: flown.parent, r0: vec3(flown.r.x, flown.r.y, flown.r.z), v0: vec3(flown.v.x, flown.v.y, flown.v.z), t0: t, accel: flown.accelNow,
       station: g.port.body, goal: (tt) => { const p = mooredPoint(g, tt); return { r: p.r, v: p.v }; }, by: g.spell.t1 - 300,
     });

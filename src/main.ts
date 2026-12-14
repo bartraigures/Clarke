@@ -162,7 +162,7 @@ import { detectTouch, type ControlContext } from './ui/controlsdata';
 import { createTouchUi } from './ui/touch';
 import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, NPC_STANDOFF, arrivalWhy, isNpcBody, npcGoal, npcIdOf, npcSegAt, npcStandoff, npcStateIn, type NpcGoal } from './sim/npcmeet';
 import { inPort, inPortLong, inPortShort } from './sim/inport';
-import { HOP_RANGE, STATION_MARGIN, besideStation, clearHoldPoint, courseClearance, planHop as planRoadsHop, pointBody, stationState, stationsRound } from './sim/nearhop';
+import { HOP_RANGE, STATION_MARGIN, besideStation, clearHoldPoint, coasting, courseClearance, planHop as planRoadsHop, pointBody, stationState, stationsRound, stillBeside, type Obstacle as HopObstacle } from './sim/nearhop';
 import { RoadsMeet } from './sim/roadsmeet';
 import { stationReach } from './sim/porttrack';
 // Weapons (docs/privateer.md stage P2): the fight, ships off their timetables, the practice hulk, the panel and the effects.
@@ -1858,10 +1858,12 @@ function npcMooredGo(s: NpcShip, g: NpcGoal & { kind: 'moored' }, mode: PlanMode
   }
   if (!free()) return 'Into the ground';
   const t0 = state.t;
-  const meet = RoadsMeet.plan(ship, g, t0);
+  const why: string[] = [];
+  const meet = RoadsMeet.plan(ship, g, t0, hopObstacles(s.id), why);
   if (!meet) {
     npcChase = null;
-    const m = `${name} is ${where}. No clear way to her round ${g.port.name} found: holding off`;
+    const near = why.map((w) => /: (.+) at \d+ s/.exec(w)?.[1]).find((x) => x && x !== 'undefined');
+    const m = `${name} is ${where}. No clear way to her round ${g.port.name}${near ? ` (${near} in the way)` : ''} found: holding off`;
     return say(m, 9000), m;
   }
   const hop = meet.hop;
@@ -1872,6 +1874,33 @@ function npcMooredGo(s: NpcShip, g: NpcGoal & { kind: 'moored' }, mode: PlanMode
   meet.start(ship);
   const m = `${name} is ${where}. Over to her: ${hop.nodes.length} burns, ${hop.dv.toFixed(1)} m/s, there in ${fmtDuration(hop.t2 - t0)}${hop.via ? `, round ${g.port.name}` : ''}; keeping ${NPC_STANDOFF} m off her`;
   return say(m, 9000), m;
+}
+/**
+ * Other ships a hop in a station's roads keeps clear of (sim/nearhop.ts Obstacle): ships the near field shows lying
+ * still (moving with their station), and your own (docked ones with their station, others coasting; wrecks too).
+ * Not `skip` (the ship being met). Ships moving on port tracks keep clear of her themselves (nearfield.ts).
+ */
+function hopObstacles(skip: string): HopObstacle[] {
+  const P = ship.parent, t = state.t, out: HopObstacle[] = [];
+  const stationNear = (r: Vec3) => {
+    for (const st of stationsRound(P)) { const S = stationState(st, t); if (Math.hypot(r.x - S.r.x, r.y - S.r.y, r.z - S.r.z) < 25e3) return st; }
+    return null;
+  };
+  const near = (r: Vec3) => Math.hypot(r.x - ship.r.x, r.y - ship.r.y, r.z - ship.r.z) < 60e3;
+  if (inSol() && nearField.on) for (const n of nearField.ships()) {
+    if (n.id === skip || !n.still) continue;
+    const r = vec3(n.pos.x - P.pos.x, n.pos.y - P.pos.y, n.pos.z - P.pos.z), st = stationNear(r);
+    if (near(r) && st) out.push({ name: npcLabel(n.ship), reach: hullReach(hullFor(n.ship.cls)), at: stillBeside(st, r, t) });
+  }
+  for (const fs of fleet.ships) {
+    const o = fs.ship;
+    if (fs === fleet.current || fs.carriedBy || fs.tow || o.parent !== P) continue;
+    const r = vec3(o.r.x, o.r.y, o.r.z);
+    if (!near(r)) continue;
+    const st = o.docked ? o.docked.station : null;
+    out.push({ name: fs.name, reach: hullReach(fleet.hullOf(fs)), at: st && st.parent === P ? stillBeside(st, r, t) : coasting(P, r, vec3(o.v.x, o.v.y, o.v.z), t) });
+  }
+  return out;
 }
 /**
  * Meeting a ship in the roads, once a frame before the ship is moved on to state.t (sim/roadsmeet.ts): from the
@@ -1895,7 +1924,10 @@ function npcMeetTick(): void {
   }
   const meet = npcMeet.meet!;
   // Flown otherwise: another course, docking, landing, hand control, or (holding) a burn of your own.
-  if (auto.target || docking || surface || ship.landed || ship.crashed || flight.on) return end(`No longer going to ${npcLabel(s)}: she is flown otherwise`);
+  if (flight.on) return end(`No longer going to ${npcLabel(s)}: hand control has her (a knock, or r)`);
+  if (auto.target || docking || surface || ship.landed || ship.crashed) return end(`No longer going to ${npcLabel(s)}: she is flown otherwise`);
+  // Free flight (eased off a touch) never lights a planned burn: back on rails, or say why not.
+  if (ship.free) { ship.setFree(false); if (ship.free) return end(`No longer going to ${npcLabel(s)}: she is in free flight`); }
   if (meet.stage === 'hold' && (ship.burn || ship.nodes.length)) return end(`Holding beside ${npcLabel(s)} ends: a burn of your own`);
   const r = meet.tick(traffic, nearField.harbours, ship, state.t, npcLabel(s), (d) => fmtDuration(d));
   npcMeet.stage = meet.stage;
@@ -1925,7 +1957,7 @@ function legClearOfStations(nodes: ManeuverNode[]): boolean {
     const R = stationReach(st) + STATION_MARGIN + 3000;
     for (const d of [T, here, up, vec3(-up.x, -up.y, -up.z)]) {
       if (!(Math.hypot(d.x, d.y, d.z) > 0)) continue;
-      const hop = planRoadsHop({ P, r0: vec3(ship.r.x, ship.r.y, ship.r.z), v0: vec3(ship.v.x, ship.v.y, ship.v.z), t0: state.t, accel: ship.accelNow, station: st, goal: besideStation(st, d, R) });
+      const hop = planRoadsHop({ P, r0: vec3(ship.r.x, ship.r.y, ship.r.z), v0: vec3(ship.v.x, ship.v.y, ship.v.z), t0: state.t, accel: ship.accelNow, station: st, goal: besideStation(st, d, R), obstacles: hopObstacles(npcIdOf(auto.target!) ?? '') });
       if (!hop) continue;
       ship.nodes = hop.nodes;
       ship.armed = true;
@@ -11523,7 +11555,12 @@ function hitMe(c: ShipContact): { blow: ShipBlow; worst: string } | null {
   const after = ship.t - c.t;
   const push = c.depth > 0 ? c.depth + 0.05 : 0;
   ship.r.x -= c.n.x * push; ship.r.y -= c.n.y * push; ship.r.z -= c.n.z * push;
-  if (!blow) return null;
+  // A touch that knocks nothing (lying against her, or closing at a few cm/s without harm) does not take her off
+  // her course or out of the autopilot's hands: eased apart, she goes back on rails with any planned burns kept
+  // (a free-flying ship never lights an armed burn: an NPC meeting's hop sat forever beside a wreck at her port).
+  const gentle = !blow || (blow.closing < 0.1 && blow.damageA <= 0 && blow.damageB <= 0);
+  const backOnRails = () => { if (gentle && !flight.on && !docking && !ship.crashed) ship.setFree(false); };
+  if (!blow) return backOnRails(), null;
   ship.r.x += blow.dvA.x * after; ship.r.y += blow.dvA.y * after; ship.r.z += blow.dvA.z * after;
   ship.v.x += blow.dvA.x; ship.v.y += blow.dvA.y; ship.v.z += blow.dvA.z;
   let worst = '';
@@ -11537,7 +11574,8 @@ function hitMe(c: ShipContact): { blow: ShipBlow; worst: string } | null {
     stopDocking();
     flight.on = false;
     auto.target = null;
-  } else if (!flight.on && !docking) setFlight(true); // knocked off her course: the pilot has her
+  } else if (!gentle && !flight.on && !docking) setFlight(true); // knocked off her course: the pilot has her
+  backOnRails();
   return { blow, worst };
 }
 /** The last blow, for space.shiphit.last(). */
