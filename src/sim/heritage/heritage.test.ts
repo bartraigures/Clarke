@@ -104,9 +104,17 @@ for (const site of SITES) {
       for (const obj of site.objects) {
         const sink = obj.sink ?? 0;
         const p = seat(obj, groundZ, sink);
-        // (Four pads on uneven ground do not all meet one plane: a descent stage within 4 cm.)
-        const tol = obj.contacts.length > 3 && !obj.small && obj.kind === 'descent-stage' ? 0.04 : 0.02;
-        for (const c of p.contacts) expect(Math.abs(c[2] + sink - groundZ(c[0], c[1])), obj.id).toBeLessThan(tol);
+        if (obj.tilt) {
+          // A measured lean: no contact under the ground, the lowest touching, the rest clear by no more than 30 cm.
+          const gap = p.contacts.map((c) => c[2] + sink - groundZ(c[0], c[1]));
+          expect(Math.min(...gap), obj.id).toBeCloseTo(0, 6);
+          expect(Math.max(...gap), obj.id).toBeLessThan(0.3);
+          expect((Math.acos(p.up[2]) * 180) / Math.PI, obj.id).toBeCloseTo(obj.tilt.deg, 6);
+        } else {
+          // (Four feet on uneven ground do not all meet one plane: a descent stage or a rover within 4 cm.)
+          const tol = obj.contacts.length > 3 && !obj.small && (obj.kind === 'descent-stage' || obj.kind === 'lrv') ? 0.04 : 0.02;
+          for (const c of p.contacts) expect(Math.abs(c[2] + sink - groundZ(c[0], c[1])), obj.id).toBeLessThan(tol);
+        }
         expect(p.up[2], obj.id).toBeGreaterThan(Math.cos(((obj.maxTilt ?? 6) * Math.PI) / 180));
       }
     });
@@ -124,7 +132,7 @@ for (const site of SITES) {
         // Its floor, plus whatever its neighbours' ejecta add there.
         const others = site.craters.filter((q) => q !== c).reduce((h, q) => h + craterHeight(q, Math.hypot(c.x - q.x, c.y - q.y)), 0);
         const levelled = site.level(ll.lat, ll.lon, PLAIN(ll.lat, ll.lon), PLAIN(site.lat, site.lon));
-        expect(GROUND(ll.lat, ll.lon) - levelled, c.name).toBeCloseTo(-c.depth + others, 3);
+        expect(GROUND(ll.lat, ll.lon) - levelled, c.name).toBeCloseTo(-c.depth + others + site.channelsAt(c.x, c.y), 3);
       }
       const far = site.latLon(4000, 4000);
       expect(heritageRelief('moon', far.lat, far.lon)).toBe(0);

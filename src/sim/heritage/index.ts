@@ -7,6 +7,9 @@ import type { Ground } from '../surface';
 import { APOLLO11, TRANQUILITY } from '../apollo11';
 import { APOLLO12 } from './apollo12';
 import { APOLLO14 } from './apollo14';
+import { APOLLO15 } from './apollo15';
+import { APOLLO16 } from './apollo16';
+import { APOLLO17 } from './apollo17';
 import { HeritageSite } from './site';
 import type { SiteData, ViewData } from './types';
 
@@ -14,7 +17,7 @@ export { HeritageSite };
 export type { SiteData };
 
 /** The data of every site, in order (Apollo 11 first: its bare view names win). */
-export const SITE_DATA: readonly SiteData[] = [APOLLO11, APOLLO12, APOLLO14];
+export const SITE_DATA: readonly SiteData[] = [APOLLO11, APOLLO12, APOLLO14, APOLLO15, APOLLO16, APOLLO17];
 
 /** Every site, worked out. */
 export const SITES: readonly HeritageSite[] = SITE_DATA.map((d) => (d === APOLLO11 ? TRANQUILITY : new HeritageSite(d)));

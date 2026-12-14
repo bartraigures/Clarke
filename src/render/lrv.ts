@@ -4,6 +4,9 @@
 // mostly diffuse, parts built from boxes, rods and revolved profiles, then
 // merged per material (bake), so the whole rover is a handful of draw calls.
 //
+// The metal, blankets and glass are the heritage sites' (render/apollo11.ts
+// materials); only the wheels, fenders, seat webbing and dish are its own.
+//
 // FIGURES (LRV Operations Handbook, LS006-002-2H, 1971; Boeing LRV fact sheet)
 //   Length 3.10 m (10 ft 2 in); wheelbase 2.29 m (7.5 ft); tread 1.83 m (6 ft);
 //   height 1.14 m to the top of the seats and console (antennas higher);
@@ -26,7 +29,8 @@
 //   wheels (z = 0 is the ground under them). LRV_CONTACTS are the four wheel
 //   contact points for `seat`.
 import * as THREE from 'three/webgpu';
-import { bake, chamferBox, glass, revolve, rodMesh, surface } from './hullkit';
+import { bake, chamferBox, revolve, rodMesh, surface } from './hullkit';
+import { materials } from './apollo11';
 
 const D = Math.PI / 180;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
@@ -86,26 +90,32 @@ interface Mats {
   camera: THREE.Material;
 }
 const cache = new Map<number, Mats>();
-/** Materials for a dust level (rounded to tenths so the merged meshes share them). */
+/**
+ * Materials for a dust level (rounded to tenths so the merged meshes share
+ * them). The metal, blankets, foil and glass are the heritage sites' own
+ * (render/apollo11.ts materials), so a site with a rover adds only five
+ * materials (draw calls) for it.
+ */
 export function lrvMaterials(dust = 0.6): Mats {
   const d = Math.round(Math.min(1, Math.max(0, dust)) * 10) / 10;
   let m = cache.get(d);
   if (m) return m;
   const g = (base: number) => Math.min(1, base + 0.45 * d);
+  const k = materials();
   m = {
-    frame: surface({ name: `lrv-frame-${d}`, color: 0xb4b5b2, detail: 'machinery', roughness: 0.5, metalness: 0.3, wear: 0.1, grime: g(0.3) }),
+    frame: k.alu,
     hub: surface({ name: `lrv-hub-${d}`, color: 0xa3a4a2, detail: 'machinery', roughness: 0.5, metalness: 0.3, grime: g(0.45), side: THREE.DoubleSide }),
-    dark: surface({ name: `lrv-dark-${d}`, color: 0x3e3e3f, detail: 'machinery', roughness: 0.65, metalness: 0.2, grime: g(0.25) }),
-    blanket: surface({ name: `lrv-blanket-${d}`, color: 0xd8d6cf, detail: 'plating', roughness: 0.82, metalness: 0, grime: g(0.35), normalScale: 0.25 }),
-    mirror: surface({ name: `lrv-mirror-${d}`, color: 0xc9cbcc, detail: 'machinery', roughness: 0.25, metalness: 0.4, grime: g(0.4), normalScale: 0.2 }),
+    dark: k.dark,
+    blanket: k.beta,
+    mirror: k.silver,
     fender: surface({ name: `lrv-fender-${d}`, color: 0xa7a29a, detail: 'plating', roughness: 0.7, metalness: 0, grime: g(0.4), normalScale: 0.2, side: THREE.DoubleSide }),
     mesh: surface({ name: `lrv-wire-${d}`, color: 0x8a8984, detail: 'foil', roughness: 0.75, metalness: 0.25, grime: g(0.45), normalScale: 0.6, side: THREE.DoubleSide }),
-    chevron: surface({ name: `lrv-chevron-${d}`, color: 0x9d9d99, detail: 'machinery', roughness: 0.55, metalness: 0.35, grime: g(0.5) }),
+    chevron: k.alu,
     webbing: surface({ name: `lrv-webbing-${d}`, color: 0x8e9298, detail: 'plating', roughness: 0.9, metalness: 0, grime: g(0.4), normalScale: 0.3, side: THREE.DoubleSide }),
     hga: surface({ name: `lrv-hga-${d}`, color: 0xc7c4bc, detail: 'foil', roughness: 0.6, metalness: 0.25, grime: g(0.2), side: THREE.DoubleSide }),
-    gold: surface({ name: `lrv-gold-${d}`, color: 0xc49a4c, detail: 'foil', roughness: 0.42, metalness: 0.35, grime: g(0.3) }),
-    lens: glass('lrv-lens'),
-    camera: surface({ name: `lrv-camera-${d}`, color: 0xdcdad4, detail: 'plating', roughness: 0.6, metalness: 0.05, grime: g(0.3), normalScale: 0.2 }),
+    gold: k.gold,
+    lens: k.lens,
+    camera: k.beta,
   };
   cache.set(d, m);
   return m;
