@@ -553,6 +553,7 @@ export class Fleet {
     const c = SHIP_CLASSES[cls], a = this.account();
     const no = (reason: string): Deal => ({ ok: false, reason, credits: c.price });
     if (!yard) return no(`No shipyard at ${station.def.name}`);
+    if (c.wings) return no(Fleet.WORLD_BOUND(c.name));
     const small = Fleet.yardRefusal(cls, station);
     if (small) return no(small);
     if (c.price > a.credits) return no(`A ${c.name} costs ${cr(c.price)}; you have ${cr(a.credits)}`);
@@ -576,6 +577,7 @@ export class Fleet {
     const no = (reason: string): Deal => ({ ok: false, reason, credits: rate });
     if (!c || c.hirePerDay === null) return no(`No ${c?.name ?? String(cls)} for hire anywhere: buy one`);
     if (!yard) return no(`No landers for hire at ${station.def.name}`);
+    if (c.wings) return no(Fleet.WORLD_BOUND(c.name));
     if (a.credits < 3 * rate) return no(`Hire is ${cr(rate)} a day, settled on return; the yard wants to see ${cr(3 * rate)}`);
     const host = c.cradleRefusal === null ? this.freeCradleHere(station, cls) : null;
     const port = host ? null : this.freePort(station, false, Fleet.shapeOf(cls));
@@ -585,6 +587,66 @@ export class Fleet {
     fs.name = `${station.def.name} ${c.name.toLowerCase()}`;
     if (host) this.mount(fs, host, this.freeSlot(host, cls)!);
     return { ok: true, credits: rate, index: this.ships.indexOf(fs) };
+  }
+
+  /** Why a station's yard has no winged craft. */
+  static WORLD_BOUND = (name: string) => `A ${name.toLowerCase()} is a craft of one world's air: bought or hired at its bases and floating stations, where she can fly`;
+
+  /**
+   * Buy (or, with `hire`, hire) a world-bound craft (a class with `wings`)
+   * at a base or float where the flown ship stands: she starts parked at
+   * `at` on the same world (main.ts picks the spot: a strip's end or a free
+   * pad). `refusal` is why she cannot fly there (sim/strips.ts
+   * wingSiteRefusal), or null. Commit false: just quote.
+   */
+  buyLanded(cls: ClassId, body: Body, at: Landed, place: { id: string; name: string }, refusal: string | null, t: number, commit = true, hire = false): Deal {
+    const c = SHIP_CLASSES[cls], a = this.account(), rate = c?.hirePerDay ?? 0;
+    const price = hire ? rate : c?.price ?? 0;
+    const no = (reason: string): Deal => ({ ok: false, reason, credits: price });
+    if (!c || !c.wings) return no(`${c?.name ?? String(cls)}s are not sold at bases`);
+    if (refusal) return no(`No ${c.name.toLowerCase()}s here: ${refusal}`);
+    if (hire && c.hirePerDay === null) return no(`No ${c.name} for hire: buy one`);
+    if (hire && a.credits < 3 * rate) return no(`Hire is ${cr(rate)} a day, settled on return; the base wants to see ${cr(3 * rate)}`);
+    if (!hire && c.price > a.credits) return no(`A ${c.name} costs ${cr(c.price)}; you have ${cr(a.credits)}`);
+    if (!commit) return { ok: true, credits: price };
+    const cockpit = this.cockpit;
+    const s = new Ship(cockpit.parent, { ...cockpit.el }, t);
+    s.groundOf = cockpit.groundOf;
+    s.frameOf = cockpit.frameOf;
+    s.obstacle = cockpit.obstacle;
+    s.judge = cockpit.judge;
+    fitClass(s, c);
+    s.dvSpent = 0;
+    // On her world (the flown ship may be elsewhere), then stood where she is put.
+    const R = body.def.radius * 1.01;
+    s.place(body, vec3(R, 0, 0), vec3(0, Math.sqrt(body.def.mu / R), 0), t);
+    s.land(at);
+    if (!hire) a.credits -= c.price;
+    const fs = this.add(cls, s, hire ? { station: place.id, rate, since: t } : null);
+    if (hire) fs.name = `${place.name} ${c.name.toLowerCase()}`;
+    return { ok: true, credits: price, index: this.ships.indexOf(fs) };
+  }
+
+  /**
+   * Sell (or hand back) world-bound craft i where she stands, at the base or
+   * float `place` (main.ts has checked she is parked there): 70% of her
+   * price less her damage; a hired one is paid for by the day.
+   */
+  sellLanded(i: number, t: number, commit = true): Deal {
+    const fs = this.ships[i], a = this.account();
+    const no = (reason: string): Deal => ({ ok: false, reason, credits: 0 });
+    if (!fs) return no('No such ship');
+    if (i === this.active) return no('Switch to another ship first: you cannot sell the one you are aboard');
+    if (!SHIP_CLASSES[fs.cls].wings) return no(`${fs.name} is sold at a station's yard`);
+    if (!fs.ship.landed) return no(`${fs.name} is not parked here`);
+    if (fs.stores.hold.length) return no(`${fs.name} has cargo aboard: fly her and sell it first`);
+    const credits = fs.hire ? -Fleet.hireBill(fs.hire, t) : resaleOf(SHIP_CLASSES[fs.cls], fs.ship.hull);
+    if (!commit) return { ok: true, credits };
+    a.credits += credits;
+    const flown = this.current;
+    this.ships.splice(i, 1);
+    this.active = this.ships.indexOf(flown);
+    return { ok: true, credits };
   }
 
   /** The bill for a hired lander so far: whole days, one at least. */
@@ -1128,6 +1190,7 @@ export class Fleet {
     }
     if (s.docked) return `docked at ${s.docked.station.def.name}`;
     if (s.landed?.clamped) return `clamped to ${s.parent.def.name}`;
+    if (s.landed && SHIP_CLASSES[fs.cls].wings) return `parked on ${s.parent.def.name}`;
     if (s.landed) return `landed on ${s.parent.def.name}`;
     if (s.habLanded && s.habitat) return `standing in ${s.habitat.def.name}`;
     if (s.el.e < 1 && s.el.a * (1 + s.el.e) < s.parent.soi) return `orbiting ${s.parent.def.name}`;

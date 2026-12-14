@@ -943,7 +943,9 @@ export function parkWing(ctx: WingCtx, t: number, o: ParkOpts): WingCraft {
   const c = dropWing(ctx, t, { lat: o.lat, lon: o.lon, h: 0, V: 0, heading: hd, mass: o.mass, cls });
   const fr = pointFrame(ctx.body, o.lat, o.lon, 1, t);
   const up = fr.up;
-  const g = groundRadius(ctx, vec3(up.x * ctx.R, up.y * ctx.R, up.z * ctx.R), t);
+  // Looked for from well above (a float's decks stand tens of km over the world's mean radius).
+  const probe = ctx.R + 200e3;
+  const g = groundRadius(ctx, vec3(up.x * probe, up.y * probe, up.z * probe), t);
   const gs = GEAR_SPECS[cls.id];
   const sag = gs ? (gs.sag * (ctx.mu / (g * g))) / G0 : 0;
   const rr = g + cls.gearHeight - sag;

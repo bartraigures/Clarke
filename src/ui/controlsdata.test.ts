@@ -55,8 +55,8 @@ describe('the controls table covers every key main.ts handles', () => {
 });
 
 describe('controls table', () => {
-  it('has the twelve groups, each with entries', () => {
-    expect(CONTROL_GROUPS.map((g) => g.id)).toEqual(['camera', 'time', 'nav', 'dock', 'hand', 'land', 'rover', 'phorcys', 'mine', 'fleet', 'save', 'map']);
+  it('has the thirteen groups, each with entries', () => {
+    expect(CONTROL_GROUPS.map((g) => g.id)).toEqual(['camera', 'time', 'nav', 'dock', 'hand', 'land', 'wing', 'rover', 'phorcys', 'mine', 'fleet', 'save', 'map']);
     for (const g of CONTROL_GROUPS) expect(g.entries.length).toBeGreaterThan(0);
   });
   it('names special caps', () => {
@@ -89,8 +89,8 @@ describe('group order by context', () => {
   it('every order holds every group once', () => {
     for (const c of [IDLE_CONTEXT, ctx({ landed: true, clamped: true, miningGear: true, docked: true, mapOpen: true, handFlying: true })]) {
       const o = groupOrder(c);
-      expect(new Set(o).size).toBe(12);
-      expect(o.length).toBe(12);
+      expect(new Set(o).size).toBe(13);
+      expect(o.length).toBe(13);
     }
   });
 });

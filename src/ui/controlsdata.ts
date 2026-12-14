@@ -5,7 +5,7 @@
 //
 // No DOM here: plain data and pure functions, so the choices are testable.
 
-export type GroupId = 'camera' | 'time' | 'nav' | 'dock' | 'hand' | 'land' | 'rover' | 'phorcys' | 'mine' | 'fleet' | 'save' | 'map';
+export type GroupId = 'camera' | 'time' | 'nav' | 'dock' | 'hand' | 'land' | 'wing' | 'rover' | 'phorcys' | 'mine' | 'fleet' | 'save' | 'map';
 
 export interface ControlEntry {
   /** The keys, as `KeyboardEvent.key.toLowerCase()` (' ' is space). Empty for mouse or touch gestures. */
@@ -93,6 +93,26 @@ export const CONTROL_GROUPS: ControlGroup[] = [
       { keys: ['x'], text: 'main drive cut' },
       { keys: ['y'], text: 'landing legs up / down' },
       { keys: ['u'], text: 'lift off (landed)' },
+    ],
+  },
+  {
+    id: 'wing',
+    title: 'Flying a gig (winged craft, worlds with air)',
+    entries: [
+      { keys: ['w', 's'], caps: ['W', 'S'], text: 'gig: nose down / up (elevons); Shift: gently. Hovering: slide the hover point ahead / back' },
+      { keys: ['a', 'd'], caps: ['A', 'D'], text: 'gig: rudder and nose wheel, left / right. Hovering: slide left / right' },
+      { keys: ['q', 'e'], caps: ['Q', 'E'], text: 'gig: roll left / right' },
+      { keys: ['=', '-'], caps: ['=', '-'], text: 'gig: throttle up / down a tenth (Shift: a fiftieth); from parked she starts to roll' },
+      { keys: ['z', 'x'], caps: ['Z', 'X'], text: 'gig: full throttle / throttle closed' },
+      { keys: ['h', 'n'], caps: ['H', 'N'], text: 'gig: nacelles forward / up, 15 degrees a press (Shift: 5); up, the lift fans hold her' },
+      { keys: ['i', 'k'], caps: ['I', 'K'], text: 'gig: pitch trim nose up / down. Hovering: hover point up / down 5 m' },
+      { keys: ['j', 'l'], caps: ['J', 'L'], text: 'gig: slats in / out a notch (out for take-off and landing)' },
+      { keys: ['y'], caps: ['Y'], text: 'gig: gear up / down (it stays down with weight on the wheels)' },
+      { keys: ['g'], caps: ['G'], text: 'gig: wheel brakes on / off (stopped, throttle closed: she parks)' },
+      { keys: ['t'], caps: ['T'], text: 'gig: hold this height, speed and heading (cruise at high warp); again to let go. Any stick key takes her back' },
+      { keys: ['2'], caps: ['2'], text: 'gig: hover here on the fans (below 40 m/s); again: land straight down' },
+      { keys: ['u'], caps: ['U'], text: 'gig, parked: lift off on her fans to 30 m' },
+      { keys: ['c'], caps: ['C'], text: 'gig: chase camera behind her on / off' },
     ],
   },
   {
@@ -216,6 +236,9 @@ export interface ControlContext {
   armed?: boolean;
   /** Driving a rover (sim/rovers.ts). */
   driving?: boolean;
+  /** The flown ship is a gig (src/gigflight.ts); `gigFlying`: under way (not parked). */
+  gig?: boolean;
+  gigFlying?: boolean;
   /** A rover she can drive now: one in the landed ship's hold, or one out on this world. */
   rover?: boolean;
   /** At a phorcys's helm, under the ice (sim/undersea.ts). */
@@ -229,7 +252,7 @@ export const IDLE_CONTEXT: ControlContext = {
   docking: false, handFlying: false, clamped: false, grapple: false, miningGear: false, starFlight: false, fleetSize: 1,
 };
 
-const DEFAULT_ORDER: GroupId[] = ['camera', 'time', 'nav', 'dock', 'hand', 'land', 'rover', 'phorcys', 'mine', 'fleet', 'save', 'map'];
+const DEFAULT_ORDER: GroupId[] = ['camera', 'time', 'nav', 'dock', 'hand', 'land', 'wing', 'rover', 'phorcys', 'mine', 'fleet', 'save', 'map'];
 
 /** The groups that matter most now, most relevant first (may be empty). */
 export function relevantGroups(c: ControlContext): GroupId[] {
@@ -238,6 +261,7 @@ export function relevantGroups(c: ControlContext): GroupId[] {
   if (c.mapOpen) add('map');
   if (c.phorcys || c.under) add('phorcys');
   if (c.driving) add('rover');
+  if (c.gig) add('wing', 'fleet');
   if (c.clamped) add('mine');
   if (c.landed) add('land', ...(c.miningGear ? (['mine'] as GroupId[]) : []), ...(c.rover ? (['rover'] as GroupId[]) : []));
   if (c.docked) add('dock', 'fleet');
@@ -288,6 +312,15 @@ export function touchButtons(c: ControlContext): TouchButton[] {
     // Driving a rover: the pad (touchFlightPad) drives her; these leave her, send her home, and put the camera behind her.
     return [...time, B('rover', 'Leave rover', '0'), B('home', 'Drive home', 'g'), B('chase', 'Behind', 'c'), B('fleet', 'Fleet', '6'), B('save', 'Save', 'p'), B('help', '?', '?')];
   }
+  if (c.gig) {
+    // A gig: the pad (touchFlightPad) flies her; these set the throttle, nacelles, slats, gear, brakes and holds.
+    const g = [...time, B('thr+', 'Thr +', '='), B('thr-', 'Thr -', '-'), B('full', 'Full', 'z'), B('cut', 'Cut', 'x'),
+      B('tilt-f', 'Fans fwd', 'h'), B('tilt-u', 'Fans up', 'n'), B('slats', 'Slats +', 'l'), B('slats-', 'Slats -', 'j'),
+      B('gear', 'Gear', 'y'), B('brakes', 'Brakes', 'g'), B('hold', 'Hold', 't'), B('hover', c.gigFlying ? 'Hover / land' : 'Lift off', c.gigFlying ? '2' : 'u'),
+      B('chase', 'Behind', 'c')];
+    if (c.landed) g.push(B('services', 'Services', 'b'));
+    return dedupe([...g, B('fleet', 'Fleet', '6'), B('map', 'Star map', 'm'), B('save', 'Save', 'p'), B('help', '?', '?')]);
+  }
   const out: TouchButton[] = [...time, B('ship', 'Ship', 'c'), B('prev', '[', '['), B('next', ']', ']'), B('orbits', 'Orbits', 'o'), B('plan', 'Autopilot')];
   // Docking and stations.
   if (c.docked) out.push(B('services', 'Services', 'b'), B('undock', 'Undock', 'u'));
@@ -332,6 +365,13 @@ export function touchFlightPad(c: ControlContext): TouchButton[] {
   }
   if (c.driving && !c.mapOpen) {
     return [H('r-left', 'A left', 'a'), H('r-ahead', 'W ahead', 'w'), H('r-right', 'D right', 'd'), H('r-brake', 'X brake', 'x'), H('r-back', 'S back', 's'), H('r-gentle', 'Gently', 'shift')];
+  }
+  if (c.gig && !c.mapOpen) {
+    return [
+      H('g-rolll', 'Q roll', 'q'), H('g-down', 'W nose dn', 'w'), H('g-rollr', 'E roll', 'e'),
+      H('g-left', 'A left', 'a'), H('g-up', 'S nose up', 's'), H('g-right', 'D right', 'd'),
+      H('g-gentle', 'Gently', 'shift'),
+    ];
   }
   if (!c.handFlying || c.mapOpen) return [];
   return [

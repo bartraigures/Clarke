@@ -85,6 +85,8 @@ export const HULLS: Record<string, readonly HullSphere[]> = {
   lighter: [S(-5, 7.5), S(3, 7), S(11, 7), S(18.5, 6.5), S(24.5, 3.5), S(27.2, 0.8)],
   // Tender (render/ships/airlander.ts buildTender): the Lighter's spheres, 1.5 times as big (shipclass.ts TENDER_SCALE).
   tender: [S(-7.5, 11.25), S(4.5, 10.5), S(16.5, 10.5), S(27.75, 9.75), S(36.75, 5.25), S(40.8, 1.2)],
+  // Gig (render/ships/gig.ts): a flying wing 16 m long and 26 m across, about 1.5 m thick: the centre body and each wing.
+  gig: [S(-6, 2.5), S(-2, 3), S(2.5, 2.5), S(5.5, 1.2), S(-5, 3, 6), S(-5, 3, -6), S(-6.5, 2, 11), S(-6.5, 2, -11)],
   barque: barqueHull(),
   privateer: PRIVATEER.hull,
   lugger: LUGGER.hull,

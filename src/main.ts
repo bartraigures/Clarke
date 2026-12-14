@@ -114,7 +114,7 @@ import { createTradeUi } from './ui/trade';
 import { fmtCr, purseLine, travelGuess } from './ui/tradeview';
 // Surface landing (see the "surface" groups below).
 import {
-  RELIEF_SEGMENTS, bodyFrame, enu, levelledFor, noseOf, offsetLatLon, padAt, padLatLon, pointFrame, rangeBearing, siteFrame,
+  RELIEF_SEGMENTS, type Landed, bodyFrame, enu, levelledFor, noseOf, offsetLatLon, padAt, padLatLon, pointFrame, rangeBearing, siteFrame,
   UPRIGHT, smoothGround, surfaceReadout, toFixedAxes,
   type Ground, type HeightMap, type Pad, type SurfaceReadout, type SurfaceSite,
   inertialToFixed, latLon, baseAt,
@@ -164,6 +164,11 @@ import { LooseShips, lookAlong, npcLayout, type LooseShip } from './sim/npcloose
 import { HULK_MASS, HULK_PREFIX, hulkState, knockHulk, makeHulk, placeHulk, type Hulk } from './sim/hulk';
 // Winged flight (docs/wings.md W0-W2): a test craft for the console, space.wings, before the gig is a class.
 import { createWingTest } from './wingtest';
+import { createGig, spot as gigSpot } from './gigflight';
+import type { Footing } from './sim/groundroll';
+import { buildStrip } from './render/strip';
+import { WING_CLASSES, wingEnvelope } from './sim/wing';
+import { onStrip, stripFor, wingSiteRefusal, lineUp, type Strip } from './sim/strips';
 import { aimAt, resolveShips, sweepShips, type HullBody, type Lying, type RelMotion, type ShipBlow, type ShipContact } from './sim/shiphit';
 import { hullReach } from './sim/hulls';
 import { playerAtPort } from './sim/harbour';
@@ -1584,6 +1589,42 @@ let econ = createEconomy();
 /** The ships owned (src/sim/fleet.ts): `ship` is the one flown; her class sets her drive, tanks, legs and port (src/sim/shipclass.ts). */
 const fleet = new Fleet(ship, () => econ.account, (id) => bodyById(id)); // (a boulder is brought into the world if a ship is at one)
 const flownClass = () => SHIP_CLASSES[fleet.current.cls];
+
+// ---------- the gig: a winged craft of the fleet (src/gigflight.ts; docs/wings.md W3-W4) ----------
+/** A ship class's wings (sim/wing.ts), or null for the rocket ships. */
+const wingsOf = (cls: ClassId) => { const w = SHIP_CLASSES[cls].wings; return w ? WING_CLASSES[w] ?? null : null; };
+/** The strip at a site, on its world (sim/strips.ts), or null. */
+function stripAt(site: SurfaceSite): Strip | null {
+  if (!sys.has(site.body)) return null;
+  return stripFor(site, sys.get(site.body).def);
+}
+/** What her wheels stand on: a strip, a base's apron or a float's deck is paved; elsewhere the world's own ground. */
+function gigFooting(surf: Body, lat: number, lon: number): { footing: Footing; smooth: boolean; refuse?: string | null } {
+  const deck = deckOf(surf);
+  if (deck) {
+    const g = deckGroundOf(deck, surf.def.radius)(lat, lon);
+    return g > surf.def.radius + 1 ? { footing: 'paved', smooth: true } : { footing: 'rock', smooth: false, refuse: `${surf.def.name}'s own surface, far below the decks` };
+  }
+  const sites = sitesOn(surf.def.id);
+  const base = baseAt(lat, lon, surf.def.id, sites);
+  if (base) {
+    const st = stripAt(base);
+    if (st && onStrip(st, base, lat, lon)) return { footing: 'paved', smooth: true };
+  }
+  const info = surfaceInfo(surf.def)?.(lat, lon);
+  if (!info) return { footing: 'rock', smooth: false };
+  if (info.apron) return { footing: 'paved', smooth: true };
+  return { footing: info.material, smooth: false };
+}
+const gig = createGig({
+  ship,
+  wings: () => wingsOf(fleet.current.cls),
+  now: () => state.t,
+  ground: (b) => groundFor(b),
+  footing: gigFooting,
+  loadKg: () => fleet.loadOf(fleet.current) * 1000,
+  say: (text, ms) => say(text, ms),
+});
 /** Market sites of each generated system made so far, to add again to an economy restored from a save. */
 const tradeSites: StationSite[][] = [];
 /** Every well made so far, by its head's site id (registerWells, docs/oceans.md). */
@@ -3049,6 +3090,8 @@ function controlContext(): ControlContext {
     fleetSize: fleet.ships.length,
     armed: armedNow(),
     driving: !!driving,
+    gig: gig.active() && !ship.crashed,
+    gigFlying: gig.flying(),
     phorcys: !!under.helm(),
     under: under.below && !under.helm(),
     rover: (!!ship.landed && pool.aboard(fleet.current.id).length > 0) || pool.out(ship.parent.def.id).some((u) => u.st!.hull > 0),
@@ -3179,8 +3222,8 @@ function fly() {
   if (!flight.on) c.main = 0; // the main drive's throttle is set by its own keys (surface group)
 }
 
-addEventListener('keyup', (e) => held.delete(e.key.toLowerCase()));
-addEventListener('blur', () => held.clear());
+addEventListener('keyup', (e) => { held.delete(e.key.toLowerCase()); gig.keyUp(e.key.toLowerCase()); });
+addEventListener('blur', () => { held.clear(); gig.clearKeys(); });
 addEventListener('keydown', (e) => {
   if ((e.target as HTMLElement).tagName === 'INPUT') return; // typing a number
   // Shift with a digit: the digit, shifted (shift+5 is '%' on most layouts; the grapple's out/stow key).
@@ -3222,6 +3265,7 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
   if (under.below && underKey(key, rawKey, shiftKey)) return PREVENT; // under the ice (sim/undersea.ts): the smack's keys at her helm; the ship's held off
   if (key === '0') return void roverKey0(); // rovers: drive one off the landed ship, take her wheel, leave her or drive her aboard
   if (driving && roverKey(key)) return PREVENT; // driving a rover: her keys (W S A D X G C), and the ship's flying keys held off
+  if (gig.active() && gig.key(key, shiftKey)) return PREVENT; // flying a gig (src/gigflight.ts): her own keys; the rocket's held off
   if (key === 'p' && !repeat) return shiftKey ? void loadSlot('quick') : quickSave(); // saved games
   if ((key === 'r' || key === 'g') && cross.ship && !cross.carrier) return say('In star flight: use the Go to menu (Sol, Stop or a star), or Clear to cut the drive');
   if (key === 'r') return setFlight(!flight.on);
@@ -3292,7 +3336,7 @@ const burnDir = vec3(), nodePos = vec3();
 /** Highest warp that will not rush the ship into an armed burn, nor a rover out on the ground while she moves (x100: sim/rover.ts steps 50 a second). */
 function warpLimit(): number {
   let w = shipWarpLimit();
-  const wr = wingTest.warpRate(); // a winged test craft in the air (src/wingtest.ts): x100 free, x10,000 in cruise
+  const wr = Math.min(wingTest.warpRate(), gig.warpRate()); // a winged craft in the air (src/wingtest.ts, src/gigflight.ts): x100 free, x10,000 in cruise
   if (wr < Infinity) while (w > 0 && WARPS[w] > wr) w--;
   // A phorcys in the water, while watched (the eye under the ice or the camera on her): x100 at most (sim/hydro.ts).
   // Unwatched she is carried on from now after a long warp (oceanTick), so warp elsewhere is not held back.
@@ -4200,6 +4244,9 @@ function placeSurface(cx: number, cy: number, cz: number): void {
         l.position.set(pad.east, pad.north, LANDER.foot);
         base.add(l);
       }
+      // A strip where gigs fly (sim/strips.ts, render/strip.ts): on the apron's plane, clear of the works and pads.
+      const strip = stripAt(site);
+      if (strip) base.add(buildStrip(strip));
       scene.add(base);
       bases.set(site.id, base);
     }
@@ -4997,6 +5044,12 @@ const tradeUi = createTradeUi({
 });
 
 // The economy in every save; generated systems' market sites are added again after a load.
+// A gig under way (src/gigflight.ts): her craft (parked, ship.landed carries her).
+registerSaveSection('wing', {
+  save: () => gig.save(),
+  load: (d) => { gig.load(d); if (gig.flying()) flight.on = false; },
+  reset: () => gig.load(null),
+});
 registerSaveSection('trade', {
   save: () => ({ economy: snapshotEconomy(econ), paidPassage }),
   load: (data) => {
@@ -6761,6 +6814,11 @@ function dressActive(dt: number): void {
     if (lg) lg.visible = !ship.legsLost; // torn off in the air: gone from the model
     dressLighterAir(model);
   }
+  if (cls === 'gig') {
+    gig.pose(altModels.get(cls)!.model); // her elevons, rudders, nacelles, louvres, fans and gear, from her controls
+    altModels.get(cls)!.plume.update(dt, 0, camera); // no rocket
+    return;
+  }
   altModels.get(cls)!.plume.update(dt, ship.burn ? 1 : (ship.free || ship.clampedTo) && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
 }
 
@@ -6807,7 +6865,7 @@ function leaveRefusal(): string | null {
   if (cross.ship) return 'Under way between the stars: wait until she is in orbit';
   if (docking) return 'The docking autopilot has her: g cancels it';
   if (surface) return 'The landing autopilot has her: let it finish, or take her by hand (r)';
-  return null;
+  return gig.leaveRefusal(); // a gig under way: park her first
 }
 /** Fly ship i. */
 function switchShip(i: number): string {
@@ -6833,7 +6891,8 @@ function afterSwitch(): void {
   Object.assign(auto, { target: null, status: 'No destination set', legs: 0 });
   stopMining(mining);
   held.clear();
-  flight.on = ship.free && !ship.docked && !ship.crashed;
+  gig.clearKeys();
+  flight.on = ship.free && !ship.docked && !ship.crashed && !gig.active();
   flight.portView = flight.portAuto = false;
   lastClamp = ship.clampedTo?.def.id ?? '';
   lastRockVersion = ship.rockVersion;
@@ -7081,9 +7140,97 @@ function stowLander(i?: number): string {
   const m = `${fleet.ships[k].name} stowed: ${fleet.where(fleet.ships[k])}`;
   return say(m, 6000), m;
 }
+// ---------- gigs at bases and floats (src/gigflight.ts; docs/wings.md W4) ----------
+/** The base or float the flown ship stands at, for winged craft: where, and why none fly there (null: they do). */
+function wingYardHere(): { id: string; name: string; site: SurfaceSite; refusal: string | null } | null {
+  if (ship.docked || !ship.landed || ship.landed.clamped || ship.crashed || away() || under.below) return null;
+  const m = landedMarketAtHead(), lp = landedBase();
+  if (!m || !lp) return null;
+  return { id: m.id, name: m.name, site: lp.site, refusal: wingSiteRefusal(ship.parent.def, lp.site.groundRadius) };
+}
+/** Where a new gig is put at a base: the strip's end (or along it), else a free pad, else beside the flown ship. */
+function gigParking(site: SurfaceSite, world: Body = ship.parent): Landed {
+  const cls = WING_CLASSES.gig, surf = surfOf(world), g = groundFor(surf);
+  const body = world.def.id, deck = deckOf(surf)?.def.id;
+  const taken = (lat: number, lon: number) => fleet.ships.some((fs) => {
+    const o = fs.ship.landed;
+    return !!o && o.body === body && o.deck === deck && rangeBearing(o.lat, o.lon, lat, lon, site.groundRadius).range < 35;
+  });
+  const at = (lat: number, lon: number, heading: number, east = 0, north = 0) => {
+    const p = east || north ? offsetLatLon(lat, lon, east, north, site.groundRadius) : { lat, lon };
+    return gigSpot(cls, body, p.lat, p.lon, g ? g(p.lat, p.lon) : site.groundRadius, heading, deck);
+  };
+  const st = deck ? null : stripAt(site);
+  if (st) {
+    const end = lineUp(st);
+    const hd = (end.heading * Math.PI) / 180;
+    // Clear of the threshold, a little in from the strip's end, 40 m further along for each gig already there.
+    for (let k = 0; k < 8; k++) {
+      const s = 30 + 40 * k;
+      const e = s * Math.sin(hd), n = s * Math.cos(hd);
+      const p = offsetLatLon(end.lat, end.lon, e, n, site.groundRadius);
+      if (!taken(p.lat, p.lon)) return at(p.lat, p.lon, end.heading);
+    }
+  }
+  for (const pad of site.pads) {
+    const p = padLatLon(site, pad);
+    if (!taken(p.lat, p.lon)) return at(p.lat, p.lon, 0);
+  }
+  return at(site.lat, site.lon, 90, 0, 120);
+}
+function gigYardRows(): Pick<YardView, 'buy' | 'hire'> | null {
+  const y = wingYardHere();
+  if (!y) return null;
+  const c = SHIP_CLASSES.gig, bq = fleet.buyLanded('gig', ship.parent, ship.landed!, y, y.refusal, state.t, false), hq = fleet.buyLanded('gig', ship.parent, ship.landed!, y, y.refusal, state.t, false, true);
+  return {
+    buy: [{ cls: 'gig', name: c.name, price: c.price, blurb: c.blurb, ok: bq.ok, reason: bq.reason, crew: c.crew }],
+    hire: c.hirePerDay === null ? [] : [{ cls: 'gig', name: c.name, rate: c.hirePerDay, ok: hq.ok, reason: hq.reason }],
+  };
+}
+/** Buy (or hire) a gig at the base or float she stands at. */
+function buyGig(hire = false): string {
+  const y = wingYardHere();
+  if (!y) return 'Land at a base or a floating station on a world with air first: gigs are bought and hired there';
+  const q = fleet.buyLanded('gig', ship.parent, gigParking(y.site), y, y.refusal, state.t, true, hire);
+  if (!q.ok) return q.reason ?? 'Not possible';
+  const fs = fleet.ships[q.index!];
+  fs.ship.resettle(groundFor(fs.ship.surf) ?? (() => fs.ship.landed!.groundRadius));
+  fleetChanged();
+  return hire
+    ? `Hired ${fs.name} at ${fmtCr(q.credits)} a day: parked at ${y.name}. 6: fleet panel, Fly her`
+    : `Bought ${fs.name} for ${fmtCr(q.credits)}: parked at ${y.name}. 6: fleet panel, Fly her. Now ${fmtCr(econ.account.credits)}`;
+}
+/** Gigs parked at this base or float (not flown), for selling or handing back. */
+function gigsHere(): number[] {
+  const y = wingYardHere();
+  if (!y) return [];
+  const body = ship.parent.def.id, deck = ship.landed!.deck;
+  return fleet.ships.flatMap((fs, i) => {
+    const o = fs.ship.landed;
+    if (i === fleet.active || !SHIP_CLASSES[fs.cls].wings || fs.ship.crashed || !o || o.body !== body || o.deck !== deck) return [];
+    return rangeBearing(o.lat, o.lon, y.site.lat, y.site.lon, y.site.groundRadius).range < 3000 ? [i] : [];
+  });
+}
+function sellGig(i: number): string {
+  if (!gigsHere().includes(i)) return 'She is not parked at this base';
+  const fs = fleet.ships[i];
+  const q = fleet.sellLanded(i, state.t, true);
+  if (!q.ok) return q.reason ?? 'Not possible';
+  fleetChanged();
+  return fs.hire ? `Handed back ${fs.name}: ${fmtCr(-q.credits)} for the hire. Now ${fmtCr(econ.account.credits)}` : `Sold ${fs.name} for ${fmtCr(q.credits)}. Now ${fmtCr(econ.account.credits)}`;
+}
 function yardView(): YardView | null {
   const st = yardHere();
-  if (!st) return null;
+  if (!st) {
+    // A base or float on a world with air: its gigs (world-bound winged craft).
+    const g = gigYardRows();
+    const y = g ? wingYardHere() : null;
+    if (!g || !y) return null;
+    return {
+      station: y.name, ...g, scrap: [], settle: [],
+      sell: gigsHere().map((i) => { const fs = fleet.ships[i], q = fleet.sellLanded(i, state.t, false); return { i, name: fs.name, credits: q.ok ? q.credits : 0, ok: q.ok, reason: q.reason, hired: !!fs.hire }; }),
+    };
+  }
   return {
     station: st.def.name,
     buy: (Object.keys(SHIP_CLASSES) as ClassId[]).map((cls) => {
@@ -7118,6 +7265,9 @@ function fleetAct(act: string, i: number, cls: string): string {
   if (act === 'launch') return launchLander(i);
   if (act === 'refuel') return refuelFromHost(i);
   if (act === 'stow') return stowLander(i);
+  if (act === 'buy' && cls === 'gig' && !yardHere()) return buyGig();
+  if (act === 'hire' && cls === 'gig' && !yardHere()) return buyGig(true);
+  if (act === 'sell' && !yardHere() && fleet.ships[i] && SHIP_CLASSES[fleet.ships[i].cls].wings) return sellGig(i);
   if (act === 'buy') return buyShip(cls);
   if (act === 'hire') return hireLander(cls || 'lander');
   if (act === 'sell') return sellShip(i);
@@ -8229,6 +8379,18 @@ function underAfter(): void {
       underLook = { pitch: v === oceanRun.views.smack ? -0.35 : 0.3, chase: false };
     }
   }
+}
+/** A gig under way with the camera on her: the eye eases round behind her and a little above (sim/viewground.ts chaseYaw). */
+function gigChase(dt: number, rate = 1): void {
+  if (!gig.chase() || state.focus !== shipTarget || !viewAxes) return;
+  const r = gig.readout();
+  if (!r) return;
+  const want = chaseYaw(r.heading);
+  let d = want - state.yaw;
+  d = Math.atan2(Math.sin(d), Math.cos(d));
+  const k = Math.min(1, dt * 1.5 * Math.max(1, Math.sqrt(rate)));
+  state.yaw += d * k;
+  state.pitch += (0.2 - state.pitch) * k * 0.5;
 }
 /** The well's axes when the camera is on the smack or the bell (yaw and pitch in its east-north-up). */
 function wellAxesFocused(): Axes3 | null {
@@ -9555,6 +9717,8 @@ renderer.setAnimationLoop(() => {
       say(habPilot.result === 'out' ? habPilot.status : `${habPilot.result === 'landed' ? 'Down' : 'Lost'}: ${habPilot.status}`, 8000);
       habPilot = null;
     }
+  } else if (gig.flying()) {
+    gig.tick(); // a gig under way (src/gigflight.ts): her own flight on her own grid; the cockpit follows her
   } else {
     fly();
     ship.advance(state.t);
@@ -9663,6 +9827,7 @@ renderer.setAnimationLoop(() => {
   // level with the horizon); elsewhere in the system's. Changed over without a jump.
   const fRover = roverFocused();
   roverCamera(dt); // driving: the eye eases round behind her
+  gigChase(dt, WARPS[Math.min(state.warp, warpLimit())]); // a gig under way: the eye eases round behind her
   smackChase(dt, WARPS[Math.min(state.warp, warpLimit())]); // at a smack's helm: the eye eases round behind her
   // (In a giant's deep air too: no ground, but a horizon to keep level.)
   // A craft in the air that is not the flown ship (the test gig, src/wingtest.ts): her own ground's axes.
@@ -10040,6 +10205,14 @@ renderer.setAnimationLoop(() => {
         ? `period ${fmtDuration(period(b.def.elements!.a, b.orbitMu))}`
         : (() => { const tp = periapsisTime(b.def.elements!, b.orbitMu, state.t); return `unbound: ${tp > state.t ? `closest in ${fmtDuration(tp - state.t)}` : `closest ${fmtDuration(state.t - tp)} ago`}`; })()),
     );
+  } else if (f === shipTarget && gig.active() && !cross.ship) {
+    // A gig (src/gigflight.ts): her flight figures, not an orbit's.
+    gig.hud(lines);
+    if (ship.landed) surfaceHud(lines);
+    damageHud(lines);
+    fleetHud(lines);
+    if (ship.hull < 1 && !ship.crashed) lines.push(`hull    <b>${(ship.hull * 100).toFixed(0)}%</b>   (repairs at a station's yard)`);
+    if (ship.crashed) lines.push(`<b>LOST</b>: ${ship.wreckedOn ?? 'wrecked'}`);
   } else if (f === shipTarget) {
     const R = ship.parent.def.radius, el = ship.el;
     const r = Math.hypot(ship.r.x, ship.r.y, ship.r.z);
@@ -10724,7 +10897,50 @@ Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCar
     watch: () => overflyWatch && { body: overflyWatch.body.def.id, ...overflyWatch.site, landing: overflyWatch.landing },
   };
 })();
-(window as unknown as { space: Record<string, unknown> }).space.wings = wingTest.api; // winged flight test craft (src/wingtest.ts)
+(window as unknown as { space: Record<string, unknown> }).space.wings = Object.assign(wingTest.api, { // winged flight: the test craft (src/wingtest.ts) and the gig (src/gigflight.ts)
+  /** Buy a gig at the base or float where the flown ship stands (60,000 cr; the fleet panel's yard does the same). */
+  buy: () => buyGig(),
+  /** Hire one there (200 cr a day, settled when she is handed back). */
+  hire: () => buyGig(true),
+  /** Test hook: a gig parked at a site (by id; default the base she stands at), free of charge, and flown. */
+  gigAt: (siteId?: string) => {
+    const site = siteId ? siteFor(siteId) : wingYardHere()?.site;
+    if (!site) return `No site ${siteId ?? '(stand at a base, or give its id)'}`;
+    const fl = floats.find((f) => f.levels.some((l) => l.site === site));
+    const world = sys.get(fl ? fl.body : site.body);
+    const no = wingSiteRefusal(world.def, site.groundRadius);
+    if (no) return no;
+    const q = fleet.buyLanded('gig', world, gigParking(site, world), { id: site.id, name: site.name }, null, state.t, true);
+    if (!q.ok) return q.reason;
+    econ.account.credits += q.credits; // (free)
+    fleetChanged();
+    return switchShip(q.index!);
+  },
+  /** Fly the first gig of the fleet (or gig number n). */
+  fly: (n = 0) => {
+    const i = fleet.ships.map((fs, k) => (SHIP_CLASSES[fs.cls].wings ? k : -1)).filter((k) => k >= 0)[n];
+    return i === undefined ? 'No gig in the fleet: buy one at a base on a world with air (space.wings.buy())' : switchShip(i);
+  },
+  /** The flown gig now: parked or flying, her readout, holds, hover, brakes, trim, warp cap. */
+  gig: () => {
+    if (!gig.active()) return 'Not flying a gig';
+    const st = gig.state(), o: Record<string, unknown> = { ...st, readout: undefined };
+    if (st.readout) for (const [k, v] of Object.entries(st.readout)) o[k] = typeof v === 'number' ? +v.toFixed(2) : v;
+    return o;
+  },
+  /** Roll and climb away (the take-off helper): full power and slats, rotation at twice the stall, gear up, holds 300 m up. */
+  takeoff: () => (gig.active() ? gig.takeoff() : 'Not flying a gig'),
+  /** Hover where she is (from parked: lift to 30 m), then `land()` again: straight down on her fans. */
+  land: () => (gig.active() ? (gig.key('2', false), gig.state()) : 'Not flying a gig'),
+  liftoff: () => (gig.active() ? (gig.key('u', false), gig.state()) : 'Not flying a gig'),
+  /** Press one of her keys (as from the keyboard). */
+  press: (k: string, shift = false) => (gig.active() ? gig.key(k.toLowerCase(), shift) : 'Not flying a gig'),
+  /** The strip at a base (by id; default the one she stands at), or every strip on a world (`strips('earth')`). */
+  strip: (siteId?: string) => { const site = siteId ? siteFor(siteId) : wingYardHere()?.site; return site ? stripAt(site) ?? 'No strip there' : 'No site'; },
+  strips: (bodyId = ship.parent.def.id) => sitesOn(bodyId).map((s) => ({ site: s.id, name: s.name, strip: stripAt(s) && { length: stripAt(s)!.length, bearing: stripAt(s)!.bearing, east: stripAt(s)!.east, north: stripAt(s)!.north }, refusal: sys.has(bodyId) ? wingSiteRefusal(sys.get(bodyId).def, s.groundRadius) : null })),
+  /** Can a gig fly on a world (by id): her envelope's answer, with the number. */
+  flyable: (bodyId = ship.parent.def.id) => (sys.has(bodyId) ? wingEnvelope(sys.get(bodyId).def, WING_CLASSES.gig).refusal ?? 'flyable' : 'No body'),
+});
 (window as unknown as { space: Record<string, unknown> }).space.fx = fx.debug; // render/fx.ts: effect switches and timings
 // Floating stations (sim/aerostat.ts; docs/giants.md G5): figures, and the Lighter down to the deck.
 (window as unknown as { space: Record<string, unknown> }).space.aerostat = {
