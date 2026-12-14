@@ -377,3 +377,30 @@ export function prizeCargo(lots: readonly { good: string; units: number }[], hol
   const keep = Math.max(0, Math.min(1, hold));
   return lots.map((l) => ({ good: l.good, units: Math.floor(l.units * keep), paid: 0 })).filter((l) => l.units > 0);
 }
+
+/** The clamp (or a port-to-port dock) holding a ship that is not yet yours, as heldWords needs it. */
+export interface HeldByClamp {
+  name: string;
+  /** A willing ship you are docked with as a guest. */
+  willing?: boolean;
+  /** Docked port to port (else clamped). */
+  port?: boolean;
+  /** She has struck (taken without a fight). */
+  struck: boolean;
+  /** Your boarders are aboard her now. */
+  boarding?: boolean;
+}
+
+/**
+ * Why no course can be set while the clamp holds a ship not yet taken, in
+ * words. Held, you ride her (her place sets yours), so no burn of yours moves
+ * the two; she is towed only once she is yours, taken by Board and put on the
+ * clamp in tow (docs/privateer.md 6.3). The autopilot says this at once
+ * instead of planning legs that could never be flown.
+ */
+export function heldWords(h: HeldByClamp): string {
+  if (h.willing) return `Docked with ${h.name} as a guest: she carries you while she coasts. Undock (u) before setting a course`;
+  if (h.boarding) return `Your boarders are aboard ${h.name}: wait for it to be decided; taken, she rides your clamp in tow`;
+  const how = h.struck ? 'she has struck: taken without a fight' : 'her crew will fight';
+  return `${h.port ? 'Docked at' : 'Clamped to'} ${h.name}, who is not yet yours: you cannot move her. Board her first (9: weapons, Board; ${how}) to take her as a prize in tow, then set your course; or let go (u)`;
+}
