@@ -72,6 +72,16 @@ export function contactNow(ship: Ship, m: ClampMount, pose: PoseFn, spot: ClampS
 
 export type ClampPhase = 'round' | 'gate' | 'final' | 'latched';
 
+/** Something to keep clear of on the way (a station, another ship): its centre now (parent frame), its reach, its name. */
+export interface Obstacle { pos: Vec3; r: number; name: string }
+
+export interface PilotOpts {
+  /** The flying ship's length, m (her whole body is kept clear of the other ship until she is in front of the spot). */
+  myLength: number;
+  /** What else to keep clear of at t. */
+  avoid?: (t: number) => Obstacle[];
+}
+
 export class ClampPilot {
   phase: ClampPhase = 'gate';
   status = '';
@@ -87,7 +97,7 @@ export class ClampPilot {
    * port, the docking latches' rule: sim/boarding.ts judgeShipDock); her
    * `mount` is then her own port.
    */
-  constructor(readonly ship: Ship, readonly name: string, readonly length: number, readonly pose: PoseFn, readonly mount: ClampMount, readonly spot: ClampSpot, readonly rule: 'clamp' | 'dock' = 'clamp') {
+  constructor(readonly ship: Ship, readonly name: string, readonly length: number, readonly pose: PoseFn, readonly mount: ClampMount, readonly spot: ClampSpot, readonly rule: 'clamp' | 'dock' = 'clamp', readonly o: PilotOpts = { myLength: 100 }) {
     ship.setFree(true);
     ship.controls.hold = true;
   }
@@ -137,31 +147,62 @@ export class ClampPilot {
     const square = angle;
     if (this.phase === 'final' && (off > 3 || along < -1)) this.phase = 'gate';
     if (this.phase !== 'final') {
-      // In front of the spot (outside her hull's reach): straight for the gate; else round her first, at a safe distance.
-      const centre = sub(f.tip, her.r);
-      const R0 = this.length / 2 + 80;
+      // Her centre is steered, not her clamp: her whole length (myHalf either way of her centre) must stay clear of the
+      // other ship's hull (within herHalf of hers) until she is in front of the spot, where her body trails away from it.
+      const myHalf = this.o.myLength / 2;
+      const herHalf = this.length / 2;
+      const R = herHalf + myHalf + 60; // the sphere she goes round on
+      const cm = sub(ship.r, her.r), dm = len(cm);
+      const cs = sub(ship.r, at), ds = len(cs), ahead = dot(cs, n);
+      // The gate for her centre: her clamp's tip on the gate, her centre where it is from her tip now (she is square by then).
+      const gateC = vec3(at.x + n.x * GATE - (f.tip.x - ship.r.x), at.y + n.y * GATE - (f.tip.y - ship.r.y), at.z + n.z * GATE - (f.tip.z - ship.r.z));
+      const inFront = ahead > myHalf + 10 && ahead > Math.cos((30 * Math.PI) / 180) * ds;
       let goal: Vec3;
-      const inFront = along > 0.4 * GATE || (along > 0 && off < GATE);
-      if (!inFront) {
-        this.phase = 'round';
-        const u = vec3(centre.x / (len(centre) || 1), centre.y / (len(centre) || 1), centre.z / (len(centre) || 1));
-        const c = clamp(dot(u, n), -1, 1);
-        let w = vec3(n.x - c * u.x, n.y - c * u.y, n.z - c * u.z);
-        if (len(w) < 1e-6) w = Math.abs(u.x) < 0.9 ? vec3(1 - u.x * u.x, -u.x * u.y, -u.x * u.z) : vec3(-u.y * u.x, 1 - u.y * u.y, -u.y * u.z);
-        const wl = len(w);
-        const step = Math.min(Math.acos(c), Math.PI / 3);
-        const g = vec3(u.x * Math.cos(step) + (w.x / wl) * Math.sin(step), u.y * Math.cos(step) + (w.y / wl) * Math.sin(step), u.z * Math.cos(step) + (w.z / wl) * Math.sin(step));
-        goal = vec3(her.r.x + g.x * R0, her.r.y + g.y * R0, her.r.z + g.z * R0);
-      } else {
+      if (inFront) {
         this.phase = 'gate';
-        goal = vec3(at.x + n.x * GATE, at.y + n.y * GATE, at.z + n.z * GATE);
+        goal = gateC;
+      } else {
+        this.phase = 'round';
+        const u = dm > 1e-6 ? vec3(cm.x / dm, cm.y / dm, cm.z / dm) : vec3(n.x, n.y, n.z);
+        if (dm < R - 5) goal = vec3(her.r.x + u.x * R, her.r.y + u.y * R, her.r.z + u.z * R); // too close: straight out first
+        else {
+          // Round on the sphere, at most 40 deg a step, towards the gate's side.
+          const gm = sub(gateC, her.r), gl = len(gm) || 1;
+          const m = vec3(gm.x / gl, gm.y / gl, gm.z / gl);
+          const c = clamp(dot(u, m), -1, 1);
+          let w = vec3(m.x - c * u.x, m.y - c * u.y, m.z - c * u.z);
+          if (len(w) < 1e-6) w = Math.abs(u.x) < 0.9 ? vec3(1 - u.x * u.x, -u.x * u.y, -u.x * u.z) : vec3(-u.y * u.x, 1 - u.y * u.y, -u.y * u.z);
+          const wl = len(w), step = Math.min(Math.acos(c), (40 * Math.PI) / 180);
+          const g = vec3(u.x * Math.cos(step) + (w.x / wl) * Math.sin(step), u.y * Math.cos(step) + (w.y / wl) * Math.sin(step), u.z * Math.cos(step) + (w.z / wl) * Math.sin(step));
+          const Rg = Math.max(R, Math.min(dm, R + 200)); // close in to the sphere as she goes round
+          goal = vec3(her.r.x + g.x * Rg, her.r.y + g.y * Rg, her.r.z + g.z * Rg);
+        }
       }
-      const d = sub(goal, f.tip), dl = len(d);
+      // Anything else in the way (stations, other ships): round it, wide.
+      let slow = Infinity, around: string | null = null;
+      for (const o of this.o.avoid?.(ship.t) ?? []) {
+        // Wide of it, but never so wide that the spot itself (her, moored close to a station) is out of bounds.
+        const herOff = len(sub(her.r, o.pos)) - herHalf - myHalf - 20;
+        const keep = Math.max(o.r + myHalf + 20, Math.min(o.r + myHalf + 150, herOff));
+        const seg = sub(goal, ship.r), sl = len(seg) || 1;
+        const k = clamp(dot(sub(o.pos, ship.r), seg) / (sl * sl), 0, 1);
+        const near = vec3(ship.r.x + seg.x * k - o.pos.x, ship.r.y + seg.y * k - o.pos.y, ship.r.z + seg.z * k - o.pos.z);
+        const nd = len(near);
+        slow = Math.min(slow, len(sub(ship.r, o.pos)) - o.r - myHalf);
+        if (nd >= keep) continue;
+        let p = nd > 1e-6 ? vec3(near.x / nd, near.y / nd, near.z / nd) : vec3(-seg.y / sl, seg.x / sl, 0);
+        if (len(p) < 1e-6) p = vec3(0, 0, 1);
+        goal = vec3(o.pos.x + p.x * (keep + 100), o.pos.y + p.y * (keep + 100), o.pos.z + p.z * (keep + 100));
+        around = o.name;
+      }
+      const d = sub(goal, ship.r), dl = len(d);
       const speed = len(relVel);
-      if (this.phase === 'gate' && dl < 1.5 && speed < 0.08 && square < 2) this.phase = 'final';
-      const v = Math.min(clamp(0.02 * range, 0.5, 25), Math.sqrt(0.7 * ship.rcsAccel * dl), 0.15 * dl + 0.3);
+      if (this.phase === 'gate' && len(sub(f.tip, vec3(at.x + n.x * GATE, at.y + n.y * GATE, at.z + n.z * GATE))) < 1.5 && speed < 0.08 && square < 2) this.phase = 'final';
+      // Fast far out; never faster than the thrusters can stop from; slow near her hull or anything else.
+      const clearHer = Math.max(0, dm - herHalf - myHalf);
+      const v = Math.min(clamp(0.02 * range, 0.5, 25), Math.sqrt(0.7 * ship.rcsAccel * dl), 0.15 * dl + 0.3, 0.5 + 0.05 * clearHer, 1 + 0.02 * Math.max(0, slow));
       if (dl > 1e-6) { vWant.x = (d.x / dl) * v; vWant.y = (d.y / dl) * v; vWant.z = (d.z / dl) * v; }
-      this.status = `${this.rule === 'dock' ? 'Docking with' : 'Clamping onto'} ${this.name}: ${this.phase === 'round' ? 'round to the spot\'s side' : 'to the gate'}, ${range < 1000 ? `${range.toFixed(0)} m` : `${(range / 1e3).toFixed(1)} km`}`;
+      this.status = `${this.rule === 'dock' ? 'Docking with' : 'Clamping onto'} ${this.name}: ${around ? `round ${around}` : this.phase === 'round' ? 'round to the spot\'s side' : 'to the gate'}, ${range < 1000 ? `${range.toFixed(0)} m` : `${(range / 1e3).toFixed(1)} km`}`;
     }
     if (this.phase === 'final') {
       const k = Math.min(0.3, 0.3 / Math.max(off, 1e-6));

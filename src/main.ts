@@ -169,7 +169,7 @@ import { C_LIGHT, DRONE, Fight, LASER, SLUG, TICK, presentedSize, type CombatTar
 import { LooseShips, lookAlong, npcDriveShare, npcLayout, type LooseShip } from './sim/npcloose';
 import { Boarding, CLAMP_ON, HAIL_EVERY, boardersFrom, boardingOdds, judgeClampOn, judgeShipDock, minCrew, prizeCargo, strikesAtHail, strikesWhenDisabled, surrenderOdds, type BoardingSnap, type ClampSpot } from './sim/boarding';
 import { cargoAboard, courtRuling, courtValue, crewRefusal, fullComplement, planSail, sailState, type PrizeInfo } from './sim/prize';
-import { ClampPilot, chooseSpot, clampFace, contactNow, intoHer, type ClampMount, type PoseFn } from './sim/clamppilot';
+import { ClampPilot, chooseSpot, clampFace, contactNow, intoHer, type ClampMount, type Obstacle, type PilotOpts, type PoseFn } from './sim/clamppilot';
 import type { BoardView } from './ui/combat';
 import { HULK_MASS, HULK_PREFIX, hulkState, knockHulk, makeHulk, placeHulk, type Hulk } from './sim/hulk';
 // Winged flight (docs/wings.md W0-W2): a test craft for the console, space.wings, before the gig is a class.
@@ -3440,6 +3440,14 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
     const sd = !ship.docked && !ship.landed && !clampHold ? shipDockCandidates()[0] : undefined;
     if (sd && (!ap || sd.range < ap.range)) return void dockWithShip(sd.id);
     if (!ap || ap.range > 20e3) return say('No station within 20 km');
+    // A prize in tow sits on her clamp, at her bow, where her port is: she cannot dock with it there. Close by, the
+    // harbour's tugs take the prize first (hand over), then she docks; farther out, say how to get close.
+    const tw = fleet.towed(fleet.current);
+    if (tw.length) {
+      if (ap.range > 5000 || ap.speed > 5) return say(`${tw.map((x) => x.name).join(', ')} on her ${tw[0].tow?.port ? 'port' : 'clamp'}: she cannot dock so. Bring the pair within 5 km of ${ap.station.def.name} at under 5 m/s (Go to ${ap.station.def.name}: the autopilot holds you off it), then g hands her over and docks. Now ${fmtDist(ap.range)}, ${ap.speed.toFixed(1)} m/s`, 9000);
+      const m = handOver();
+      if (fleet.towed(fleet.current).length) return say(m, 7000);
+    }
     return startDocking(ap.station);
   }
   if (key === 'v') return void ((flight.portView = !flight.portView), (flight.portAuto = false));
@@ -6018,9 +6026,38 @@ function clampOn(id?: string): string {
   ship.nodes = [];
   ship.armed = false;
   const spot = spotFor(s, pose);
-  clampPilot = { id: s.id, p: new ClampPilot(ship, npcLabel(s), NPC_CLASSES[s.cls].length, (t) => herPose(s, t)!, clampMount(), spot) };
+  clampPilot = { id: s.id, p: new ClampPilot(ship, npcLabel(s), NPC_CLASSES[s.cls].length, (t) => herPose(s, t)!, clampMount(), spot, 'clamp', pilotOpts(s.id)) };
   state.warp = 0;
   return boardSay(`Clamping onto ${npcLabel(s)}'s ${spot.kind === 'port' ? 'port' : 'hull'}: the autopilot has her (Clamp on again: stop)`, 6000);
+}
+/**
+ * The clamp and ship-docking pilots' figures: her own length, and what to keep clear of on the way (stations round
+ * her parent within 30 km, the ships the near field flies and your own lying free nearby; not the one she goes to).
+ */
+function pilotOpts(skip: string): PilotOpts {
+  return {
+    myLength: flownClass().length,
+    avoid: () => {
+      const P = ship.parent, out: Obstacle[] = [];
+      const near = (x: number, y: number, z: number, r: number) => Math.hypot(x - ship.r.x, y - ship.r.y, z - ship.r.z) < 30e3 + r;
+      for (const st of visitors.length ? [...stations, ...visitors] : stations) {
+        if (st.parent !== P) continue;
+        const x = st.pos.x - P.pos.x, y = st.pos.y - P.pos.y, z = st.pos.z - P.pos.z;
+        if (near(x, y, z, st.def.radius)) out.push({ pos: vec3(x, y, z), r: st.def.radius, name: st.def.name });
+      }
+      if (inSol() && nearField.on) for (const n of nearField.ships()) {
+        if (n.id === skip) continue;
+        const x = n.pos.x - P.pos.x, y = n.pos.y - P.pos.y, z = n.pos.z - P.pos.z;
+        if (near(x, y, z, 0)) out.push({ pos: vec3(x, y, z), r: hullReach(hullFor(n.ship.cls)), name: npcLabel(n.ship) });
+      }
+      for (const fs of fleet.ships) {
+        const o = fs.ship;
+        if (fs === fleet.current || fs.id === skip || fs.carriedBy || fs.tow || o.parent !== P || o.crashed) continue;
+        if (near(o.r.x, o.r.y, o.r.z, 0)) out.push({ pos: { ...o.r }, r: hullReach(fleet.hullOf(fs)), name: fs.name });
+      }
+      return out;
+    },
+  };
 }
 /** Latched: from now you ride her (her drive is cut and her attitude held). */
 function latch(s: NpcShip, spot: ClampSpot): void {
@@ -6069,7 +6106,8 @@ function clampTick(): void {
  * met slower than CLAMP_ON.hard with a clamp fitted: the clamp's own rule judges that contact. Faster is a collision.
  */
 function clampGrace(s: NpcShip, rel: number): boolean {
-  if (clampHold?.id === s.id || clampPilot?.id === s.id || (shipDockPilot?.id === s.id && rel < CLAMP_ON.hard)) return true;
+  if (clampHold?.id === s.id) return true;
+  if ((clampPilot?.id === s.id || shipDockPilot?.id === s.id) && rel < CLAMP_ON.hard) return true; // faster is a collision, even under the pilot
   const l = loose.get(s);
   return !!l && clampFitted() && (l.struck(state.t) || l.rec.disabled) && !l.rec.scuttled && rel < CLAMP_ON.hard;
 }
@@ -6188,7 +6226,7 @@ function dockWithShip(id?: string): string {
   auto.target = null;
   ship.nodes = [];
   ship.armed = false;
-  shipDockPilot = { kind: c.kind, id: c.id, p: new ClampPilot(ship, name, SHIP_CLASSES[cls].length, pose, mount, portOf2(cls), 'dock') };
+  shipDockPilot = { kind: c.kind, id: c.id, p: new ClampPilot(ship, name, SHIP_CLASSES[cls].length, pose, mount, portOf2(cls), 'dock', pilotOpts(c.id)) };
   state.warp = 0;
   return boardSay(`Docking with ${name}'s port: the autopilot has her (g: cancel)`, 6000);
 }

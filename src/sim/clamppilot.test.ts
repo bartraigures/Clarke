@@ -2,13 +2,13 @@
 // struck brig, round to her port's side if need be, and onto it under the
 // capture rule; and onto her hull when she has not struck.
 import { describe, expect, it } from 'vitest';
-import { stateAt, vec3, type Elements } from './kepler';
+import { stateAt, vec3, type Elements, type Vec3 } from './kepler';
 import { Ship } from './ship';
 import { SOL } from './sol';
 import { System } from './system';
 import { SHIP_CLASSES, fitClass } from './shipclass';
 import { ClampPilot, chooseSpot, contactNow, intoHer } from './clamppilot';
-import { judgeClampOn, judgeShipDock, measureClamp } from './boarding';
+import { CLAMP_ON, capsuleOf, judgeClampOn, judgeShipDock, measureClamp } from './boarding';
 import { qrotate, type Quat } from './quat';
 import { lookAlong } from './npcloose';
 import { CAPTURE } from './docking';
@@ -17,7 +17,7 @@ import { createEconomy } from './trade';
 
 const T0 = 8.1e8;
 
-function setup(behind: boolean, struck: boolean) {
+function setup(behind: boolean, struck: boolean, far = 0) {
   const sys = new System(SOL);
   sys.update(T0);
   const earth = sys.get('earth');
@@ -30,7 +30,7 @@ function setup(behind: boolean, struck: boolean) {
   fitClass(ship, SHIP_CLASSES.privateer);
   // The privateer some hundreds of metres off: ahead of her bow, or behind her stern.
   const bow = vec3(Math.cos(0.7), Math.sin(0.7), 0);
-  const k = behind ? -400 : 300;
+  const k = far || (behind ? -400 : 300);
   ship.place(earth, vec3(p0.r.x + bow.x * k + 30, p0.r.y + bow.y * k, p0.r.z + bow.z * k + 20), { ...p0.v }, T0);
   const L = SHIP_CLASSES.brig.length;
   const mount = SHIP_CLASSES.privateer.port;
@@ -38,14 +38,43 @@ function setup(behind: boolean, struck: boolean) {
   return { ship, pose, mount, spot, L };
 }
 
+/** Least distance between two segments (a0-a1, b0-b1), m (sampled finely: enough for a test). */
+function segGap(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3): number {
+  let best = Infinity;
+  for (let i = 0; i <= 40; i++) {
+    const p = vec3(a0.x + ((a1.x - a0.x) * i) / 40, a0.y + ((a1.y - a0.y) * i) / 40, a0.z + ((a1.z - a0.z) * i) / 40);
+    for (let j = 0; j <= 40; j++) {
+      const q = vec3(b0.x + ((b1.x - b0.x) * j) / 40, b0.y + ((b1.y - b0.y) * j) / 40, b0.z + ((b1.z - b0.z) * j) / 40);
+      best = Math.min(best, Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z));
+    }
+  }
+  return best;
+}
+/** Her axis as a segment (centre +- half her length along her +x). */
+const axisOf = (r: Vec3, q: Quat, L: number): [Vec3, Vec3] => {
+  const x = qrotate(q, vec3(L / 2, 0, 0), vec3());
+  return [vec3(r.x - x.x, r.y - x.y, r.z - x.z), vec3(r.x + x.x, r.y + x.y, r.z + x.z)];
+};
+
 describe('the clamp autopilot', () => {
   for (const [behind, struck] of [[false, true], [true, true], [false, false]] as const) {
-    it(`latches onto her ${struck ? 'port' : 'hull'} from ${behind ? 'astern' : 'ahead'} within the rule`, () => {
+    it(`latches onto her ${struck ? 'port' : 'hull'} from ${behind ? 'astern' : 'ahead'} within the rule, her whole hull clear of the other's on the way`, () => {
       const { ship, pose, mount, spot, L } = setup(behind, struck);
       expect(spot.kind).toBe(struck ? 'port' : 'hull');
-      const pilot = new ClampPilot(ship, 'Kestrel', L, pose, mount, spot);
-      let t = T0, done = false;
-      while (t < T0 + 3 * 3600 && !done) { t += 7.3; done = pilot.flyTo(t); }
+      const myL = SHIP_CLASSES.privateer.length;
+      const pilot = new ClampPilot(ship, 'Kestrel', L, pose, mount, spot, 'clamp', { myLength: myL });
+      let t = T0, done = false, least = Infinity, fastNear = 0;
+      const herR = capsuleOf(L).r, myR = capsuleOf(myL).r;
+      while (t < T0 + 3 * 3600 && !done) {
+        t += 7.3;
+        done = pilot.flyTo(t);
+        const her = pose(ship.t);
+        const g = segGap(...axisOf(ship.r, ship.q, myL), ...axisOf(her.r, her.q, L));
+        if (pilot.phase !== 'final' && !done) least = Math.min(least, g);
+        if (g < herR + myR + 20) fastNear = Math.max(fastNear, Math.hypot(ship.v.x - her.v.x, ship.v.y - her.v.y, ship.v.z - her.v.z));
+      }
+      expect(least).toBeGreaterThan(herR + myR);
+      expect(fastNear).toBeLessThan(CLAMP_ON.hard);
       expect(pilot.stuck).toBeNull();
       expect(done).toBe(true);
       expect(pilot.bumps).toBe(0);
@@ -71,7 +100,7 @@ describe('ship to ship, port to port', () => {
     ship.place(earth, vec3(p0.r.x + ax.x * 600 + 40, p0.r.y + ax.y * 600, p0.r.z + ax.z * 600 - 30), { ...p0.v }, T0);
     const spot = { kind: 'port' as const, pos: { ...SHIP_CLASSES.brig.port.pos }, n: { ...SHIP_CLASSES.brig.port.axis } };
     const mount = SHIP_CLASSES.packet.port;
-    const pilot = new ClampPilot(ship, 'Kestrel', SHIP_CLASSES.brig.length, pose, mount, spot, 'dock');
+    const pilot = new ClampPilot(ship, 'Kestrel', SHIP_CLASSES.brig.length, pose, mount, spot, 'dock', { myLength: SHIP_CLASSES.packet.length });
     let t = T0, done = false;
     while (t < T0 + 3 * 3600 && !done) { t += 5.1; done = pilot.flyTo(t); }
     expect(pilot.stuck).toBeNull();
@@ -174,5 +203,28 @@ describe('a prize in the fleet', () => {
     expect(fleet.ships.length).toBe(1);
     expect(fleet.handsOf(fleet.current)).toBe(60);
     expect(ship.accel).toBeCloseTo(a0, 9);
+  });
+});
+
+describe('the clamp autopilot keeps clear of other things', () => {
+  it('goes round a station lying between her and the spot, and stays wide of it', () => {
+    const { ship, pose, mount, spot, L } = setup(false, true, 3000);
+    const p0 = pose(T0);
+    // A station of 300 m reach half-way between: it rides her orbit (a fixed offset from her).
+    const mid = vec3((ship.r.x - p0.r.x) / 2, (ship.r.y - p0.r.y) / 2, (ship.r.z - p0.r.z) / 2);
+    const st = (t: number) => { const h = pose(t); return vec3(h.r.x + mid.x, h.r.y + mid.y, h.r.z + mid.z); };
+    const myL = SHIP_CLASSES.privateer.length;
+    const pilot = new ClampPilot(ship, 'Kestrel', L, pose, mount, spot, 'clamp', { myLength: myL, avoid: (t) => [{ pos: st(t), r: 300, name: 'High Dock' }] });
+    let t = T0, done = false, least = Infinity, said = false;
+    while (t < T0 + 4 * 3600 && !done) {
+      t += 4.1;
+      done = pilot.flyTo(t);
+      const c = st(ship.t);
+      least = Math.min(least, Math.hypot(ship.r.x - c.x, ship.r.y - c.y, ship.r.z - c.z));
+      if (pilot.status.includes('round High Dock')) said = true;
+    }
+    expect(done).toBe(true);
+    expect(said).toBe(true);
+    expect(least).toBeGreaterThan(300 + myL / 2);
   });
 });
