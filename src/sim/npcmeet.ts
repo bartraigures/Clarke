@@ -21,6 +21,9 @@
 // (tried: 150-240 day flights, 14-42 km/s), longer than her arc lasts; so
 // then, as in the other cases, the goal is a port:
 //  - in port: the station or base she lies at (or the workings she digs at);
+//    but at a station, if she lies at a mooring in its roads (or is on her
+//    way there) for a while yet (sim/inport.ts), beside her at her mooring:
+//    a short hop in the roads, clear of the station (sim/nearhop.ts);
 //  - on a torch leg (burning all the way), a local hop over the ground, the
 //    last hours of an arc, or coasting round another body: her destination,
 //    to meet her on arrival. Chasing a ship under thrust is left to the hand.
@@ -29,6 +32,12 @@ import { segPos, stateIn, type Port, type Seg } from './legestimate';
 import { NPC_CLASSES } from './npcclass';
 import type { Body } from './system';
 import type { NpcShip, Traffic } from './traffic';
+import { clearHoldPoint, stationState } from './nearhop';
+import { stepAt, stepIndex } from './porttrack';
+import { harboursOf, inPort, inRoads, mooredSpell, type InPort } from './inport';
+
+/** Least time left at her mooring for the autopilot to meet her there (else at the station), s. */
+export const MOORED_LEAST = 20 * 60;
 
 /** The id a stand-in Body carries: `npc:` and the ship's id ('npc:n12'). */
 export const NPC_BODY_PREFIX = 'npc:';
@@ -84,8 +93,16 @@ const rootOf = (b: Body) => { let r = b; while (r.parent) r = r.parent; return r
  * same ship, so the planner remembers which side of her it berths on.
  */
 export function npcBody(s: NpcShip, seg: Seg & { k: 'arc' }, t: number): Body {
-  const P = seg.frame;
   const { r, v } = npcStateIn(seg, t);
+  return npcBodyAt(s, seg.frame, r, v, t);
+}
+
+/**
+ * Her stand-in Body (the same object each time) on the orbit through state
+ * (r, v) relative to P at t: no mass, no sphere. Also used for a ship lying
+ * at a mooring (sim/inport.ts), fitted afresh as the roads move on.
+ */
+export function npcBodyAt(s: NpcShip, P: Body, r: Vec3, v: Vec3, t: number): Body {
   const def = {
     id: NPC_BODY_PREFIX + s.id, name: s.name, kind: 'ship' as const, parent: P.def.id,
     mu: 0, radius: npcReach(s), color: 0xffffff, elements: elementsFromState(r, v, P.def.mu, t),
@@ -128,8 +145,13 @@ export function npcStandoff(b: Body, t: number, want = NPC_STANDOFF): number {
 export type NpcGoal =
   /** Coasting on an arc until `until`: her stand-in Body. */
   | { kind: 'orbit'; ship: NpcShip; body: Body; until: number; to: Port | null; arrive: number }
-  /** In port: the port; she sails at `sails` (Infinity: not on her timetable) for `to`. */
-  | { kind: 'port'; ship: NpcShip; port: Port; sails: number; to: Port | null }
+  /** In port: the port; she sails at `sails` (Infinity: not on her timetable) for `to`. `at`: what she does there (stations). */
+  | { kind: 'port'; ship: NpcShip; port: Port; sails: number; to: Port | null; at: InPort | null }
+  /**
+   * In a station's roads, at her mooring or on her way to it (sim/inport.ts):
+   * met beside her there; she lies there from `spell.t0` to `spell.t1`.
+   */
+  | { kind: 'moored'; ship: NpcShip; port: Port; sails: number; to: Port | null; at: InPort; spell: { t0: number; t1: number } }
   /** Under thrust or on a short hop: meet her at her destination when she arrives. */
   | { kind: 'arrival'; ship: NpcShip; port: Port; arrive: number; from: Port; why: 'burning' | 'hop' | 'short' | 'elsewhere' | 'failed'; round?: string };
 
@@ -145,7 +167,13 @@ export function npcGoal(traffic: Traffic, s: NpcShip, t: number, from: Body | nu
     if (b) return { kind: 'orbit', ship: s, body: b, until: t + LOOSE_HORIZON, to: null, arrive: Infinity };
   }
   const w = traffic.where(s, t);
-  if (w.state === 'port' || !w.voyage) return { kind: 'port', ship: s, port: w.at!, sails: w.next, to: w.to };
+  if (w.state === 'port' || !w.voyage) {
+    const at = inPort(traffic, harboursOf(traffic), s, t);
+    const spell = at && inRoads(at) ? mooredSpell(at, t) : null;
+    // In the roads with time enough at her mooring to be met there: beside her.
+    if (at && spell && spell.t1 - Math.max(t, spell.t0) > MOORED_LEAST) return { kind: 'moored', ship: s, port: w.at!, sails: w.next, to: w.to, at, spell };
+    return { kind: 'port', ship: s, port: w.at!, sails: w.next, to: w.to, at };
+  }
   const seg = npcSegAt(traffic, s, t)!;
   const minLeft = chasing ? CHASE_ARC_LEFT : MIN_ARC_LEFT;
   if (seg.k === 'arc' && seg.t1 - t > minLeft && (!from || from === seg.frame)) {
@@ -171,3 +199,26 @@ export const LOOSE_HORIZON = 30 * 86400;
 
 /** How far from the workings' diggings the landing autopilot sets down, m. */
 export const BESIDE_PORT = 400;
+
+/**
+ * Her place at her mooring at t (relative to the station's parent), as her
+ * port track has it (the near field draws the same; before she reaches it,
+ * where she will lie there), and the point to hold beside
+ * her: `gap` m behind her along the station's orbit, moved out of any
+ * station's keep-out (sim/nearhop.ts clearHoldPoint). Both move with the station.
+ */
+export function mooredPoint(g: NpcGoal & { kind: 'moored' }, t: number, gap = npcReach(g.ship) + NPC_STANDOFF): { her: Vec3; r: Vec3; v: Vec3 } {
+  const st = g.port.body, P = st.parent!;
+  const S = stationState(st, t);
+  const h = g.at.harbour!, plan = h.planOf(g.at.stay!);
+  // At her mooring: before she reaches it (on her way out to it), where she will lie.
+  const tl = Math.max(t, g.spell.t0);
+  const step = plan[stepIndex(plan, tl)];
+  const lr = vec3(), lv = vec3(), la = vec3();
+  stepAt(step, Math.min(step.t1, Math.max(step.t0, tl)), lr, lv, la);
+  const her = vec3(S.r.x + lr.x, S.r.y + lr.y, S.r.z + lr.z);
+  const sp = Math.hypot(S.v.x, S.v.y, S.v.z) || 1;
+  const want = vec3(her.x - (S.v.x / sp) * gap, her.y - (S.v.y / sp) * gap, her.z - (S.v.z / sp) * gap);
+  const r = clearHoldPoint(P, want, t).r;
+  return { her, r, v: vec3(S.v.x + lv.x, S.v.y + lv.y, S.v.z + lv.z) };
+}

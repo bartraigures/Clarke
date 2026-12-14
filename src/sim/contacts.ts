@@ -14,6 +14,7 @@ import { vec3, type Vec3 } from './kepler';
 import { stateIn } from './legestimate';
 import type { Body } from './system';
 import type { NpcShip, NpcWhere, Traffic } from './traffic';
+import { harboursOf, inPort, type InPort } from './inport';
 
 /** Speed of light, m/s. */
 export const LIGHT = 299_792_458;
@@ -60,6 +61,8 @@ export interface Sighting {
   next: number;
   burning: boolean;
   voyage: NpcWhere['voyage'];
+  /** In port at a station: what she was doing there (sim/inport.ts: docked, at moorings, approaching, ...). */
+  inport?: InPort | null;
 }
 
 const rootOf = (b: Body) => { let r = b; while (r.parent) r = r.parent; return r; };
@@ -101,6 +104,7 @@ export function sighting(traffic: Traffic, s: NpcShip, obs: Observer, t: number,
   return {
     ship: s, seen: p, vel, dist, closing, age: tau,
     state: w.state, at: w.at, from: w.from, to: w.to, next: w.next, burning: w.burning, voyage: w.voyage,
+    inport: w.state === 'port' ? inPort(traffic, harboursOf(traffic), s, te) : null,
   };
 }
 

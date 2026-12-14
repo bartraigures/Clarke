@@ -17,6 +17,7 @@ import { GOODS } from '../sim/trade';
 import { NPC_CLASSES } from '../sim/npcclass';
 import { LINES } from '../sim/traffic';
 import { fmtDist, fmtDuration } from './format';
+import { inPortShort } from '../sim/inport';
 
 export interface ContactsHooks {
   /** The list for a filter, or null outside Sol. */
@@ -67,7 +68,7 @@ export function doing(c: Sighting, now: number): string {
   }
   if (c.at) {
     const sail = c.to && Number.isFinite(c.next) ? `, sails for ${c.to.name} in ${fmtDuration(Math.max(0, c.next - now))}` : '';
-    return where(c.at.kind, c.at.name) + sail;
+    return (c.inport ? inPortShort(c.inport) : where(c.at.kind, c.at.name)) + sail;
   }
   return '';
 }
@@ -94,7 +95,7 @@ export function contactsHtml(rows: Sighting[] | null, now: number, focusId: stri
       `<td class="name">${esc(s.name)}</td><td class="name">${esc(NPC_CLASSES[s.cls].name)}</td><td class="name dim">${esc(LINES[s.line])}</td>` +
       `<td>${fmtDist(c.dist)}</td><td>${c.state === 'under way' ? fmtClosing(c.closing) : ''}</td><td class="dim">${fmtAge(c.age)}</td>` +
       `<td class="name">${esc(doing(c, now))}</td><td class="name dim">${esc(cargo)}</td>` +
-      `<td><button data-go="${s.id}" title="Autopilot to her: beside her if she coasts in your sphere, else to the port she lies at or is bound for. Planned on her published timetable">go</button></td></tr>`);
+      `<td><button data-go="${s.id}" title="Autopilot to her: beside her if she coasts in your sphere or lies at a mooring in a station's roads, else to the port she lies at or is bound for. Planned on her published timetable">go</button></td></tr>`);
   }
   out.push('</tbody></table>');
   return out.join('');

@@ -661,7 +661,9 @@ export class Harbours {
     for (const id of [...this.active]) if (!want.has(id)) this.active.delete(id);
     for (const id of want) {
       const h = this.harbour(id);
-      if (!this.active.has(id)) { this.active.add(id); h.restart(t); }
+      // Made active again (after a big warp, or coming back to the port's world): carried on where it was
+      // decided if that still reaches t, so what a ship was said to be doing there (sim/inport.ts) holds.
+      if (!this.active.has(id)) { this.active.add(id); if (h.start > -Infinity && t >= h.start && t <= h.horizon + LOOK) h.advance(t); else h.restart(t); }
       else h.advance(t);
     }
     this.t = t;

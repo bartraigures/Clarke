@@ -10,7 +10,7 @@ import { buildAerostat, setAerostatNight, type AerostatLamp } from './render/aer
 import { DECK_SHEETS } from './render/clouddecks';
 import { cometData, nextPerihelion } from './sim/comets';
 import { System, type Body } from './sim/system';
-import { NOSE_TIP, Ship, airWarpRate, findEvent, predict, type Patch } from './sim/ship';
+import { NOSE_TIP, Ship, airWarpRate, findEvent, nodeMagnitude, predict, predictFrom, type ManeuverNode, type Patch } from './sim/ship';
 import { AIR_RULES, FACES, HEAT_SHIELDS, MATERIALS, SKIN_COLD, airOf, coolSkin, density, isAirWreck, pressure as airPressure, shieldById, temperature as airTemperature, steadyLimit, type AirTrim, type Face } from './sim/aero';
 import { entryState } from './sim/airflight';
 import { berthBehind, parkingRadius, planLeg, standoffFor, type PlanMode } from './sim/autopilot';
@@ -159,7 +159,10 @@ import { createControlsUi } from './ui/controls';
 import { createCredits } from './ui/credits';
 import { detectTouch, type ControlContext } from './ui/controlsdata';
 import { createTouchUi } from './ui/touch';
-import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, arrivalWhy, isNpcBody, npcGoal, npcIdOf, npcStandoff, type NpcGoal } from './sim/npcmeet';
+import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, NPC_STANDOFF, arrivalWhy, isNpcBody, mooredPoint, npcGoal, npcIdOf, npcStandoff, type NpcGoal } from './sim/npcmeet';
+import { inPort, inPortLong, inPortShort, inRoads, mooredSpell } from './sim/inport';
+import { HOP_RANGE, STATION_MARGIN, besideStation, clearHoldPoint, courseClearance, planHop as planRoadsHop, stationState, stationsRound } from './sim/nearhop';
+import { stationReach } from './sim/porttrack';
 // Weapons (docs/privateer.md stage P2): the fight, ships off their timetables, the practice hulk, the panel and the effects.
 import { C_LIGHT, DRONE, Fight, LASER, SLUG, TICK, presentedSize, type CombatTarget, type HeatPort, type StateFn } from './sim/combat';
 import { LooseShips, lookAlong, npcLayout, type LooseShip } from './sim/npcloose';
@@ -1760,6 +1763,14 @@ let npcChase: { id: string; goal: NpcGoal['kind']; port: string | null } | null 
 let npcHold: { id: string; next: number } | null = null;
 let npcRecheck = 0;
 const npcPortWords = (p: { kind: string; name: string }) => (p.kind === 'station' ? `docked at ${p.name}` : p.kind === 'surface' ? `landed at ${p.name}` : `at the workings, ${p.name}`);
+/** What she is doing in port now (sim/inport.ts: docked, at moorings near, approaching, ...), the long form with her mooring and call-in. */
+function npcInPort(s: NpcShip, long = false): string | null {
+  const ip = inPort(traffic, nearField.harbours, s, state.t);
+  if (!ip) return null;
+  return long ? inPortLong(ip, state.t, (d) => fmtDuration(d)) : inPortShort(ip);
+}
+/** Meeting a ship in a station's roads (sim/nearhop.ts): over to the station first if far, then a hop beside her, then holding there. */
+let npcMeet: { id: string; port: string; stage: 'station' | 'hop' | 'hold'; t2: number; next: number } | null = null;
 
 /** Send the flown ship to NPC ship `id`: a rendezvous if she coasts in this sphere, else the port she lies at or is bound for. */
 function flyToNpc(id: string, mode: PlanMode = 'now'): string {
@@ -1777,6 +1788,7 @@ function flyToNpc(id: string, mode: PlanMode = 'now'): string {
   }
   const g = npcGoal(traffic, s, state.t, ship.parent);
   npcHold = null;
+  npcMeet = null;
   const free = () => {
     if (ship.docked) undock(ship);
     stopDocking();
@@ -1796,9 +1808,10 @@ function flyToNpc(id: string, mode: PlanMode = 'now'): string {
     const m = g.to ? `Autopilot: to ${name}, coasting for ${g.to.name} (arrives in ${when(g.arrive)}). Planned on her published timetable, not on where she is seen` : `Autopilot: to ${name}, off her timetable${traffic.loose?.attitude(s, state.t)?.phase ? ` (${traffic.loose.attitude(s, state.t)!.phase})` : ''}: planned on her orbit now`;
     return say(m, 8000), m;
   }
+  if (g.kind === 'moored') return npcMooredGo(s, g, mode, free);
   const port = g.port;
   const why = g.kind === 'port'
-    ? `${name} is ${npcPortWords(port)}${g.to && Number.isFinite(g.sails) ? `; sails for ${g.to.name} in ${when(g.sails)}` : ''}`
+    ? `${name} is ${g.at ? inPortLong(g.at, state.t, when) : npcPortWords(port)}${g.to && Number.isFinite(g.sails) ? `; sails for ${g.to.name} in ${when(g.sails)}` : ''}`
     : `Meeting ${name} at ${port.name} on arrival in ${when(g.arrive)}: ${arrivalWhy(g)}`;
   if (npcChase?.id === s.id && npcChase.goal === g.kind && npcChase.port === port.id && auto.target) return why; // already on the way
   npcChase = { id: s.id, goal: g.kind, port: port.id };
@@ -1818,6 +1831,134 @@ function flyToNpc(id: string, mode: PlanMode = 'now'): string {
     Object.assign(auto, { target: port.body, mode, legs: 0, status: 'Plotting…', arrival: { standoff: 1000 } });
   }
   return say(why, 9000), why;
+}
+/**
+ * Go to a ship in a station's roads (at her mooring, or on her way to it): far off, the autopilot to the station
+ * first (npcMeetTick then hops on); within HOP_RANGE, a hop to a point beside her clear of every station, then hold there.
+ */
+function npcMooredGo(s: NpcShip, g: NpcGoal & { kind: 'moored' }, mode: PlanMode, free: () => boolean): string {
+  const name = npcLabel(s), st = g.port.body;
+  const where = inPortLong(g.at, state.t, (d) => fmtDuration(d));
+  const S = stationState(st, state.t);
+  const near = ship.parent === st.parent && Math.hypot(ship.r.x - S.r.x, ship.r.y - S.r.y, ship.r.z - S.r.z) < HOP_RANGE;
+  if (!near) {
+    if (!free()) return 'Into the ground';
+    npcChase = { id: s.id, goal: 'moored', port: g.port.id };
+    npcMeet = { id: s.id, port: g.port.id, stage: 'station', t2: 0, next: 0 };
+    Object.assign(auto, { target: st, mode, legs: 0, status: 'Plotting…', arrival: { standoff: 2000 } });
+    const m = `${name} is ${where}. Autopilot: to ${g.port.name}, then over to her`;
+    return say(m, 9000), m;
+  }
+  if (!free()) return 'Into the ground';
+  const t0 = state.t;
+  const hop = planRoadsHop({
+    P: ship.parent, r0: vec3(ship.r.x, ship.r.y, ship.r.z), v0: vec3(ship.v.x, ship.v.y, ship.v.z), t0, accel: ship.accelNow, station: st,
+    goal: (t) => { const p = mooredPoint(g, t); return { r: p.r, v: p.v }; },
+    by: g.spell.t1 - 300,
+  });
+  if (!hop) {
+    npcChase = null;
+    const m = `${name} is ${where}. No clear way to her round ${g.port.name} found: holding off`;
+    return say(m, 9000), m;
+  }
+  npcChase = { id: s.id, goal: 'moored', port: g.port.id };
+  npcMeet = { id: s.id, port: g.port.id, stage: 'hop', t2: hop.t2, next: 0 };
+  auto.target = null;
+  auto.status = `Over to ${name}`;
+  ship.nodes = hop.nodes;
+  ship.armed = true;
+  const m = `${name} is ${where}. Over to her: ${hop.nodes.length} burns, ${hop.dv.toFixed(1)} m/s, there in ${fmtDuration(hop.t2 - t0)}${hop.via ? `, round ${g.port.name}` : ''}; keeping ${NPC_STANDOFF} m off her`;
+  return say(m, 9000), m;
+}
+/** Meeting a ship in the roads: hop on from the station, then keep beside her (re-fitted every half minute), and let go when she moves. */
+function npcMeetTick(): void {
+  if (!npcMeet) return;
+  const s = traffic.byId(npcMeet.id);
+  if (!s || !inSol()) { npcMeet = null; return; }
+  if (npcMeet.stage === 'station') {
+    if (auto.target || ship.burn || ship.nodes.length || docking || surface) return;
+    // The autopilot has stopped: arrived beside the station (hop on), or was stopped far off (let go).
+    const st = traffic.ports.find((p) => p.id === npcMeet!.port)?.body ?? null;
+    const S = st ? stationState(st, state.t) : null;
+    const near = !!st && !!S && ship.parent === st.parent && Math.hypot(ship.r.x - S.r.x, ship.r.y - S.r.y, ship.r.z - S.r.z) < HOP_RANGE;
+    npcMeet = null;
+    if (near) flyToNpc(s.id, auto.mode);
+    else npcChase = null;
+    return;
+  }
+  if (auto.target || docking || surface || ship.landed) { npcMeet = null; return; }
+  if (npcMeet.stage === 'hop') {
+    if (ship.burn || ship.nodes.length) return;
+    if (state.t < npcMeet.t2 - 120) { npcMeet = null; npcChase = null; return; } // her burns were cleared: let go
+    npcMeet.stage = 'hold';
+    npcMeet.next = state.t;
+  }
+  if (ship.burn || ship.nodes.length) { npcMeet = null; npcChase = null; return; }
+  if (state.t < npcMeet.next) return;
+  npcMeet.next = state.t + 30;
+  // Still at her mooring (or on her way out to it: kept at the point beside it, waiting for her)? Else she is moving: let go.
+  const ip = inPort(traffic, nearField.harbours, s, state.t);
+  const spell = ip && inRoads(ip) ? mooredSpell(ip, state.t) : null;
+  if (!ip || !spell) {
+    say(`${npcLabel(s)} is moving: ${ip ? inPortLong(ip, state.t, (d) => fmtDuration(d)) : 'under way'}. Holding beside her ends`, 8000);
+    npcMeet = null; npcChase = null;
+    return;
+  }
+  const g: NpcGoal & { kind: 'moored' } = { kind: 'moored', ship: s, port: ip.port, sails: ip.sails, to: ip.to, at: ip, spell };
+  const p = mooredPoint(g, state.t);
+  const gap = Math.hypot(ship.r.x - p.r.x, ship.r.y - p.r.y, ship.r.z - p.r.z);
+  if (gap > 3000) { npcMeet = null; npcChase = null; return; } // flown off by hand
+  ship.holdStation(holdBody(ship.parent, p.r, p.v), 0);
+  auto.status = `Holding beside ${npcLabel(s)}, ${inPortLong(g.at, state.t, (d) => fmtDuration(d))}`;
+}
+/** A massless Body on the orbit through (r, v) round P at now: Ship.holdStation(b, 0) keeps her exactly there. */
+const holdScratch = new Map<Body, Body>();
+function holdBody(P: Body, r: Vec3, v: Vec3): Body {
+  let b = holdScratch.get(P);
+  const def = { id: 'hold:point', name: 'hold point', kind: 'ship' as const, parent: P.def.id, mu: 0, radius: 1, color: 0xffffff, elements: elementsFromState(r, v, P.def.mu, state.t) };
+  if (!b) { b = { def, parent: P, children: [], orbitMu: P.def.mu, soi: 0, pos: vec3(), vel: vec3(), relPos: vec3(), relVel: vec3() }; holdScratch.set(P, b); }
+  b.def = def;
+  Object.assign(b.relPos, r); Object.assign(b.relVel, v);
+  return b;
+}
+/**
+ * Station clearance (sim/nearhop.ts) for a leg the autopilot planned to another ship (or one of your own):
+ * a course that would pass through a station is not flown. Near the station, first a hop out to a clear point
+ * on her side of it; else hold off and say so. True: the leg may be flown.
+ */
+function legClearOfStations(nodes: ManeuverNode[]): boolean {
+  if (!nodes.length || !auto.target) return true;
+  const P = ship.parent;
+  if (!stationsRound(P).length) return true;
+  const last = nodes[nodes.length - 1];
+  const tEnd = last.t + nodeMagnitude(last) / Math.max(1e-6, ship.accelNow) + 1800;
+  const c = courseClearance(predictFrom({ parent: P, el: ship.el, t: ship.t }, nodes, ship.accelNow), P, tEnd);
+  if (c.ok) return true;
+  const st = c.station!, name = auto.target.def.name;
+  const S = stationState(st, state.t);
+  const here = vec3(ship.r.x - S.r.x, ship.r.y - S.r.y, ship.r.z - S.r.z);
+  if (Math.hypot(here.x, here.y, here.z) < HOP_RANGE && auto.legs < 12) {
+    // Out to a point beside the station on the side she is going (her stand-in's side), then plan again from there.
+    const T = auto.target.parent === P ? vec3(auto.target.relPos.x - S.r.x, auto.target.relPos.y - S.r.y, auto.target.relPos.z - S.r.z) : here;
+    const up = vec3(S.r.y * S.v.z - S.r.z * S.v.y, S.r.z * S.v.x - S.r.x * S.v.z, S.r.x * S.v.y - S.r.y * S.v.x);
+    const R = stationReach(st) + STATION_MARGIN + 3000;
+    for (const d of [T, here, up, vec3(-up.x, -up.y, -up.z)]) {
+      if (!(Math.hypot(d.x, d.y, d.z) > 0)) continue;
+      const hop = planRoadsHop({ P, r0: vec3(ship.r.x, ship.r.y, ship.r.z), v0: vec3(ship.v.x, ship.v.y, ship.v.z), t0: state.t, accel: ship.accelNow, station: st, goal: besideStation(st, d, R) });
+      if (!hop) continue;
+      ship.nodes = hop.nodes;
+      ship.armed = true;
+      auto.legs++;
+      auto.status = `Her course from here runs through ${st.def.name}: moving out clear of it first (${hop.dv.toFixed(1)} m/s)`;
+      say(auto.status, 7000);
+      return false;
+    }
+  }
+  auto.status = `The course to ${name} would pass within ${STATION_MARGIN} m of ${st.def.name}: holding off. Try again later`;
+  say(auto.status, 9000);
+  auto.target = null;
+  npcChase = null;
+  return false;
 }
 /** The arrival asked of the autopilot for a rendezvous with her: a berth a few hundred metres off, reached before her arc ends. */
 function npcArrival(g: NpcGoal & { kind: 'orbit' }): ArrivalChoice {
@@ -1862,8 +2003,9 @@ function npcPlanFailed(why: string): void {
 function npcHoldTick(): void {
   // The one ship drawn as a placeholder box near the camera: the one held beside, gone to, or looked at.
   const markId = npcHold?.id ?? (npcChase?.goal === 'orbit' ? npcChase.id : null);
-  trafficView.marked = (markId ? traffic.byId(markId) : null) ?? npcFocus;
-  if (npcChase && !npcHold && !auto.target && !surface && !docking) npcChase = null; // arrived, or another course chosen
+  trafficView.marked = (markId ? traffic.byId(markId) : null) ?? (npcMeet ? traffic.byId(npcMeet.id) : undefined) ?? npcFocus;
+  npcMeetTick();
+  if (npcChase && !npcHold && !npcMeet && !auto.target && !surface && !docking) npcChase = null; // arrived, or another course chosen
   else if (npcChase && npcChase.goal !== 'orbit' && auto.target && !isNpcBody(auto.target) && !ship.burn && !ship.nodes.length && state.t >= npcRecheck) {
     // On the way to her port: if she has sailed, or arrived somewhere else, or now coasts in this sphere, go on to her there.
     npcRecheck = state.t + 3600;
@@ -1871,7 +2013,7 @@ function npcHoldTick(): void {
     const g = s ? npcGoal(traffic, s, state.t, ship.parent) : null;
     if (s && g && (g.kind !== npcChase.goal || ('port' in g && g.port.id !== npcChase.port))) {
       auto.target = null;
-      say(`${npcLabel(s)} has ${g.kind === 'port' ? `put in: ${npcPortWords(g.port)}` : 'sailed'}. Re-planning`, 6000);
+      say(`${npcLabel(s)} has ${g.kind === 'port' || g.kind === 'moored' ? `put in: ${g.at ? inPortShort(g.at) : npcPortWords(g.port)}` : 'sailed'}. Re-planning`, 6000);
       flyToNpc(s.id, auto.mode);
     }
   }
@@ -1881,13 +2023,19 @@ function npcHoldTick(): void {
   const s = traffic.byId(npcHold.id);
   const g = s && inSol() ? npcGoal(traffic, s, state.t, ship.parent, true) : null;
   if (!s || !g || g.kind !== 'orbit') {
-    if (s) say(`${npcLabel(s)} has left her course beside you${g && g.kind !== 'orbit' ? `: ${g.kind === 'port' ? npcPortWords(g.port) : `bound for ${g.port.name}`}` : ''}. Holding ends`, 8000);
+    if (s) say(`${npcLabel(s)} has left her course beside you${g && g.kind !== 'orbit' ? `: ${g.kind === 'port' || g.kind === 'moored' ? (g.at ? inPortShort(g.at) : npcPortWords(g.port)) : `bound for ${g.port.name}`}` : ''}. Holding ends`, 8000);
     npcHold = null;
     return;
   }
   const gap = Math.hypot(ship.r.x - g.body.relPos.x, ship.r.y - g.body.relPos.y, ship.r.z - g.body.relPos.z);
   if (gap > 20e3) { npcHold = null; return; }
-  ship.holdStation(g.body, berthBehind(g.body, reachOf(g.body) + standoffFor(g.body, npcStandoff(g.body, state.t))));
+  const behind = berthBehind(g.body, reachOf(g.body) + standoffFor(g.body, npcStandoff(g.body, state.t)));
+  // Her berth too near a station (she coasts close by one): held moved out of its keep-out instead (sim/nearhop.ts).
+  const sp = Math.hypot(g.body.relVel.x, g.body.relVel.y, g.body.relVel.z) || 1;
+  const want = vec3(g.body.relPos.x - (g.body.relVel.x / sp) * behind, g.body.relPos.y - (g.body.relVel.y / sp) * behind, g.body.relPos.z - (g.body.relVel.z / sp) * behind);
+  const cl = clearHoldPoint(ship.parent, want, state.t);
+  if (cl.moved > 1) ship.holdStation(holdBody(ship.parent, cl.r, g.body.relVel), 0);
+  else ship.holdStation(g.body, behind);
 }
 
 const contactsPanel = createContactsPanel({
@@ -2525,6 +2673,8 @@ function autopilotTick() {
       return;
     }
   }
+  // Going to another ship (or one of your own): never through a station (sim/nearhop.ts).
+  if (leg.status === 'planned' && (isNpcBody(auto.target) || isShipBody(auto.target)) && !legClearOfStations(leg.nodes)) return;
   if (leg.status === 'planned') {
     ship.nodes = leg.nodes;
     ship.armed = true;
@@ -7401,7 +7551,7 @@ const npcApi = {
     const s = traffic.byId(id) ?? traffic.ships.find((x) => x.name === id);
     if (!s) return `No ship ${id}`;
     const w = traffic.where(s, state.t), v = w.voyage;
-    return { id: s.id, name: npcLabel(s), role: s.role, line: LINE_NAMES[s.line], state: w.state, at: w.at?.name, from: w.from?.name, to: w.to?.name,
+    return { id: s.id, name: npcLabel(s), role: s.role, line: LINE_NAMES[s.line], state: w.state, doing: npcInPort(s, true), at: w.at?.name, from: w.from?.name, to: w.to?.name,
       next: fmtDuration(w.next - state.t), burning: w.burning, mode: v?.timing.mode, dv: v && Math.round(v.timing.dv), cargo: v?.cargo, slotDays: s.slot / 86400 };
   },
   /** Point the camera at her (she has no model yet: a label, and a glint when burning). */
@@ -7413,6 +7563,9 @@ const npcApi = {
       .map((s) => ({ s, d: Math.hypot(...(['x', 'y', 'z'] as const).map((k) => trafficView.position(s, state.t, p)[k] - b.pos[k])) }))
       .filter((x) => x.d < within).sort((a, b2) => a.d - b2.d).slice(0, 10).map((x) => `${x.s.id} ${npcLabel(x.s)} ${fmtDist(x.d)}`);
   },
+  /** Every ship in port at a station (by id), as described everywhere (sim/inport.ts): docked, at moorings, approaching, ... */
+  roads: (id = 'highdock') => traffic.ships.filter((s) => { const w = traffic.where(s, state.t); return w.state === 'port' && w.at?.id === id; })
+    .map((s) => `${s.id} ${npcLabel(s)}: ${npcInPort(s, true)}`),
   /** Arrivals and departures at a port. */
   board: (id = 'highdock', limit = 20) => trafficBoard(id, limit),
   /** Stage N2: ships flown near the player (within 200 km of her or the camera's focus), nearest first. */
