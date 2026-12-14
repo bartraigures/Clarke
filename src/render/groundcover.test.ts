@@ -208,17 +208,18 @@ describe('bushes', () => {
 // Remade again 2026-12-13 on purpose (docs/surfacegfx.md S1): regolith's reflection and opposition surge in place of the
 // physical model's direct light (render/regolith.ts), the bounce fill from the local albedo (grounddetail.ts BOUNCE);
 // 'phone' added in S0.
+// Remade 2026-12-14 on purpose: the broad tone's octaves turned, unsharpened and faded out far sooner (Mars looked tiled from orbit).
 const AIRLESS_FINGERPRINTS: Record<string, string> = {
-  'glsl-high': 'e5c0ee6c120e1dea:54627',
-  'glsl-low': '2dab6ace3903c1a2:28546',
-  'glsl-medium': '9f978c187c98a5b0:42210',
-  'glsl-off': '3c7f6daed17c239a:19874',
-  'glsl-phone': '8c184be259a741d6:30436',
-  'wgsl-high': '089a87dd942c31f3:49223',
-  'wgsl-low': 'a208e8b5ef1c6d87:29888',
-  'wgsl-medium': 'b599f8bfa1d45dad:41889',
-  'wgsl-off': 'bab399a68b7a0cb0:21701',
-  'wgsl-phone': '3a1bbebd432988f7:31286',
+  'glsl-high': 'db14ca97107f3569:55410',
+  'glsl-low': 'a93c64376c1ffa55:29329',
+  'glsl-medium': 'e996e255b5a5f367:42993',
+  'glsl-off': '60bbdbf7da937f8d:20657',
+  'glsl-phone': '95d3baa5ff6ee13f:31219',
+  'wgsl-high': 'df246a2c72ca3f64:50066',
+  'wgsl-low': '48d7887240e28a08:30731',
+  'wgsl-medium': 'da62ff880cca7f68:42732',
+  'wgsl-off': '895ef8336691d22d:22544',
+  'wgsl-phone': 'e42c25e8e08928ae:32129',
 };
 // Remade 2026-12-13 on purpose (S1): shapes from the atlas in the vertex stage, tone, regolith lighting, bounce.
 const ROCK_FINGERPRINTS: Record<string, string> = { wgsl: '015b6013ef75ce59:12711', glsl: '14f4641b4c0dedbd:12278' };

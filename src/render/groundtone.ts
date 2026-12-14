@@ -37,6 +37,33 @@ type V3 = THREE.Node<'vec3'>;
 
 /** The macro field: noise scales (m), their weights, the brightness range (log) and the saturation coupling. */
 export const MACRO = { scales: [6000, 1800, 550] as const, weights: [0.6, 0.38, 0.26] as const, amp: 0.3, sat: 0.35 };
+/**
+ * Footprints (m a pixel, as fractions of a scale) over which an octave fades out. A globe's map already holds
+ * the real ground's tone at its own texels (Mars 2.6 km), so the made-up field must be gone well before the map
+ * is seen whole: from s/60 a pixel up nothing is left (the 6 km octave by 100 m a pixel: gone from orbit), and it is
+ * full only below s/200 (30 m a pixel: the last tens of km of a descent, where the close patch takes over). (It was s/6..s/2: the 6 km octave stayed full out to 1 km a pixel, and Mars from orbit
+ * looked tiled.)
+ */
+export const MACRO_FADE = [1 / 200, 1 / 60] as const;
+/**
+ * Each octave's lattice turned (orthonormal, a different turn each) so value noise's cube-aligned blobs never
+ * line up with each other or with the globe's latitude and longitude.
+ */
+const rot = (ax: number, ay: number, az: number): number[] => {
+  const [ca, sa, cb, sb, cc, sc] = [Math.cos(ax), Math.sin(ax), Math.cos(ay), Math.sin(ay), Math.cos(az), Math.sin(az)];
+  // Rz(az) * Ry(ay) * Rx(ax), rows.
+  return [
+    cc * cb, cc * sb * sa - sc * ca, cc * sb * ca + sc * sa,
+    sc * cb, sc * sb * sa + cc * ca, sc * sb * ca - cc * sa,
+    -sb, cb * sa, cb * ca,
+  ];
+};
+export const MACRO_TURN = [rot(0.61, 1.13, 0.37), rot(2.05, 0.48, 1.71), rot(1.29, 2.37, 0.83)] as const;
+const turnJs = (m: readonly number[], p: readonly [number, number, number]): [number, number, number] => [
+  m[0] * p[0] + m[1] * p[1] + m[2] * p[2], m[3] * p[0] + m[4] * p[1] + m[5] * p[2], m[6] * p[0] + m[7] * p[1] + m[8] * p[2],
+];
+/** The largest octave was sharpened (0.3-0.7) to look patchy; on value noise that drew square-edged blocks, so it is left soft (0-1: unchanged). */
+const SHARP = [0, 1] as const;
 /** Mip level of the map whose colour is the local mean the lift is worked from (16 texels of the map across). */
 export const LIFT_LEVEL = 4;
 /** Most a dark map is lifted by. */
@@ -79,15 +106,16 @@ const sstep = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t);
 };
 /** How much of the scale-s octave is left at a footprint fp (m a pixel). */
-export const macroFade = (s: number, fp: number) => 1 - sstep(s / 6, s / 2, fp);
+export const macroFade = (s: number, fp: number) => 1 - sstep(s * MACRO_FADE[0], s * MACRO_FADE[1], fp);
 /** The macro field at a body-fixed point p (m), footprint fp: about -1..1, zero mean. */
 export function macroAt(p: readonly [number, number, number], fp: number): number {
   let t = 0;
   MACRO.scales.forEach((s, i) => {
     const w = macroFade(s, fp);
     if (w <= 0) return;
-    let n = noise3(p[0] / s + 17.1 * i, p[1] / s + 5.3 * i, p[2] / s + 11.7 * i);
-    n = i === 0 ? sstep(0.3, 0.7, n) : n;
+    const q = turnJs(MACRO_TURN[i], p);
+    let n = noise3(q[0] / s + 17.1 * i, q[1] / s + 5.3 * i, q[2] / s + 11.7 * i);
+    n = i === 0 ? sstep(SHARP[0], SHARP[1], n) : n;
     t += (2 * n - 1) * MACRO.weights[i] * w;
   });
   return t;
@@ -120,9 +148,11 @@ export function macroNode(p: V3): F {
   const fp = max(length(dFdx(p)), length(dFdy(p))).toVar();
   let t = float(0) as unknown as F;
   MACRO.scales.forEach((s, i) => {
-    const w = float(1).sub(smoothstep(s / 6, s / 2, fp));
-    let n = noise3N(p.div(s).add(vec3(17.1 * i, 5.3 * i, 11.7 * i)) as unknown as V3);
-    if (i === 0) n = smoothstep(0.3, 0.7, n) as unknown as F;
+    const w = float(1).sub(smoothstep(s * MACRO_FADE[0], s * MACRO_FADE[1], fp));
+    const m = MACRO_TURN[i];
+    const q = vec3(dot(p, vec3(m[0], m[1], m[2])), dot(p, vec3(m[3], m[4], m[5])), dot(p, vec3(m[6], m[7], m[8])));
+    let n = noise3N(q.div(s).add(vec3(17.1 * i, 5.3 * i, 11.7 * i)) as unknown as V3);
+    if (i === 0) n = smoothstep(SHARP[0], SHARP[1], n) as unknown as F;
     t = t.add(n.mul(2).sub(1).mul(MACRO.weights[i]).mul(w)) as unknown as F;
   });
   return t;

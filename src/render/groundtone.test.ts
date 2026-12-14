@@ -46,7 +46,8 @@ describe('the broad tone (render/groundtone.ts)', () => {
     const p: [number, number, number] = [1234567.8, 2345678.9, 1700000.1];
     expect(Math.abs(macroAt(p, 1) - macroAt([p[0] + 0.5, p[1], p[2]], 1))).toBeLessThan(0.01);
     expect(macroAt(p, MACRO.scales[0])).toBe(0);
-    expect(macroFade(MACRO.scales[2], 10)).toBe(1);
+    expect(macroFade(MACRO.scales[2], 1)).toBe(1);
+    expect(macroFade(MACRO.scales[0], 100)).toBe(0); // the largest octave gone by 100 m a pixel: nothing from orbit (Mars looked tiled)
     expect(macroFade(MACRO.scales[2], MACRO.scales[2])).toBe(0);
   });
 
