@@ -505,11 +505,12 @@ function planDirect(ship: Ship, G: Body): LegPlan {
 
   // Aim within a kilometre; at something small with a near berth (one of your own ships), within a quarter of the berth's distance.
   const tol = G.soi > 0 ? 1e3 : Math.min(1e3, 0.25 * (reachOf(G) + standoff));
-  // The cheapest; steered, the next few cheapest too (not near neighbours of one tried) if it will not close.
+  // The cheapest; steered, the next few cheapest too (not near neighbours of one tried). Unsteered, the next few only
+  // if the cheapest will not close (a slow ship, such as a laden whaler at 0.14 g, often cannot close the first).
   const tried: Cand[] = [];
   const kept = new Picks();
   for (const best of found) {
-    if (tried.length >= (steering ? 4 : 1)) break;
+    if (tried.length >= 4) break;
     if (tried.some((q) => Math.abs(q.i - best.i) + Math.abs(q.j - best.j) < 4)) continue;
     tried.push(best);
     const t2 = best.t1 + best.tof;

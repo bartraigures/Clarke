@@ -109,6 +109,10 @@ export interface HeatSizing { thrust: number; exhaust: number; dryTonnes: number
  *   Barque     280 m^2  900 K 12.8    0.85    0.18      2.04        18.7
  *   Privateer  250 m^2 1100 K 30.0    0.85    0.06      0.62        37.3
  *   Lugger     100 m^2 1000 K  7.9    0.35    0.03      0.32        10.2
+ *   Whaler    2128 m^2  720 K 30.0    0.65    0.35      3.93        58.3
+ *
+ * The whaler's wings are big and run cool (two of 38 m by 28 m): she folds
+ * them while harvesting, when the melt plant takes up more heat than she makes.
  */
 export const HEAT_PANELS: Record<string, { radArea: number; radTemp: number; sunArea: number; waste: number }> = {
   packet: { radArea: 240, radTemp: 1000, sunArea: 112 * 20, waste: WASTE.torch },
@@ -118,6 +122,7 @@ export const HEAT_PANELS: Record<string, { radArea: number; radTemp: number; sun
   barque: { radArea: 280, radTemp: 900, sunArea: 180 * 30, waste: WASTE.torch },
   privateer: { radArea: 250, radTemp: 1100, sunArea: 96 * 17, waste: WASTE.torch },
   lugger: { radArea: 100, radTemp: 1000, sunArea: 60 * 14, waste: WASTE.torch },
+  whaler: { radArea: 2128, radTemp: 720, sunArea: 260 * 40, waste: WASTE.torch },
   // The tender: torch-class radiators (her torch is the Packet's power); the drive's waste is set per mode (ship.ts retank).
   tender: { radArea: 240, radTemp: 1000, sunArea: 44 * 30, waste: WASTE.torch },
   // The merchant and revenue hulls (sim/merchants.ts; flown by the player only as prizes): torch-class panels, sized as above.

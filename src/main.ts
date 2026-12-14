@@ -107,6 +107,7 @@ import { buildRover, poseRover, roverModelClass, roverWheels, setRoverDetail } f
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
 import { isMerchantId } from './sim/merchants';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
+import { setMouth, setWhalerRadiators } from './render/ships/whaler';
 import { torchKeepOut } from './sim/tender';
 import { GiantPilot, lowPortRadius, type GiantPilotSnap } from './sim/giantpilot';
 import { FLAP_MAX, setEngineCovers, setFlap, setLighterLegs } from './render/ships/airlander';
@@ -8526,6 +8527,7 @@ function syncFleet(): void {
       if (lg) lg.visible = !s.legsLost;
     }
     if (fs.cls === 'barque') spinBarqueRing(fv.view.object);
+    if (fs.cls === 'whaler') setWhalerRadiators(fv.view.object, s.heat.extended ? 1 : 0); // (her mouth stays shut while not flown)
     if (hardpointsOf(fs.cls).length) setArms(fv.view.object, fleet.storesOf(fs).arms); // her fitted arms on her model
   }
   const me = fleet.current;
@@ -8564,7 +8566,7 @@ function dressActive(dt: number): void {
         shipView.object.add(model);
         const puffs = buildRcs(modelNozzles(model)); // her thruster quads' puffs, from the nozzles her model marks
         model.add(puffs.group);
-        a = { model, plume: attachExhaust(model, cls === 'hoy' ? 'tug' : cls === 'barque' || cls === 'privateer' || cls === 'lugger' || isMerchantId(cls) ? 'packet' : 'lander'), rcs: puffs };
+        a = { model, plume: attachExhaust(model, cls === 'hoy' ? 'tug' : cls === 'barque' || cls === 'whaler' || cls === 'privateer' || cls === 'lugger' || isMerchantId(cls) ? 'packet' : 'lander'), rcs: puffs };
         altModels.set(cls, a);
       }
       a.model.visible = true;
@@ -8585,6 +8587,7 @@ function dressActive(dt: number): void {
   if (cls === 'packet') return;
   for (const c of packetParts) c.visible = false; // (the rig, grapple and legs are shown by their own code each frame)
   if (cls === 'barque') spinBarqueRing(altModels.get(cls)!.model); // only her habitat ring turns (sim/barque.ts)
+  if (cls === 'whaler') dressWhaler(altModels.get(cls)!.model, dt);
   if (hardpointsOf(cls).length) setArms(altModels.get(cls)!.model, econ.account.arms); // the arms fitted (render/ships/raiderkit.ts)
   if (cls === 'lighter' || cls === 'tender') {
     const model = altModels.get(cls)!.model;
@@ -8599,6 +8602,21 @@ function dressActive(dt: number): void {
     return;
   }
   altModels.get(cls)!.plume.update(dt, ship.burn ? 1 : (ship.free || ship.clampedTo) && ship.dvLeft > 0 ? ship.controls.main : 0, camera);
+}
+
+/**
+ * The flown whaler's jaw and radiator wings (render/ships/whaler.ts), moving
+ * toward where they are asked to be: the mouth (space.whaler.mouth; the harvest
+ * sets it from stage H2) over about 20 s, the wings with her radiators' state
+ * (folded or out, sim/heat.ts) over about 30 s. Real seconds, not game time.
+ */
+const whalerPose = { mouth: 0, mouthNow: 0, wingsNow: 1 };
+function dressWhaler(model: THREE.Object3D, dt: number): void {
+  const toward = (now: number, want: number, rate: number) => now + Math.max(-rate * dt, Math.min(rate * dt, want - now));
+  whalerPose.mouthNow = dt > 0 ? toward(whalerPose.mouthNow, whalerPose.mouth, 1 / 20) : whalerPose.mouthNow;
+  whalerPose.wingsNow = dt > 0 ? toward(whalerPose.wingsNow, ship.heat.extended ? 1 : 0, 1 / 30) : whalerPose.wingsNow;
+  setMouth(model, whalerPose.mouthNow);
+  setWhalerRadiators(model, whalerPose.wingsNow);
 }
 
 /**
@@ -9164,6 +9182,50 @@ function compareModels(classes: (string | null)[]): string {
   state.dist = 260;
   return `${list.join(', ')} beside the flown ship: orbit the camera round with the mouse`;
 }
+
+/**
+ * window.space.whaler (docs/harvester.md H0-H1): her mouth and radiator wings on the flown whaler, her water
+ * tanks, and a quick way to get one for a look.
+ */
+const whalerApi = {
+  /** Open her mouth by f (0 shut .. 1 wide, over about 20 s); no argument: as it is. */
+  mouth: (f?: number) => {
+    if (fleet.current.cls !== 'whaler') return 'Not aboard a whaler (space.whaler.get() buys one at High Dock)';
+    if (f !== undefined && Number.isFinite(f)) whalerPose.mouth = Math.min(1, Math.max(0, f));
+    return `Mouth ${Math.round(whalerPose.mouth * 100)}% open (now ${Math.round(whalerPose.mouthNow * 100)}%)`;
+  },
+  /** Radiator wings out (true) or folded (false), over about 30 s; no argument: as they are. Her heat follows (folded, they reject nothing). */
+  radiators: (out?: boolean) => {
+    if (fleet.current.cls !== 'whaler') return 'Not aboard a whaler (space.whaler.get() buys one at High Dock)';
+    if (out !== undefined) ship.heat.extended = !!out;
+    return ship.heat.extended ? 'Radiators out' : 'Radiators folded';
+  },
+  /** Her water tanks: level and capacity, tonnes; `tonnes` sets the level (a test hook until the harvest, stage H2). */
+  water: (tonnes?: number) => {
+    const fs = fleet.current;
+    if (!Fleet.bulkCapacity(fs)) return 'Not aboard a whaler';
+    if (tonnes !== undefined) { fleet.setBulk(fs, tonnes); cargoChanged(); }
+    const w = fleet.bulkWater(fs);
+    return `${fs.name}: ${Math.round(w.level).toLocaleString('en-GB')} of ${w.capacity.toLocaleString('en-GB')} t of water; ${(ship.accel / 9.81).toFixed(3)} g, ${(ship.dvLeft / 1e3).toFixed(0)} km/s left`;
+  },
+  /**
+   * For a look: dock at High Dock (if not docked at a yard that builds her), add her price to the account if it is short,
+   * buy a whaler and go aboard. What it says.
+   */
+  get: () => {
+    const st = ship.docked?.station;
+    if (!st || Fleet.yardRefusal('whaler', st)) {
+      const r = fleetApi.dockAt('highdock');
+      if (!ship.docked) return r;
+    }
+    const c = SHIP_CLASSES.whaler;
+    if (econ.account.credits < c.price) econ.account.credits += c.price;
+    const r = buyShip('whaler');
+    const fs = fleet.ships.findIndex((f, i) => f.cls === 'whaler' && i !== fleet.active && f.ship.docked?.station === ship.docked?.station);
+    if (fs < 0) return r;
+    return `${r}. ${switchShip(fs)}`;
+  },
+};
 
 /** window.space.fleet: for the console and test scripts. */
 const fleetApi = {
@@ -12642,7 +12704,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, ocean: { ...oceanApi, play: underApi }, life: lifeApi, npc: npcApi, combat: combatApi, board: boardApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, whaler: whalerApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, ocean: { ...oceanApi, play: underApi }, life: lifeApi, npc: npcApi, combat: combatApi, board: boardApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 /** window.space.shiphit: ship against ship (sim/shiphit.ts), for the console and test scripts. */
 /**
  * window.space.dock: choosing a docking port (sim/portchoice.ts), for the console and test scripts. The station is the

@@ -20,6 +20,7 @@ import { qrotate } from './quat';
 import { HULL } from './collision';
 import { BARQUE, ringRate } from './barque';
 import { LUGGER, PRIVATEER } from './raiders';
+import { WHALER, WHALER_PORT } from './whaler';
 import { slotOrigin, type CradleSlot } from './cradles';
 
 /** A hull sphere: centre (ship axes, m) and radius; `spin`, if set, the rate it turns about her +X axis, rad/s (a habitat ring). */
@@ -74,6 +75,36 @@ function barqueHull(): HullSphere[] {
   return out;
 }
 
+/**
+ * The whaler (sim/whaler.ts), mouth shut and radiators out: the armoured head
+ * as a block of spheres 8 m round, the throat and the melt plant, three pairs
+ * of water tanks, the crew module, the propellant tanks round the spine, the
+ * shadow shield and the torch, the two radiator wings, and the docking boom
+ * over the head out to her collar.
+ */
+function whalerHull(): HullSphere[] {
+  const W = WHALER, out: HullSphere[] = [];
+  // Head: 64 m by 30 m from x 70 to 130; its top slopes down to the visor's lip.
+  for (const x of [78, 90, 102, 114, 123]) {
+    for (const y of [-24, -12, 0, 12, 24]) for (const z of [-7, x > 118 ? 2 : 7]) out.push(S(x, 8, y, z));
+  }
+  // Along her axis, one sphere to a station (damageshow.ts reads these as her body): the throat and crushers,
+  // the melt plant, the water-tank section between its decks, the crew module, the propellant tanks, shield and torch.
+  out.push(S(62, 17), S(50, 15), S(36, 12.5), S(24, 12.5));
+  for (let x = W.water.x1 - 6; x > W.water.x1 - W.water.pairs * W.water.len; x -= 9.5) out.push(S(x, 13.5));
+  out.push(S(-64, 8, 0, 1), S(-71, 8, 0, 1));
+  for (const x of [-81, -90, -100]) out.push(S(x, W.prop.off * Math.SQRT2 + W.prop.r));
+  out.push(S(-107, W.shield.r), S(-113, 6), S(-120, 6.5), S(-127, 6.5));
+  // The water tanks' outer sides, beyond the body spheres (16 m tanks either side of the spine reach 18.5 m out).
+  for (let x = W.water.x1 - 5; x > W.water.x1 - W.water.pairs * W.water.len + 4; x -= 8) for (const s of [1, -1]) out.push(S(x, 5, s * 14.5, 0));
+  // Radiator wings: 38 m along, 13-41 m out, both sides.
+  out.push(...wings(W.radiators.x0, W.radiators.x1, W.radiators.y0, W.radiators.y1, 4, 3, 6));
+  // The boom over the head, out to the collar.
+  for (let x = W.boom.x0 + 2; x < W.boom.x1 - 3; x += 4) out.push(S(x, 2.5, 0, W.boom.z));
+  out.push(S(WHALER_PORT.pos.x - 1.6, 2, 0, W.boom.z), S(WHALER_PORT.pos.x - 0.7, 0.9, 0, W.boom.z));
+  return out;
+}
+
 /** Hulls by class id (the player's classes, the NPC-only ones, and the hulk, a brig's). */
 export const HULLS: Record<string, readonly HullSphere[]> = {
   packet: HULL,
@@ -88,6 +119,7 @@ export const HULLS: Record<string, readonly HullSphere[]> = {
   // Gig (render/ships/gig.ts): a flying wing 16 m long and 26 m across, about 1.5 m thick: the centre body and each wing.
   gig: [S(-6, 2.5), S(-2, 3), S(2.5, 2.5), S(5.5, 1.2), S(-5, 3, 6), S(-5, 3, -6), S(-6.5, 2, 11), S(-6.5, 2, -11)],
   barque: barqueHull(),
+  whaler: whalerHull(),
   privateer: PRIVATEER.hull,
   lugger: LUGGER.hull,
   // Brig (render/ships/brig.ts): bells, shield (11.5), four tanks (11.6 out), the hold of pods, the habitat (18 x 16), collar at 85.

@@ -11,6 +11,7 @@ import { buildTug } from './tug';
 import { buildLander } from './lander';
 import { buildAirLander, buildTender } from './airlander';
 import { buildBarque } from './barque';
+import { buildWhaler } from './whaler';
 import { buildPrivateer } from './privateer';
 import { buildLugger } from './lugger';
 import { buildGig } from './gig';
@@ -67,6 +68,7 @@ function buildClassModel(cls: ClassId, seed: number): THREE.Group {
   if (cls === 'lander') return buildLander();
   if (cls === 'lighter') return buildAirLander();
   if (cls === 'barque') return buildBarque(); // her cradles are part of her; the ships on them are drawn as ships of their own
+  if (cls === 'whaler') return buildWhaler(); // her jaw, visor, bars and radiator wings move (setMouth, setWhalerRadiators)
   if (cls === 'privateer') return buildPrivateer(); // her fitted arms are shown by setArms (render/ships/raiderkit.ts)
   if (cls === 'lugger') return buildLugger();
   if (cls === 'gig') return buildGig(); // the flying wing (render/ships/gig.ts), posed by her controls in main.ts

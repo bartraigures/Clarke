@@ -9,10 +9,12 @@ import { buildTug, setGrapple, TUG_ENGINE, TUG_GRAPPLE, TUG_PORT, TUG_RCS_QUADS 
 import { buildLander, buildLandingLegs, LANDER, setLegDeploy } from './lander';
 import { buildAirLander, FLAP_MAX, setEngineCovers, setFlap, setFlaps, setLighterLegs } from './airlander';
 import { LIGHTER, LIGHTER_AERO, SHIP_CLASSES } from '../../sim/shipclass';
-import { ablatorTile, shieldTile } from '../hullkit';
+import { ablatorTile, armourTile, shieldTile } from '../hullkit';
 import { inspect, inwardFraction, strays, type ShipReport } from './shipcheck';
 import { BARQUE_FAR, buildBarque, buildBarqueFar } from './barque';
 import { BARQUE } from '../../sim/barque';
+import { WHALER_FAR, buildWhaler, buildWhalerFar, setMouth, setWhalerRadiators } from './whaler';
+import { WHALER, WHALER_PORT, gapeAt } from '../../sim/whaler';
 import { PRIVATEER_FAR, PRIVATEER_SLOTS, buildPrivateer, buildPrivateerFar } from './privateer';
 import { LUGGER_FAR, LUGGER_SLOTS, buildLugger, buildLuggerFar } from './lugger';
 import { ARM_PREFIX, setArms } from './raiderkit';
@@ -252,6 +254,82 @@ describe('barque', () => {
   });
 });
 
+describe('whaler', () => {
+  const w = buildWhaler({ lod: false });
+  const r = inspect(metres(w));
+
+  test('is whole, within her budgets (about 30 draws, 150k triangles), and keeps her size', () => {
+    sane(r, 31);
+    expect(r.triangles).toBeLessThan(150000);
+    const s = r.box.getSize(new THREE.Vector3());
+    expect(r.box.max.x).toBeLessThan(WHALER_PORT.pos.x + 0.05); // nothing ahead of her docking port's face
+    expect(r.box.min.x).toBeGreaterThan(WHALER.stern - 0.5); // the bell's lip is her stern
+    expect(s.x).toBeGreaterThan(WHALER.length + 7);
+    // The head is 64 m across and 30 m tall (thruster quads stand a little proud); the radiator wings are her widest.
+    expect(s.y).toBeLessThan(2 * WHALER.radiators.y1 + 1);
+    expect(r.box.min.z).toBeGreaterThan(WHALER.head.z0 - 4);
+  });
+
+  test('her mouth opens: the jaw drops, the visor lifts, the bars reach the jaw\'s floor, about 20 m of opening at the lips', () => {
+    const m = buildWhaler({ lod: false });
+    const shut = inspect(metres(m.getObjectByName('jaw')!.clone())).box;
+    setMouth(m, 1);
+    const jaw = m.getObjectByName('jaw')!, visor = m.getObjectByName('visor')!;
+    expect(jaw.rotation.y).toBeCloseTo(WHALER.jaw.open, 9);
+    expect(visor.rotation.y).toBeCloseTo(-WHALER.visor.open, 9);
+    const open = inspect(metres(m)).box;
+    expect(open.min.z).toBeLessThan(shut.min.z - 12); // the jaw's lip has dropped
+    // The lips' gap: the visor's front edge and the top of the jaw's lip wall, through the hinges, on the model.
+    m.updateMatrixWorld(true);
+    const L = WHALER.mouth.lip;
+    const upper = visor.localToWorld(new THREE.Vector3(WHALER.bow - WHALER.visor.x, 0, L - WHALER.visor.z));
+    const lower = jaw.localToWorld(new THREE.Vector3(125.85 - WHALER.jaw.x, 0, L - WHALER.jaw.z));
+    expect(upper.z - lower.z).toBeGreaterThan(18);
+    expect(upper.z - lower.z).toBeLessThan(24);
+    expect(m.getObjectByName('bars-1')!.scale.z).toBeCloseTo(gapeAt(WHALER.bars.x1, 1) - 0.8, 9);
+    expect(gapeAt(WHALER.bars.x1, 0)).toBeCloseTo(WHALER.mouth.lip - WHALER.jaw.floor, 9);
+    // Two ranks of bars, instanced: about 28 at 2 m and 180 at 30 cm.
+    const ranks = ['bars-1-mesh', 'bars-2-mesh'].map((n) => (m.getObjectByName(n) as THREE.InstancedMesh).count);
+    expect(ranks[0]).toBe(28);
+    expect(ranks[1]).toBeGreaterThan(170);
+    setMouth(m, 0);
+    expect(inspect(metres(m.getObjectByName('jaw')!.clone())).box.min.z).toBeCloseTo(shut.min.z, 6);
+  });
+
+  test('her radiator wings fold up against her sides and back out', () => {
+    const m = buildWhaler({ lod: false });
+    setWhalerRadiators(m, 0);
+    const folded = inspect(metres(m)).box;
+    expect(folded.getSize(new THREE.Vector3()).y).toBeLessThan(2 * WHALER.head.half + 10); // the head is her widest now
+    expect(folded.max.z).toBeGreaterThan(WHALER.radiators.y1 - WHALER.radiators.y0 - 1); // the wings stand up
+    setWhalerRadiators(m, 1);
+    expect(inspect(metres(m)).box.getSize(new THREE.Vector3()).y).toBeGreaterThan(2 * WHALER.radiators.y1 - 1);
+  });
+
+  test('keeps what main.ts looks up: a hidden plume at the bell; thruster nozzles at both ends', () => {
+    const plume = w.getObjectByName('plume')!;
+    expect(plume).toBeTruthy();
+    expect(plume.visible).toBe(false);
+    const n = modelNozzles(w);
+    expect(n.length).toBe(40); // eight quads of five
+    expect(n.some((z) => z.pos.x * 2.5 > 60)).toBe(true);
+    expect(n.some((z) => z.pos.x * 2.5 < -100)).toBe(true);
+  });
+
+  test('has a far model: 8 draws, about 1,500 triangles, the same size, its jaw and wings moving with the near one', () => {
+    const lod = buildWhaler().getObjectByName('whaler-lod') as THREE.LOD;
+    expect(lod.levels.length).toBe(2);
+    expect(lod.levels[1].distance).toBe(WHALER_FAR);
+    const far = buildWhalerFar();
+    const f = inspect(metres(far));
+    sane(f, 8);
+    expect(f.triangles).toBeLessThan(2000);
+    expect(f.box.getSize(new THREE.Vector3()).x).toBeCloseTo(WHALER.length + 0.15, -1);
+    expect(far.getObjectByName('jaw')).toBeTruthy();
+    expect(far.getObjectsByProperty('name', 'radiator-wing').length).toBe(2);
+  });
+});
+
 describe('the armed ships (privateer, lugger)', () => {
   const cases = [
     { cls: 'privateer' as const, build: buildPrivateer, far: buildPrivateerFar, FAR: PRIVATEER_FAR, L: PRIVATEER, slots: PRIVATEER_SLOTS, tris: 60000, opts: [{ radiators: 'short' as const }, { bay: 'plated' as const }] },
@@ -342,7 +420,7 @@ describe('the armed ships (privateer, lugger)', () => {
 
 describe('hull kit', () => {
   test('detail tiles wrap without a step at their edges', () => {
-    for (const t of [platingTile(5, 256), machineryTile(6, 128), shieldTile(51, 256), ablatorTile(61, 256)]) {
+    for (const t of [platingTile(5, 256), machineryTile(6, 128), shieldTile(51, 256), ablatorTile(61, 256), armourTile(71, 256)]) {
       const n = heightToNormal(t);
       const S = t.size;
       let edge = 0, inner = 0;

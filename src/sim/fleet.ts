@@ -73,6 +73,8 @@ export interface FleetShip {
   hire: Hire | null;
   /** Water in her lander tanks, tonnes (her class's landerWater is the most; 0 for a class with none). Real mass, like cargo. */
   water: number;
+  /** Water in her bulk tanks (a whaler's harvest), tonnes (her class's waterTanks is the most). Real mass, like cargo. Unset: none. */
+  bulk?: number;
   /** Stage P3 (sim/prize.ts): set while she is a prize not yet condemned or kept. */
   prize?: PrizeInfo | null;
   /** Hands aboard (unset: her full complement, her class's crew and prize-crew berths). */
@@ -97,6 +99,8 @@ export interface FleetShipSnap {
   hire: Hire | null;
   /** Water in her lander tanks, tonnes. Version 8 on; older saves have none (empty tanks). */
   water?: number;
+  /** Water in her bulk tanks (a whaler's), tonnes. Saves made before the whaler have none (empty tanks). */
+  bulk?: number;
   /** Version 14 (stage P3): a prize's record, hands aboard if set, a tow, a prize crew's voyage. Older saves have none. */
   prize?: PrizeInfo | null;
   hands?: number | null;
@@ -265,10 +269,10 @@ export class Fleet {
     return fs.stores;
   }
 
-  /** What she carries beyond her dry mass, tonnes: hold, fittings, lander water, and any ship on her cradle. */
+  /** What she carries beyond her dry mass, tonnes: hold, fittings, lander water, bulk water, and any ship on her cradle. */
   loadOf(fs: FleetShip): number {
     const st = accountOf(this.storesOf(fs));
-    return cargoMass(st) + fittedMass(st) + (fs.water ?? 0) + this.carriedMass(fs) + (this.extraLoad?.(fs) ?? 0);
+    return cargoMass(st) + fittedMass(st) + (fs.water ?? 0) + (fs.bulk ?? 0) + this.carriedMass(fs) + (this.extraLoad?.(fs) ?? 0);
   }
 
   /** The mass of the ships riding on her cradles, tonnes (propellant aboard included). */
@@ -1059,6 +1063,30 @@ export class Fleet {
     return q;
   }
 
+  // ------------------------------------------------------------ bulk water (a whaler's tanks)
+
+  /** Her bulk water tanks' capacity, tonnes (0: none). */
+  static bulkCapacity(fs: FleetShip): number {
+    return SHIP_CLASSES[fs.cls].waterTanks ?? 0;
+  }
+
+  /** Her bulk water: level and capacity, tonnes. */
+  bulkWater(fs: FleetShip = this.current): { name: string; level: number; capacity: number } {
+    return { name: fs.name, level: fs.bulk ?? 0, capacity: Fleet.bulkCapacity(fs) };
+  }
+
+  /**
+   * Set the water in her bulk tanks, tonnes (held to their capacity): for the
+   * harvest (docs/harvester.md stage H2) and test scripts. Her drive and tanks
+   * follow the new mass. Returns the level now.
+   */
+  setBulk(fs: FleetShip, tonnes: number): number {
+    const cap = Fleet.bulkCapacity(fs);
+    fs.bulk = cap > 0 && Number.isFinite(tonnes) ? Math.max(0, Math.min(cap, tonnes)) : 0;
+    this.reload(fs);
+    return fs.bulk;
+  }
+
   // ------------------------------------------------------------ refuelling from the hold
 
   /** Water (Water & Volatiles) in a ship's hold, tonnes. */
@@ -1498,8 +1526,9 @@ export class Fleet {
   /** One line of figures for each ship. */
   list(): { i: number; id: string; name: string; cls: string; where: string; fuel: number; cargo: number; hold: number; hull: number; active: boolean; carried: string | null; slot: number | null; cradles: string; water: number; waterCap: number; hired: boolean; wreck: boolean; owed: number | null; prize: boolean; hands: number; needs: number; full: number; port: string | null; fee: number }[] {
     return this.ships.map((fs, i) => {
-      const st = this.storesOf(fs), cap = Fleet.waterCapacity(fs), water = fs.water ?? 0;
-      const tanks = cap > 0 ? `water ${Math.round(water).toLocaleString('en-GB')}/${cap.toLocaleString('en-GB')} t` : '';
+      const st = this.storesOf(fs), cap = Fleet.waterCapacity(fs), water = fs.water ?? 0, bulkCap = Fleet.bulkCapacity(fs);
+      const tanks = cap > 0 ? `water ${Math.round(water).toLocaleString('en-GB')}/${cap.toLocaleString('en-GB')} t`
+        : bulkCap > 0 ? `water tanks ${Math.round(fs.bulk ?? 0).toLocaleString('en-GB')}/${bulkCap.toLocaleString('en-GB')} t` : '';
       const cradles = [this.cradleLine(fs), tanks].filter(Boolean).join('; ');
       return {
         i, id: fs.id, name: fs.name, cls: SHIP_CLASSES[fs.cls].name, where: this.where(fs),
@@ -1526,6 +1555,7 @@ export class Fleet {
         slot: fs.carriedBy ? fs.slot ?? 0 : null,
         hire: fs.hire ? { ...fs.hire } : null,
         water: fs.water ?? 0,
+        ...(fs.bulk ? { bulk: fs.bulk } : {}),
         ...(fs.prize ? { prize: { ...fs.prize } } : {}),
         ...(fs.hands != null ? { hands: fs.hands } : {}),
         ...(fs.tow ? { tow: { ...fs.tow, pos: [...fs.tow.pos] as [number, number, number], q: [...fs.tow.q] as Quat } } : {}),
@@ -1557,9 +1587,11 @@ export class Fleet {
       stores.hold = stores.hold.filter((l) => goodById(l.good as GoodId) && l.units > 0);
       stores.arms = cleanArms(f.cls, stores.arms);
       const cap = SHIP_CLASSES[f.cls].landerWater, w = Number(f.water ?? 0);
+      const bulkCap = SHIP_CLASSES[f.cls].waterTanks ?? 0, b = Number(f.bulk ?? 0);
       const hands = typeof f.hands === 'number' && Number.isFinite(f.hands) ? Math.max(0, f.hands) : null;
       ships.push({ id: f.id, name: f.name, cls: f.cls, ship, stores, carriedBy: f.carriedBy, slot: f.carriedBy ? f.slot ?? null : null, hire: f.hire ? { ...f.hire } : null,
         water: Number.isFinite(w) ? Math.max(0, Math.min(cap, w)) : 0,
+        ...(bulkCap > 0 && Number.isFinite(b) && b > 0 ? { bulk: Math.min(bulkCap, b) } : {}),
         prize: cleanPrize(f.prize), hands, tow: i === snap.active ? null : cleanTow(f.tow), sail: i === snap.active ? null : cleanSail(f.sail) });
     });
     this.ships = ships;
