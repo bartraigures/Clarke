@@ -165,8 +165,9 @@ describe('the fight', () => {
     // A small store and folded radiators: the lasers fill it, then stand.
     const heat = heatPort(2e9, 1e6);
     const f = new Fight({ t: 0, seed: 1, shooter: { state: shooterState, heat, arms: { turret1: 'laser', turret2: 'laser' } }, gravity });
-    f.add(brigTarget('h', orbiter(100e3)));
+    f.add(brigTarget('h', orbiter(1000e3)));
     f.target = 'h';
+    f.aim = 'drive'; // (a part the beams take minutes over: once the aimed part is gone the automatic cease-fire stops the guns)
     f.firing.laser = true;
     f.advance(300);
     // 40 MW: 95% of 2 GJ in about 48 s; then a few ticks at a time as the radiators drain it.

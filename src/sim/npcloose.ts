@@ -63,6 +63,17 @@ export interface LooseRecord {
   disabled: boolean;
   /** Who struck her and why (for the log). */
   why: string;
+  /** Stage P3 (sim/boarding.ts): when she struck her colours (drive cut, port open), if she has. */
+  struckAt?: number;
+  /** Hails answered so far, and the last hail's time. */
+  hails?: number;
+  lastHail?: number;
+  /** Her attitude since she went adrift or hove to: held still (no thrusters at work on a derelict). */
+  q?: Quat;
+  /** She blew her own drive rather than be taken: a hulk, not to be boarded. */
+  scuttled?: boolean;
+  /** The disabled ship's own choice to strike was rolled (once). */
+  rolled?: boolean;
 }
 
 interface Pt { r: Vec3; v: Vec3 }
@@ -185,14 +196,26 @@ export class LooseShip {
     return t >= this.rec.burnEnd ? this.coastEl! : elementsFromState(s.r, s.v, this.mu, t);
   }
 
-  /** Her attitude: nose away along her burn while burning (her drive towards the shooter), else along her motion. */
+  /**
+   * Her attitude: nose away along her burn while burning (her drive towards
+   * the shooter), else along her motion; held still once adrift or hove to.
+   */
   attitude(t: number): { q: Quat; drive: boolean; throttle: number; phase: string } {
     const on = this.burning(t);
+    const phase = this.rec.scuttled ? 'scuttled, a hulk' : this.rec.struckAt !== undefined && t >= this.rec.struckAt ? 'struck, hove to' : this.rec.disabled ? 'disabled, adrift' : on ? 'fleeing under power' : 'fled, coasting';
+    if (this.rec.q && !on) return { q: this.rec.q, drive: false, throttle: 0, phase };
     const d = on ? vec3(...this.rec.dir) : this.stateAt(t).v;
-    return {
-      q: lookAlong(d), drive: on, throttle: on ? this.shareAt(t) : 0,
-      phase: this.rec.disabled ? 'disabled, adrift' : on ? 'fleeing under power' : 'fled, coasting',
-    };
+    return { q: lookAlong(d), drive: on, throttle: on ? this.shareAt(t) : 0, phase };
+  }
+
+  /** Has she struck (by t)? */
+  struck(t = Infinity): boolean {
+    return this.rec.struckAt !== undefined && t >= this.rec.struckAt;
+  }
+
+  /** Hold her attitude still from now (adrift, or hove to). */
+  hold(t: number): void {
+    if (!this.rec.q) this.rec.q = this.attitude(t).q;
   }
 }
 
@@ -255,6 +278,7 @@ export class LooseShips implements LooseHook {
     if (!ls.rec.disabled && (damage >= RAM_DISABLE || hullOf(ls.parts) <= 1e-9)) {
       ls.rec.disabled = true;
       ls.rec.parts = { ...ls.parts };
+      ls.hold(t);
       ls.setShare(t, 0);
     }
     return { ship: ls, fresh: !had, disabled: ls.rec.disabled && !was, lost };
@@ -265,13 +289,59 @@ export class LooseShips implements LooseHook {
     const ls = this.map.get(s.idx);
     if (!ls) return false;
     ls.rec.parts = { ...ls.parts };
-    const share = npcDriveShare(ls.parts);
+    const share = ls.struck(t) || ls.rec.disabled ? 0 : npcDriveShare(ls.parts); // struck, or disabled (by a ram as well): her drive stays cut
+    if (share <= 0) ls.hold(t);
     ls.setShare(t, share);
-    if (share <= 0 && !ls.rec.disabled) {
+    if (npcDriveShare(ls.parts) <= 0 && !ls.rec.disabled) {
       ls.rec.disabled = true;
       return true;
     }
     return false;
+  }
+
+  /**
+   * She strikes at t (stage P3): her drive cut, her port opened, her attitude
+   * held. Not yet loose (still on her timetable, a promoted ship near the
+   * player), she leaves it now where she is (`frame`, r, v), without a burn.
+   */
+  heaveTo(s: NpcShip, t: number, frame: Body, r: Vec3, v: Vec3, why = 'hailed by the player'): LooseShip {
+    let ls = this.map.get(s.idx);
+    if (!ls) {
+      const { f, rr, vv } = gravityFrame(frame, r, v, t);
+      const rec: LooseRecord = {
+        id: s.id, t0: t, frame: f.def.id, r: [rr.x, rr.y, rr.z], v: [vv.x, vv.y, vv.z], dir: [1, 0, 0],
+        accel: NPC_CLASSES[s.cls].accel, burnEnd: t, changes: [], parts: soundParts(), casualties: 0, disabled: false, why,
+      };
+      ls = new LooseShip(s, rec, f);
+      this.map.set(s.idx, ls);
+      this.traffic.strike(s, t);
+    }
+    if (ls.rec.struckAt === undefined) ls.rec.struckAt = t;
+    ls.hold(t);
+    ls.setShare(t, 0);
+    return ls;
+  }
+
+  /** She blew her own drive at t (a boarding gone wrong for her): a hulk, adrift for good, never to be boarded. */
+  scuttle(s: NpcShip, t: number): void {
+    const ls = this.map.get(s.idx);
+    if (!ls) return;
+    ls.parts.drive = 0;
+    ls.parts.tanks = Math.min(ls.parts.tanks, 0.1);
+    ls.parts.structure *= 0.6;
+    ls.rec.scuttled = true;
+    ls.rec.disabled = true;
+    ls.hold(t);
+    ls.setShare(t, 0);
+    ls.rec.parts = { ...ls.parts };
+  }
+
+  /** She is taken as a prize at t: no longer loose (the player's fleet has her); out of the world for the traffic. Returns her last record. */
+  take(s: NpcShip, t: number): LooseShip | null {
+    const ls = this.map.get(s.idx) ?? null;
+    this.map.delete(s.idx);
+    this.traffic.remove(s, t);
+    return ls;
   }
 
   /** LooseHook: her place at t. */
@@ -338,6 +408,8 @@ export class LooseShips implements LooseHook {
         id: s.id, t0: x.t0, frame: f.def.id, r: x.r, v: x.v, dir: x.dir, accel: x.accel, burnEnd: x.burnEnd,
         changes: Array.isArray(x.changes) ? x.changes.filter((c): c is [number, number] => Array.isArray(c) && num(c[0]) && num(c[1])) : [],
         parts: cleanParts(x.parts), casualties: num(x.casualties) ? x.casualties : 0, disabled: !!x.disabled, why: typeof x.why === 'string' ? x.why : 'fired on',
+        ...(num(x.struckAt) ? { struckAt: x.struckAt } : {}), ...(num(x.hails) ? { hails: x.hails } : {}), ...(num(x.lastHail) ? { lastHail: x.lastHail } : {}),
+        ...(Array.isArray(x.q) && x.q.length === 4 && x.q.every(num) ? { q: x.q as Quat } : {}), ...(x.scuttled ? { scuttled: true } : {}), ...(x.rolled ? { rolled: true } : {}),
       };
       this.map.set(s.idx, new LooseShip(s, rec, f));
       this.traffic.struck.set(s.idx, rec.t0);

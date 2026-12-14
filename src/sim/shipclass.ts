@@ -31,8 +31,9 @@ import { WASTE, heatClassOf, type HeatClass } from './heat';
 import { hullFor, type HullSphere } from './hulls';
 import { HULL_CRUSH_BAR } from './giant';
 import { GIG } from './wing';
+import { MERCHANTS, type MerchantId } from './merchants';
 
-export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'privateer' | 'lugger' | 'tender' | 'gig';
+export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'privateer' | 'lugger' | 'tender' | 'gig' | MerchantId;
 
 /** A hull sphere for collisions (sim/hulls.ts): centre in ship axes, m, and radius, m. */
 export type { HullSphere } from './hulls';
@@ -115,8 +116,10 @@ export interface ShipClass {
   yards?: readonly string[];
   /** Why only those yards, for the refusal. */
   yardNote?: string;
-  /** New from a yard, credits. */
+  /** New from a yard, credits (for a class never built for sale, her value new: a prize's is a share of it). */
   price: number;
+  /** Set for a class no yard builds (the merchant and revenue hulls, stage P3): why, for the yard's refusal. Had only as a prize. */
+  prizeOnly?: string;
   /** Hired from a station, credits a day (null: not for hire). */
   hirePerDay: number | null;
   /**
@@ -453,6 +456,35 @@ export const BARQUE_FIGURES = {
   price: 2_400_000,
 } as const;
 
+// ------------------------------------------------------------ prize classes
+//
+// The merchant and revenue hulls the traffic sails (sim/merchants.ts), flown
+// by the player only as prizes (docs/privateer.md stage P3, owner's answer 8).
+// The same figures as the traffic's: mass, hold, tanks on the torch, drive,
+// thrusters, crew. She stands tail-down on legs at her stern if her kind sets
+// down at all (the transport never does); her docking collar is at her bow,
+// on her axis; her hull for collisions is sim/hulls.ts's for her class; her
+// model render/ships/<class>.ts. No hardpoints, nothing fitted at yards.
+export const PRIZE_ONLY_NOTE = 'Merchant and revenue hulls are not built for sale: a brig, transport, sloop or cutter is had only as a prize';
+
+function merchantClass(id: MerchantId): ShipClass {
+  const m = MERCHANTS[id], half = m.length / 2, name = m.name.toLowerCase();
+  return {
+    id, name: m.name, blurb: `${m.blurb} A crew of ${m.crew}. Not built for sale: taken as a prize.`,
+    length: m.length, radius: Math.max(20, 0.35 * m.length),
+    dryTonnes: m.dryTonnes, holdTonnes: m.holdTonnes, landerWater: 0,
+    tank: { dvCapacity: m.dv, dvSpent: 0, exhaustVelocity: 1e7 }, accel: m.accel, fixedThrust: false,
+    rcsAccel: m.rcsAccel, rcsAngular: m.rcsAngular,
+    legs: m.lands > 0 ? { foot: half, span: 0.12 * m.length } : null, belly: { foot: half, span: 0.08 * m.length },
+    noseTip: half, port: { pos: vec3(half, 0, 0), axis: vec3(1, 0, 0) },
+    fits: { gear: false, grapple: false }, cradles: [], airRating: 'thin',
+    cradleRefusal: `A ${name} is ${m.length} m and ${m.dryTonnes.toLocaleString('en-GB')} t dry: no cradle takes her`,
+    ...(m.lands > 0 ? {} : { landRefusal: `A ${name} never lands: a truss of cargo frames, no legs` }),
+    crew: m.crew,
+    price: m.price, hirePerDay: null, prizeOnly: PRIZE_ONLY_NOTE,
+  };
+}
+
 /** Hoy figures from her tug spec: full tanks, nothing clamped. */
 const HOY = towShipParams(0);
 
@@ -637,6 +669,10 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     price: 60_000, hirePerDay: 200,
     wings: GIG.id,
   },
+  brig: merchantClass('brig'),
+  transport: merchantClass('transport'),
+  sloop: merchantClass('sloop'),
+  cutter: merchantClass('cutter'),
 };
 
 export const CLASS_IDS = Object.keys(SHIP_CLASSES) as ClassId[];
@@ -649,10 +685,11 @@ export const propellantOf = (c: ShipClass) => (c.dual ? c.dual.wet.tonnes + c.du
 export const massNow = (c: ShipClass, loadTonnes: number, fill: number) => c.dryTonnes + loadTonnes + propellantOf(c) * fill;
 
 /** Drive and full-tank delta-v with this load (and a clamped rock). Exactly the unladen figures with neither. */
-export function classFigures(c: ShipClass, loadTonnes: number, rockTonnes = 0): { dvCapacity: number; accel: number; push: number; mass: number } {
+export function classFigures(c: ShipClass, loadTonnes: number, rockTonnes = 0, cap?: number): { dvCapacity: number; accel: number; push: number; mass: number } {
   const P = propellantOf(c);
   const thrust = c.accel * (c.dryTonnes + P) * 1000;
-  const push = rockTonnes > 0 ? Math.min(thrust, grapplePush()) : thrust;
+  // A rock clamped (or a prize in tow: `cap`, sim/boarding.ts towPush) is pushed through the pads or grips.
+  const push = rockTonnes > 0 ? Math.min(thrust, grapplePush(), cap ?? Infinity) : thrust;
   const m = c.dryTonnes + Math.max(0, loadTonnes) + Math.max(0, rockTonnes);
   if (c.dual) {
     // A two-mode drive: her start mode's delta-v on a full tank, the other full tank carried as dead mass (ship.ts retank).
@@ -672,10 +709,10 @@ export interface ClassLoadable extends Tank {
 }
 
 /** Her load (or rock) has changed: new drive and capacity, the same propellant aboard. */
-export function applyClassLoad(s: ClassLoadable, c: ShipClass, loadTonnes: number, rockKg = 0): void {
+export function applyClassLoad(s: ClassLoadable, c: ShipClass, loadTonnes: number, rockKg = 0, cap?: number): void {
   if (c.dual && isShip(s)) return dualLoaded(s, c, loadTonnes, rockKg, true);
   const f = tankFraction(s);
-  const L = classFigures(c, loadTonnes, rockKg / 1000);
+  const L = classFigures(c, loadTonnes, rockKg / 1000, cap);
   s.accel = L.accel;
   s.clampMass = rockKg;
   s.loadKg = Math.max(0, loadTonnes) * 1000;
@@ -709,10 +746,10 @@ function dualLoaded(s: Ship, c: ShipClass, loadTonnes: number, rockKg: number, k
 }
 
 /** For a ship just restored (her dvSpent saved with this load): the figures only. */
-export function setClassLoaded(s: ClassLoadable, c: ShipClass, loadTonnes: number, rockKg = 0): void {
+export function setClassLoaded(s: ClassLoadable, c: ShipClass, loadTonnes: number, rockKg = 0, cap?: number): void {
   if (c.dual && isShip(s)) return dualLoaded(s, c, loadTonnes, rockKg, false);
   if (isShip(s) && s.dual) { s.dual = null; s.dualSaved = null; }
-  const L = classFigures(c, loadTonnes, rockKg / 1000);
+  const L = classFigures(c, loadTonnes, rockKg / 1000, cap);
   s.accel = L.accel;
   s.clampMass = rockKg;
   s.loadKg = Math.max(0, loadTonnes) * 1000;
@@ -721,7 +758,7 @@ export function setClassLoaded(s: ClassLoadable, c: ShipClass, loadTonnes: numbe
 }
 
 /** Give a ship her class's build (legs, port, thrusters, masses) and its figures for this load. Leaves dvSpent alone. */
-export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): void {
+export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0, cap?: number): void {
   s.legs = c.legs;
   s.belly = c.belly;
   s.noseTip = c.noseTip;
@@ -751,7 +788,7 @@ export function fitClass(s: Ship, c: ShipClass, loadTonnes = 0, rockKg = 0): voi
   s.crew = c.crew;
   s.casualties = Math.min(s.casualties, c.crew);
   s.heatClass = heatOf(c);
-  setClassLoaded(s, c, loadTonnes, rockKg);
+  setClassLoaded(s, c, loadTonnes, rockKg, cap);
 }
 
 /** Where a class's parts are (sim/damage.ts): the Packet's own, others strung along their length. */

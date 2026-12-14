@@ -54,8 +54,14 @@ describe('N0: classes for other ships', () => {
     expect(NPC_CLASSES.packet.dryTonnes).toBe(SHIP_CLASSES.packet.dryTonnes);
     expect(NPC_CLASSES.packet.holdTonnes).toBe(SHIP_CLASSES.packet.holdTonnes);
     expect(NPC_CLASSES.packet.tank).toEqual(SHIP_CLASSES.packet.tank);
-    // NPC-only classes are not for sale at the yards.
-    for (const id of ['brig', 'transport', 'sloop', 'cutter']) expect(id in SHIP_CLASSES).toBe(false);
+    // NPC-only classes are not for sale at the yards: since stage P3 the player flies them only as prizes, on the same figures.
+    for (const id of ['brig', 'transport', 'sloop', 'cutter'] as const) {
+      expect(SHIP_CLASSES[id].prizeOnly).toBeTruthy();
+      expect(SHIP_CLASSES[id].dryTonnes).toBe(NPC_CLASSES[id].dryTonnes);
+      expect(SHIP_CLASSES[id].accel).toBe(NPC_CLASSES[id].accel);
+      expect(SHIP_CLASSES[id].tank.dvCapacity).toBe(NPC_CLASSES[id].tank.dvCapacity);
+      expect(SHIP_CLASSES[id].crew).toBe(NPC_CLASSES[id].crew);
+    }
   });
 });
 

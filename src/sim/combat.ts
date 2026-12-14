@@ -47,7 +47,7 @@
 // (sim/heat.ts) through a HeatPort, and a weapon fires only while the store
 // has room (heatAllows('weapon')).
 import { vec3, type Vec3 } from './kepler';
-import { applyShares, nearestParts, WEIGHTS, type Conditions, type HitReport, type PartLayout, type SubId } from './damage';
+import { applyShares, nearestParts, SUB_NAMES, WEIGHTS, type Conditions, type HitReport, type PartLayout, type SubId } from './damage';
 import { armById, type Fitted } from './arms';
 
 export const C_LIGHT = 299_792_458;
@@ -269,6 +269,12 @@ export interface CombatTarget {
   onFire?(t: number, from: Vec3, at: Vec3): void;
   /** After every hit. */
   onHit?(t: number, part: SubId, rep: HitReport, by: WeaponKind): void;
+  /**
+   * What has become of her at t (stage P3): 'disabled' (her drive or radiators
+   * gone), 'struck' (she has struck her colours: drive cut, port open), or
+   * null. A change to either stops the guns (Fight's automatic cease-fire).
+   */
+  status?(t: number): 'disabled' | 'struck' | null;
 }
 
 export interface Shooter {
@@ -306,6 +312,13 @@ export interface WeaponLine {
   why: string;
 }
 
+/** A part at or below this condition is destroyed: the guns stop when the part they aim at gets there. */
+export const PART_GONE = 0.02;
+/** Held by a full heat store this long (s) with orders standing: the player is told (the orders stand). */
+export const HEAT_HOLD_NOTE = 5;
+/** Why the guns stopped by themselves (Fight.stop). */
+export type StopWhy = 'part' | 'disabled' | 'struck' | 'gone' | 'heat' | 'reach';
+
 /** The heat of every weapon of a kind at work, W (beams) or J a shot (guns). */
 export const WEAPON_HEAT = { laser: LASER.heat, pd: PD.heat, coilgun: SLUG.heat } as const;
 
@@ -342,6 +355,17 @@ export class Fight {
   readonly beams: Beam[] = [];
   readonly flashes: Flash[] = [];
   readonly logLines: LogLine[] = [];
+  /**
+   * Messages for the player from the automatic cease-fire (and a long hold
+   * for heat), oldest first: main.ts shows and clears them. `why` says which.
+   */
+  readonly notices: (LogLine & { why: StopWhy })[] = [];
+  /** Her status (CombatTarget.status) as last seen, by target: a change stops the guns, a standing one does not. */
+  private lastStatus = new Map<string, 'disabled' | 'struck' | null>();
+  /** The aimed part as last seen ('target|part' and whether it was gone): its going stops the guns. */
+  private aimSeen = { key: '', gone: false };
+  /** How long the heat store has held standing orders, s. */
+  private heldRun = 0;
   /** Totals, for the hooks and tests. */
   stats = { laserSeconds: 0, slugsFired: 0, slugHits: 0, dronesLaunched: 0, droneHits: 0, dronesKilled: 0, heatJ: 0, held: 0 };
   /** The last time any weapon was at work (fired, or something in flight). */
@@ -373,7 +397,75 @@ export class Fight {
   }
 
   add(t: CombatTarget): void { this.targets.set(t.id, t); }
-  remove(id: string): void { this.targets.delete(id); if (this.target === id) this.target = null; }
+  /** She is gone from the fight (taken, out of reach for good): if she was the target with orders standing, the guns stop and say so. */
+  remove(id: string, why = 'is gone'): void {
+    const tg = this.targets.get(id);
+    this.targets.delete(id);
+    if (this.target !== id) return;
+    if (this.ordered) this.stop(this.t, 'gone', `${tg?.name ?? 'The target'} ${why}: cease fire`);
+    this.target = null;
+  }
+
+  /** Orders standing: a weapon held on, or Auto. */
+  get ordered(): boolean { return this.firing.laser || this.firing.coilgun || this.auto; }
+
+  /**
+   * Give orders: hold the lasers and/or the gun on, or set Auto. Her status
+   * and the aimed part's state are taken as they are now, so a standing
+   * state (she struck before, the part already gone) does not undo a
+   * deliberate new order: only a change stops the guns again.
+   */
+  order(o: { laser?: boolean; coilgun?: boolean; auto?: boolean }, t = this.t): void {
+    if (o.laser !== undefined) this.firing.laser = o.laser;
+    if (o.coilgun !== undefined) this.firing.coilgun = o.coilgun;
+    if (o.auto !== undefined) this.auto = o.auto;
+    const tg = this.target ? this.targets.get(this.target) : null;
+    if (!tg) return;
+    this.lastStatus.set(tg.id, tg.status?.(t) ?? null);
+    this.aimSeen = { key: `${tg.id}|${this.aim}`, gone: tg.parts[this.aim] <= PART_GONE };
+    this.heldRun = 0;
+  }
+
+  /** The guns stop by themselves: orders and Auto off, a log line and a message. */
+  stop(t: number, why: StopWhy, text: string): void {
+    this.cease();
+    this.log(t, text);
+    this.notices.push({ t, text, why });
+    if (this.notices.length > 20) this.notices.splice(0, this.notices.length - 20);
+  }
+
+  /**
+   * The automatic cease-fire, checked at the start of every tick with orders
+   * standing: the aimed part destroyed (the guns do not move on to another
+   * part by themselves), the target disabled or struck (firing on after that
+   * must be a new order), or the target gone. Returns true if it stopped them.
+   */
+  private autoCease(tk: number): boolean {
+    const id = this.target;
+    const tg = id ? this.targets.get(id) : null;
+    if (!tg) {
+      if (id && this.ordered) { this.stop(tk, 'gone', 'The target is gone: cease fire'); this.target = null; return true; }
+      return false;
+    }
+    const st = tg.status?.(tk) ?? null;
+    const was = this.lastStatus.has(tg.id) ? this.lastStatus.get(tg.id)! : null;
+    this.lastStatus.set(tg.id, st);
+    const key = `${tg.id}|${this.aim}`, gone = tg.parts[this.aim] <= PART_GONE;
+    const aimWas = this.aimSeen.key === key ? this.aimSeen.gone : gone; // a new aim: as it is now
+    this.aimSeen = { key, gone };
+    if (!this.ordered) return false;
+    if (st && st !== was) {
+      this.stop(tk, st, st === 'struck'
+        ? `${tg.name} has struck: cease fire. Firing on her now would be a new order, and an incident`
+        : `${tg.name} is disabled: cease fire`);
+      return true;
+    }
+    if (gone && !aimWas) {
+      this.stop(tk, 'part', `${tg.name}: her ${SUB_NAMES[this.aim].toLowerCase()} destroyed: cease fire (choose another part, or fire again on it)`);
+      return true;
+    }
+    return false;
+  }
 
   log(t: number, text: string): void {
     this.logLines.push({ t, text });
@@ -531,6 +623,7 @@ export class Fight {
 
   /** One tick at time tk (its start). */
   private tick(tk: number): void {
+    this.autoCease(tk);
     const tg = this.target ? this.targets.get(this.target) : null;
     const heat = this.shooter.heat;
     this.shooter.state(tk, this.sp, this.sv);
@@ -566,7 +659,8 @@ export class Fight {
           else if (part === 'sensors' && I > DAZZLE) loss = nL * DAZZLE_RATE * TICK * Math.min(1, I / 1e6);
           if (loss > 0) this.hit(tg, part, loss, 'laser', tk, nowP);
           this.beams.push({ from: S, to: nowP, t: tk, n: nL });
-        } else if (on) this.stats.held += TICK;
+          this.heldRun = 0;
+        } else if (on) this.held(tk);
       }
       // The coilgun.
       if (this.count('coilgun') && this.slugsLeft > 0 && tk >= this.nextSlug && R <= SLUG.range) {
@@ -593,7 +687,8 @@ export class Fight {
             const rel = vec3(aim.x - S.x, aim.y - S.y, aim.z - S.z), L = Math.hypot(rel.x, rel.y, rel.z) || 1;
             const vel = vec3(SV.x + (rel.x / L) * SLUG.speed, SV.y + (rel.y / L) * SLUG.speed, SV.z + (rel.z / L) * SLUG.speed);
             this.slugs.push({ id: ++this.serial, t0: tk, t1: tk + T, from: S, vel, aim, target: tg.id, part: this.aim, done: false, hit: null });
-          } else this.stats.held += TICK;
+            this.heldRun = 0;
+          } else this.held(tk);
         }
       }
     }
@@ -621,6 +716,18 @@ export class Fight {
       } else this.log(s.t1, `Slug missed ${t2.name} (odds ${(odds * 100).toFixed(odds < 0.1 ? 2 : 0)}%)`);
     }
     this.droneTick(tk, S, SV);
+  }
+
+  /** A tick held by the heat store with orders standing: after HEAT_HOLD_NOTE s, the player is told (once a hold). */
+  private held(tk: number): void {
+    this.stats.held += TICK;
+    const before = this.heldRun;
+    this.heldRun += TICK;
+    if (before < HEAT_HOLD_NOTE && this.heldRun >= HEAT_HOLD_NOTE) {
+      const text = `Weapons held ${HEAT_HOLD_NOTE} s by the heat store: the orders stand, and the guns fire again as she cools (Cease fire to stand down)`;
+      this.log(tk, text);
+      this.notices.push({ t: tk, text, why: 'heat' });
+    }
   }
 
   private droneTick(tk: number, S: Vec3, SV: Vec3): void {
