@@ -22,7 +22,7 @@
 // scaled by SCALE like buildPacket's (children in design units, the group as a
 // whole in metres); the parts are laid out in metres inside it.
 import * as THREE from 'three/webgpu';
-import { WHALER, gapeAt, mouthAngles } from '../../sim/whaler';
+import { WHALER, gapeAt, headBot, headHalf, headTop, lipLine, mouthAngles } from '../../sim/whaler';
 import { bake, bellMaterial, chamferBox, glass, glow, hazardMaterial, revolve, rodMesh, surface } from '../hullkit';
 import { markNozzle } from './nozzles';
 
@@ -175,48 +175,27 @@ export function loft(secs: { x: number; p: [number, number][] }[]): THREE.Buffer
 
 // ---------- the head's shape (metres): a whale's, from the concept's side and top views ----------
 //
-// In plan the head is widest (64 m) from x 90 to 112, rounds in to 44 m at the
-// visor's front edge (x 130) and tapers back to 44 m where it meets the melt
-// plant (x 40). In profile its roof rises from the plant to a crest over the
-// jaw (x 98) and falls in a blunt wedge to the overhanging upper lip; the long
-// lower jaw's belly is flat and rises a little toward its lip. Each section is
-// a rounded box (a superellipse: full cheeks, a domed roof and belly), split
-// at the lip line: the upper jaw above, the lower jaw (a U round the mouth's
+// The outline is sim/whaler.ts's (headHalf, headTop, headBot, lipLine): a long
+// blunt oval in plan, a bowhead's high rounded forehead sweeping down to the
+// overhanging upper lip, a deep lower jaw with a curved belly, the lip line
+// arching up along her sides. Each section is a superellipse (full cheeks, a
+// domed roof, a rounded belly), split at the lip line: the upper jaw above
+// (with the palate's "tongue" down to the palate between the jaw's cheeks
+// where the lip line runs higher), the lower jaw (a U round the mouth's
 // channel) below.
-
-const lerpTable = (t: readonly (readonly [number, number])[], x: number): number => {
-  if (x <= t[0][0]) return t[0][1];
-  for (let i = 1; i < t.length; i++) {
-    if (x <= t[i][0]) { const [x0, y0] = t[i - 1], [x1, y1] = t[i]; return y0 + ((y1 - y0) * (x - x0)) / (x1 - x0); }
-  }
-  return t[t.length - 1][1];
-};
-/** Half-width of the head at x, m. */
-export function headHalf(x: number): number {
-  if (x >= 112) return 32 - 10 * ((x - 112) / 18) ** 2;
-  if (x >= 90) return 32;
-  return 32 - 10 * ((90 - x) / 50) ** 2;
-}
-const TOP: readonly (readonly [number, number])[] = [[40, 10], [55, 11.6], [70, 13.1], [86, 14.5], [98, 15], [106, 14.6], [112, 13.5], [118, 11], [123, 7.6], [127, 4.2], [129.2, 1.6], [130, 0.4]];
-const BOT: readonly (readonly [number, number])[] = [[40, -10], [55, -11.6], [70, -13.2], [86, -15], [112, -15], [120, -14.6], [126, -14]];
-/** The roof's crest and the belly's keel at x, m. */
-export const headTop = (x: number) => lerpTable(TOP, x);
-export const headBot = (x: number) => lerpTable(BOT, x);
-/** The mouth channel's half-width at x (the jaw's cheeks at least 3 m thick). */
-const channelHalf = (x: number) => Math.min(WHALER.mouth.half, headHalf(x) - 3);
 
 /**
  * Superellipse exponents of the head's sections (2 an ellipse, larger
- * squarer): the upper jaw's rounded roof and cheeks; the lower jaw boxier,
- * flat-bellied with rounded corners, so its cheeks stay thick round the mouth's
- * channel down to the floor; the body behind rounding off toward the plant.
+ * squarer): the upper jaw's rounded forehead and cheeks; the lower jaw
+ * fuller, so its cheeks stay thick round the mouth's channel down to the
+ * floor; the body behind rounding off toward the plant.
  */
 const SQ = 2.6;
-const sqLow = (x: number) => (x >= WHALER.jaw.x ? 6 : 3 + (3 * (x - WHALER.plant.x1)) / (WHALER.jaw.x - WHALER.plant.x1));
+const sqLow = (x: number) => (x >= WHALER.jaw.x ? 6 : 3 + (3 * (x - WHALER.head.x0)) / (WHALER.jaw.x - WHALER.head.x0));
 const se = (c: number, q = SQ) => Math.sign(c) * Math.abs(c) ** (2 / q);
 /** The section's points from angle a0 to a1 (rad, 0 = port cheek at the lip line, pi/2 the crest), n steps. */
 function arc(x: number, a0: number, a1: number, n: number): [number, number][] {
-  const L = WHALER.mouth.lip, w = headHalf(x), up = headTop(x) - L, dn = L - headBot(x);
+  const L = lipLine(x), w = headHalf(x), up = headTop(x) - L, dn = L - headBot(x);
   const p: [number, number][] = [];
   for (let i = 0; i <= n; i++) {
     const a = a0 + ((a1 - a0) * i) / n, c = Math.cos(a), s = Math.sin(a);
@@ -225,27 +204,32 @@ function arc(x: number, a0: number, a1: number, n: number): [number, number][] {
   }
   return p;
 }
-/** Upper-jaw section at x: the roof from cheek to cheek, closed along the palate (the lip line). */
-const upperSec = (x: number, n: number) => arc(x, 0, Math.PI, n);
+/** How far out the cheek is at (x, z), m (above the lip line on the upper jaw, below it on the lower). */
+export function cheekY(x: number, z: number): number {
+  const L = lipLine(x), h = z >= L ? headTop(x) - L : L - headBot(x), q = z >= L ? SQ : sqLow(x);
+  const sz = Math.min(1, Math.abs(z - L) / h);
+  const sn = sz ** (q / 2), c = Math.sqrt(Math.max(0, 1 - sn * sn));
+  return headHalf(x) * c ** (2 / q);
+}
+/** The mouth channel's half-width at x: up to 28 m, the jaw's walls at least 2.5 m thick at the floor. */
+const channelHalf = (x: number) => Math.min(WHALER.mouth.half, cheekY(x, WHALER.jaw.floor) - 2.5);
+/** Upper-jaw section at x: the roof from cheek to cheek, then in along the lip line and down to the palate between the cheeks. */
+function upperSec(x: number, n: number): [number, number][] {
+  const L = lipLine(x), P = WHALER.mouth.lip, c = channelHalf(x);
+  return [...arc(x, 0, Math.PI, n), [-c, L], [-c, P], [c, P], [c, L]];
+}
 /** Whole section (fixed body behind the jaw's hinge). */
 const fullSec = (x: number, n: number) => [...arc(x, 0, Math.PI, n), ...arc(x, Math.PI, 2 * Math.PI, n).slice(1, -1)];
-/** Lower-jaw section at x: the belly from cheek to cheek, then up and round the mouth's channel (inside walls, floor). */
+/** Lower-jaw section at x: the belly from cheek to cheek, then in along the lip line and round the mouth's channel. */
 function jawSec(x: number, n: number): [number, number][] {
-  const L = WHALER.mouth.lip, F = WHALER.jaw.floor, c = channelHalf(x);
+  const L = lipLine(x), F = WHALER.jaw.floor, c = channelHalf(x);
   return [...arc(x, Math.PI, 2 * Math.PI, n), [c, L], [c, F], [-c, F], [-c, L]];
 }
 /** The roof's height at (x, y), m (on the smooth shape; its facets lie within a few cm). */
 export function roofZ(x: number, y: number): number {
-  const w = headHalf(x), cy = Math.min(1, Math.abs(y) / w);
+  const L = lipLine(x), w = headHalf(x), cy = Math.min(1, Math.abs(y) / w);
   const c = cy ** (SQ / 2), sn = Math.sqrt(Math.max(0, 1 - c * c));
-  return WHALER.mouth.lip + (headTop(x) - WHALER.mouth.lip) * sn ** (2 / SQ);
-}
-/** How far out the cheek is at (x, z), m (above the lip line on the upper jaw, below it on the lower). */
-export function cheekY(x: number, z: number): number {
-  const L = WHALER.mouth.lip, h = z >= L ? headTop(x) - L : L - headBot(x), q = z >= L ? SQ : sqLow(x);
-  const sz = Math.min(1, Math.abs(z - L) / h);
-  const sn = sz ** (q / 2), c = Math.sqrt(Math.max(0, 1 - sn * sn));
-  return headHalf(x) * c ** (2 / q);
+  return L + (headTop(x) - L) * sn ** (2 / SQ);
 }
 const stations = (x0: number, x1: number, step: number, extra: number[] = []) => {
   const xs: number[] = [];
@@ -348,7 +332,7 @@ export function setMouth(model: THREE.Object3D, f: number): void {
 }
 
 /** The lower jaw's front (its lip), m: 4 m behind the visor's overhanging edge. */
-const JAW_FRONT = 126;
+const JAW_FRONT = WHALER.jaw.front;
 
 /** The bars stop this far short of the palate-to-floor height (they hang from 0.4 m under the palate to 0.4 m over the floor). */
 const BAR_SHORT = 0.8;
@@ -406,14 +390,14 @@ function buildNear(): THREE.Group {
 
   // ---- the head, fixed parts: the body from the melt plant to the jaw's hinge (whole sections), the upper jaw on to the visor.
   const NS = 14; // facets on each half of a section
-  add(hull, loft(stations(W.plant.x1, J.x, 4).map((x) => ({ x, p: fullSec(x, NS) }))), k.armour);
+  add(hull, loft(stations(W.head.x0, J.x, 4).map((x) => ({ x, p: fullSec(x, NS) }))), k.armour);
   add(hull, loft(stations(J.x, W.visor.x, 4).map((x) => ({ x, p: upperSec(x, NS) }))), k.armour);
   // The palate: a dark plate under the upper jaw, over the mouth, with floodlights; the throat's mouth at the jaw's hinge, dark.
   box(hull, k.dark, W.visor.x - J.x, 2 * MW - 0.6, 0.4, (W.visor.x + J.x) / 2, 0, L - 0.2, 0.05);
   box(hull, k.dark, 0.6, 2 * channelHalf(J.x) - 0.4, L - J.floor + 2, J.x + 0.2, 0, (L + J.floor) / 2, 0.1);
   for (const y of [-22, -11, 0, 11, 22]) {
-    box(hull, k.dark, 1.4, 2.2, 0.7, 104, y, L - 0.75, 0.08);
-    const lamp = add(hull, new THREE.PlaneGeometry(1.0, 1.8), k.lamp, 104, y, L - 1.12);
+    box(hull, k.dark, 1.4, 2.2, 0.7, 121, y, L - 0.75, 0.08);
+    const lamp = add(hull, new THREE.PlaneGeometry(1.0, 1.8), k.lamp, 121, y, L - 1.12);
     lamp.rotation.x = Math.PI; // facing down into the mouth
   }
   // Jaw hinge knuckles outside the cheeks, with hazard plates.
@@ -425,39 +409,39 @@ function buildNear(): THREE.Group {
   }
   // Raised armour panels and hatches on the roof, a sensor dome and masts, rails, running lights.
   // Raised plates: doubled armour over the crest, and a row of heavy plates down each side of the roof.
-  for (const [x, y, sx, sy] of [[84, 9, 10, 7], [84, -9, 10, 7], [96, 0, 9, 10], [72, 0, 8, 9], [102, 17, 8, 6], [102, -17, 8, 6], [92, 21, 9, 5], [92, -21, 9, 5], [78, 17, 9, 6], [78, -17, 9, 6]] as const) {
+  for (const [x, y, sx, sy] of [[96, 9, 12, 8], [96, -9, 12, 8], [110, 0, 10, 12], [84, 0, 10, 10], [70, 0, 10, 8], [118, 18, 9, 6], [118, -18, 9, 6], [106, 22, 10, 5], [106, -22, 10, 5], [90, 18, 10, 6], [90, -18, 10, 6], [76, 14, 9, 5], [76, -14, 9, 5]] as const) {
     const pl = box(hull, k.armour, sx, sy, 0.7, x, y, roofZ(x, y) + 0.05, 0.25);
     pl.rotation.x = Math.atan2(roofZ(x, y + 0.5) - roofZ(x, y - 0.5), 1); // lying on the roof's slope
   }
   // Heavy plates down the upper cheeks, standing proud (the concept's patchwork of armour).
   for (const s of [1, -1]) {
-    for (const [x, z, sx, sz] of [[76, 6, 10, 5], [88, 8, 9, 5], [100, 2, 10, 4], [74, -6, 10, 4]] as const) {
+    for (const [x, z, sx, sz] of [[64, 4, 10, 5], [70, -6, 10, 4], [90, 10, 10, 5], [104, 12, 10, 5], [118, 11, 9, 4]] as const) {
       const y = cheekY(x, z);
       const pl = box(hull, k.armour, sx, 0.7, sz, x, s * (y - 0.1), z, 0.2);
       const dy = cheekY(x, z + 0.5) - cheekY(x, z - 0.5);
       pl.rotation.x = -s * Math.atan2(dy, 1); // lying on the cheek's slope
     }
   }
-  box(hull, k.dark, 2.4, 2.4, 0.4, 88, 3, roofZ(88, 3) + 0.15, 0.06); // roof hatch
-  box(hull, k.hazard, 3.0, 0.25, 0.1, 88, 4.4, roofZ(88, 4.4) + 0.3, 0.02);
+  box(hull, k.dark, 2.4, 2.4, 0.4, 100, 3, roofZ(100, 3) + 0.15, 0.06); // roof hatch
+  box(hull, k.hazard, 3.0, 0.25, 0.1, 100, 4.4, roofZ(100, 4.4) + 0.3, 0.02);
   const dome = new THREE.Group();
-  dome.position.set(80, -4, roofZ(80, 4) - 0.2);
+  dome.position.set(92, -4, roofZ(92, 4) - 0.2);
   dome.rotation.y = -Math.PI / 2; // lathe's +x to +z
   lathe(dome, k.white, [[0, 2.6], [0.6, 2.6], [1.6, 2.2], [2.4, 1.3], [2.8, 0]], 24);
   lathe(dome, k.dark, [[-0.6, 0], [-0.6, 2.8], [0, 2.8]], 24);
   hull.add(dome);
-  for (const [x, y, h] of [[82, 5, 7], [92, -14, 5]] as const) {
+  for (const [x, y, h] of [[94, 5, 7], [108, -14, 5]] as const) {
     rod(hull, k.metal, V(x, y, roofZ(x, y) - 0.3), V(x, y, roofZ(x, y) + h), 0.12, 6);
     box(hull, k.dark, 0.5, 0.5, 0.5, x, y, roofZ(x, y) + h, 0.05);
   }
   for (const s of [1, -1]) {
-    handrail(hull, k.rail, V(80, s * 12.5, roofZ(80, 12.5)), V(100, s * 12.5, roofZ(100, 12.5)), V(0, 0, 1), 0.7);
-    const ry = cheekY(106, 6);
-    box(hull, k.dark, 0.5, 0.5, 0.5, 106, s * (ry + 0.1), 6, 0.05);
-    add(hull, new THREE.SphereGeometry(0.3, 8, 6), s > 0 ? k.red : k.green, 106, s * (ry + 0.5), 6);
+    handrail(hull, k.rail, V(92, s * 12.5, roofZ(92, 12.5)), V(114, s * 12.5, roofZ(114, 12.5)), V(0, 0, 1), 0.7);
+    const ry = cheekY(124, 9);
+    box(hull, k.dark, 0.5, 0.5, 0.5, 124, s * (ry + 0.1), 9, 0.05);
+    add(hull, new THREE.SphereGeometry(0.3, 8, 6), s > 0 ? k.red : k.green, 124, s * (ry + 0.5), 9);
   }
 
-  // ---- the docking boom: a lattice out over the visor to the collar, the port face at x 138.
+  // ---- the docking boom: a lattice out over the visor to the collar, the port face at x 158.
   const B = W.boom;
   box(hull, k.dark, 6, 5, B.z - roofZ(B.x0, 0) + 0.8, B.x0, 0, (B.z + roofZ(B.x0, 0) - 0.8) / 2, 0.2); // its foot on the roof
   lattice(hull, k.truss, V(B.x0, 0, B.z), V(B.x1 - 4, 0, B.z), 2, 2.4);
@@ -476,16 +460,16 @@ function buildNear(): THREE.Group {
 
   // ---- thruster quads at the head's four corners, and four round the drive.
   for (const s of [1, -1]) {
-    for (const [x, z] of [[100, 8], [81, -7]] as const) {
+    for (const [x, z] of [[118, 9], [74, -7]] as const) {
       const y = cheekY(x, z);
       box(hull, k.metal, 2.4, 1.6 + 0.4, 1.6, x, s * (y + 0.2), z, 0.1);
       quad(hull, k, x, s * (y + 1.2), z, s, 0);
     }
   }
 
-  // ---- throat and crushers (x 40-70, inside the head's tapering body): roll-crusher drums along its belly, motors at their ends.
+  // ---- throat and crushers (x 40-80, inside the head's tapering back): roll-crusher drums along its belly, motors at their ends.
   const T = W.throat;
-  for (const x of [50, 61]) {
+  for (const x of [56, 68]) {
     const drum = new THREE.Group();
     drum.position.set(x, 0, headBot(x) - 0.6);
     drum.rotation.z = Math.PI / 2; // lathe's +x along y
@@ -625,19 +609,19 @@ function buildNear(): THREE.Group {
   box(hull, k.dark, 0.5, 0.5, 0.5, Sh.x + 1, 0, Sh.r - 1, 0.05);
   add(hull, new THREE.SphereGeometry(0.25, 8, 6), k.lamp, Sh.x + 1.3, 0, Sh.r - 1); // stern light, white
 
-  for (const x of [W.bars.x1, W.bars.x2]) box(hull, k.dark, 1.6, 2 * MW, 1.0, x, 0, L - 0.5, 0.1); // header beams carrying the screen bars
+  for (const x of [W.bars.x1, W.bars.x2]) box(hull, k.dark, 1.6, 2 * channelHalf(x), 1.0, x, 0, L - 0.5, 0.1); // header beams carrying the screen bars
   bake(hull, 1);
 
   // ---- the visor: the upper jaw's front, hinged at its top, the floodlights under its lip.
   const vis = hinged('visor', V(W.visor.x, 0, W.visor.z));
-  add(vis.inner, loft(stations(W.visor.x, W.bow, 3, [127.5, 129.2]).map((x) => ({ x, p: upperSec(x, NS) }))), k.armour);
-  box(vis.inner, k.dark, W.bow - W.visor.x - 2, 2 * channelHalf(124) - 0.6, 0.4, (W.bow + W.visor.x) / 2 - 1, 0, L - 0.2, 0.05); // its underside over the mouth
-  for (const y of [-20, -12, -4, 4, 12, 20]) {
-    box(vis.inner, k.dark, 1.4, 2.6, 0.8, 125.5, y, L - 0.8, 0.08);
-    const lamp = add(vis.inner, new THREE.PlaneGeometry(1.0, 2.2), k.lamp, 125.5, y, L - 1.22);
+  add(vis.inner, loft(stations(W.visor.x, W.bow, 3, [147.5, 149.2]).map((x) => ({ x, p: upperSec(x, NS) }))), k.armour);
+  box(vis.inner, k.dark, W.bow - W.visor.x - 2, 2 * channelHalf(146) - 0.6, 0.4, (W.bow + W.visor.x) / 2 - 1, 0, L - 0.2, 0.05); // its underside over the mouth
+  for (const y of [-15, -9, -3, 3, 9, 15]) {
+    box(vis.inner, k.dark, 1.4, 2.6, 0.8, 145.5, y, L - 0.8, 0.08);
+    const lamp = add(vis.inner, new THREE.PlaneGeometry(1.0, 2.2), k.lamp, 145.5, y, L - 1.22);
     lamp.rotation.x = Math.PI;
   }
-  for (const [x, y] of [[117, 10], [117, -10], [122, 0]] as const) {
+  for (const [x, y] of [[134, 10], [134, -10], [140, 0]] as const) {
     const pl = box(vis.inner, k.armour, 7, 6, 0.6, x, y, roofZ(x, y) + 0.05, 0.2);
     pl.rotation.y = Math.atan2(roofZ(x - 0.5, y) - roofZ(x + 0.5, y), 1); // on the visor's slope
   }
@@ -647,20 +631,24 @@ function buildNear(): THREE.Group {
   // ---- the lower jaw: a deep U of armour hinged at its back, the conveyor floor inside, the lip wall at its front.
   const jaw = hinged('jaw', V(J.x, 0, J.z));
   add(jaw.inner, loft(stations(J.x, JAW_FRONT, 4).map((x) => ({ x, p: jawSec(x, NS) }))), k.armour);
-  const lipC = channelHalf(JAW_FRONT - 2);
-  box(jaw.inner, k.armour, 4.5, 2 * lipC + 0.2, L - J.floor, JAW_FRONT - 2.25, 0, (L + J.floor) / 2, 0.4); // the lip wall
+  const lipC = channelHalf(JAW_FRONT), lipT = lipLine(JAW_FRONT);
+  box(jaw.inner, k.armour, 4.5, 2 * lipC + 0.2, lipT - J.floor, JAW_FRONT - 2.25, 0, (lipT + J.floor) / 2, 0.4); // the lip wall
   box(jaw.inner, k.dark, JAW_FRONT - 4.5 - J.x, 2 * channelHalf(JAW_FRONT) - 0.4, 0.3, (JAW_FRONT - 4.5 + J.x) / 2, 0, J.floor + 0.15, 0.05); // conveyor floor
   for (let x = J.x + 5; x < JAW_FRONT - 5; x += 6) box(jaw.inner, k.metal, 0.4, 2 * channelHalf(x) - 0.8, 0.35, x, 0, J.floor + 0.45, 0.05); // its flights
   for (const s of [1, -1]) {
     // The channel's inside walls lined dark (wear liners), so the open mouth reads as a dark slot behind the bars.
-    box(jaw.inner, k.dark, 116 - J.x, 0.25, L - J.floor - 0.4, (116 + J.x) / 2, s * (WHALER.mouth.half - 0.13), (L + J.floor) / 2, 0.03);
-    box(jaw.inner, k.dark, 0.8, 0.3, L - J.floor - 1, 118, s * (channelHalf(118) - 0.1), (L + J.floor) / 2, 0.05);
-    const cy = cheekY(104, -8);
-    const pl = box(jaw.inner, k.armour, 16, 0.8, 6, 104, s * (cy + 0.1), -8, 0.25); // cheek plates
-    pl.rotation.x = s * 0.18;
-    const ly = cheekY(120, -4);
-    box(jaw.inner, k.dark, 0.5, 0.5, 0.5, 120, s * (ly + 0.1), -4, 0.05);
-    add(jaw.inner, new THREE.SphereGeometry(0.3, 8, 6), k.lamp, 120, s * (ly + 0.45), -4); // lip lights, white
+    for (let x = J.x + 1; x < JAW_FRONT - 5; x += 6) {
+      const x1 = Math.min(x + 6, JAW_FRONT - 5), c = Math.min(channelHalf(x), channelHalf(x1));
+      box(jaw.inner, k.dark, x1 - x, 0.25, L - J.floor - 0.4, (x + x1) / 2, s * (c - 0.13), (L + J.floor) / 2, 0.03);
+    }
+    for (const [x, z] of [[100, -10], [126, -9]] as const) {
+      const cy = cheekY(x, z);
+      const pl = box(jaw.inner, k.armour, 16, 0.8, 5, x, s * (cy + 0.1), z, 0.25); // cheek plates
+      pl.rotation.x = s * 0.15;
+    }
+    const ly = cheekY(140, -4);
+    box(jaw.inner, k.dark, 0.5, 0.5, 0.5, 140, s * (ly + 0.1), -4, 0.05);
+    add(jaw.inner, new THREE.SphereGeometry(0.3, 8, 6), k.lamp, 140, s * (ly + 0.45), -4); // lip lights, white
   }
   bake(jaw.inner, 1);
   root.add(jaw.outer);
@@ -668,7 +656,7 @@ function buildNear(): THREE.Group {
   // ---- screen bars: two ranks hanging from the palate, instanced; their groups stretch down to the jaw's floor.
   const Bk = W.bars;
   for (const [name, x, pitch, r, sides] of [['bars-1', Bk.x1, Bk.pitch1, 0.32, 8], ['bars-2', Bk.x2, Bk.pitch2, 0.075, 5]] as const) {
-    const n = Math.floor((2 * MW - 1) / pitch) + 1;
+    const n = Math.floor((2 * channelHalf(x) - 1.2) / pitch) + 1;
     const geo = new THREE.CylinderGeometry(r, r, 1, sides, 1, false);
     geo.rotateX(Math.PI / 2); // along z
     geo.translate(0, 0, -0.5); // from the palate down
@@ -718,8 +706,8 @@ export function buildWhalerFar(): THREE.Group {
   const hull = new THREE.Group();
   g.add(hull);
   const S = W.spine.half;
-  add(hull, loft([40, 60, 75, W.jaw.x].map((x) => ({ x, p: fullSec(x, 5) }))), k.armour);
-  add(hull, loft([W.jaw.x, 98, 112, 120, 126, 130].map((x) => ({ x, p: upperSec(x, 5) }))), k.armour);
+  add(hull, loft([30, 48, 64, W.jaw.x].map((x) => ({ x, p: fullSec(x, 5) }))), k.armour);
+  add(hull, loft([W.jaw.x, 100, 116, 130, 140, 146, 150].map((x) => ({ x, p: upperSec(x, 5) }))), k.armour);
   box(hull, k.white, W.plant.x1 - W.plant.x0, 22, 18, (W.plant.x0 + W.plant.x1) / 2, 0, 0, 0.5);
   box(hull, k.dark, W.spine.x1 - W.spine.x0, 2 * S, 2 * S, (W.spine.x0 + W.spine.x1) / 2, 0, 0, 0.2);
   const Wt = W.water;
@@ -737,7 +725,7 @@ export function buildWhalerFar(): THREE.Group {
   lathe(hull, k.dark, [[W.stern, 6.6], [-119, 1.5], [-119, 0]], 10);
   bake(hull, 1);
   const jaw = hinged('jaw', V(W.jaw.x, 0, W.jaw.z));
-  add(jaw.inner, loft([W.jaw.x, 112, JAW_FRONT].map((x) => ({ x, p: jawSec(x, 5) }))), k.armour);
+  add(jaw.inner, loft([W.jaw.x, 104, 128, JAW_FRONT].map((x) => ({ x, p: jawSec(x, 5) }))), k.armour);
   bake(jaw.inner, 1);
   g.add(jaw.outer);
   const R = W.radiators;

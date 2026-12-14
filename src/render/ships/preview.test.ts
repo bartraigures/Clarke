@@ -157,13 +157,15 @@ describe.skipIf(!OUT)('ship previews', () => {
       under: shot([150, 120, -140], [80, 0, -10], 34),
       quarter: shot([330, 250, 120], [20, 0, 0], 34),
       rear: shot([-330, -230, 110], [-40, 0, 0], 34),
-      head: shot([210, 110, 45], [105, 0, 0], 36),
+      head: shot([250, 140, 50], [100, 0, 0], 36),
+      headside: shot([95, 330, 4], [95, 0, 0], 26),
     });
     shots('whaler-open', buildWhaler({ lod: false, mouth: 1, radiators: 0 }), {
       front: shot([420, 0, -10], [100, 0, -5], 22),
       quarter: shot([330, 250, 60], [20, 0, -5], 34),
       mouth: shot([190, 60, -25], [110, 0, -6], 40),
       side: shot([0, 640, 0], [0, 0, 0], 30),
+      headside: shot([95, 330, 4], [95, 0, -4], 26),
     });
   });
   // The armed ships: fully armed, or with SHIP_PREVIEW_ARMS=0 bare (empty mounts).

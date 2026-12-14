@@ -20,7 +20,7 @@ import { qrotate } from './quat';
 import { HULL } from './collision';
 import { BARQUE, ringRate } from './barque';
 import { LUGGER, PRIVATEER } from './raiders';
-import { WHALER, WHALER_PORT } from './whaler';
+import { WHALER, WHALER_PORT, headBot, headHalf, headTop } from './whaler';
 import { slotOrigin, type CradleSlot } from './cradles';
 
 /** A hull sphere: centre (ship axes, m) and radius; `spin`, if set, the rate it turns about her +X axis, rad/s (a habitat ring). */
@@ -84,13 +84,20 @@ function barqueHull(): HullSphere[] {
  */
 function whalerHull(): HullSphere[] {
   const W = WHALER, out: HullSphere[] = [];
-  // Head: 64 m by 30 m from x 70 to 130; its top slopes down to the visor's lip.
-  for (const x of [78, 90, 102, 114, 123]) {
-    for (const y of [-24, -12, 0, 12, 24]) for (const z of [-7, x > 118 ? 2 : 7]) out.push(S(x, 8, y, z));
+  // Head: the long oval, 110 m from x 40 to 150, filled by rows of spheres across each station (sim/whaler.ts shape);
+  // the throat and crushers lie inside its back.
+  for (let x = 38; x <= 146; x += 9) {
+    const top = headTop(x), bot = headBot(x), w = headHalf(x);
+    const r = Math.min(9, (top - bot) / 2 - 0.5), zc = (top + bot) / 2;
+    const n = Math.max(1, Math.ceil((2 * (w - r)) / (1.4 * r)));
+    for (let i = 0; i <= n; i++) {
+      const y = -(w - r) + (2 * (w - r) * i) / n;
+      for (const z of (top - bot) / 2 > r + 1 ? [zc - ((top - bot) / 2 - r) * 0.9, zc + ((top - bot) / 2 - r) * 0.9] : [zc]) out.push(S(x, r, y, z));
+    }
   }
-  // Along her axis, one sphere to a station (damageshow.ts reads these as her body): the throat and crushers,
-  // the melt plant, the water-tank section between its decks, the crew module, the propellant tanks, shield and torch.
-  out.push(S(62, 17), S(50, 15), S(36, 12.5), S(24, 12.5));
+  // Along her axis, one sphere to a station (damageshow.ts reads these as her body):
+  // the melt plant, the water-tank section, the crew module, the propellant tanks, shield and torch.
+  out.push(S(36, 12.5), S(24, 12.5));
   for (let x = W.water.x1 - 6; x > W.water.x1 - W.water.pairs * W.water.len; x -= 9.5) out.push(S(x, 12));
   out.push(S(-64, 8, 0, 1), S(-71, 8, 0, 1));
   for (const x of [-81, -90, -100]) out.push(S(x, W.prop.off * Math.SQRT2 + W.prop.r));

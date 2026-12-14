@@ -604,7 +604,7 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     blurb: 'Ring harvest vessel: 260 m, an armoured head 64 m wide whose lower jaw drops to open a 56 m by 20 m mouth behind two ranks of screen bars; ' +
       'crushers, a melt plant and 30,000 t of water tanks; a crew of 30. 9,700 t dry with her ice armour belt, 60 MN: 0.42 g and 4,160 km/s empty, ' +
       '0.14 g and 1,190 km/s with her tanks full. A 100 t hold. Never lands; rides an Indiaman\'s great berth between the stars.',
-    length: WHALER.length, radius: 140,
+    length: WHALER.length, radius: 150,
     dryTonnes: WHALER_FIGURES.dryTonnes, holdTonnes: WHALER_FIGURES.holdTonnes, landerWater: 0, waterTanks: WHALER_FIGURES.waterTonnes,
     tank: {
       dvCapacity: WHALER_FIGURES.exhaustVelocity * Math.log((WHALER_FIGURES.dryTonnes + WHALER_FIGURES.propellantTonnes) / WHALER_FIGURES.dryTonnes),

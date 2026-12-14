@@ -29,9 +29,9 @@ const G = 9.81;
 const W = SHIP_CLASSES.whaler;
 
 describe('the whaler\'s figures', () => {
-  it('are the plan\'s: 260 m, 9,700 t dry, 5,000 t of propellant, 30,000 t of water tanks, 60 MN, 30 crew, 6 Mcr', () => {
+  it('are the plan\'s (her head lengthened: 280 m), 9,700 t dry, 5,000 t of propellant, 30,000 t of water tanks, 60 MN, 30 crew, 6 Mcr', () => {
     expect(W.name).toBe('Whaler');
-    expect(W.length).toBe(260);
+    expect(W.length).toBe(280);
     expect(W.dryTonnes).toBe(9700);
     expect(propellantOf(W)).toBeCloseTo(5000, 6);
     expect(W.waterTanks).toBe(30000);
@@ -91,7 +91,7 @@ describe('the whaler\'s figures', () => {
     expect(gapeAt(WHALER.bars.x1, 0)).toBeCloseTo(WHALER.mouth.lip - WHALER.jaw.floor, 9);
     expect(gapeAt(WHALER.bars.x1, 1)).toBeGreaterThan(gapeAt(WHALER.bars.x2, 1)); // the floor drops furthest at the front
     expect(gapeAt(WHALER.bars.x1, 1)).toBeGreaterThan(18);
-    expect(WHALER.head.x1 - WHALER.head.x0).toBe(60);
+    expect(WHALER.head.x1 - WHALER.head.x0).toBe(120);
     expect(2 * WHALER.head.half).toBe(64);
   });
 });
