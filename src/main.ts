@@ -6352,6 +6352,7 @@ function takePrize(s: NpcShip, b: Boarding): void {
   const info: PrizeInfo = { npc: s.id, was: npcLabel(s), line: LINE_NAMES[s.line], seed: s.idx + 1, t, where: ship.parent.def.name, struck: b.o.struck, prisoners: b.def, crewFrom: fleet.current.id };
   const fs = fleet.addPrize(cls, ps, s.name, info, hold);
   ps.setParts({ ...l.parts });
+  ps.marks = l.marks.map((m) => ({ ...m }));
   ps.casualties = 0;
   ps.dvSpent = dvSpentAt(ps, Math.max(0.05, 0.6 * l.parts.tanks));
   fleet.reload(fs);
