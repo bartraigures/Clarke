@@ -72,11 +72,11 @@ export const DAMAGE_LOOK = {
   /** Creases (folds) round a dent: a few. */
   creases: 3,
   /** Overall slope gain for dents (1: the dent's true shape). */
-  dentGain: 2,
+  dentGain: 4,
   /** How far a dent's outline wanders, x R. */
   dentIrregular: 0.3,
   /** Darkening at a dent's deepest (the light reaches into it less); its look is mostly the normal's tilt. */
-  dentShade: 0.12,
+  dentShade: 0.3,
   /** Paint chipped to bare metal at a dent's deepest point, 0..1. */
   dentChips: 0.85,
   // Pits (a canister's pellets).
