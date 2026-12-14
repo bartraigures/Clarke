@@ -5,7 +5,8 @@
 import { describe, expect, test } from 'vitest';
 import * as THREE from 'three/webgpu';
 import { buildPacket, hullCentreZ, paintPacketAtlas, RCS_NOZZLES, RCS_QUADS, SCALE } from './packet';
-import { buildTug, setGrapple, TUG_ENGINE, TUG_GRAPPLE, TUG_PORT, TUG_RCS_QUADS } from './tug';
+import { HOY_LEGS, padGaps, solveClamp } from '../../sim/clamplegs';
+import { buildTug, clampPoseOf, poseHoyClamp, setGrapple, TUG_ENGINE, TUG_GRAPPLE, TUG_PORT, TUG_RCS_QUADS } from './tug';
 import { buildLander, buildLandingLegs, LANDER, setLegDeploy } from './lander';
 import { buildAirLander, FLAP_MAX, setEngineCovers, setFlap, setFlaps, setLighterLegs } from './airlander';
 import { LIGHTER, LIGHTER_AERO, SHIP_CLASSES } from '../../sim/shipclass';
@@ -99,6 +100,25 @@ describe('tug', () => {
     }
     expect(t.getObjectByName('plume')!.visible).toBe(false);
     expect(t.getObjectByName('grapple')).toBeTruthy();
+  });
+
+  test('closes her legs onto a rock: whole at every step, pads where the solve put them', () => {
+    const t = buildTug();
+    const rock = { centre: { x: 26, y: 0, z: 0 }, radiusAt: () => 3, bound: 3 };
+    const solve = solveClamp(HOY_LEGS, rock);
+    for (const k of [0, 0.3, 0.6, 0.8, 1]) {
+      poseHoyClamp(t, 1, k, solve);
+      sane(inspect(metres(t)), 45);
+    }
+    const pose = clampPoseOf(t)!;
+    expect(pose.probe).toBeCloseTo(solve.probe, 6);
+    for (const l of pose.legs) expect(Math.abs(padGaps(HOY_LEGS, rock, l).centre)).toBeLessThan(0.03);
+    // The instanced pad really sits there: its matrix's position is the wrist.
+    const pad = t.getObjectByName('leg-pad-0') as THREE.InstancedMesh;
+    const m = new THREE.Matrix4();
+    pad.getMatrixAt(2, m);
+    const p = new THREE.Vector3().setFromMatrixPosition(m);
+    expect(p.distanceTo(new THREE.Vector3(pose.legs[2].wrist.x, pose.legs[2].wrist.y, pose.legs[2].wrist.z))).toBeLessThan(1e-4);
   });
 
   test('keeps the layout figures sim/tug.ts gives', () => {

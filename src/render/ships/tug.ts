@@ -15,13 +15,15 @@
 // the same points in design units.
 //
 // Surfaces come from render/hullkit.ts. To keep draw calls down the fixed
-// parts are merged into one mesh per material once built; only the grapple
-// arms (two pieces each, one mesh per material per piece) and the plume stay
-// separate.
+// parts are merged into one mesh per material once built; the grapple's
+// moving pieces are instanced (one draw per piece and material for all six
+// legs), the probe's two stages and the plume stay separate.
 import * as THREE from 'three/webgpu';
 import { markNozzle } from './nozzles';
 import { releaseGeometryAfterUpload } from '../release';
 import { TUG_LAYOUT } from '../../sim/tug';
+import type { Vec3 } from '../../sim/kepler';
+import { HOY_LEGS, legAxes, resolveLeg, type ClampSolve, type LegPoints } from '../../sim/clamplegs';
 import { bake, bellMaterial, chamferBox, glass, glow, hazardMaterial, revolve, rodMesh, surface } from '../hullkit';
 
 /** Metres per design unit (the same as the Packet's, so main.ts scales both alike). */
@@ -198,38 +200,154 @@ function handrail(g: THREE.Object3D, mat: THREE.Material, a: THREE.Vector3, b: T
 }
 
 // ---------- the grapple ----------
-interface Arm {
-  shoulder: THREE.Group;
-  elbow: THREE.Group;
-}
+// Six clamp legs on the ring, each a shoulder hinge, an upper arm, an elbow
+// hinge, a sleeve with three telescoping stages, and a pad on a ball wrist;
+// and a two-stage probe out of the docking port. The legs' moving parts are
+// instanced (one draw per piece and material for all six), posed from
+// sim/clamplegs.ts: stowed, reaching, or closed onto a rock's real surface.
 
-const RING_X = 15.5, UPPER = 3.4, FORE = 3.0;
+const RING_X = 15.5, UPPER = HOY_LEGS.upper, FORE = HOY_LEGS.fore;
 /** Arm angles (rad) for open = 0 (pads together near the axis), 0.5 (reaching, ready) and 1 (folded wide and back, clear for docking). */
 const SHOULDER = [-0.25, 0.65, 1.75];
 const ELBOW = [-0.65, -0.13, 0.35];
 const lerp3 = (v: number[], t: number) => (t < 0.5 ? v[0] + (v[1] - v[0]) * t * 2 : v[1] + (v[2] - v[1]) * (t - 0.5) * 2);
+/** Telescoping stages: lengths, m; each runs out a third of the extension more than the one round it. */
+const STAGES = [2.9, 2.8, 2.7];
+const PROBE_ROD = 3.6;
 
-function poseArms(arms: Arm[], open: number): void {
-  const t = Math.min(1, Math.max(0, open));
-  for (const a of arms) {
-    a.shoulder.rotation.z = lerp3(SHOULDER, t);
-    a.elbow.rotation.z = lerp3(ELBOW, t);
-  }
+interface LegParts {
+  upper: THREE.InstancedMesh[];
+  sleeve: THREE.InstancedMesh[];
+  stages: THREE.InstancedMesh[][];
+  pad: THREE.InstancedMesh[];
+  probe: THREE.Object3D[];
 }
 
+/** One leg as drawn: hinge angles, run-out, and where its wrist and pad are (ship axes, m). */
+export type HoyLegPose = LegPoints;
+/** A whole clamp pose: the six legs and the probe's run-out, m. */
+export interface HoyClampPose {
+  legs: HoyLegPose[];
+  probe: number;
+}
+
+/** The pose at an open value (0 fist, 0.5 reaching, 1 folded back), pads straight on the forearms, probe in. */
+export function openPose(open: number): HoyClampPose {
+  const t = Math.min(1, Math.max(0, open));
+  return { legs: HOY_LEGS.azimuths.map((_, i) => resolveLeg(HOY_LEGS, i, lerp3(SHOULDER, t), lerp3(ELBOW, t), 0)), probe: 0 };
+}
+
+const tv = new THREE.Vector3(), tq = new THREE.Quaternion(), tq2 = new THREE.Quaternion(), tm = new THREE.Matrix4();
+const ta = new THREE.Vector3(), tb = new THREE.Vector3(), tc = new THREE.Vector3();
+const ONE = new THREE.Vector3(1, 1, 1);
+const V3 = (p: Vec3, out = new THREE.Vector3()) => out.set(p.x, p.y, p.z);
+const fromV = (p: THREE.Vector3): Vec3 => ({ x: p.x, y: p.y, z: p.z });
+
+/** The pad's turn as a quaternion. */
+function padQuat(p: HoyLegPose, out: THREE.Quaternion): THREE.Quaternion {
+  return out.setFromRotationMatrix(tm.makeBasis(V3(p.padX, ta), V3(p.padY, tb), V3(p.padZ, tc)));
+}
+
+/** Blend two poses (k 0..1): hinges and run-outs straight, the pad's turn by slerp, the wrist's offset off the forearm's end linearly. */
+export function blendPose(a: HoyClampPose, b: HoyClampPose, k: number): HoyClampPose {
+  if (k <= 0) return a;
+  if (k >= 1) return b;
+  const legs = a.legs.map((la, i) => {
+    const lb = b.legs[i];
+    const p = resolveLeg(HOY_LEGS, i, la.shoulder + (lb.shoulder - la.shoulder) * k, la.elbow + (lb.elbow - la.elbow) * k, la.ext + (lb.ext - la.ext) * k);
+    const q = padQuat(la, new THREE.Quaternion()).slerp(padQuat(lb, tq2), k);
+    const m = new THREE.Matrix4().makeRotationFromQuaternion(q);
+    const x = new THREE.Vector3(), y = new THREE.Vector3(), z = new THREE.Vector3();
+    m.extractBasis(x, y, z);
+    const offA = V3(la.wrist).sub(V3(la.W, ta)), offB = V3(lb.wrist).sub(V3(lb.W, tb));
+    const wrist = V3(p.W).add(offA.lerp(offB, k));
+    return { ...p, wrist: fromV(wrist), padX: fromV(x), padY: fromV(y), padZ: fromV(z) };
+  });
+  return { legs, probe: a.probe + (b.probe - a.probe) * k };
+}
+
+/** Place every moving piece for this pose. Pass the tug's group (or the grapple itself). */
+export function setClampPose(tug: THREE.Object3D, pose: HoyClampPose): void {
+  const g = tug.name === 'grapple' ? tug : tug.getObjectByName('grapple');
+  const parts = g?.userData.legs as LegParts | undefined;
+  if (!parts) return;
+  const put = (list: THREE.InstancedMesh[], i: number) => { for (const m of list) m.setMatrixAt(i, tm); };
+  pose.legs.forEach((p, i) => {
+    const { e2, t: tan } = legAxes(HOY_LEGS, i);
+    const t = V3(tan, tc);
+    const along = (th: number, origin: Vec3, shift: number) => {
+      ta.set(Math.cos(th), 0, 0).addScaledVector(V3(e2, tv), Math.sin(th));
+      tb.set(-Math.sin(th), 0, 0).addScaledVector(tv, Math.cos(th));
+      tm.makeBasis(ta, tb, t).setPosition(V3(origin, tv).addScaledVector(ta, shift));
+    };
+    along(p.shoulder, p.S, 0);
+    put(parts.upper, i);
+    along(p.shoulder + p.elbow, p.E, 0);
+    put(parts.sleeve, i);
+    parts.stages.forEach((st, s) => {
+      along(p.shoulder + p.elbow, p.E, (p.ext * (s + 1)) / STAGES.length);
+      put(st, i);
+    });
+    tm.compose(V3(p.wrist, tv), padQuat(p, tq), ONE);
+    put(parts.pad, i);
+  });
+  for (const m of [...parts.upper, ...parts.sleeve, ...parts.stages.flat(), ...parts.pad]) m.instanceMatrix.needsUpdate = true;
+  parts.probe[0].position.x = pose.probe / 2;
+  parts.probe[1].position.x = pose.probe;
+  g!.userData.pose = pose;
+}
+
+/** The pose last set (for the console's foot report). */
+export const clampPoseOf = (tug: THREE.Object3D): HoyClampPose | null =>
+  ((tug.name === 'grapple' ? tug : tug.getObjectByName('grapple'))?.userData.pose as HoyClampPose | undefined) ?? null;
+
 /**
- * Pose the grapple arms: 0 closed (pads together about 1.8 m off the axis, as
- * when clamped to a small rock), 0.5 reaching forward ready to receive (pads
- * ~8.7 m out), 1 folded wide and back (11 m out, behind the docking port).
- * Pass the tug's group (or the grapple itself).
+ * Pose the grapple arms: 0 closed (pads together about 1.8 m off the axis),
+ * 0.5 reaching forward ready to receive (pads ~8.7 m out), 1 folded wide and
+ * back (11 m out, behind the docking port). Pass the tug's group (or the
+ * grapple itself).
  */
 export function setGrapple(tug: THREE.Object3D, open: number): void {
   const g = tug.name === 'grapple' ? tug : tug.getObjectByName('grapple');
-  const arms = g?.userData.arms as Arm[] | undefined;
-  if (arms) {
-    poseArms(arms, open);
-    g!.userData.open = open;
+  if (!g?.userData.legs) return;
+  setClampPose(g, openPose(open));
+  g.userData.open = open;
+}
+
+const smooth = (x: number) => { const t = Math.min(1, Math.max(0, x)); return t * t * (3 - 2 * t); };
+
+/**
+ * The hoy's clamp gear for the moment: `deployed` (the sim's grapple, 0 stowed
+ * folded back .. 1 reaching), `close` (0 open .. 1 shut on the rock: driven in
+ * real time by the caller), and the solve for the rock (sim/clamplegs.ts).
+ * Closing runs the probe out first, swings each leg to hover over its foothold
+ * by 0.6, and presses the pad home over the rest. Legs with no foothold close
+ * to a fist in front of the rock.
+ */
+export function poseHoyClamp(tug: THREE.Object3D, deployed: number, close: number, solve: ClampSolve | null): HoyClampPose {
+  const base = openPose(1 - 0.5 * Math.min(1, Math.max(0, deployed)));
+  let pose = base;
+  if (solve && close > 0) {
+    const fist = openPose(0);
+    const k1 = smooth(close / 0.6), k2 = smooth((close - 0.6) / 0.4);
+    const pick = (which: 'hover' | 'contact') => ({ legs: solve.legs.map((l, i) => l[which] ?? fist.legs[i]), probe: solve.probe });
+    pose = blendPose(blendPose(base, pick('hover'), k1), pick('contact'), k2);
+    pose = { ...pose, probe: solve.probe * smooth(close / 0.5) };
   }
+  setClampPose(tug, pose);
+  return pose;
+}
+
+/** Build one moving piece (made in `make`, in its own frame), merged per material and instanced six times. */
+function instanced(make: (p: THREE.Group) => void, name: string, count: number): THREE.InstancedMesh[] {
+  const tmp = new THREE.Group();
+  make(tmp);
+  return bake(tmp, 1).map((m, j) => {
+    const im = new THREE.InstancedMesh(m.geometry, m.material as THREE.Material, count);
+    im.name = `${name}-${j}`;
+    im.frustumCulled = false; // its pieces move; the ship is small
+    return im;
+  });
 }
 
 function buildGrapple(k: Kit): THREE.Group {
@@ -242,7 +360,7 @@ function buildGrapple(k: Kit): THREE.Group {
   lathe(g, k.metal, [[15.6, 0], [15.6, 1.15], [16.3, 1.0], [16.3, 0]], 20);
   lathe(g, k.white, [[16.3, 0], [16.3, 0.85], [P - 0.15, 0.85], [P - 0.15, 0]], 24);
   lathe(g, k.metal, [[P - 0.15, 0.6], [P - 0.15, 0.95], [P, 0.92], [P, 0.6], [P - 0.15, 0.6]], 24); // capture ring
-  lathe(g, k.dark, [[P - 0.05, 0.6], [P - 0.05, 0]], 24); // hatch face
+  lathe(g, k.dark, [[P - 0.05, 0.6], [P - 0.05, 0.3], [P - 0.15, 0.3], [P - 0.15, 0]], 24); // hatch face, the probe's sleeve through its middle
   for (let i = 0; i < 3; i++) {
     const a = (i * Math.PI * 2) / 3 + Math.PI / 2;
     const p = new THREE.Group();
@@ -275,50 +393,61 @@ function buildGrapple(k: Kit): THREE.Group {
     box(g, k.dark, 0.3, 0.45, 0.45, RING_X + 0.32, (R - 0.6) * c, (R - 0.6) * s, 0.05);
     add(g, new THREE.CircleGeometry(0.17, 12).rotateY(Math.PI / 2), k.lamp, RING_X + 0.48, (R - 0.6) * c, (R - 0.6) * s);
   }
-  // Six arms between the spokes: shoulder on the ring, upper arm, elbow, forearm, clamp pad.
-  const arms: Arm[] = [];
-  const moving: THREE.Object3D[] = [];
-  for (let n = 0; n < 6; n++) {
-    const az = (n * Math.PI) / 3 + Math.PI / 6;
+  // Six shoulder housings between the spokes (fixed, merged with the ring).
+  for (const az of HOY_LEGS.azimuths) {
     const root = new THREE.Group();
-    root.position.set(RING_X + 0.25, R * Math.cos(az), R * Math.sin(az));
+    root.position.set(HOY_LEGS.shoulderX, R * Math.cos(az), R * Math.sin(az));
     root.rotation.x = az; // local +Y points radially outward, +Z along the ring
-    box(root, k.dark, 0.65, 0.6, 0.75, 0, 0, 0, 0.08); // shoulder housing (fixed, merged with the ring)
+    box(root, k.dark, 0.65, 0.6, 0.75, 0, 0, 0, 0.08); // shoulder housing
     box(root, k.hazard, 0.5, 0.62, 0.5, 0.1, 0, 0, 0.04); // hazard band on the housing
     for (const z of [-0.4, 0.4]) box(root, k.metal, 0.5, 0.5, 0.06, 0, 0, z, 0.02); // clevis cheeks
-    const shoulder = new THREE.Group();
-    root.add(shoulder);
-    add(shoulder, revolve([[-0.45, 0], [-0.45, 0.2], [0.45, 0.2], [0.45, 0]], 12), k.metal).rotation.y = Math.PI / 2; // shoulder pin, across the arm
-    box(shoulder, k.metal, UPPER, 0.38, 0.42, UPPER / 2, 0, 0, 0.06);
-    rod(shoulder, k.metal, V(0.25, -0.3, 0.15), V(UPPER * 0.45, -0.27, 0.15), 0.1, 8); // hydraulic ram: cylinder
-    rod(shoulder, k.metal, V(UPPER * 0.42, -0.27, 0.15), V(UPPER * 0.75, -0.24, 0.15), 0.05, 8); // and its rod
-    const elbow = new THREE.Group();
-    elbow.position.x = UPPER;
-    shoulder.add(elbow);
-    add(elbow, revolve([[-0.24, 0], [-0.24, 0.3], [0.24, 0.3], [0.24, 0]], 12), k.metal).rotation.y = Math.PI / 2; // elbow pin, across the arm
-    box(elbow, k.metal, FORE, 0.32, 0.36, FORE / 2, 0, 0, 0.05);
-    // Pad: a broad plate with anchor teeth, facing along the forearm.
-    box(elbow, k.dark, 0.25, 1.1, 1.25, FORE + 0.1, 0, 0, 0.05);
-    box(elbow, k.metal, 0.1, 0.9, 1.05, FORE + 0.27, 0, 0, 0.02);
+    g.add(root);
+  }
+  // The probe: two stages out of the hatch, a dark contact plate on the inner one (moved by position.x).
+  const probe = [new THREE.Group(), new THREE.Group()];
+  const tipX = HOY_LEGS.probeX;
+  add(probe[0], revolve([[tipX - 0.12 - PROBE_ROD, 0.24], [tipX - 0.12, 0.24], [tipX - 0.12, 0]], 14), k.metal);
+  add(probe[1], revolve([[tipX - 0.12 - PROBE_ROD, 0.17], [tipX - 0.12, 0.17]], 12), k.metal);
+  add(probe[1], revolve([[tipX - 0.12, 0], [tipX - 0.12, 0.48], [tipX - 0.02, 0.5], [tipX, 0.44], [tipX, 0]], 18), k.dark);
+  probe.forEach((p, i) => { p.name = `probe-${i}`; g.add(p); });
+
+  bake(g, 1, probe);
+  for (const p of probe) bake(p, 1);
+
+  // The moving pieces, each in its own frame (x along it, y across in the leg's plane, z along the ring).
+  const n = HOY_LEGS.azimuths.length;
+  const upper = instanced((p) => {
+    add(p, revolve([[-0.45, 0], [-0.45, 0.2], [0.45, 0.2], [0.45, 0]], 12), k.metal).rotation.y = Math.PI / 2; // shoulder pin, across the arm
+    box(p, k.metal, UPPER, 0.38, 0.42, UPPER / 2, 0, 0, 0.06);
+    rod(p, k.metal, V(0.25, -0.3, 0.15), V(UPPER * 0.45, -0.27, 0.15), 0.1, 8); // hydraulic ram: cylinder
+    rod(p, k.metal, V(UPPER * 0.42, -0.27, 0.15), V(UPPER * 0.75, -0.24, 0.15), 0.05, 8); // and its rod
+  }, 'leg-upper', n);
+  const sleeve = instanced((p) => {
+    add(p, revolve([[-0.24, 0], [-0.24, 0.3], [0.24, 0.3], [0.24, 0]], 12), k.metal).rotation.y = Math.PI / 2; // elbow pin
+    box(p, k.metal, FORE, 0.32, 0.36, FORE / 2, 0, 0, 0.05);
+    box(p, k.hazard, 0.18, 0.34, 0.38, FORE - 0.12, 0, 0, 0.03); // band at the sleeve's mouth
+  }, 'leg-sleeve', n);
+  // Stages: each ends at the forearm's end when fully in (inside the sleeve), a little slimmer than the one round it.
+  const stages = STAGES.map((L, s) => instanced((p) => {
+    const w = 0.27 - 0.05 * s, h = 0.31 - 0.05 * s;
+    box(p, s === STAGES.length - 1 ? k.dark : k.metal, L, w, h, FORE - L / 2 - 0.02 * s, 0, 0, 0.03);
+  }, `leg-stage${s}`, n));
+  // Pad on its wrist: a knuckle, a broad plate with anchor teeth, facing along +x.
+  const pad = instanced((p) => {
+    add(p, new THREE.SphereGeometry(0.2, 10, 8), k.metal);
+    box(p, k.dark, 0.25, 1.1, 1.25, 0.1, 0, 0, 0.05);
+    box(p, k.metal, 0.1, 0.9, 1.05, 0.27, 0, 0, 0.02);
     for (const [py, pz] of [[0.32, 0.38], [-0.32, 0.38], [0.32, -0.38], [-0.32, -0.38]]) {
       const tooth = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.25, 6), k.dark);
       tooth.rotation.z = -Math.PI / 2;
-      tooth.position.set(FORE + 0.43, py, pz);
-      elbow.add(tooth);
+      tooth.position.set(0.43, py, pz);
+      p.add(tooth);
     }
-    g.add(root);
-    arms.push({ shoulder, elbow });
-    moving.push(shoulder);
-  }
-  // Merge: the fixed frame into one mesh per material; each arm into an upper and a lower piece.
-  bake(g, 1, moving);
-  for (const a of arms) {
-    bake(a.shoulder, 1, [a.elbow]);
-    bake(a.elbow, 1);
-  }
-  g.userData.arms = arms;
-  poseArms(arms, 0.5);
-  g.userData.open = 0.5;
+  }, 'leg-pad', n);
+  const parts: LegParts = { upper, sleeve, stages, pad, probe };
+  for (const m of [...upper, ...sleeve, ...stages.flat(), ...pad]) g.add(m);
+  g.userData.legs = parts;
+  setGrapple(g, 0.5);
   return g;
 }
 
