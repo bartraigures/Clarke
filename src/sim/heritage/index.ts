@@ -3,7 +3,8 @@
 // all: the ground with their craters, the drawn discs, the warnings, the
 // obstacles. A site costs nothing away from it (quick latitude/longitude
 // rejection first).
-import type { Ground } from '../surface';
+import type { Body } from '../system';
+import { pointFrame, type Ground } from '../surface';
 import { APOLLO11, TRANQUILITY } from '../apollo11';
 import { APOLLO12 } from './apollo12';
 import { APOLLO14 } from './apollo14';
@@ -129,4 +130,35 @@ export function viewNames(): string[] {
     seen.add(k);
   }
   return out;
+}
+
+/**
+ * The sun's direction over a site at the time the bodies were last updated
+ * to (`sys.update(t)` first): east, north, up components of a unit vector,
+ * all in the site's frame as it turns with its body at time t. (East and
+ * north must be the turning frame's axes, not the body-fixed ones: mixing
+ * the two put the sun at a wrong bearing.)
+ */
+export function siteSun(body: Body, sun: Body, site: HeritageSite, t: number): { east: number; north: number; up: number } {
+  const fr = pointFrame(body, site.lat, site.lon, site.R, t);
+  let sx = sun.pos.x - body.pos.x - fr.origin.x, sy = sun.pos.y - body.pos.y - fr.origin.y, sz = sun.pos.z - body.pos.z - fr.origin.z;
+  const m = Math.hypot(sx, sy, sz) || 1;
+  sx /= m; sy /= m; sz /= m;
+  const d = (a: { x: number; y: number; z: number }) => sx * a.x + sy * a.y + sz * a.z;
+  return { east: d(fr.east), north: d(fr.north), up: d(fr.up) };
+}
+
+/**
+ * A view's eye, turned round its look point when it would look within 60 deg
+ * of the sun's bearing while the sun is up (so the sun is behind the camera).
+ * eye and look: m east, north of the site's descent stage.
+ */
+export function eyeAwayFromSun(
+  eye: readonly [number, number], look: readonly [number, number], sun: { east: number; north: number; up: number },
+): { eye: [number, number]; turned: boolean } {
+  const lx = look[0] - eye[0], ly = look[1] - eye[1], ll = Math.hypot(lx, ly), sh = Math.hypot(sun.east, sun.north);
+  if (sun.up > 0.03 && ll > 0.5 && sh > 1e-6 && (lx * sun.east + ly * sun.north) / (ll * sh) > 0.5) {
+    return { eye: [look[0] + lx, look[1] + ly], turned: true };
+  }
+  return { eye: [eye[0], eye[1]], turned: false };
 }

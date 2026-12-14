@@ -6,6 +6,7 @@
 // its left, z up from its contacts (sim/heritage/types.ts SiteObjectData).
 // Registered by kind in render/heritage.ts.
 import * as THREE from 'three/webgpu';
+import { dot, float, max, normalWorld, normalize, positionWorld, texture, uniform } from 'three/tsl';
 import { bellMaterial, chamferBox, revolve, rodMesh, surface } from './hullkit';
 import { materials } from './apollo11';
 
@@ -416,9 +417,30 @@ export function flagPixels(w = 256, h = 128, fade = 0.18): Uint8Array {
   return out;
 }
 
-let flagMat: THREE.MeshStandardMaterial | null = null;
-/** The flag cloth's material: matte nylon with the pattern; one-sided (each face of the cloth is its own sheet). It takes no shadow maps (a thin sheet shadows itself). */
-function flagMaterial(): THREE.MeshStandardMaterial {
+let flagMat: THREE.MeshStandardNodeMaterial | null = null;
+
+/** The share of the light on one face of the nylon that comes through to the other (thin dyed cloth: about 30%). */
+export const FLAG_TRANSMIT = 0.3;
+/** The sun for the cloth's light through: its position in scene axes and its intensity (flagSunFrom). */
+const flagSunPos = uniform(new THREE.Vector3(0, 0, 1e12));
+const flagSunI = uniform(0);
+/**
+ * Light the flag cloth's back face from the sun: `light` is the scene's sun
+ * (its position is read by reference, its intensity every frame). Call once.
+ */
+export function flagSunFrom(light: THREE.Light): void {
+  flagSunPos.value = light.position;
+  flagSunI.onRenderUpdate(() => light.intensity);
+}
+
+/**
+ * Matte dyed nylon, one-sided (the flag is two sheets back to back). A
+ * backlit sheet glows with the light falling on the other face, a share
+ * FLAG_TRANSMIT of it, coloured by the cloth (its emissive: the same
+ * Lambert sum the lit side gets, sun intensity over pi), so from the shadow
+ * side the flag reads dim but in colour. Out of the shadow maps.
+ */
+function flagMaterial(): THREE.MeshStandardNodeMaterial {
   if (flagMat) return flagMat;
   const t = new THREE.DataTexture(flagPixels(), 256, 128, THREE.RGBAFormat, THREE.UnsignedByteType);
   t.colorSpace = THREE.SRGBColorSpace;
@@ -427,9 +449,13 @@ function flagMaterial(): THREE.MeshStandardMaterial {
   t.generateMipmaps = true;
   t.anisotropy = 4;
   t.needsUpdate = true;
-  flagMat = new THREE.MeshStandardMaterial({ map: t, roughness: 0.95, metalness: 0, side: THREE.FrontSide });
-  flagMat.name = 'flag-nylon';
-  flagMat.userData.noShadow = true;
+  const m = new THREE.MeshStandardNodeMaterial({ map: t, roughness: 0.95, metalness: 0, side: THREE.FrontSide });
+  const toSun = normalize(flagSunPos.sub(positionWorld));
+  const behind = max(float(0), dot(normalWorld, toSun).negate());
+  m.emissiveNode = texture(t).rgb.mul(behind.mul(flagSunI).mul(FLAG_TRANSMIT / Math.PI));
+  m.name = 'flag-nylon';
+  m.userData.noShadow = true;
+  flagMat = m;
   return flagMat;
 }
 

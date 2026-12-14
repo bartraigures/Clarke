@@ -11,13 +11,13 @@ import { heightMapGround } from '../landings';
 import { Ship } from '../ship';
 import { SOL } from '../sol';
 import { System, type Body } from '../system';
-import { bodyFrame, pointFrame, rangeBearing, type HeightMap } from '../surface';
+import { bodyFrame, enu, pointFrame, rangeBearing, toFixedAxes, type HeightMap } from '../surface';
 import { SurfacePilot, parkedAt } from '../surfacepilot';
 import { groundFor } from '../worldground';
 import { rocksNear } from '../rockfield';
 import { TRANQUILITY } from '../apollo11';
 import {
-  SITES, findView, heritageCaution, heritageNear, heritageObstacle, heritageRelief, inHeritageDisc, siteAt, siteById, viewNames,
+  SITES, eyeAwayFromSun, findView, siteSun, heritageCaution, heritageNear, heritageObstacle, heritageRelief, inHeritageDisc, siteAt, siteById, viewNames,
 } from './index';
 import { seat } from './site';
 import { craterHeight } from './geom';
@@ -244,5 +244,53 @@ describe('the landing autopilot', () => {
       expect(() => SurfacePilot.land(inOrbitOver(site.lat, site.lon), moon, { kind: 'point', lat: ll.lat, lon: ll.lon })).not.toThrow();
       expect(heritageCaution('moon', ll.lat, ll.lon)).toMatch(site.name);
     }
+  });
+});
+
+describe('views and the sun', () => {
+  const sun = sys.get('sun');
+  const a14 = siteById('apollo14')!;
+  // A morning at Apollo 14: the sun 30 deg up and climbing (what space.apollo.daylight(30) gives).
+  const elev = (t: number) => { sys.update(t); return siteSun(moon, sun, a14, t).up; };
+  let tm = NaN;
+  for (let t = T0, prev = elev(T0); t < T0 + 32 * 86400; t += 1800) {
+    const e = elev(t);
+    if (prev < 0.5 && e >= 0.5) { tm = t; break; }
+    prev = e;
+  }
+
+  it('puts the sun at its real bearing: in the east in the morning, matching the body-fixed sum', () => {
+    expect(Number.isFinite(tm)).toBe(true);
+    sys.update(tm);
+    const s = siteSun(moon, sun, a14, tm);
+    expect(s.east).toBeGreaterThan(0.7);
+    // Independently: the sun's direction in body-fixed axes against the body-fixed east, north, up.
+    const f = bodyFrame(moon, tm), l = enu(a14.lat, a14.lon);
+    const v = toFixedAxes(f, { x: sun.pos.x - moon.pos.x, y: sun.pos.y - moon.pos.y, z: sun.pos.z - moon.pos.z });
+    const m = Math.hypot(v.x, v.y, v.z);
+    const dot = (a: { x: number; y: number; z: number }) => (v.x * a.x + v.y * a.y + v.z * a.z) / m;
+    expect(s.east).toBeCloseTo(dot(l.east), 3);
+    expect(s.north).toBeCloseTo(dot(l.north), 3);
+    expect(s.up).toBeCloseTo(dot(l.up), 3);
+    sys.update(T0);
+  });
+
+  it('turns a view that looks into the sun so the sun is behind the camera (flag14 after daylight(30))', () => {
+    sys.update(tm);
+    const s = siteSun(moon, sun, a14, tm);
+    sys.update(T0);
+    const v = findView('flag14')!.view;
+    // Every way round: whatever bearing the view is written for, the result never looks within 60 deg of the sun.
+    for (let deg = 0; deg < 360; deg += 15) {
+      const c = Math.cos((deg * Math.PI) / 180), sn = Math.sin((deg * Math.PI) / 180);
+      const dx = v.eye[0] - v.look[0], dy = v.eye[1] - v.look[1];
+      const eye: [number, number] = [v.look[0] + c * dx - sn * dy, v.look[1] + sn * dx + c * dy];
+      const r = eyeAwayFromSun(eye, [v.look[0], v.look[1]], s);
+      const lx = v.look[0] - r.eye[0], ly = v.look[1] - r.eye[1];
+      expect((lx * s.east + ly * s.north) / (Math.hypot(lx, ly) * Math.hypot(s.east, s.north))).toBeLessThanOrEqual(0.5 + 1e-9);
+      expect(Math.hypot(lx, ly)).toBeCloseTo(Math.hypot(dx, dy), 6);
+    }
+    // The sun down: left as written.
+    expect(eyeAwayFromSun([0, 0], [10, 0], { east: 1, north: 0, up: -0.1 }).turned).toBe(false);
   });
 });

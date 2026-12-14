@@ -142,9 +142,10 @@ import { createLandingDisplay, padMarks } from './ui/landing';
 // The heritage sites: Tranquility Base, Apollo 12 and 14 as they are now (sim/heritage, render/heritage.ts).
 import { EAGLE, TRANQUILITY, type LocalFrame } from './sim/apollo11';
 import {
-  SITES, findView, heritageCaution, heritageNear, heritageObstacle, heritageOn, inHeritageDisc, nearestSite, siteById as heritageSite, viewNames, type HeritageSite,
+  SITES, eyeAwayFromSun, findView, siteSun, heritageCaution, heritageNear, heritageObstacle, heritageOn, inHeritageDisc, nearestSite, siteById as heritageSite, viewNames, type HeritageSite,
 } from './sim/heritage';
 import { siteTable } from './render/apollo11';
+import { flagSunFrom } from './render/heritagemodels';
 import { siteGroundJob as heritageGroundJob, siteHardwareJob, type SiteGround, type SiteHardware } from './render/heritage';
 // Other ships: Sol's traffic as voyage records that move the markets (docs/npcs.md N1).
 import { LINES as LINE_NAMES, Traffic, solPorts, type NpcShip } from './sim/traffic';
@@ -400,6 +401,7 @@ let sunRaw = 3.2, sunVeil = 1;
 const AMBIENT = 0.02;
 const ambientLight = new THREE.AmbientLight(0xffffff, AMBIENT);
 scene.add(sunLight, ambientLight);
+flagSunFrom(sunLight); // heritage flags: sunlight through the cloth
 /**
  * Planetshine (render/lightmath.ts): the light of the brightest world nearby (Earthshine on the Moon), as one
  * directional light from it, always in the scene (0 when there is none, so no shader changes as it comes and goes).
@@ -4480,15 +4482,8 @@ function apolloSun(t = state.t, site: HeritageSite = apolloSite()): number {
 
 /** The sun's direction over a site at time t: east, north, up components (unit). */
 function apolloSunDir(t = state.t, site: HeritageSite = apolloSite()): { east: number; north: number; up: number } {
-  const moon = sys.get('moon');
   if (t !== state.t) sys.update(t);
-  const fr = pointFrame(moon, site.lat, site.lon, site.R, t);
-  const sun = SOLSYS.root.pos;
-  let sx = sun.x - moon.pos.x - fr.origin.x, sy = sun.y - moon.pos.y - fr.origin.y, sz = sun.z - moon.pos.z - fr.origin.z;
-  const m = Math.hypot(sx, sy, sz);
-  sx /= m; sy /= m; sz /= m;
-  const l = enu(site.lat, site.lon);
-  const d = { east: sx * l.east.x + sy * l.east.y + sz * l.east.z, north: sx * l.north.x + sy * l.north.y + sz * l.north.z, up: sx * fr.up.x + sy * fr.up.y + sz * fr.up.z };
+  const d = siteSun(sys.get('moon'), SOLSYS.root, site, t);
   if (t !== state.t) sys.update(state.t);
   return d;
 }
@@ -4563,14 +4558,8 @@ const apolloApi = {
     state.focus = shipTarget;
     state.warp = 0;
     // Not into the sun: a view looking within 60 deg of the sun's bearing is turned round its subject, so the sun is behind the camera.
-    const sd = apolloSunDir(state.t, site);
-    let [ex, ey] = [v.eye[0], v.eye[1]];
-    const lx = v.look[0] - ex, ly = v.look[1] - ey, ll0 = Math.hypot(lx, ly), sh = Math.hypot(sd.east, sd.north);
-    let turned = false;
-    if (!asIs && sd.up > 0.03 && ll0 > 0.5 && sh > 1e-6 && (lx * sd.east + ly * sd.north) / (ll0 * sh) > 0.5) {
-      [ex, ey] = [v.look[0] + lx, v.look[1] + ly];
-      turned = true;
-    }
+    const away = asIs ? { eye: [v.eye[0], v.eye[1]] as [number, number], turned: false } : eyeAwayFromSun([v.eye[0], v.eye[1]], [v.look[0], v.look[1]], apolloSunDir(state.t, site));
+    const [ex, ey] = away.eye, turned = away.turned;
     const eye = site.latLon(ex, ey), look = site.latLon(v.look[0], v.look[1]);
     closeUp.eye = { east: 0, north: 0, height: v.eye[2], at: eye, look: { lat: look.lat, lon: look.lon, up: v.look[2] } };
     const sunEl = apolloSun(state.t, site);

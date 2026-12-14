@@ -17,7 +17,7 @@ import { seat } from '../sim/heritage/site';
 import type { SiteObjectData } from '../sim/heritage/types';
 import { groundOwnOf, pose } from './apollo11';
 import { buildSiteHardware, buildSiteObject, modelBuilders, registerModel, siteGroundJob } from './heritage';
-import { buildSband, buildStandingFlag, flagPixels } from './heritagemodels';
+import { FLAG_TRANSMIT, buildSband, buildStandingFlag, flagPixels } from './heritagemodels';
 import { inspect, strays } from './ships/shipcheck';
 import { encodePNG, rasterise, type Shot } from './ships/softraster';
 
@@ -134,6 +134,10 @@ describe('the standing flag and the S-band antenna', () => {
     expect(mat.roughness).toBeGreaterThan(0.9);
     expect(mat.metalness).toBe(0);
     expect(mat.userData.noShadow).toBe(true);
+    // Backlit: the light through the cloth (an emissive term on the cloth's own colour), a modest share.
+    expect((mat as unknown as { emissiveNode: unknown }).emissiveNode).toBeTruthy();
+    expect(FLAG_TRANSMIT).toBeGreaterThanOrEqual(0.25);
+    expect(FLAG_TRANSMIT).toBeLessThanOrEqual(0.35);
     const box = new THREE.Box3().setFromObject(g);
     expect(box.max.z).toBeLessThan(2.2);
     expect(box.max.x).toBeLessThan(1.6);

@@ -15,7 +15,7 @@ site (Antares, Fra Mauro). Apollo 15, 16 and 17 slot in the same way.
 | `src/sim/apollo11.ts` | Apollo 11's data (`APOLLO11`) and its old single-site names (kept; its tests unchanged). |
 | `src/sim/heritage/apollo12.ts`, `apollo14.ts` | The new sites' data, sources in their headers. |
 | `src/render/heritage.ts` | `modelBuilders()` by kind (`registerModel` for new kinds; an unknown kind is drawn as a grey block), `siteHardwareJob`, `siteGroundJob` (one disc). |
-| `src/render/heritagemodels.ts` | Surveyor 3, ALSEP pieces (central station, RTG, PSE, LSM, SWS, SIDE, CCIG, CPLEE, mortar package, subpallet, geophone flags), MET, erectable S-band antenna, standing flag, golf ball. |
+| `src/render/heritagemodels.ts` | Surveyor 3, ALSEP pieces (central station, RTG, PSE, LSM, SWS, SIDE, CCIG, CPLEE, mortar package, subpallet, geophone flags), MET, erectable S-band antenna, standing flag (matte nylon, about 30% of the light on one face shows through the other: `FLAG_TRANSMIT`, `flagSunFrom`), golf ball. |
 | `src/render/apollo11.ts` | Apollo 11's models (descent stage, flag lying, PSEP, LRRR, TV, PLSS, ...), shared by all sites. |
 
 Cost: a site's hardware is built the first time the camera is within 30 km of it; only the ground disc nearest
