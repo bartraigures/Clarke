@@ -1024,6 +1024,29 @@ export function landerWaterQuote(econ: Economy, stationId: string, t: number, le
   return { ...base, cost, ok: true };
 }
 
+// ------------------------------------------------------------------ hands
+
+/**
+ * Signing on one hand at a station or base with a market, credits: the
+ * agent's fee, a bounty, and a month's advance on wages. THE OWNER'S KNOB:
+ * change this one figure to make crews dearer or cheaper. Set against the
+ * game's prices (ships 300,000-2,400,000 cr, a full repair of a Packet some
+ * tens of thousands), crewing a Packet from nothing (5 of her 12 to sail)
+ * costs about 10,000 cr, a privateer prize (16 of 40) about 32,000.
+ */
+export const SIGN_ON_FEE = 2000;
+
+/**
+ * The fee per hand at a station: SIGN_ON_FEE scaled by how developed it is
+ * (StationProfile.dev, 0..1): the big ports, with more people looking for a
+ * berth, a little cheaper (x0.8 at the most developed), the frontier dearer
+ * (x1.2 at the least). Whole credits.
+ */
+export function signOnFee(econ: Economy, stationId: string): number {
+  const dev = stationProfile(econ, stationId)?.dev ?? 0.5;
+  return Math.round(SIGN_ON_FEE * (1.2 - 0.4 * Math.min(1, Math.max(0, dev))));
+}
+
 export interface RepairQuote {
   ok: boolean;
   reason?: string;

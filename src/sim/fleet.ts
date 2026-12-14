@@ -25,7 +25,7 @@ import { qFromAxes, qmul, qrotate } from './quat';
 import { Ship, type ShipSnapshot } from './ship';
 import type { Body } from './system';
 import { CAPTURE, portOf, stationPorts } from './docking';
-import { REACTION_MAX, caloricFraction, cargoMass, dvSpentAt, goodById, landerWaterQuote, type Account, type CargoLot, type Economy, type GoodId, type WaterQuote } from './trade';
+import { REACTION_MAX, SIGN_ON_FEE, caloricFraction, cargoMass, dvSpentAt, goodById, landerWaterQuote, type Account, type CargoLot, type Economy, type GoodId, type WaterQuote } from './trade';
 import { offsetLatLon, type Landed } from './surface';
 import { fittedMass, gearById } from './mining';
 import { armsResale, armsState, cleanArms } from './arms';
@@ -36,7 +36,7 @@ import { hullFor, hullWithRiders, type HullSphere } from './hulls';
 import { portClear, type Lying } from './shiphit';
 import { isAirWreck } from './aero';
 import { cleanPrize, cleanSail, cleanTow, courtValue, crewRefusal, fullComplement, handsAboard, type PrizeInfo, type SailOrder, type TowAttach } from './prize';
-import { towPush } from './boarding';
+import { minCrew, towPush } from './boarding';
 import type { Quat } from './quat';
 
 export { CRADLE, type CradleSlot } from './cradles';
@@ -145,6 +145,23 @@ interface Build {
 
 export interface Deal { ok: boolean; reason?: string; credits: number; index?: number }
 
+/** Where a ship lies with a market to sign on hands at (a station she is docked at, a base she stands at). */
+export interface CrewPort { id: string; name: string }
+
+/** Signing on or paying off hands: how many, the fee per hand and the whole cost, and her hands after. */
+export interface CrewDeal extends Deal { hands: number; fee: number; n: number }
+
+/** A ship's people, for the panels and hooks. */
+export interface CrewInfo {
+  name: string;
+  /** Hands aboard now; the fewest she sails with; her full complement (crew and prize-crew berths). */
+  hands: number; min: number; full: number;
+  /** Where she can sign on hands now (null: nowhere), and the fee per hand there. */
+  port: string | null; fee: number;
+  /** Why she cannot sail for want of hands, or null. */
+  short: string | null;
+}
+
 /** Scrapping a wreck by salvage contract: her scrap value less the yard's fee for fetching her, credits. */
 export interface ScrapDeal extends Deal { value: number; fee: number; distance: number }
 
@@ -198,6 +215,14 @@ export class Fleet {
   private seq = 1;
   /** More load in a ship's hold that the fleet does not keep itself, tonnes: the rovers aboard her (sim/rovers.ts). */
   extraLoad: ((fs: FleetShip) => number) | null = null;
+  /**
+   * Where a ship lies with a market (main.ts: the station she is docked at, or
+   * the base whose pad or hard standing she stands on), or null. Unset: the
+   * station she is docked at (stationOf), any station.
+   */
+  portOf: ((fs: FleetShip) => CrewPort | null) | null = null;
+  /** The fee per hand signed on at a port, credits (main.ts: sim/trade.ts signOnFee). */
+  feeAt: (portId: string) => number = () => SIGN_ON_FEE;
 
   /**
    * `cockpit` is the flown ship (main.ts's `ship`), of class `cls`; `account`
@@ -350,6 +375,12 @@ export class Fleet {
   /** Each ship's `carrying`: the name of a ship on her cradle, or null (the surface autopilots refuse while set). */
   markCradles(): void {
     for (const fs of this.ships) fs.ship.carrying = this.carried(fs)[0]?.name ?? null;
+    this.markCrew();
+  }
+
+  /** Each ship's `shortHanded`: why she cannot sail for want of hands, or null (a wreck: null). */
+  markCrew(): void {
+    for (const fs of this.ships) fs.ship.shortHanded = this.crewShort(fs);
   }
 
   /** Standing on her legs on a world's ground (not clamped nose-first to a rock, not docked). */
@@ -403,8 +434,10 @@ export class Fleet {
       ? `${to.name} is docked with ${this.byId(to.tow.by)?.name ?? 'another ship'}: undock first (u)`
       : `${to.name} is in tow of ${this.byId(to.tow.by)?.name ?? 'another ship'}: hand her over at a station, or let go of her first`;
     if (to.sail) return `${to.name} is sailing for ${to.sail.toName} under her prize crew`;
-    if (!to.ship.crashed) {
-      const few = crewRefusal(to.name, this.handsOf(to), SHIP_CLASSES[to.cls]);
+    // Short-handed: she may be boarded where hands can be signed on (a station, a base with a market),
+    // but cannot sail from there until she has them (ship.shortHanded; main.ts crewHold). Elsewhere a prize crew first.
+    if (!to.ship.crashed && !this.portFor(to)) {
+      const few = this.crewShort(to);
       if (few) return few;
     }
     if (to.carriedBy) {
@@ -1209,6 +1242,80 @@ export class Fleet {
     return handsAboard(fs.hands, SHIP_CLASSES[fs.cls], fs.ship.casualties);
   }
 
+  // ------------------------------------------------------------ hands (signing on at stations)
+
+  /** Where she lies with a market to sign on hands at, or null. */
+  portFor(fs: FleetShip): CrewPort | null {
+    if (fs.tow || fs.sail || fs.ship.crashed) return null;
+    if (this.portOf) return this.portOf(fs);
+    const st = this.stationOf(fs);
+    return st ? { id: st.def.id, name: st.def.name } : null;
+  }
+
+  /** Why she cannot sail for want of hands (pointing to signing on where she lies, if she can), or null. A wreck: null. */
+  crewShort(fs: FleetShip): string | null {
+    if (fs.ship.crashed) return null;
+    const c = SHIP_CLASSES[fs.cls];
+    if (this.handsOf(fs) >= minCrew(c.crew)) return null;
+    return crewRefusal(fs.name, this.handsOf(fs), c, this.portFor(fs)?.name ?? null);
+  }
+
+  /** Her people: hands, the sailing minimum, her full complement, where and at what fee she can sign on more. */
+  crew(fs: FleetShip): CrewInfo {
+    const c = SHIP_CLASSES[fs.cls], port = this.portFor(fs);
+    return {
+      name: fs.name, hands: this.handsOf(fs), min: minCrew(c.crew), full: fullComplement(c),
+      port: port?.name ?? null, fee: port ? this.feeAt(port.id) : 0, short: this.crewShort(fs),
+    };
+  }
+
+  /**
+   * Sign on n hands for ship i where she lies (a station or base with a
+   * market), at its fee per hand, up to her full complement (n is cut to the
+   * berths free). commit false: just quote.
+   */
+  signOn(i: number, n: number, commit = true): CrewDeal {
+    const fs = this.ships[i];
+    const no = (reason: string, fee = 0): CrewDeal => ({ ok: false, reason, credits: 0, hands: fs ? this.handsOf(fs) : 0, fee, n: 0 });
+    if (!fs) return no('No such ship');
+    if (fs.ship.crashed) return no(`${fs.name} is a wreck: no one will sign on`);
+    const port = this.portFor(fs);
+    if (!port) return no(`${fs.name} is not at a station or base with a market: hands are signed on in port`);
+    const fee = this.feeAt(port.id);
+    n = Math.floor(n);
+    if (!(n > 0)) return no('Choose a number of hands, one at least', fee);
+    const have = this.handsOf(fs), room = fullComplement(SHIP_CLASSES[fs.cls]) - have;
+    if (room <= 0) return no(`${fs.name} has her full complement (${have})`, fee);
+    n = Math.min(n, room);
+    const cost = n * fee, a = this.account();
+    if (cost > a.credits) {
+      const can = Math.floor(a.credits / fee);
+      return no(`${n} hand${n === 1 ? '' : 's'} at ${cr(fee)} each cost ${cr(cost)}; you have ${cr(a.credits)}${can > 0 ? ` (enough for ${can})` : ''}`, fee);
+    }
+    if (commit) {
+      a.credits -= cost;
+      fs.hands = (fs.hands ?? fullComplement(SHIP_CLASSES[fs.cls])) + n;
+      this.markCrew();
+    }
+    return { ok: true, credits: cost, hands: have + (commit ? n : 0), fee, n };
+  }
+
+  /** Pay off (discharge) n hands from ship i in port: no refund of their fee. */
+  payOff(i: number, n: number): CrewDeal {
+    const fs = this.ships[i];
+    const no = (reason: string): CrewDeal => ({ ok: false, reason, credits: 0, hands: fs ? this.handsOf(fs) : 0, fee: 0, n: 0 });
+    if (!fs) return no('No such ship');
+    if (!this.portFor(fs)) return no(`${fs.name} is not at a station or base with a market: hands are paid off in port`);
+    n = Math.floor(n);
+    if (!(n > 0)) return no('Choose a number of hands, one at least');
+    const have = this.handsOf(fs);
+    if (have <= 0) return no(`${fs.name} has no hands aboard`);
+    n = Math.min(n, have);
+    fs.hands = (fs.hands ?? fullComplement(SHIP_CLASSES[fs.cls])) - n;
+    this.markCrew();
+    return { ok: true, credits: 0, hands: have - n, fee: 0, n };
+  }
+
   /** The prizes not yet condemned or kept, with their indexes. */
   prizes(): { i: number; fs: FleetShip }[] {
     return this.ships.flatMap((fs, i) => (fs.prize ? [{ i, fs }] : []));
@@ -1389,7 +1496,7 @@ export class Fleet {
   }
 
   /** One line of figures for each ship. */
-  list(): { i: number; id: string; name: string; cls: string; where: string; fuel: number; cargo: number; hold: number; hull: number; active: boolean; carried: string | null; slot: number | null; cradles: string; water: number; waterCap: number; hired: boolean; wreck: boolean; owed: number | null; prize: boolean; hands: number; needs: number }[] {
+  list(): { i: number; id: string; name: string; cls: string; where: string; fuel: number; cargo: number; hold: number; hull: number; active: boolean; carried: string | null; slot: number | null; cradles: string; water: number; waterCap: number; hired: boolean; wreck: boolean; owed: number | null; prize: boolean; hands: number; needs: number; full: number; port: string | null; fee: number }[] {
     return this.ships.map((fs, i) => {
       const st = this.storesOf(fs), cap = Fleet.waterCapacity(fs), water = fs.water ?? 0;
       const tanks = cap > 0 ? `water ${Math.round(water).toLocaleString('en-GB')}/${cap.toLocaleString('en-GB')} t` : '';
@@ -1399,7 +1506,8 @@ export class Fleet {
         fuel: fs.ship.propellant, cargo: cargoMass(accountOf(st)), hold: st.holdCapacity, hull: fs.ship.hull,
         active: i === this.active, carried: fs.carriedBy, slot: fs.carriedBy ? fs.slot ?? 0 : null, cradles, water, waterCap: cap, hired: !!fs.hire,
         wreck: fs.ship.crashed, owed: this.owed(fs),
-        prize: !!fs.prize, hands: this.handsOf(fs), needs: Math.max(1, Math.ceil(0.4 * SHIP_CLASSES[fs.cls].crew)),
+        prize: !!fs.prize, hands: this.handsOf(fs), needs: minCrew(SHIP_CLASSES[fs.cls].crew), full: fullComplement(SHIP_CLASSES[fs.cls]),
+        port: this.portFor(fs)?.name ?? null, fee: (() => { const p = this.portFor(fs); return p ? this.feeAt(p.id) : 0; })(),
       };
     });
   }

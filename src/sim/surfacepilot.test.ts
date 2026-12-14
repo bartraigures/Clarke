@@ -262,7 +262,12 @@ describe('the Ship over real ground, by hand', () => {
     ship.controls.main = 0.9 * g / ship.accel;
     ship.advance(ship.t + 10);
     expect(ship.landed).not.toBeNull();
+    // Short of hands (sim/fleet.ts crewShort): her drive will not lift her, whatever the throttle.
+    ship.shortHanded = 'too few hands';
     ship.controls.main = 2 * g / ship.accel;
+    ship.advance(ship.t + 10);
+    expect(ship.landed).not.toBeNull();
+    ship.shortHanded = null;
     ship.advance(ship.t + 10);
     expect(ship.landed).toBeNull();
     expect(ship.groundClearance(GROUND)).toBeGreaterThan(50);
