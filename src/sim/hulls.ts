@@ -91,7 +91,7 @@ function whalerHull(): HullSphere[] {
   // Along her axis, one sphere to a station (damageshow.ts reads these as her body): the throat and crushers,
   // the melt plant, the water-tank section between its decks, the crew module, the propellant tanks, shield and torch.
   out.push(S(62, 17), S(50, 15), S(36, 12.5), S(24, 12.5));
-  for (let x = W.water.x1 - 6; x > W.water.x1 - W.water.pairs * W.water.len; x -= 9.5) out.push(S(x, 13.5));
+  for (let x = W.water.x1 - 6; x > W.water.x1 - W.water.pairs * W.water.len; x -= 9.5) out.push(S(x, 12));
   out.push(S(-64, 8, 0, 1), S(-71, 8, 0, 1));
   for (const x of [-81, -90, -100]) out.push(S(x, W.prop.off * Math.SQRT2 + W.prop.r));
   out.push(S(-107, W.shield.r), S(-113, 6), S(-120, 6.5), S(-127, 6.5));

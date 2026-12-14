@@ -67,9 +67,10 @@ function materials(): Kit {
   return (kit ??= {
     // Grey scuffed armour plate: pitted, chipped, frost in the seams (hullkit.ts armourTile). Low metalness, so it reads grey, not black, without a sky to reflect.
     armour: surface({ name: 'whaler-armour', color: 0x9a9da0, detail: 'armour', roughness: 0.62, metalness: 0.3, wear: 0.35, grime: 0.4, bare: 0xb9bcbf }),
-    truss: surface({ name: 'whaler-truss', color: 0xa9adb2, detail: 'machinery', roughness: 0.42, metalness: 0.85, wear: 0.1, grime: 0.4 }),
-    gold: surface({ name: 'whaler-foil-gold', color: 0xd2a640, detail: 'foil', roughness: 0.28, metalness: 1, grime: 0.15 }),
-    silver: surface({ name: 'whaler-foil-silver', color: 0xd4d7db, detail: 'foil', roughness: 0.24, metalness: 1, grime: 0.15 }),
+    truss: surface({ name: 'whaler-truss', color: 0xb4b8bc, detail: 'machinery', roughness: 0.45, metalness: 0.5, wear: 0.1, grime: 0.35 }),
+    // Foil blankets, crinkled film: half metal, rough, strongly creased, so they read lit gold and silver without a sky to mirror.
+    gold: surface({ name: 'whaler-foil-gold', color: 0xe0b450, detail: 'foil', roughness: 0.42, metalness: 0.55, grime: 0.12, normalScale: 1.8 }),
+    silver: surface({ name: 'whaler-foil-silver', color: 0xd8dbde, detail: 'foil', roughness: 0.4, metalness: 0.5, grime: 0.12, normalScale: 1.8 }),
     white: surface({ name: 'whaler-white', color: 0xd9d9d4, detail: 'plating', roughness: 0.6, metalness: 0.05, wear: 0.3, grime: 0.45 }),
     metal: surface({ name: 'whaler-metal', color: 0x9a9ea3, detail: 'machinery', roughness: 0.4, metalness: 0.8, wear: 0.15, grime: 0.35 }),
     dark: surface({ name: 'whaler-dark', color: 0x34353a, detail: 'machinery', roughness: 0.6, metalness: 0.45, wear: 0.35, grime: 0.3 }),
@@ -77,7 +78,8 @@ function materials(): Kit {
     bellOut: bellMaterial(false),
     bellIn: bellMaterial(true),
     shield: surface({ name: 'whaler-shield', color: 0x5b5d60, detail: 'machinery', roughness: 0.85, metalness: 0.35, wear: 0.2, grime: 0.6 }),
-    radiator: surface({ name: 'whaler-radiator', color: 0x2c2e31, detail: 'radiator', roughness: 0.65, metalness: 0.35, grime: 0.15, emissive: [0xff5a28, 0.25], side: THREE.DoubleSide }),
+    // Radiators: white thermal coating over the fin and its coolant tubes (high emittance, low absorptance), not dark solar cells.
+    radiator: surface({ name: 'whaler-radiator', color: 0xc4c7c9, detail: 'radiator', roughness: 0.5, metalness: 0.08, grime: 0.2, emissive: [0xff5a28, 0.25], side: THREE.DoubleSide }),
     glass: glass('whaler-glass'),
     lit: glow(0xd9b47a, 'whaler-window-lit'),
     lamp: glow(0xfff4dd, 'whaler-floodlight'),
@@ -171,19 +173,86 @@ export function loft(secs: { x: number; p: [number, number][] }[]): THREE.Buffer
   return g;
 }
 
-/** The head's upper section at one station: half-width h, ridge height top, from the lip line up; a faceted roof with a low ridge. */
-function upperSection(h: number, top: number, c = 6): [number, number][] {
-  const L = WHALER.mouth.lip;
-  // A short upright cheek, the side leaning in, the roof's shoulder, a low ridge.
-  return [[h, L], [h, L + 3], [h - 2, top - c], [h - c - 2, top - 1.2], [0, top], [-(h - c - 2), top - 1.2], [-(h - 2), top - c], [-h, L + 3], [-h, L]];
+// ---------- the head's shape (metres): a whale's, from the concept's side and top views ----------
+//
+// In plan the head is widest (64 m) from x 90 to 112, rounds in to 44 m at the
+// visor's front edge (x 130) and tapers back to 44 m where it meets the melt
+// plant (x 40). In profile its roof rises from the plant to a crest over the
+// jaw (x 98) and falls in a blunt wedge to the overhanging upper lip; the long
+// lower jaw's belly is flat and rises a little toward its lip. Each section is
+// a rounded box (a superellipse: full cheeks, a domed roof and belly), split
+// at the lip line: the upper jaw above, the lower jaw (a U round the mouth's
+// channel) below.
+
+const lerpTable = (t: readonly (readonly [number, number])[], x: number): number => {
+  if (x <= t[0][0]) return t[0][1];
+  for (let i = 1; i < t.length; i++) {
+    if (x <= t[i][0]) { const [x0, y0] = t[i - 1], [x1, y1] = t[i]; return y0 + ((y1 - y0) * (x - x0)) / (x1 - x0); }
+  }
+  return t[t.length - 1][1];
+};
+/** Half-width of the head at x, m. */
+export function headHalf(x: number): number {
+  if (x >= 112) return 32 - 10 * ((x - 112) / 18) ** 2;
+  if (x >= 90) return 32;
+  return 32 - 10 * ((90 - x) / 50) ** 2;
 }
-/** The lower head's U section: outer half-width h, bottom bot, the mouth's inside half-width and its floor. */
-function uSection(h: number, bot: number, floor: number, c = 6): [number, number][] {
-  const L = WHALER.mouth.lip, w = WHALER.mouth.half;
-  // Upright sides down past the floor, then a chamfer and a flat belly (bot must lie a metre or more under the floor).
-  const k = floor - 0.6, m = (k + bot) / 2;
-  return [[h - 1.2, m], [h, k], [h, L], [w, L], [w, floor], [-w, floor], [-w, L], [-h, L], [-h, k], [-(h - 1.2), m], [-(h - c), bot], [h - c, bot]];
+const TOP: readonly (readonly [number, number])[] = [[40, 10], [55, 11.6], [70, 13.1], [86, 14.5], [98, 15], [106, 14.6], [112, 13.5], [118, 11], [123, 7.6], [127, 4.2], [129.2, 1.6], [130, 0.4]];
+const BOT: readonly (readonly [number, number])[] = [[40, -10], [55, -11.6], [70, -13.2], [86, -15], [112, -15], [120, -14.6], [126, -14]];
+/** The roof's crest and the belly's keel at x, m. */
+export const headTop = (x: number) => lerpTable(TOP, x);
+export const headBot = (x: number) => lerpTable(BOT, x);
+/** The mouth channel's half-width at x (the jaw's cheeks at least 3 m thick). */
+const channelHalf = (x: number) => Math.min(WHALER.mouth.half, headHalf(x) - 3);
+
+/**
+ * Superellipse exponents of the head's sections (2 an ellipse, larger
+ * squarer): the upper jaw's rounded roof and cheeks; the lower jaw boxier,
+ * flat-bellied with rounded corners, so its cheeks stay thick round the mouth's
+ * channel down to the floor; the body behind rounding off toward the plant.
+ */
+const SQ = 2.6;
+const sqLow = (x: number) => (x >= WHALER.jaw.x ? 6 : 3 + (3 * (x - WHALER.plant.x1)) / (WHALER.jaw.x - WHALER.plant.x1));
+const se = (c: number, q = SQ) => Math.sign(c) * Math.abs(c) ** (2 / q);
+/** The section's points from angle a0 to a1 (rad, 0 = port cheek at the lip line, pi/2 the crest), n steps. */
+function arc(x: number, a0: number, a1: number, n: number): [number, number][] {
+  const L = WHALER.mouth.lip, w = headHalf(x), up = headTop(x) - L, dn = L - headBot(x);
+  const p: [number, number][] = [];
+  for (let i = 0; i <= n; i++) {
+    const a = a0 + ((a1 - a0) * i) / n, c = Math.cos(a), s = Math.sin(a);
+    const q = s >= 0 ? SQ : sqLow(x);
+    p.push([w * se(c, q), L + (s >= 0 ? up : dn) * se(s, q)]);
+  }
+  return p;
 }
+/** Upper-jaw section at x: the roof from cheek to cheek, closed along the palate (the lip line). */
+const upperSec = (x: number, n: number) => arc(x, 0, Math.PI, n);
+/** Whole section (fixed body behind the jaw's hinge). */
+const fullSec = (x: number, n: number) => [...arc(x, 0, Math.PI, n), ...arc(x, Math.PI, 2 * Math.PI, n).slice(1, -1)];
+/** Lower-jaw section at x: the belly from cheek to cheek, then up and round the mouth's channel (inside walls, floor). */
+function jawSec(x: number, n: number): [number, number][] {
+  const L = WHALER.mouth.lip, F = WHALER.jaw.floor, c = channelHalf(x);
+  return [...arc(x, Math.PI, 2 * Math.PI, n), [c, L], [c, F], [-c, F], [-c, L]];
+}
+/** The roof's height at (x, y), m (on the smooth shape; its facets lie within a few cm). */
+export function roofZ(x: number, y: number): number {
+  const w = headHalf(x), cy = Math.min(1, Math.abs(y) / w);
+  const c = cy ** (SQ / 2), sn = Math.sqrt(Math.max(0, 1 - c * c));
+  return WHALER.mouth.lip + (headTop(x) - WHALER.mouth.lip) * sn ** (2 / SQ);
+}
+/** How far out the cheek is at (x, z), m (above the lip line on the upper jaw, below it on the lower). */
+export function cheekY(x: number, z: number): number {
+  const L = WHALER.mouth.lip, h = z >= L ? headTop(x) - L : L - headBot(x), q = z >= L ? SQ : sqLow(x);
+  const sz = Math.min(1, Math.abs(z - L) / h);
+  const sn = sz ** (q / 2), c = Math.sqrt(Math.max(0, 1 - sn * sn));
+  return headHalf(x) * c ** (2 / q);
+}
+const stations = (x0: number, x1: number, step: number, extra: number[] = []) => {
+  const xs: number[] = [];
+  const n = Math.max(1, Math.round((x1 - x0) / step));
+  for (let i = 0; i <= n; i++) xs.push(x0 + ((x1 - x0) * i) / n);
+  return [...new Set([...xs, ...extra])].sort((a, b) => a - b);
+};
 
 /** A thruster quad, local +Z outboard: housing on a pedestal, blanketed cap, five bells (fore, aft, both ways across, out). */
 function quad(g: THREE.Object3D, k: Kit, x: number, y: number, z: number, outY: number, outZ: number, scale = 2.4): void {
@@ -278,6 +347,9 @@ export function setMouth(model: THREE.Object3D, f: number): void {
   });
 }
 
+/** The lower jaw's front (its lip), m: 4 m behind the visor's overhanging edge. */
+const JAW_FRONT = 126;
+
 /** The bars stop this far short of the palate-to-floor height (they hang from 0.4 m under the palate to 0.4 m over the floor). */
 const BAR_SHORT = 0.8;
 
@@ -332,17 +404,13 @@ function buildNear(): THREE.Group {
   root.add(hull);
   const S = W.spine.half, L = W.mouth.lip, MW = W.mouth.half, J = W.jaw;
 
-  // ---- the head, fixed parts: the upper jaw back to x 70, and the lower head behind the jaw's hinge.
-  add(hull, loft([
-    { x: 70, p: upperSection(28, 12) },
-    { x: 80, p: upperSection(32, 16) },
-    { x: 96, p: upperSection(32, 15.5) },
-    { x: W.visor.x, p: upperSection(31.5, 13.5) },
-  ]), k.armour);
-  add(hull, loft([{ x: 70, p: uSection(29, -12, -9) }, { x: J.x - 0.3, p: uSection(32, -15, J.floor) }]), k.armour);
-  // The palate: a dark plate under the upper jaw, over the mouth, with floodlights; the throat's mouth at the back, dark.
-  box(hull, k.dark, W.visor.x - 72, 2 * MW - 0.6, 0.4, (W.visor.x + 72) / 2, 0, L - 0.2, 0.05);
-  box(hull, k.dark, 1.2, 2 * MW - 0.4, L - J.floor + 3, 70.8, 0, (L + J.floor - 3) / 2, 0.1);
+  // ---- the head, fixed parts: the body from the melt plant to the jaw's hinge (whole sections), the upper jaw on to the visor.
+  const NS = 14; // facets on each half of a section
+  add(hull, loft(stations(W.plant.x1, J.x, 4).map((x) => ({ x, p: fullSec(x, NS) }))), k.armour);
+  add(hull, loft(stations(J.x, W.visor.x, 4).map((x) => ({ x, p: upperSec(x, NS) }))), k.armour);
+  // The palate: a dark plate under the upper jaw, over the mouth, with floodlights; the throat's mouth at the jaw's hinge, dark.
+  box(hull, k.dark, W.visor.x - J.x, 2 * MW - 0.6, 0.4, (W.visor.x + J.x) / 2, 0, L - 0.2, 0.05);
+  box(hull, k.dark, 0.6, 2 * channelHalf(J.x) - 0.4, L - J.floor + 2, J.x + 0.2, 0, (L + J.floor) / 2, 0.1);
   for (const y of [-22, -11, 0, 11, 22]) {
     box(hull, k.dark, 1.4, 2.2, 0.7, 104, y, L - 0.75, 0.08);
     const lamp = add(hull, new THREE.PlaneGeometry(1.0, 1.8), k.lamp, 104, y, L - 1.12);
@@ -350,33 +418,48 @@ function buildNear(): THREE.Group {
   }
   // Jaw hinge knuckles outside the cheeks, with hazard plates.
   for (const s of [1, -1]) {
-    rod(hull, k.metal, V(J.x, s * 31.6, J.z), V(J.x, s * 33.2, J.z), 2.2, 16);
-    box(hull, k.hazard, 4.4, 0.2, 1.0, J.x, s * 32.2, J.z + 3.1, 0.03);
-    box(hull, k.hazard, 4.4, 0.2, 1.0, J.x, s * 32.2, J.z - 3.1, 0.03);
+    const ky = cheekY(J.x, J.z);
+    rod(hull, k.metal, V(J.x, s * (ky - 1), J.z), V(J.x, s * (ky + 1.4), J.z), 2.2, 16);
+    box(hull, k.hazard, 4.4, 0.2, 1.0, J.x, s * (ky + 0.6), J.z + 3.1, 0.03);
+    box(hull, k.hazard, 4.4, 0.2, 1.0, J.x, s * (ky + 0.6), J.z - 3.1, 0.03);
   }
   // Raised armour panels and hatches on the roof, a sensor dome and masts, rails, running lights.
-  for (const [x, y, sx, sy, z] of [[84, 14, 10, 8, 14.75], [84, -14, 10, 8, 14.75], [95, 0, 8, 12, 15.15]] as const) box(hull, k.armour, sx, sy, 0.8, x, y, z, 0.25);
-  box(hull, k.dark, 2.4, 2.4, 0.4, 88, 6, 14.9, 0.06); // roof hatch
-  box(hull, k.hazard, 3.0, 0.25, 0.1, 88, 7.4, 15.0, 0.02);
+  // Raised plates: doubled armour over the crest, and a row of heavy plates down each side of the roof.
+  for (const [x, y, sx, sy] of [[84, 9, 10, 7], [84, -9, 10, 7], [96, 0, 9, 10], [72, 0, 8, 9], [102, 17, 8, 6], [102, -17, 8, 6], [92, 21, 9, 5], [92, -21, 9, 5], [78, 17, 9, 6], [78, -17, 9, 6]] as const) {
+    const pl = box(hull, k.armour, sx, sy, 0.7, x, y, roofZ(x, y) + 0.05, 0.25);
+    pl.rotation.x = Math.atan2(roofZ(x, y + 0.5) - roofZ(x, y - 0.5), 1); // lying on the roof's slope
+  }
+  // Heavy plates down the upper cheeks, standing proud (the concept's patchwork of armour).
+  for (const s of [1, -1]) {
+    for (const [x, z, sx, sz] of [[76, 6, 10, 5], [88, 8, 9, 5], [100, 2, 10, 4], [74, -6, 10, 4]] as const) {
+      const y = cheekY(x, z);
+      const pl = box(hull, k.armour, sx, 0.7, sz, x, s * (y - 0.1), z, 0.2);
+      const dy = cheekY(x, z + 0.5) - cheekY(x, z - 0.5);
+      pl.rotation.x = -s * Math.atan2(dy, 1); // lying on the cheek's slope
+    }
+  }
+  box(hull, k.dark, 2.4, 2.4, 0.4, 88, 3, roofZ(88, 3) + 0.15, 0.06); // roof hatch
+  box(hull, k.hazard, 3.0, 0.25, 0.1, 88, 4.4, roofZ(88, 4.4) + 0.3, 0.02);
   const dome = new THREE.Group();
-  dome.position.set(80, -8, 15.2);
+  dome.position.set(80, -4, roofZ(80, 4) - 0.2);
   dome.rotation.y = -Math.PI / 2; // lathe's +x to +z
   lathe(dome, k.white, [[0, 2.6], [0.6, 2.6], [1.6, 2.2], [2.4, 1.3], [2.8, 0]], 24);
   lathe(dome, k.dark, [[-0.6, 0], [-0.6, 2.8], [0, 2.8]], 24);
   hull.add(dome);
-  for (const [x, y, h] of [[82, 9, 7], [92, -18, 5]] as const) {
-    rod(hull, k.metal, V(x, y, 14.2), V(x, y, 15 + h), 0.12, 6);
-    box(hull, k.dark, 0.5, 0.5, 0.5, x, y, 15 + h, 0.05);
+  for (const [x, y, h] of [[82, 5, 7], [92, -14, 5]] as const) {
+    rod(hull, k.metal, V(x, y, roofZ(x, y) - 0.3), V(x, y, roofZ(x, y) + h), 0.12, 6);
+    box(hull, k.dark, 0.5, 0.5, 0.5, x, y, roofZ(x, y) + h, 0.05);
   }
   for (const s of [1, -1]) {
-    handrail(hull, k.rail, V(80, s * 20, 14.2), V(100, s * 20, 14.2), V(0, 0, 1), 0.7);
-    box(hull, k.dark, 0.5, 0.5, 0.5, 106, s * 31.9, 6, 0.05);
-    add(hull, new THREE.SphereGeometry(0.3, 8, 6), s > 0 ? k.red : k.green, 106, s * 32.3, 6);
+    handrail(hull, k.rail, V(80, s * 12.5, roofZ(80, 12.5)), V(100, s * 12.5, roofZ(100, 12.5)), V(0, 0, 1), 0.7);
+    const ry = cheekY(106, 6);
+    box(hull, k.dark, 0.5, 0.5, 0.5, 106, s * (ry + 0.1), 6, 0.05);
+    add(hull, new THREE.SphereGeometry(0.3, 8, 6), s > 0 ? k.red : k.green, 106, s * (ry + 0.5), 6);
   }
 
   // ---- the docking boom: a lattice out over the visor to the collar, the port face at x 138.
   const B = W.boom;
-  box(hull, k.dark, 6, 5, 2.5, B.x0, 0, 15.6, 0.2); // its foot on the roof
+  box(hull, k.dark, 6, 5, B.z - roofZ(B.x0, 0) + 0.8, B.x0, 0, (B.z + roofZ(B.x0, 0) - 0.8) / 2, 0.2); // its foot on the roof
   lattice(hull, k.truss, V(B.x0, 0, B.z), V(B.x1 - 4, 0, B.z), 2, 2.4);
   const col = new THREE.Group();
   col.position.set(0, 0, B.z);
@@ -393,28 +476,25 @@ function buildNear(): THREE.Group {
 
   // ---- thruster quads at the head's four corners, and four round the drive.
   for (const s of [1, -1]) {
-    box(hull, k.metal, 1.6, 1.6, 1.6, 100, s * 32.4, 8, 0.1);
-    quad(hull, k, 100, s * 33.4, 8, s, 0);
-    box(hull, k.metal, 1.6, 1.6, 1.6, 81, s * 31.6, -7, 0.1);
-    quad(hull, k, 81, s * 32.6, -7, s, 0);
+    for (const [x, z] of [[100, 8], [81, -7]] as const) {
+      const y = cheekY(x, z);
+      box(hull, k.metal, 2.4, 1.6 + 0.4, 1.6, x, s * (y + 0.2), z, 0.1);
+      quad(hull, k, x, s * (y + 1.2), z, s, 0);
+    }
   }
 
-  // ---- throat and crushers (x 40-70): an armoured housing narrowing aft, roll-crusher drums along its belly, motors at their ends.
+  // ---- throat and crushers (x 40-70, inside the head's tapering body): roll-crusher drums along its belly, motors at their ends.
   const T = W.throat;
-  add(hull, loft([
-    { x: T.x0, p: [[17, -9], [17, 7], [13, 10], [-13, 10], [-17, 7], [-17, -9], [-13, -11], [13, -11]] },
-    { x: T.x1, p: [[25, -10], [25, 8], [20, 12], [-20, 12], [-25, 8], [-25, -10], [-20, -13], [20, -13]] },
-  ]), k.armour);
   for (const x of [50, 61]) {
     const drum = new THREE.Group();
-    drum.position.set(x, 0, -12.5);
+    drum.position.set(x, 0, headBot(x) - 0.6);
     drum.rotation.z = Math.PI / 2; // lathe's +x along y
-    lathe(drum, k.metal, [[-17, 0], [-17, 3.2], [17, 3.2], [17, 0]], 24);
-    for (const yy of [-12, -4, 4, 12]) lathe(drum, k.dark, [[yy - 0.4, 3.2], [yy - 0.4, 3.45], [yy + 0.4, 3.45], [yy + 0.4, 3.2]], 24);
+    lathe(drum, k.metal, [[-15, 0], [-15, 3.2], [15, 3.2], [15, 0]], 24);
+    for (const yy of [-10, -3.5, 3.5, 10]) lathe(drum, k.dark, [[yy - 0.4, 3.2], [yy - 0.4, 3.45], [yy + 0.4, 3.45], [yy + 0.4, 3.2]], 24);
     hull.add(drum);
-    for (const s of [1, -1]) box(hull, k.dark, 4, 3, 4.5, x, s * 18.8, -12.5, 0.2); // motor and gearbox
+    for (const s of [1, -1]) box(hull, k.dark, 4, 3, 4.5, x, s * 16.8, headBot(x) - 0.6, 0.2); // motor and gearbox
   }
-  for (const s of [1, -1]) for (const x of [44, 54, 64]) box(hull, k.dark, 3, 0.4, 5, x, s * (17 + (x - 40) * 0.27), 0, 0.05); // access panels
+  for (const s of [1, -1]) for (const x of [46, 56, 66]) box(hull, k.dark, 3, 0.4, 5, x, s * (cheekY(x, 0) + 0.1), 0, 0.05); // access panels
 
   // ---- melt plant (x 15-40): heat exchangers and settling vessels round the spine, pipework, rails.
   const P = W.plant;
@@ -455,19 +535,21 @@ function buildNear(): THREE.Group {
     }
   }
   const cx0 = Wt.x1 - Wt.pairs * Wt.len;
-  for (const [y, z] of [[19.5, 9], [-19.5, 9], [-19.5, -9], [19.5, -9]] as const) lattice(hull, k.truss, V(cx0, y, z), V(Wt.x1, y, z), 1.6, 3.2);
+  // An open cage: a light longeron at each corner, a ring frame of single tubes between the pairs, one diagonal brace a face.
+  const CY = 19.5, CZ = 9;
+  for (const [y, z] of [[CY, CZ], [-CY, CZ], [-CY, -CZ], [CY, -CZ]] as const) rod(hull, k.truss, V(cx0, y, z), V(Wt.x1, y, z), 0.35, 8);
   for (let i = 0; i <= Wt.pairs; i++) {
     const x = Wt.x1 - i * Wt.len;
-    for (const [a, b] of [[[19.5, 9], [-19.5, 9]], [[-19.5, 9], [-19.5, -9]], [[-19.5, -9], [19.5, -9]], [[19.5, -9], [19.5, 9]]] as const) {
-      lattice(hull, k.truss, V(x, a[0], a[1]), V(x, b[0], b[1]), 1.0, 3);
-    }
+    const C4: [number, number][] = [[CY, CZ], [-CY, CZ], [-CY, -CZ], [CY, -CZ]];
+    for (let c = 0; c < 4; c++) rod(hull, k.truss, V(x, ...C4[c]), V(x, ...C4[(c + 1) % 4]), 0.25, 6);
+    if (i < Wt.pairs) for (const [a, b] of [[0, 1], [2, 3]] as const) rod(hull, k.truss, V(x, ...C4[a]), V(x - Wt.len, ...C4[b]), 0.14, 5); // top and bottom diagonals
   }
-  // Decks over and under the spine between the tanks (pipe galleries; bumper plates against ice crossing the ring plane).
-  for (const z of [9.2, -9.2]) {
-    box(hull, k.metal, Wt.x1 - cx0, 16, 0.4, (cx0 + Wt.x1) / 2, 0, z, 0.05);
-    for (let x = cx0 + 3; x < Wt.x1; x += 6) box(hull, k.dark, 0.3, 16.2, 0.5, x, 0, z, 0.03); // deck seams over its frames
+  // Catwalks over and under the spine between the tanks (pipe galleries), rails along them.
+  for (const z of [6, -6]) {
+    box(hull, k.metal, Wt.x1 - cx0, 4, 0.3, (cx0 + Wt.x1) / 2, 0, z, 0.05);
+    for (let x = cx0 + 4; x < Wt.x1; x += 8) rod(hull, k.truss, V(x, 0, z), V(x, 0, Math.sign(z) * S), 0.15, 5); // its posts to the spine
   }
-  for (const s of [1, -1]) handrail(hull, k.rail, V(cx0 + 2, s * 7.6, 9.4), V(Wt.x1 - 2, s * 7.6, 9.4), V(0, 0, 1), 0.8);
+  for (const s of [1, -1]) handrail(hull, k.rail, V(cx0 + 2, s * 1.9, 6.15), V(Wt.x1 - 2, s * 1.9, 6.15), V(0, 0, 1), 0.8);
 
   // ---- crew module (x -75 to -60): white pressure hull on the spine, windows, hatch, dome and antennas.
   const C = W.crew;
@@ -548,36 +630,37 @@ function buildNear(): THREE.Group {
 
   // ---- the visor: the upper jaw's front, hinged at its top, the floodlights under its lip.
   const vis = hinged('visor', V(W.visor.x, 0, W.visor.z));
-  add(vis.inner, loft([
-    { x: W.visor.x, p: upperSection(31.5, 13.5) },
-    { x: 123, p: upperSection(31, 10.5, 5) },
-    { x: W.bow, p: upperSection(30, 6.5, 3.6) },
-  ]), k.armour);
-  box(vis.inner, k.dark, W.bow - W.visor.x - 1, 2 * MW - 0.6, 0.4, (W.bow + W.visor.x) / 2 - 0.5, 0, L - 0.2, 0.05); // its underside over the mouth
-  for (const y of [-24, -15, -5, 5, 15, 24]) {
-    box(vis.inner, k.dark, 1.4, 2.6, 0.8, W.bow - 2.2, y, L - 0.8, 0.08);
-    const lamp = add(vis.inner, new THREE.PlaneGeometry(1.0, 2.2), k.lamp, W.bow - 2.2, y, L - 1.22);
+  add(vis.inner, loft(stations(W.visor.x, W.bow, 3, [127.5, 129.2]).map((x) => ({ x, p: upperSec(x, NS) }))), k.armour);
+  box(vis.inner, k.dark, W.bow - W.visor.x - 2, 2 * channelHalf(124) - 0.6, 0.4, (W.bow + W.visor.x) / 2 - 1, 0, L - 0.2, 0.05); // its underside over the mouth
+  for (const y of [-20, -12, -4, 4, 12, 20]) {
+    box(vis.inner, k.dark, 1.4, 2.6, 0.8, 125.5, y, L - 0.8, 0.08);
+    const lamp = add(vis.inner, new THREE.PlaneGeometry(1.0, 2.2), k.lamp, 125.5, y, L - 1.22);
     lamp.rotation.x = Math.PI;
   }
-  box(vis.inner, k.armour, 8, 6, 0.6, 118, 12, 12.0, 0.2);
-  box(vis.inner, k.armour, 8, 6, 0.6, 118, -12, 12.0, 0.2);
+  for (const [x, y] of [[117, 10], [117, -10], [122, 0]] as const) {
+    const pl = box(vis.inner, k.armour, 7, 6, 0.6, x, y, roofZ(x, y) + 0.05, 0.2);
+    pl.rotation.y = Math.atan2(roofZ(x - 0.5, y) - roofZ(x + 0.5, y), 1); // on the visor's slope
+  }
   bake(vis.inner, 1);
   root.add(vis.outer);
 
   // ---- the lower jaw: a deep U of armour hinged at its back, the conveyor floor inside, the lip wall at its front.
   const jaw = hinged('jaw', V(J.x, 0, J.z));
-  add(jaw.inner, loft([
-    { x: J.x, p: uSection(32, -15, J.floor) },
-    { x: 116, p: uSection(32, -15, J.floor) },
-    { x: 126, p: uSection(31, -13.5, J.floor, 4) },
-  ]), k.armour);
-  box(jaw.inner, k.armour, 4.5, 2 * MW + 0.2, L - J.floor, 123.6, 0, (L + J.floor) / 2, 0.4); // the lip wall
-  box(jaw.inner, k.dark, 122 - J.x - 2, 2 * MW - 0.6, 0.3, (122 + J.x + 2) / 2, 0, J.floor + 0.15, 0.05); // conveyor floor
-  for (let x = J.x + 5; x < 120; x += 6) box(jaw.inner, k.metal, 0.4, 2 * MW - 0.8, 0.35, x, 0, J.floor + 0.45, 0.05); // its flights
+  add(jaw.inner, loft(stations(J.x, JAW_FRONT, 4).map((x) => ({ x, p: jawSec(x, NS) }))), k.armour);
+  const lipC = channelHalf(JAW_FRONT - 2);
+  box(jaw.inner, k.armour, 4.5, 2 * lipC + 0.2, L - J.floor, JAW_FRONT - 2.25, 0, (L + J.floor) / 2, 0.4); // the lip wall
+  box(jaw.inner, k.dark, JAW_FRONT - 4.5 - J.x, 2 * channelHalf(JAW_FRONT) - 0.4, 0.3, (JAW_FRONT - 4.5 + J.x) / 2, 0, J.floor + 0.15, 0.05); // conveyor floor
+  for (let x = J.x + 5; x < JAW_FRONT - 5; x += 6) box(jaw.inner, k.metal, 0.4, 2 * channelHalf(x) - 0.8, 0.35, x, 0, J.floor + 0.45, 0.05); // its flights
   for (const s of [1, -1]) {
-    box(jaw.inner, k.armour, 14, 0.8, 6, 104, s * 32.2, -9, 0.25); // cheek plates
-    box(jaw.inner, k.dark, 0.5, 0.5, 0.5, 120, s * 32.6, -6, 0.05);
-    add(jaw.inner, new THREE.SphereGeometry(0.3, 8, 6), k.lamp, 120, s * 32.95, -6); // lip lights, white
+    // The channel's inside walls lined dark (wear liners), so the open mouth reads as a dark slot behind the bars.
+    box(jaw.inner, k.dark, 116 - J.x, 0.25, L - J.floor - 0.4, (116 + J.x) / 2, s * (WHALER.mouth.half - 0.13), (L + J.floor) / 2, 0.03);
+    box(jaw.inner, k.dark, 0.8, 0.3, L - J.floor - 1, 118, s * (channelHalf(118) - 0.1), (L + J.floor) / 2, 0.05);
+    const cy = cheekY(104, -8);
+    const pl = box(jaw.inner, k.armour, 16, 0.8, 6, 104, s * (cy + 0.1), -8, 0.25); // cheek plates
+    pl.rotation.x = s * 0.18;
+    const ly = cheekY(120, -4);
+    box(jaw.inner, k.dark, 0.5, 0.5, 0.5, 120, s * (ly + 0.1), -4, 0.05);
+    add(jaw.inner, new THREE.SphereGeometry(0.3, 8, 6), k.lamp, 120, s * (ly + 0.45), -4); // lip lights, white
   }
   bake(jaw.inner, 1);
   root.add(jaw.outer);
@@ -606,18 +689,16 @@ function buildNear(): THREE.Group {
     root.add(grp);
   }
 
-  // ---- radiator wings: each a group turning about its root spar (rotation.x), two panels of dull grey tubes on frames.
+  // ---- radiator wings: each a group turning about its root spar (rotation.x): one thin white panel of fin and coolant
+  // tubes, its supply and return headers along the root and tip, and a few thin stiffeners standing edge-on across it.
   for (const s of [1, -1]) {
     const w = hinged('radiator-wing', V((R.x0 + R.x1) / 2, s * R.y0, 0));
     w.outer.userData.side = s;
-    const mid = (R.y0 + R.y1) / 2;
-    for (const [r0, r1] of [[R.y0 + 0.6, mid - 0.2], [mid + 0.2, R.y1]]) {
-      box(w.inner, k.radiator, R.x1 - R.x0, r1 - r0, 0.12, (R.x0 + R.x1) / 2, s * (r0 + r1) / 2, 0, 0.02);
-      for (const x of [R.x0 - 0.15, R.x1 + 0.15]) rod(w.inner, k.truss, V(x, s * r0, 0), V(x, s * r1, 0), 0.2, 8); // headers
-      for (let x = R.x0 + 6; x < R.x1; x += 6) rod(w.inner, k.truss, V(x, s * r0, 0), V(x, s * r1, 0), 0.06, 4); // ribs
-    }
-    rod(w.inner, k.truss, V(R.x0, s * (R.y1 + 0.12), 0), V(R.x1, s * (R.y1 + 0.12), 0), 0.16, 6); // edge spar
-    rod(w.inner, k.truss, V(R.x0, s * (R.y0 + 0.3), 0), V(R.x1, s * (R.y0 + 0.3), 0), 0.3, 8); // root spar
+    const r0 = R.y0 + 0.7, r1 = R.y1;
+    box(w.inner, k.radiator, R.x1 - R.x0, r1 - r0, 0.08, (R.x0 + R.x1) / 2, (s * (r0 + r1)) / 2, 0, 0.02);
+    for (const x of [R.x0 + 0.5, (R.x0 + R.x1) / 2, R.x1 - 0.5]) box(w.inner, k.metal, 0.06, r1 - r0, 0.5, x, (s * (r0 + r1)) / 2, 0.29, 0.01); // stiffeners, edge-on
+    rod(w.inner, k.metal, V(R.x0, s * (r1 + 0.1), 0), V(R.x1, s * (r1 + 0.1), 0), 0.14, 6); // tip header
+    rod(w.inner, k.metal, V(R.x0, s * (R.y0 + 0.3), 0), V(R.x1, s * (R.y0 + 0.3), 0), 0.3, 8); // root spar and supply header
     bake(w.inner, 1);
     root.add(w.outer);
   }
@@ -637,13 +718,8 @@ export function buildWhalerFar(): THREE.Group {
   const hull = new THREE.Group();
   g.add(hull);
   const S = W.spine.half;
-  add(hull, loft([
-    { x: 70, p: upperSection(28, 12) },
-    { x: 96, p: upperSection(32, 15.5) },
-    { x: W.bow, p: upperSection(30, 6.5, 3.6) },
-  ]), k.armour);
-  add(hull, loft([{ x: 70, p: [[29, -1], [-29, -1], [-29, -12], [29, -12]] }, { x: W.jaw.x, p: [[32, -1], [-32, -1], [-32, -15], [32, -15]] }]), k.armour);
-  add(hull, loft([{ x: W.throat.x0, p: [[17, -11], [17, 10], [-17, 10], [-17, -11]] }, { x: W.throat.x1, p: [[25, -13], [25, 12], [-25, 12], [-25, -13]] }]), k.armour);
+  add(hull, loft([40, 60, 75, W.jaw.x].map((x) => ({ x, p: fullSec(x, 5) }))), k.armour);
+  add(hull, loft([W.jaw.x, 98, 112, 120, 126, 130].map((x) => ({ x, p: upperSec(x, 5) }))), k.armour);
   box(hull, k.white, W.plant.x1 - W.plant.x0, 22, 18, (W.plant.x0 + W.plant.x1) / 2, 0, 0, 0.5);
   box(hull, k.dark, W.spine.x1 - W.spine.x0, 2 * S, 2 * S, (W.spine.x0 + W.spine.x1) / 2, 0, 0, 0.2);
   const Wt = W.water;
@@ -661,14 +737,14 @@ export function buildWhalerFar(): THREE.Group {
   lathe(hull, k.dark, [[W.stern, 6.6], [-119, 1.5], [-119, 0]], 10);
   bake(hull, 1);
   const jaw = hinged('jaw', V(W.jaw.x, 0, W.jaw.z));
-  add(jaw.inner, loft([{ x: W.jaw.x, p: uSection(32, -15, W.jaw.floor) }, { x: 126, p: uSection(31, -13.5, W.jaw.floor, 4) }]), k.armour);
+  add(jaw.inner, loft([W.jaw.x, 112, JAW_FRONT].map((x) => ({ x, p: jawSec(x, 5) }))), k.armour);
   bake(jaw.inner, 1);
   g.add(jaw.outer);
   const R = W.radiators;
   for (const s of [1, -1]) {
     const w = hinged('radiator-wing', V((R.x0 + R.x1) / 2, s * R.y0, 0));
     w.outer.userData.side = s;
-    box(w.inner, k.radiator, R.x1 - R.x0, R.y1 - R.y0, 0.2, (R.x0 + R.x1) / 2, (s * (R.y0 + R.y1)) / 2, 0, 0.05);
+    box(w.inner, k.radiator, R.x1 - R.x0, R.y1 - R.y0, 0.1, (R.x0 + R.x1) / 2, (s * (R.y0 + R.y1)) / 2, 0, 0.03);
     bake(w.inner, 1);
     g.add(w.outer);
   }

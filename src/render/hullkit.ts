@@ -463,23 +463,24 @@ export function ablatorTile(seed = 61, size = 512): Tile {
 }
 
 /**
- * Armour plate, 4 m square (the whaler's head and jaws): heavy plates 2 m by
- * 1.33 m in three staggered rows, each a little proud or sunk and its own
- * shade of grey, joined by bevelled seams 2 cm wide packed with FROST (pale
- * and rough where the dark gap would be). Big bolt heads at each plate's
- * corners and mid-edges; the face scuffed along u and PITTED by small
- * impacts (craters a few mm to 4 cm, dark floors, raised rims of bright
+ * Armour plate, 8 m square (the whaler's head and jaws): heavy plates 4 m by
+ * 2.67 m in three staggered rows, each a little proud or sunk and its own
+ * shade of grey (clearly, so the patchwork of plates reads from a few
+ * hundred metres), joined by bevelled seams 6 cm wide with dark gaps, FROST
+ * packed in along parts of them. Big bolt heads at each plate's corners and
+ * mid-edges; the face scuffed along u, streaked darker by grime, and PITTED
+ * by impacts (craters a few mm to 8 cm, dark floors, raised rims of bright
  * bared metal); the plate edges CHIPPED (A channel: bare metal shows through
  * where wear reaches it).
  */
 export function armourTile(seed = 71, size = 1024): Tile {
-  const M = 4, NX = 2, NY = 3, W = M / NX, H = M / NY;
+  const M = 8, NX = 2, NY = 3, W = M / NX, H = M / NY;
   const t = newTile(size, M);
   const r = rng(seed);
   const n = NX * NY;
   const tone = new Float32Array(n), lift = new Float32Array(n), gloss = new Float32Array(n), tiltU = new Float32Array(n), tiltV = new Float32Array(n);
   for (let k = 0; k < n; k++) {
-    tone[k] = (r() - 0.5) * 0.12;
+    tone[k] = (k % 2 ? 0.1 : -0.1) + (r() - 0.5) * 0.18; // light and dark plates, so the patchwork shows
     lift[k] = (r() - 0.5) * 0.003;
     gloss[k] = (r() - 0.5) * 0.14;
     tiltU[k] = (r() - 0.5) * 0.0015;
@@ -493,9 +494,9 @@ export function armourTile(seed = 71, size = 1024): Tile {
   const mottC = coarseField(size, size, 4, mott);
   // Impact pits, stamped onto the tile (wrapping): radius, depth, and the rim they throw up.
   const pit = new Float32Array(size * size), rimB = new Float32Array(size * size), floor = new Float32Array(size * size);
-  for (let k = 0; k < 260; k++) {
+  for (let k = 0; k < 700; k++) {
     const pu = r() * M, pv = r() * M;
-    const rad = 0.004 + 0.036 * r() ** 3; // mostly small
+    const rad = 0.006 + 0.075 * r() ** 3; // mostly small
     const depth = rad * (0.08 + 0.07 * r());
     const reach = Math.ceil((rad * 1.6) / px);
     const cx = pu / px, cy = pv / px;
@@ -513,7 +514,7 @@ export function armourTile(seed = 71, size = 1024): Tile {
       }
     }
   }
-  const BOLT = 0.022, BOLT_IN = 0.07;
+  const BOLT = 0.04, BOLT_IN = 0.12;
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const u = (x + 0.5) * px, v = (y + 0.5) * px;
@@ -523,9 +524,9 @@ export function armourTile(seed = 71, size = 1024): Tile {
       const k = (j % NY) * NX + (ii % NX);
       const du = uu - ii * W, dv = v - j * H;
       const d = Math.min(du, W - du, dv, H - dv);
-      // Seam: a 4 mm gap with a 10 mm bevel either side, packed with frost.
-      const gap = 1 - sstep(0.004, 0.007, d);
-      const bevel = 1 - sstep(0.007, 0.017, d);
+      // Seam: a 12 mm gap with a 3 cm bevel either side; frost packed into it here and there.
+      const gap = 1 - sstep(0.012, 0.02, d);
+      const bevel = 1 - sstep(0.02, 0.05, d);
       // Bolt heads: corners and mid-edges, inset.
       let bolt = 0;
       for (const bu of [BOLT_IN, W / 2, W - BOLT_IN]) {
@@ -538,18 +539,18 @@ export function armourTile(seed = 71, size = 1024): Tile {
       const gr = grain(u / M, v / M), sc = scuff(u / M, v / M), m = mottC[i];
       let ht = lift[k] + tiltU[k] * (du / W - 0.5) + tiltV[k] * (dv / H - 0.5);
       ht += (m - 0.5) * 0.0015 + (gr - 0.5) * 0.00025 + pit[i];
-      ht -= bevel * 0.002 * (1 - d / 0.017) + gap * 0.002;
+      ht -= bevel * 0.003 * (1 - d / 0.05) + gap * 0.003;
       ht += bolt * 0.004;
       // Chips: near a plate's edge, where the noise says so (not in the frosty gap).
-      const chip = (1 - sstep(0.012, 0.06, d)) * (chipF(u / M, v / M) > 0.62 ? 1 : 0) * (1 - gap);
+      const chip = (1 - sstep(0.025, 0.12, d)) * (chipF(u / M, v / M) > 0.6 ? 1 : 0) * (1 - gap);
       ht -= chip * 0.0012;
       t.height[i] = ht;
-      const frost = gap * (0.75 + 0.25 * gr);
-      const shade = tone[k] + (m - 0.5) * 0.22 + (sc - 0.5) * 0.16 + (gr - 0.5) * 0.06;
-      t.mask[i * 4] = sat(0.5 * (1 + shade - bevel * (1 - gap) * 0.12 - floor[i] * 0.35 + rimB[i] * 0.08 - bolt * 0.04) * (1 - frost) + frost * 0.82);
+      const frost = gap * (mott(v / M, u / M) > 0.55 ? 0.8 + 0.2 * gr : 0);
+      const shade = tone[k] + (m - 0.5) * 0.3 + (sc - 0.5) * 0.22 + (gr - 0.5) * 0.06;
+      t.mask[i * 4] = sat(0.5 * (1 + shade - bevel * (1 - gap) * 0.25 - gap * 0.55 - floor[i] * 0.4 + rimB[i] * 0.12 - bolt * 0.04) * (1 - frost) + frost * 0.82);
       t.mask[i * 4 + 1] = sat(0.5 + gloss[k] + (sc - 0.5) * 0.25 + frost * 0.35 + floor[i] * 0.1 - rimB[i] * 0.12);
       t.mask[i * 4 + 2] = sat(1 - bevel * (1 - gap) * 0.35 - floor[i] * 0.3);
-      t.mask[i * 4 + 3] = sat(Math.max(chip * 1.3, rimB[i] * 0.9, bolt * 0.55, (1 - sstep(0.012, 0.03, d)) * (1 - gap) * 0.55) * (0.55 + 0.7 * gr) - 0.12);
+      t.mask[i * 4 + 3] = sat(Math.max(chip * 1.3, rimB[i] * 0.9, bolt * 0.55, (1 - sstep(0.025, 0.06, d)) * (1 - gap) * 0.55) * (0.55 + 0.7 * gr) - 0.12);
     }
   }
   return t;
