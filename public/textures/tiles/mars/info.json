@@ -1,8 +1,8 @@
 {
  "name": "mars",
- "source": "mars.jpg",
- "width": 8192,
- "height": 4096,
+ "source": "Mars_Viking_MDIM21_ClrMosaic_global_232m.tif with mars.jpg colour (build-big.mjs)",
+ "width": 32768,
+ "height": 16384,
  "tile": 1024,
  "pad": 4,
  "base": {
@@ -16,6 +16,18 @@
    "h": 4096,
    "nx": 8,
    "ny": 4
+  },
+  {
+   "w": 16384,
+   "h": 8192,
+   "nx": 16,
+   "ny": 8
+  },
+  {
+   "w": 32768,
+   "h": 16384,
+   "nx": 32,
+   "ny": 16
   }
  ]
 }

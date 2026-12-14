@@ -1,8 +1,8 @@
 {
  "name": "moon",
- "source": "moon_16k.jpg",
- "width": 16384,
- "height": 8192,
+ "source": "moon_16k.jpg (level 3 with LROC WAC detail, build-big.mjs)",
+ "width": 32768,
+ "height": 16384,
  "tile": 1024,
  "pad": 4,
  "base": {
@@ -22,6 +22,12 @@
    "h": 8192,
    "nx": 16,
    "ny": 8
+  },
+  {
+   "w": 32768,
+   "h": 16384,
+   "nx": 32,
+   "ny": 16
   }
  ]
 }
