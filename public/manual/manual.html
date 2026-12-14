@@ -460,13 +460,14 @@ You cannot switch away from a ship while she is under power or an autopilot is f
   <tr><td><b>Lighter</b></td><td>Air lander, for Earth and other worlds with thick air (and airless ones). 40 m cone, 20 t of crew and cargo, ablative heat shield. Too big for the Packet's cradle: station-based, or on a barque's middle cradle.</td><td class="num">120,000</td><td class="num">400 a day</td></tr>
   <tr><td><b>Barque</b></td><td>Exploration mother ship. 180 m of open truss with a spinning habitat ring, 150 t hold, 0.5 g. Cradles for two pinnaces and a lighter. Never lands. Rides an Indiaman's great berth between the stars. Built only at the biggest yards (High Dock, Port Tranquil).</td><td class="num">2,400,000</td><td class="num">-</td></tr>
   <tr><td><b>Privateer</b></td><td>Armed raider. 96 m, 150 t hold, 2.5 g (2.35 g with the hold full), 10,000 km/s. Crew of 40 with berths for 20 more as prize crews. Hardpoints for a spinal coilgun, two laser turrets, four point-defence turrets, six drones and a boarding clamp. Never lands. Built at High Dock and Mars Roads.</td><td class="num">900,000</td><td class="num">-</td></tr>
+  <tr><td><b>Gig</b></td><td>Flying wing for worlds with air: 26 m span, 26 t, two cruise fans that tilt up and four lift fans for vertical landings, wheels for strips and fields. Caloric heats the air through her fans: no rocket, so she never leaves her world. Bought or hired at bases and floating stations where she can fly. See <a href="#gig">Flying a gig</a>.</td><td class="num">60,000</td><td class="num">200 a day</td></tr>
   <tr><td><b>Lugger</b></td><td>Small privateer. 60 m, 60 t hold, 2 g, 8,000 km/s, crew of 15. One turret, one point-defence turret and a boarding clamp. Never lands. Built at High Dock and Mars Roads.</td><td class="num">300,000</td><td class="num">-</td></tr>
 </table></div>
 <p><b>Arms.</b> Weapons are fitted at a yard, in the station panel's ship services, like mining gear: a coilgun, laser turrets, point-defence turrets, drone racks, a boarding clamp and a heat sink.
 Each goes only into a mount of its own kind, and its mass slows the ship like cargo. An empty mount shows on the hull. A Packet can take one turret and one clamp (the clamp or the grapple, not both).
 A yard pays half the price back for a fitting it takes off. How to use them: <a href="#weapons">Weapons</a>.</p>
 <ul>
-  <li><b>Buying:</b> docked at a yard, <b>buy</b> in the fleet panel. She waits docked at that station.</li>
+  <li><b>Buying:</b> docked at a yard, <b>buy</b> in the fleet panel. She waits docked at that station. A gig is bought at a base or floating station on a world with air instead (<a href="#gig">Flying a gig</a>).</li>
   <li><b>Selling:</b> a yard pays 70% of the new price, less in proportion to hull damage.</li>
   <li><b>Hiring:</b> pinnaces and lighters can be hired by the day. The yard wants to see three days' hire in your purse. You settle when you hand her back at any yard.</li>
 </ul>
@@ -646,6 +647,28 @@ A 1,000 t boulder from Bennu to Port Tranquil with a Hoy takes about two years a
   <li>Time warp is slowed in the air and stops when you leave it.</li>
 </ul>
 <div class="limits"><p>Heat shields for other ships are not on sale yet. There is no aerobraking option in the autopilot yet; the autopilot keeps out of the air (see <a href="#refusals">the air-safety rule</a>). Re-entry glow costs some frame rate.</p></div>
+
+<h3 id="gig">Flying a gig</h3>
+<p>The <b>gig</b> is a small flying wing for getting about a world with air: from base to base, out to anywhere on the ground, or between a floating station's decks.
+She has no rocket. Her fans heat the air with caloric and push it out, so she flies only where there is air thick enough to hold her up, and never leaves her world.</p>
+<ul>
+  <li><b>Where:</b> land (or dock a lighter) at a base or a floating station on a world where she can fly, open the fleet panel (<kbd>6</kbd>) and <b>buy</b> or <b>hire</b> her there.
+  She is parked at the end of the base's strip, or on a free pad. Then press <b>fly</b> on her row. Station yards do not sell her.
+  Whether a world will do comes from her flight envelope at that world's air: the panel says why not, with the number (on Mars, for example, she would have to land at the speed of sound).</li>
+  <li><b>Strips:</b> every base on a world where she flies has a paved strip laid on its hard standing, long enough for her rolls there with half again to spare (about 1.3 km on Earth, 600-700 m on Titan).</li>
+  <li><b>Rolling take-off:</b> slats out (<kbd>L</kbd> a few times), throttle up (<kbd>Z</kbd> for full). She rolls; steer with <kbd>A</kbd> <kbd>D</kbd> (rudder and nose wheel).
+  A flying wing rotates late: hold the nose up gently with <kbd>S</kbd> once she is fast (about 85 m/s on Earth, much less on Titan). Raise the gear (<kbd>Y</kbd>) once clear, and the slats.</li>
+  <li><b>Flying:</b> <kbd>W</kbd> <kbd>S</kbd> pitch, <kbd>Q</kbd> <kbd>E</kbd> roll, <kbd>A</kbd> <kbd>D</kbd> rudder (she co-ordinates her turns herself); <kbd>I</kbd> <kbd>K</kbd> trim the nose.
+  <kbd>T</kbd> holds her height, speed and heading; once settled she cruises and time can be warped up to x10,000. Hands on, the warp stops at x100.</li>
+  <li><b>Landing on wheels:</b> gear down, slats out, about 1.3 times her stall speed (the HUD shows it), sink gently, nose a little up; once down, throttle closed (<kbd>X</kbd>) and brakes (<kbd>G</kbd>). Stopped, she parks herself.</li>
+  <li><b>Vertical landing:</b> slow below 40 m/s over the ground and press <kbd>2</kbd>: she tilts her nacelles up and hovers on her fans. <kbd>W</kbd> <kbd>S</kbd> <kbd>A</kbd> <kbd>D</kbd> slide the point she hovers over, <kbd>I</kbd> <kbd>K</kbd> raise and lower it; <kbd>2</kbd> again sets her straight down.
+  This is how she lands on a floating station's deck, or anywhere off a strip. Parked, <kbd>U</kbd> lifts her straight up to 30 m; <kbd>H</kbd> then tilts the nacelles forward to fly away.</li>
+  <li><b>The HUD</b> shows her speed through the air, Mach, height over the mean surface and over the ground below (radar), climb rate, heading, angle of attack, throttle and thrust, nacelle tilt, slats, trim, gear and brakes, and <b>STALL</b> when the wing lets go.</li>
+  <li><b>Touchdown rules:</b> on her wheels, gear down, at most 3 m/s down and 3 m/s across, nose between 2&deg; down and about 17&deg; up, wings within 5&deg; of level. Past them she lands hard and is damaged; at twice them she is lost.
+  Water, molten rock and a floating station's world below its decks are never a place to come down. Gear up, she slides in on her belly, badly damaged; a wingtip that digs in at speed cartwheels her.</li>
+  <li><b>Camera:</b> <kbd>C</kbd> puts the view on her and switches the chase view (behind her, following her turns) on and off.</li>
+</ul>
+<div class="limits"><p>No autopilot routes or approaches for the gig yet (only the holds and the hover). Her caloric is burned but not yet charged for. She cannot be repaired away from a station's yard.</p></div>
 
 <!-- ============================================================ 11 -->
 <h2 id="stars">11. Between the stars</h2>
@@ -878,6 +901,22 @@ Full details: <a href="../textures/CREDITS.md">textures/CREDITS.md</a> and <a hr
   <tr><td class="k"><kbd>T</kbd></td><td>at the helm: autopilot, hold this depth, heading and speed; again to stop. Any helm key takes her back</td></tr>
   <tr><td class="k"><kbd>C</kbd></td><td>at the helm: the camera behind her</td></tr>
   <tr><td class="k"><kbd>Shift</kbd></td><td>at the helm: hold for fine planes, rudder, thrusters and pump</td></tr>
+
+  <tr class="grp"><th colspan="2">FLYING A GIG</th></tr>
+  <tr><td class="k"><kbd>W</kbd> <kbd>S</kbd></td><td>gig: nose down / up (elevons); Shift: gently. Hovering: slide the hover point ahead / back</td></tr>
+  <tr><td class="k"><kbd>A</kbd> <kbd>D</kbd></td><td>gig: rudder and nose wheel, left / right. Hovering: slide left / right</td></tr>
+  <tr><td class="k"><kbd>Q</kbd> <kbd>E</kbd></td><td>gig: roll left / right</td></tr>
+  <tr><td class="k"><kbd>=</kbd> <kbd>-</kbd></td><td>gig: throttle up / down a tenth (Shift: a fiftieth); from parked she starts to roll</td></tr>
+  <tr><td class="k"><kbd>Z</kbd> <kbd>X</kbd></td><td>gig: full throttle / throttle closed</td></tr>
+  <tr><td class="k"><kbd>H</kbd> <kbd>N</kbd></td><td>gig: nacelles forward / up, 15 degrees a press (Shift: 5); up, the lift fans hold her</td></tr>
+  <tr><td class="k"><kbd>I</kbd> <kbd>K</kbd></td><td>gig: pitch trim nose up / down. Hovering: hover point up / down 5 m</td></tr>
+  <tr><td class="k"><kbd>J</kbd> <kbd>L</kbd></td><td>gig: slats in / out a notch (out for take-off and landing)</td></tr>
+  <tr><td class="k"><kbd>Y</kbd></td><td>gig: gear up / down (it stays down with weight on the wheels)</td></tr>
+  <tr><td class="k"><kbd>G</kbd></td><td>gig: wheel brakes on / off (stopped, throttle closed: she parks)</td></tr>
+  <tr><td class="k"><kbd>T</kbd></td><td>gig: hold this height, speed and heading (cruise at high warp); again to let go</td></tr>
+  <tr><td class="k"><kbd>2</kbd></td><td>gig: hover here on the fans (below 40 m/s); again: land straight down</td></tr>
+  <tr><td class="k"><kbd>U</kbd></td><td>gig, parked: lift off on her fans to 30 m</td></tr>
+  <tr><td class="k"><kbd>C</kbd></td><td>gig: chase camera behind her on / off</td></tr>
 
   <tr class="grp"><th colspan="2">MINING, GRAPPLE AND ROCKS</th></tr>
   <tr><td class="k"><kbd>4</kbd></td><td>dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away</td></tr>

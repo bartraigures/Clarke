@@ -30,8 +30,9 @@ import { PACKET_LAYOUT, layoutForHull, type PartLayout } from './damage';
 import { WASTE, heatClassOf, type HeatClass } from './heat';
 import { hullFor, type HullSphere } from './hulls';
 import { HULL_CRUSH_BAR } from './giant';
+import { GIG } from './wing';
 
-export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'privateer' | 'lugger' | 'tender';
+export type ClassId = 'packet' | 'hoy' | 'lander' | 'lighter' | 'barque' | 'privateer' | 'lugger' | 'tender' | 'gig';
 
 /** A hull sphere for collisions (sim/hulls.ts): centre in ship axes, m, and radius, m. */
 export type { HullSphere } from './hulls';
@@ -118,6 +119,13 @@ export interface ShipClass {
   price: number;
   /** Hired from a station, credits a day (null: not for hire). */
   hirePerDay: number | null;
+  /**
+   * A winged craft of the air (sim/wing.ts WING_CLASSES, by id): world-bound,
+   * bought or hired only at bases and floats on worlds where she flies (her
+   * flight envelope, never by name), flown by sim/wingflight.ts, never by
+   * the rocket code. Unset for the rocket ships.
+   */
+  wings?: string;
 }
 
 /**
@@ -607,6 +615,27 @@ export const SHIP_CLASSES: Record<ClassId, ShipClass> = {
     builtAblator: (TENDER_ABLATOR_TONNES * 1000) / TENDER_ENTRY.endOn,
     crew: 6,
     price: 1_600_000, hirePerDay: 5_000,
+  },
+  gig: {
+    // docs/wings.md: the flying wing of sim/wing.ts GIG, a world-bound craft of the air. She has no rocket: her
+    // fans heat air with caloric (sim/airbreather.ts). The tank below is a token for the rocket code, which never flies her.
+    id: 'gig', name: 'Gig',
+    blurb: `Flying wing for worlds with air: ${GIG.bref} m span, ${Math.round(GIG.mass / 1000)} t, two cruise fans that tilt up and four lift fans for vertical landings, ` +
+      'wheels for strips and fields. Caloric heats the air through her fans: no rocket, so she never leaves her world. Bought or hired at bases and floating stations where she can fly.',
+    length: 16.3, radius: 16,
+    dryTonnes: GIG.mass / 1000 - 2, holdTonnes: 2, landerWater: 0,
+    tank: { dvCapacity: 1, dvSpent: 0, exhaustVelocity: 1e7 }, accel: 0.001, fixedThrust: false,
+    rcsAccel: 0.01, rcsAngular: 0.01,
+    legs: null, belly: { foot: GIG.gearHeight, span: 4.8 }, noseTip: 6.7,
+    port: { pos: vec3(6.7, 0, 0), axis: vec3(1, 0, 0) },
+    fits: { gear: false, grapple: false }, cradles: [],
+    airRating: 'thin',
+    cradleRefusal: 'A gig is a craft of one world\'s air: no cradle takes her',
+    landRefusal: 'A gig lands on her wheels or her lift fans (keys of the gig), not by the rocket autopilots',
+    crushBar: GIG.crushBar,
+    crew: 2,
+    price: 60_000, hirePerDay: 200,
+    wings: GIG.id,
   },
 };
 

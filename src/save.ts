@@ -73,8 +73,12 @@ import { emptyUnderSave } from './sim/undersea';
  *      and the autopilot plans again from where she is; nodes laid by hand
  *      are kept (the player sees them against the new sky). Landed ships
  *      stand where they stood (body-fixed), orbits are kept as they were.
+ *  13: the gig (src/gigflight.ts, docs/wings.md W4): fleet ships of class
+ *      `gig` (parked, they are ordinary landed ships), and the section
+ *      `wing`: the flown gig's craft while she is under way (null parked;
+ *      sim/wingflight.ts WingSnap). Older saves have no gigs: nothing to add.
  */
-export const SAVE_VERSION = 12;
+export const SAVE_VERSION = 13;
 
 /** Something passing through the home system on an unbound orbit (src/sim/rama.ts). */
 export interface VisitorSnap { id: string; name: string; el: Elements; axis: Vec3 }
@@ -193,6 +197,8 @@ export const MIGRATIONS: Record<number, (s: any) => any> = {
   // Version 11 had the Moon and planets on fixed elements: a course the autopilot planned then aims where they are not
   // now. Its planned burns (and one under way) go; it plans again from where she is. Hand-made nodes are kept.
   11: (s) => ({ ...s, version: 12, ship: s.auto && s.ship && typeof s.ship === 'object' ? { ...s.ship, nodes: [], burn: null } : s.ship }),
+  // Version 12 had no gigs: no winged craft in the fleet, none under way.
+  12: (s) => ({ ...s, version: 13 }),
 };
 
 /** Bring a parsed save up to the present version and check its shape. Throws SaveError. */

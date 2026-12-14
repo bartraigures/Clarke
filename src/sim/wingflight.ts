@@ -28,6 +28,8 @@ import type { BodyDef } from './sol';
 import type { Body } from './system';
 import { GIG, newAeroOut, polarOf, trimFor, wingAero, type AeroIn, type AeroOut, type WingClass } from './wing';
 import { fanThrust, newFanOut, thrustAxis, throttleFor, type FanOut } from './airbreather';
+import { baseOf, deckOf } from './aerostat';
+import { GEAR_SPECS, STOPPED, judgeScrape, judgeWheels, steerAngle, wheelGround, wheelLoads, type Contacts, type GearSpec, type SurfaceHere, type WheelGround, type WingTouch } from './groundroll';
 
 const D = Math.PI / 180;
 
@@ -86,8 +88,22 @@ export interface WingCraft {
   puff: Vec3;
   status: 'flying' | 'down' | 'crashed';
   why: string;
-  /** Where she rests when down (body-fixed axes). */
+  /** Where she rests when down (body-fixed axes of the ground's frame), and her attitude in those axes. */
   rest: Vec3 | null;
+  restQ: Quat | null;
+  /** Gear (stage W3, sim/groundroll.ts): wanted down, and where it is (0 up .. 1 down; the wheels bear only when fully down). */
+  gearDown: boolean;
+  gearPos: number;
+  /** Wheel brakes, 0..1. */
+  brake: number;
+  /** Wheels touching after the last step (0: in the air); seconds since one last touched. */
+  wow: number;
+  airborne: number;
+  /** The last touchdown judged, and the hull lost to touchdowns since she was made (0..1; the game takes it off her hull). */
+  touch: WingTouch | null;
+  damage: number;
+  /** Hull points touching after the last step (bits, in her gear's strike order): a scrape is judged when one first touches. */
+  scrapes: number;
   /** Caloric burned, kg; time flown, s. */
   caloric: number;
   flown: number;
@@ -112,12 +128,36 @@ export interface WingCtx {
   pole: Vec3;
   /** Ground radius under a point (system axes, from the body's centre) at time t; default the mean radius (or a giant's 1 bar level: no ground). */
   ground?: (r: Vec3, t: number) => number;
+  /**
+   * The ground's own turning, system axes: the body's (w), or a floating
+   * station's deck frame's (the body's plus the wind's drift: `body` is then
+   * the deck view, aerostat.ts deckBody). Wheels, rest and the ground's
+   * velocity use it; the air turns with the body (w) and its wind.
+   */
+  gw: Vec3;
+  /** What the wheels stand on under a point (W3); default the ground's radius, rock, rough. */
+  surface?: (r: Vec3, t: number) => SurfaceHere;
 }
 
-export function wingCtx(body: Body, air: Air, t: number, ground?: (r: Vec3, t: number) => number): WingCtx {
+export function wingCtx(body: Body, air: Air, t: number, ground?: (r: Vec3, t: number) => number, surface?: (r: Vec3, t: number) => SurfaceHere): WingCtx {
   const d = body.def;
   const f = bodyFrame(body, t);
-  return { body, mu: d.mu, R: d.radius, oblate: d.polar ? d : undefined, air, w: f.w, pole: f.z, ground };
+  // In a float's deck frame the air still turns with the world itself (its wind on top).
+  const fa = deckOf(body) ? bodyFrame(baseOf(body), t) : f;
+  return { body, mu: d.mu, R: d.radius, oblate: d.polar ? d : undefined, air, w: fa.w, pole: f.z, ground, gw: f.w, surface };
+}
+
+/** Her gear (W3), if her class has wheels. */
+export const gearOf = (c: WingCraft): GearSpec | null => GEAR_SPECS[c.cls.id] ?? null;
+
+/** The ground under a point for the wheels: the context's surface, or its ground's radius over rock. */
+function surfaceAt(ctx: WingCtx, p: Vec3, t: number): SurfaceHere {
+  if (ctx.surface) return ctx.surface(p, t);
+  return { radius: groundRadius(ctx, p, t), footing: 'rock', smooth: false };
+}
+function groundRadius(ctx: WingCtx, p: Vec3, t: number): number {
+  if (ctx.air.bottomless && !ctx.ground) return 0;
+  return ctx.ground ? ctx.ground(p, t) : ctx.oblate ? surfaceRadius(ctx.oblate, p) : ctx.R;
 }
 
 // ---------- small vector helpers ----------
@@ -210,7 +250,10 @@ function thrustNow(ctx: WingCtx, c: WingCraft, out: FanOut): FanOut {
 
 const S0 = new Float64Array(13), K1 = new Float64Array(13), K2 = new Float64Array(13), K3 = new Float64Array(13), K4 = new Float64Array(13), ST = new Float64Array(13);
 const dOut = newAeroOut();
-const rS = vec3(), vS = vec3(), wS = vec3(), fS = vec3();
+const rS = vec3(), vS = vec3(), wS = vec3(), fS = vec3(), whF = vec3(), whM = vec3();
+/** The wheels' ground for the step being taken (null: none bear, or she has no gear down). */
+let WG: WheelGround | null = null;
+let WGEAR: GearSpec | null = null;
 
 /** Derivative of the state s into ds. Thrust (body force and moment) and the puffers' torque are held. */
 function deriv(ctx: WingCtx, c: WingCraft, I: Vec3, tB: Vec3, tM: Vec3, s: Float64Array, ds: Float64Array): void {
@@ -223,6 +266,12 @@ function deriv(ctx: WingCtx, c: WingCraft, I: Vec3, tB: Vec3, tM: Vec3, s: Float
   const F = dOut.F, M = dOut.M;
   fS.x = F.x + tB.x; fS.y = F.y + tB.y; fS.z = F.z + tB.z;
   qrotate(q, fS, fS);
+  // The wheels on the ground (W3): their force (system axes) and moment (body axes).
+  whF.x = whF.y = whF.z = whM.x = whM.y = whM.z = 0;
+  if (WG && WGEAR) {
+    wheelLoads(WGEAR, WG, c.mass, rS, vS, q, wS, whF, whM);
+    fS.x += whF.x; fS.y += whF.y; fS.z += whF.z;
+  }
   const rm = Math.hypot(rS.x, rS.y, rS.z), k = -ctx.mu / (rm * rm * rm), im = 1 / c.mass;
   ds[0] = vS.x; ds[1] = vS.y; ds[2] = vS.z;
   ds[3] = fS.x * im + k * rS.x;
@@ -235,7 +284,7 @@ function deriv(ctx: WingCtx, c: WingCraft, I: Vec3, tB: Vec3, tM: Vec3, s: Float
   ds[8] = 0.5 * (qw * wS.z + qx * wS.y - qy * wS.x);
   ds[9] = -0.5 * (qx * wS.x + qy * wS.y + qz * wS.z);
   // Euler: I w' = M - w x I w
-  const Mx = M.x + tM.x + c.puff.x, My = M.y + tM.y + c.puff.y, Mz = M.z + tM.z + c.puff.z;
+  const Mx = M.x + tM.x + c.puff.x + whM.x, My = M.y + tM.y + c.puff.y + whM.y, Mz = M.z + tM.z + c.puff.z + whM.z;
   const Ix = I.x, Iy = I.y, Iz = I.z;
   ds[10] = (Mx - (wS.y * Iz * wS.z - wS.z * Iy * wS.y)) / Ix;
   ds[11] = (My - (wS.z * Ix * wS.x - wS.x * Iz * wS.z)) / Iy;
@@ -554,6 +603,17 @@ function wingStep(ctx: WingCtx, c: WingCraft, mode: 'free' | 'cruise', dt: numbe
   }
   ctl.tilt = toward(ctl.tilt, clamp(cmd.tilt, 0, e.tiltMax), e.tiltRate, dt);
   ctl.flap = Math.round(clamp(cmd.flap, 0, c.cls.flaps.deg.length - 1));
+  // The gear swings (never up with weight on the wheels); near the ground, the ground under each wheel for this step.
+  const gs = gearOf(c);
+  WGEAR = gs;
+  WG = null;
+  if (gs) {
+    if (!c.gearDown && c.wow > 0) c.gearDown = true;
+    c.gearPos = toward(c.gearPos, c.gearDown ? 1 : 0, 1 / gs.swing, dt);
+    if (mode === 'free' && clearance(ctx, c) - c.cls.gearHeight < 3) {
+      WG = wheelGround(gs, c.gearPos >= 0.999, c.r, c.q, c.t, (p, t) => surfaceAt(ctx, p, t), ctx.gw, steerAngle(gs, cmd.rud, groundSpeed(ctx, c)), c.brake);
+    }
+  }
   // The thrust held over the step.
   const fan = thrustNow(ctx, c, stepFan);
   const rho = airLoads(ctx, c, c.r, c.v, c.q, c.w, ctl, ctlOut);
@@ -575,37 +635,160 @@ function wingStep(ctx: WingCtx, c: WingCraft, mode: 'free' | 'cruise', dt: numbe
   }
 }
 
-/** Touching the ground (stage W3 brings wheels): gentle and slow, she is down; otherwise she crashes. */
-function groundCheck(ctx: WingCtx, c: WingCraft): void {
-  if (c.status !== 'flying') return;
-  const clear = clearance(ctx, c) - c.cls.gearHeight;
-  if (clear > 0) return;
-  const ax = localAxes(ctx, c.r);
-  const vg = airRel(ctx, c.r, c.v, vec3());
-  const vz = dot(c.v, ax.up), across = Math.hypot(dot(vg, ax.east), dot(vg, ax.north));
-  const zb = qrotate(c.q, vec3(0, 0, 1), vec3());
-  const tilt = Math.acos(clamp(dot(zb, ax.up), -1, 1));
-  if (vz > -3 && across < 3 && tilt < 10 * D) {
-    c.status = 'down';
-    c.why = `down at ${(-vz).toFixed(1)} m/s`;
-  } else {
-    c.status = 'crashed';
-    c.why = `struck the ground at ${(-vz).toFixed(1)} m/s down, ${across.toFixed(1)} m/s across, ${(tilt / D).toFixed(0)} deg tilt`;
-  }
-  // Rest on the ground, turning with it.
-  const g = ctx.ground ? ctx.ground(c.r, c.t) : ctx.R;
-  const up = unit(c.r);
-  const rr = vec3(up.x * (g + c.cls.gearHeight), up.y * (g + c.cls.gearHeight), up.z * (g + c.cls.gearHeight));
-  c.rest = inertialToFixed(ctx.body, c.t, rr).r;
+/** Her speed over the ground (across it, not into it), m/s. */
+export function groundSpeed(ctx: WingCtx, c: { r: Vec3; v: Vec3 }): number {
+  const up = unit(c.r), g = ctx.gw;
+  const vx = c.v.x - (g.y * c.r.z - g.z * c.r.y), vy = c.v.y - (g.z * c.r.x - g.x * c.r.z), vz = c.v.z - (g.x * c.r.y - g.y * c.r.x);
+  const n = vx * up.x + vy * up.y + vz * up.z;
+  return Math.hypot(vx - n * up.x, vy - n * up.y, vz - n * up.z);
+}
+
+/** The ground frame's axes as a quaternion (fixed axes into system axes) at time t. */
+function frameQ(ctx: WingCtx, t: number): Quat {
+  const f = bodyFrame(ctx.body, t);
+  return qFromAxes(f.x, f.y, f.z);
+}
+
+/** Hold her where she is now, in the ground's frame (parked or wrecked). */
+function holdHere(ctx: WingCtx, c: WingCraft, r: Vec3 = c.r): void {
+  c.rest = inertialToFixed(ctx.body, c.t, r).r;
+  c.restQ = qmul(conj(frameQ(ctx, c.t)), c.q);
   c.w = vec3();
   c.mode = 'free';
 }
 
-/** Held on the ground (down or wrecked): placed at its spot at time t. */
+/** Wrecked where she is: on the ground under her. */
+function wreck(ctx: WingCtx, c: WingCraft, why: string): void {
+  c.status = 'crashed';
+  c.why = why;
+  c.hold = null;
+  c.hover = null;
+  c.damage = 1;
+  const up = unit(c.r), g = groundRadius(ctx, c.r, c.t) + 1;
+  holdHere(ctx, c, vec3(up.x * g, up.y * g, up.z * g));
+}
+
+const gF = vec3(), gM = vec3();
+const gC: Contacts = { touching: 0, deepest: 0, depth: [], into: [] };
+/**
+ * After each step: the ground (W3). A leg bottomed out is a crash; a hull
+ * point meeting the ground is a scrape (judgeScrape: damage, or a crash if
+ * hard or a wingtip digs in at speed; the belly with the gear up a belly
+ * landing); the first wheel down after a while in the air is judged
+ * (judgeWheels); on all her wheels (or her belly), stopped, throttle
+ * closed, she is parked ('down'). With no gear data (none yet but the
+ * gig has), any touch: gentle and slow down, else a crash.
+ */
+function groundCheck(ctx: WingCtx, c: WingCraft, dt: number): void {
+  if (c.status !== 'flying') return;
+  const gs = gearOf(c);
+  if (!gs) return void plainGroundCheck(ctx, c);
+  if (!WG) {
+    c.wow = 0;
+    c.scrapes = 0;
+    c.airborne += dt;
+    return;
+  }
+  gF.x = gF.y = gF.z = gM.x = gM.y = gM.z = 0;
+  wheelLoads(gs, WG, c.mass, c.r, c.v, c.q, c.w, gF, gM, gC);
+  const touching = gC.touching;
+  // A leg past its travel: on its stops (a blow to the gear), or, struck hard, broken.
+  for (let i = 0; i < WG.pts.length; i++) {
+    const w = WG.pts[i].wheel;
+    if (!w) continue;
+    const bit = 1 << (16 + i);
+    if (gC.depth[i] <= gs.stroke) { c.scrapes &= ~bit; continue; }
+    if (c.scrapes & bit) continue;
+    c.scrapes |= bit;
+    const f = contactFigures(ctx, c), hit = gC.into[i];
+    const td: WingTouch = hit > 4
+      ? { kind: 'crash', damage: 1, reason: `her ${w.name} gear collapsed: struck at ${hit.toFixed(1)} m/s`, sink: f.sink, side: f.side, pitch: f.pitch, bank: f.bank, t: c.t }
+      : { kind: 'hard', damage: Math.min(0.3, 0.05 + 0.05 * hit), reason: `her ${w.name} gear bottomed out at ${hit.toFixed(1)} m/s`, sink: f.sink, side: f.side, pitch: f.pitch, bank: f.bank, t: c.t };
+    c.touch = td;
+    if (td.kind === 'crash') return void wreck(ctx, c, td.reason);
+    c.damage = Math.min(1, c.damage + td.damage);
+  }
+  // Hull points: a scrape when one first meets the ground (one judged at a time: the belly's points are one belly).
+  let scrapes = c.scrapes & ~0xffff, belly = false, judged = false;
+  const bellyBefore = gs.strike.some((k, j) => k.kind === 'belly' && c.scrapes & (1 << j));
+  for (let i = 0; i < WG.pts.length; i++) {
+    const k = WG.pts[i].skid;
+    if (!k) continue;
+    const bit = 1 << gs.strike.indexOf(k);
+    if (gC.depth[i] <= 0) continue;
+    scrapes |= bit;
+    if (k.kind === 'belly') belly = true;
+    if (c.scrapes & bit || judged || (k.kind === 'belly' && bellyBefore)) continue;
+    judged = true;
+    const f = contactFigures(ctx, c);
+    const td = WG.refuse[i] ? judgeWheels(gs, { ...f, footing: WG.footing[i], smooth: WG.smooth[i], refuse: WG.refuse[i] }, c.t)
+      : WG.footing[i] === 'water' || WG.footing[i] === 'sea' || WG.footing[i] === 'lava' ? judgeWheels(gs, { ...f, footing: WG.footing[i], smooth: false }, c.t)
+        : judgeScrape(k, gC.into[i], f.along, c.gearPos >= 0.999, c.t, f);
+    c.touch = td;
+    if (td.kind === 'crash') return void wreck(ctx, c, td.reason);
+    c.damage = Math.min(1, c.damage + td.damage);
+    if (c.damage >= 1) return void wreck(ctx, c, td.reason);
+  }
+  c.scrapes = scrapes;
+  if (touching > 0 && c.wow === 0 && c.airborne > 0.5) {
+    // The first wheel down: judged by her motion now, on what that wheel meets.
+    const f = contactFigures(ctx, c);
+    let k = 0;
+    while (k < WG.pts.length && !(WG.pts[k].wheel && gC.depth[k] > 0)) k++;
+    const td = judgeWheels(gs, { ...f, footing: WG.footing[k], smooth: WG.smooth[k], refuse: WG.refuse[k] }, c.t);
+    c.touch = td;
+    if (td.kind === 'crash') return void wreck(ctx, c, td.reason);
+    c.damage = Math.min(1, c.damage + td.damage);
+  }
+  c.wow = touching;
+  c.airborne = touching || scrapes ? 0 : c.airborne + dt;
+  const all = touching === gs.wheels.length;
+  // Hovering down onto her wheels (the hover's aim at the ground): the fans let go and she settles.
+  if (c.hover && c.hover.to.z <= 0.5 && (all || (touching > 0 && groundSpeed(ctx, c) < 1))) {
+    c.hover = null;
+    c.cmd.throttle = 0;
+    c.puff = vec3();
+  }
+  // Stopped on all her wheels (or her belly) with the throttle closed: parked.
+  if ((all || belly) && !c.hover && c.cmd.throttle < 0.05 && c.ctl.throttle < 0.05 && groundSpeed(ctx, c) < STOPPED && norm(c.w) < 0.02) {
+    c.status = 'down';
+    c.why = all ? 'parked' : 'down on her belly';
+    holdHere(ctx, c);
+  }
+}
+
+/** Her motion against the ground under her: sink, drift across her wheels, speed along, pitch, bank. */
+function contactFigures(ctx: WingCtx, c: WingCraft): { sink: number; side: number; along: number; pitch: number; bank: number } {
+  const ax = localAxes(ctx, c.r), g = ctx.gw;
+  const vr = vec3(c.v.x - (g.y * c.r.z - g.z * c.r.y), c.v.y - (g.z * c.r.x - g.x * c.r.z), c.v.z - (g.x * c.r.y - g.y * c.r.x));
+  const vz = dot(vr, ax.up);
+  const hx = vr.x - vz * ax.up.x, hy = vr.y - vz * ax.up.y, hz = vr.z - vz * ax.up.z;
+  const xb = qrotate(c.q, vec3(1, 0, 0), vec3()), yb = qrotate(c.q, vec3(0, 1, 0), vec3()), zb = qrotate(c.q, vec3(0, 0, 1), vec3());
+  return {
+    sink: Math.max(0, -vz), side: Math.abs(hx * yb.x + hy * yb.y + hz * yb.z), along: Math.hypot(hx, hy, hz),
+    pitch: Math.asin(clamp(dot(xb, ax.up), -1, 1)), bank: Math.atan2(dot(yb, ax.up), dot(zb, ax.up)),
+  };
+}
+
+/** Touching the ground with no gear data: gentle and slow, she is down; otherwise she crashes. */
+function plainGroundCheck(ctx: WingCtx, c: WingCraft): void {
+  const clear = clearance(ctx, c) - c.cls.gearHeight;
+  if (clear > 0) return;
+  const f = contactFigures(ctx, c);
+  if (f.sink < 3 && f.along < 3 && Math.abs(f.bank) < 10 * D && Math.abs(f.pitch) < 10 * D) {
+    c.status = 'down';
+    c.why = `down at ${f.sink.toFixed(1)} m/s`;
+    const up = unit(c.r), g = groundRadius(ctx, c.r, c.t) + c.cls.gearHeight;
+    holdHere(ctx, c, vec3(up.x * g, up.y * g, up.z * g));
+  } else wreck(ctx, c, `struck the ground at ${f.sink.toFixed(1)} m/s down, ${f.along.toFixed(1)} m/s across`);
+}
+
+/** Held on the ground (parked or wrecked): placed at its spot at time t, turning with the ground. */
 function rest(ctx: WingCtx, c: WingCraft, t: number): void {
   if (!c.rest) return;
   const s = fixedToInertial(ctx.body, t, c.rest, vec3());
   c.r = s.r; c.v = s.v;
+  if (c.restQ) c.q = qnormalize(qmul(frameQ(ctx, t), c.restQ));
   c.t = t;
 }
 
@@ -619,6 +802,11 @@ function liftOff(ctx: WingCtx, c: WingCraft): boolean {
   return T * dot(ax, up) > c.mass * (ctx.mu / dot(c.r, c.r));
 }
 
+/** Parked, with her throttle opened (or her fans asked to hover, or her thrust beating her weight): she rolls or lifts. */
+function wakes(ctx: WingCtx, c: WingCraft): boolean {
+  return !!c.hover || (gearOf(c) ? c.cmd.throttle > 0.05 : false) || liftOff(ctx, c);
+}
+
 /**
  * Fly her on to time tEnd in whole grid steps (the last part of a step is
  * left for the next call). At most maxSteps steps (the cap on the work per
@@ -629,18 +817,24 @@ export function advanceWing(ctx: WingCtx, c: WingCraft, tEnd: number, maxSteps =
   let n = 0;
   if (c.status === 'crashed') { rest(ctx, c, tEnd); return 0; }
   if (c.status === 'down') {
-    if (c.hover || liftOff(ctx, c)) {
-      c.status = 'flying'; c.why = ''; c.rest = null;
+    if (wakes(ctx, c)) {
+      c.status = 'flying'; c.why = ''; c.rest = null; c.restQ = null;
       c.t = Math.floor(c.t / WING_STEP.free) * WING_STEP.free;
+      c.w = vec3();
+      // Standing on her wheels: no touchdown to judge.
+      const gs = gearOf(c);
+      c.wow = gs ? gs.wheels.length : 0;
+      c.airborne = 0;
     } else { rest(ctx, c, Math.floor(tEnd / WING_STEP.free) * WING_STEP.free); return 0; }
   }
   while (n < maxSteps && c.status === 'flying') {
     const { mode, h } = chooseStep(ctx, c);
     const end = gridEnd(c.t, h);
     if (end > tEnd + 1e-9) break;
-    wingStep(ctx, c, mode, end - c.t);
+    const dt = end - c.t;
+    wingStep(ctx, c, mode, dt);
     c.t = end; // exact grid time (no rounding drift)
-    groundCheck(ctx, c);
+    groundCheck(ctx, c, dt);
     n++;
   }
   return n;
@@ -699,7 +893,8 @@ export function dropWing(ctx: WingCtx, t: number, o: DropOpts): WingCraft {
   const ctl: WingControls = { elev: 0, ail: 0, rud: 0, throttle: 0, tilt: 0, flap: o.flap ?? 0 };
   const c: WingCraft = {
     cls, mass, t, r: { ...r }, v, q: [0, 0, 0, 1], w: vec3(), ctl, cmd: { ...ctl }, coord: true, mode: 'free',
-    hold: null, hover: null, puff: vec3(), status: 'flying', why: '', rest: null, caloric: 0, flown: 0, hInt: 0,
+    hold: null, hover: null, puff: vec3(), status: 'flying', why: '', rest: null, restQ: null, caloric: 0, flown: 0, hInt: 0,
+    gearDown: o.V <= 0 || o.h < 300, gearPos: o.V <= 0 || o.h < 300 ? 1 : 0, brake: 0, wow: 0, airborne: 10, touch: null, damage: 0, scrapes: 0,
     trim: { alpha: 0.05, elev: 0, bank: 0, throttle: 0.3, ok: true },
     last: { alpha: 0, beta: 0, V: o.V, mach: 0, h: o.h, thrust: 0, nz: 1, stalled: 0, rho: 0 },
   };
@@ -725,6 +920,110 @@ export function dropWing(ctx: WingCtx, t: number, o: DropOpts): WingCraft {
   ctl.throttle = c.cmd.throttle = c.trim.throttle;
   if (o.hold) c.hold = hold;
   return c;
+}
+
+/** Where to park a craft: a ground point (degrees, in the context's ground frame) and her heading (rad clockwise from north). */
+export interface ParkOpts {
+  lat: number;
+  lon: number;
+  heading?: number;
+  mass?: number;
+  cls?: WingClass;
+}
+
+/**
+ * A craft parked on her wheels (W3): standing level on the ground at a
+ * point, the legs sagged under her weight, throttle closed, nacelles
+ * forward, gear down, brakes on. Opening the throttle (or asking a hover)
+ * wakes her (advanceWing).
+ */
+export function parkWing(ctx: WingCtx, t: number, o: ParkOpts): WingCraft {
+  const cls = o.cls ?? GIG;
+  const hd = o.heading ?? 0;
+  const c = dropWing(ctx, t, { lat: o.lat, lon: o.lon, h: 0, V: 0, heading: hd, mass: o.mass, cls });
+  const fr = pointFrame(ctx.body, o.lat, o.lon, 1, t);
+  const up = fr.up;
+  // Looked for from well above (a float's decks stand tens of km over the world's mean radius).
+  const probe = ctx.R + 200e3;
+  const g = groundRadius(ctx, vec3(up.x * probe, up.y * probe, up.z * probe), t);
+  const gs = GEAR_SPECS[cls.id];
+  const sag = gs ? (gs.sag * (ctx.mu / (g * g))) / G0 : 0;
+  const rr = g + cls.gearHeight - sag;
+  c.r = vec3(up.x * rr, up.y * rr, up.z * rr);
+  const gw = ctx.gw;
+  c.v = vec3(gw.y * c.r.z - gw.z * c.r.y, gw.z * c.r.x - gw.x * c.r.z, gw.x * c.r.y - gw.y * c.r.x);
+  const dir = vec3(Math.sin(hd) * fr.east.x + Math.cos(hd) * fr.north.x, Math.sin(hd) * fr.east.y + Math.cos(hd) * fr.north.y, Math.sin(hd) * fr.east.z + Math.cos(hd) * fr.north.z);
+  c.q = qFromAxes(unit(dir), unit(crs(up, dir)), up);
+  c.ctl.throttle = c.cmd.throttle = 0;
+  c.ctl.tilt = c.cmd.tilt = 0;
+  c.gearDown = true;
+  c.gearPos = 1;
+  c.brake = 1;
+  c.wow = gs ? gs.wheels.length : 0;
+  c.airborne = 0;
+  c.status = 'down';
+  c.why = 'parked';
+  holdHere(ctx, c);
+  return c;
+}
+
+/** A craft as saved (plain numbers; her class by id). */
+export interface WingSnap {
+  cls: string;
+  mass: number;
+  t: number;
+  r: Vec3;
+  v: Vec3;
+  q: Quat;
+  w: Vec3;
+  ctl: WingControls;
+  cmd: WingControls;
+  coord: boolean;
+  mode: WingCraft['mode'];
+  hold: WingHold | null;
+  hover: { aim: Aim; to: Vec3; tol: number } | null;
+  status: WingCraft['status'];
+  why: string;
+  rest: Vec3 | null;
+  restQ: Quat | null;
+  gearDown: boolean;
+  gearPos: number;
+  brake: number;
+  wow: number;
+  airborne: number;
+  caloric: number;
+  flown: number;
+  hInt: number;
+  damage: number;
+  trim: WingCraft['trim'];
+}
+
+export function snapWing(c: WingCraft): WingSnap {
+  const j = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T;
+  return {
+    cls: c.cls.id, mass: c.mass, t: c.t, r: { ...c.r }, v: { ...c.v }, q: [...c.q] as Quat, w: { ...c.w }, ctl: { ...c.ctl }, cmd: { ...c.cmd },
+    coord: c.coord, mode: c.mode, hold: c.hold && { ...c.hold }, hover: c.hover && j(c.hover), status: c.status, why: c.why,
+    rest: c.rest && { ...c.rest }, restQ: c.restQ && ([...c.restQ] as Quat), gearDown: c.gearDown, gearPos: c.gearPos, brake: c.brake,
+    wow: c.wow, airborne: c.airborne, caloric: c.caloric, flown: c.flown, hInt: c.hInt, damage: c.damage, trim: { ...c.trim },
+  };
+}
+
+/** A craft from a snapshot (null if it is not one: unknown class, or numbers missing). */
+export function unsnapWing(s: WingSnap, classes: Record<string, WingClass>): WingCraft | null {
+  const cls = classes[s?.cls];
+  const fin = (...xs: number[]) => xs.every(Number.isFinite);
+  if (!cls || !fin(s.mass, s.t, s.r.x, s.r.y, s.r.z, s.v.x, s.v.y, s.v.z, ...s.q, s.w.x, s.w.y, s.w.z)) return null;
+  return {
+    cls, mass: s.mass, t: s.t, r: { ...s.r }, v: { ...s.v }, q: [...s.q] as Quat, w: { ...s.w }, ctl: { ...s.ctl }, cmd: { ...s.cmd },
+    coord: s.coord !== false, mode: s.mode === 'cruise' ? 'cruise' : 'free', hold: s.hold ? { ...s.hold } : null,
+    hover: s.hover ? { aim: { ...s.hover.aim }, to: { ...s.hover.to }, tol: s.hover.tol } : null, puff: vec3(),
+    status: s.status === 'down' || s.status === 'crashed' ? s.status : 'flying', why: s.why ?? '',
+    rest: s.rest ? { ...s.rest } : null, restQ: s.restQ ? ([...s.restQ] as Quat) : null,
+    gearDown: !!s.gearDown, gearPos: Number.isFinite(s.gearPos) ? s.gearPos : 1, brake: Number.isFinite(s.brake) ? s.brake : 0,
+    wow: s.wow ?? 0, airborne: s.airborne ?? 0, touch: null, scrapes: 0, damage: s.damage ?? 0, caloric: s.caloric ?? 0, flown: s.flown ?? 0, hInt: s.hInt ?? 0,
+    trim: s.trim ? { ...s.trim } : { alpha: 0.05, elev: 0, bank: 0, throttle: 0.3, ok: true },
+    last: { alpha: 0, beta: 0, V: 0, mach: 0, h: 0, thrust: 0, nz: 1, stalled: 0, rho: 0 },
+  };
 }
 
 /** Her readout (the HUD's figures, docs/wings.md 4.3). */
@@ -754,6 +1053,12 @@ export interface WingReadout {
   stalled: number;
   caloricG: number;
   hours: number;
+  /** Gear (0 up .. 1 down, and wanted down), brakes 0..1, wheels on the ground, speed over the ground (m/s). */
+  gear: number;
+  gearDown: boolean;
+  brake: number;
+  wow: number;
+  groundSpeed: number;
 }
 
 export function wingReadout(ctx: WingCtx, c: WingCraft): WingReadout {
@@ -772,6 +1077,7 @@ export function wingReadout(ctx: WingCtx, c: WingCraft): WingReadout {
     heading: ((Math.atan2(dot(xb, ax.east), dot(xb, ax.north)) / D) + 360) % 360,
     nz: c.last.nz, throttle: c.ctl.throttle, tilt: c.ctl.tilt / D, flap: c.ctl.flap, thrust: c.last.thrust / 1e3,
     stalled: c.last.stalled, caloricG: c.caloric * 1e3, hours: c.flown / 3600,
+    gear: c.gearPos, gearDown: c.gearDown, brake: c.brake, wow: c.wow, groundSpeed: groundSpeed(ctx, c),
   };
 }
 

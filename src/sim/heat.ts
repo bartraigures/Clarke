@@ -120,6 +120,8 @@ export const HEAT_PANELS: Record<string, { radArea: number; radTemp: number; sun
   lugger: { radArea: 100, radTemp: 1000, sunArea: 60 * 14, waste: WASTE.torch },
   // The tender: torch-class radiators (her torch is the Packet's power); the drive's waste is set per mode (ship.ts retank).
   tender: { radArea: 240, radTemp: 1000, sunArea: 44 * 30, waste: WASTE.torch },
+  // The gig: no rocket; her fans' heat goes out with the air through them (sim/airbreather.ts). Token panels.
+  gig: { radArea: 100, radTemp: 800, sunArea: 64, waste: WASTE.wet },
 };
 
 /** A class's heat figures from her panels and her drive. Unknown classes get the Packet's panels. */
