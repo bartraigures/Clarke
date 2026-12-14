@@ -24,6 +24,27 @@ terms in mean longitude ('l'), radius ('a') and latitude ('b').
    the search. Repeat up to 14 times.
 --holdout=JD fits only the rows before JD and reports the error on the rest
 (how far the fit carries forward). Needs numpy and scipy.
+
+The long fit (what moonfits.ts holds, 2026-12-14), each moon on its own:
+
+    python3 tools/astro/fitmoons.py <data-src/astro> <moon> --long --seed=old.json \
+        --discover=20 --refine=2 --vel=1 [--window=JD1:JD2] > <moon>.json
+    (Hyperion: --discover=40 --refine=3.) Then emit.py <all>.json --old=src/sim/moonfits.ts.
+
+--long      adds horizons-long/mNNN.txt (2000-2050 every 4 days) to the 2-day rows.
+--seed=F    starts each moon from an earlier fit (F: fitmoons.py's JSON; the
+            committed one: tools/astro/seed.py src/sim/moonfits.ts), its terms included.
+--vel=W     fits the velocities too (weight W / mean motion, at most TAU_MAX):
+            they separate a term from the ones the sampling folds it onto.
+--refine=N  N rounds of letting every term's period move (prior: one
+            resolution element), each followed by more discovery.
+--window=JD1:JD2  fits only rows inside; reports the error on the long
+            table's rows outside (the held-out check).
+--discover=N  peaks to place per round (default 14).
+With --long the discovery also takes peaks the 4-day sampling folds onto
+slow-looking periods (a moon's own frequencies land near 30 days for Europa),
+never quicker than 2.5 times the moon's mean motion, and tries up to three
+placements, keeping the lowest order that does nearly as well as the best.
 """
 import json
 import math
@@ -81,7 +102,36 @@ def kepler(M, e):
 NP = 11  # a, k0, h0, q0, p0, lam0, n, periRate, nodeRate, ra, dec; then C, S of each term
 
 
-def series(p, T, terms):
+_BASIS = {}
+
+
+def term_sums(p, T, terms):
+    """The periodic terms summed by kind ('l', 'k', ...) at T. The cos and sin columns are kept for the last few
+    (T, terms) pairs: least squares evaluates the same times over and over."""
+    if not terms:
+        return {}
+    Bc, Bs, masks = basis(T, terms)
+    c = np.asarray(p[NP::2], dtype=float)
+    s_ = np.asarray(p[NP + 1::2], dtype=float)
+    return {w: Bc[:, m] @ c[m] + Bs[:, m] @ s_[m] for w, m in masks.items()}
+
+
+def basis(T, terms):
+    key = (T.ctypes.data, len(T), float(T[0]), float(T[-1]), tuple(terms))
+    b = _BASIS.get(key)
+    if b is not None and not np.array_equal(b[3], T):
+        b = None
+    if b is None:
+        if len(_BASIS) > 12:
+            _BASIS.clear()
+        W = 2 * math.pi * np.outer(T, 1 / np.array([t[1] for t in terms]))
+        kinds = sorted(set(t[0] for t in terms))
+        b = (np.cos(W), np.sin(W), {w: np.array([t[0] == w for t in terms]) for w in kinds}, T.copy())
+        _BASIS[key] = b
+    return b[:3]
+
+
+def series(p, T, terms, off=None):
     """Mean elements at T: e-vector (k, h), inclination vector (q, p) = tan(i/2) (cos node, sin node), lam (rad)."""
     a, k0, h0, q0, p0, lam0, n, wdot, odot = p[:9]
     cw, sw = np.cos(wdot * D * T), np.sin(wdot * D * T)
@@ -91,28 +141,23 @@ def series(p, T, terms):
     q = q0 * co - p0 * so
     pp = q0 * so + p0 * co
     lam = (lam0 + n * T) * D
-    for j, (what, P) in enumerate(terms):
-        C, S = p[NP + 2 * j], p[NP + 2 * j + 1]
-        w = 2 * math.pi * T / P
-        v = C * np.cos(w) + S * np.sin(w)
-        if what == 'l':
-            lam = lam + v * D
-        elif what == 'k':
-            k = k + v
-        elif what == 'h':
-            h = h + v
-        elif what == 'q':
-            q = q + v
-        elif what == 'p':
-            pp = pp + v
-    return k, h, q, pp, lam
+    ts = dict(term_sums(p, T, terms))
+    for w, v in (off or {}).items():
+        ts[w] = ts.get(w, 0.0) + v
+    z = 0.0
+    return k + ts.get('k', z), h + ts.get('h', z), q + ts.get('q', z), pp + ts.get('p', z), lam + ts.get('l', z) * D
 
 
-def model(p, T, terms):
+def model(p, T, terms, off=None):
     """Positions (km) at T: the precessing mean ellipse, then the periodic terms in radius ('a', relative) and
-    latitude ('b': along the orbit's normal, relative to a)."""
+    latitude ('b': along the orbit's normal, relative to a). off: extra values added to the terms' sums (the
+    Jacobian's channels)."""
     a, ra, dec = p[0], p[9], p[10]
-    k, h, q, pp, lam = series(p, T, terms)
+    k, h, q, pp, lam = series(p, T, terms, off)
+    ts = dict(term_sums(p, T, terms))
+    for w in ('a', 'b'):
+        if off and w in off:
+            ts[w] = ts.get(w, 0.0) + off[w]
     e = np.minimum(np.hypot(k, h), 0.99)
     peri = np.arctan2(h, k)
     inc = 2 * np.arctan(np.hypot(q, pp))
@@ -127,16 +172,8 @@ def model(p, T, terms):
     x = (cO * cw - sO * sw * ci) * xp + (-cO * sw - sO * cw * ci) * yp
     y = (sO * cw + cO * sw * ci) * xp + (-sO * sw + cO * cw * ci) * yp
     z = (sw * si) * xp + (cw * si) * yp
-    rad = np.zeros_like(T)
-    lat = np.zeros_like(T)
-    for j, (what, P) in enumerate(terms):
-        if what in ('a', 'b'):
-            w = 2 * math.pi * T / P
-            v = p[NP + 2 * j] * np.cos(w) + p[NP + 2 * j + 1] * np.sin(w)
-            if what == 'a':
-                rad = rad + v
-            else:
-                lat = lat + v
+    rad = ts.get('a', np.zeros_like(T))
+    lat = ts.get('b', np.zeros_like(T))
     x, y, z = x * (1 + rad) + a * lat * sO * si, y * (1 + rad) - a * lat * cO * si, z * (1 + rad) + a * lat * ci
     P = plane_axes(ra, dec)
     return (P @ np.vstack([x, y, z])).T
@@ -226,17 +263,136 @@ TERMS = {
     'hyperion': [('l', 640.0), ('k', 640.0), ('h', 640.0), ('l', 63.8)],
     'titan': [('l', 0.5 * 10759.22)],
 }
-# Moons whose discovered terms made the fit worse on years it had not seen (--holdout): the plain fit is kept.
+# Moons whose discovered terms made the fit worse on years it had not seen (--holdout): the plain fit is kept
+# (seven years of rows only; with --long every moon has its terms discovered).
 NO_DISCOVER = {'nereid', 'pluto'}
 FIXED_POLE = {'himalia', 'nereid', 'mercury', 'venus', 'emb', 'mars', 'jupiter', 'saturn', 'uranus', 'neptune', 'pluto'}
 GM = {'sun': 132712440041.9, 'mars': 42828.37, 'jupiter': 126686534.0, 'saturn': 37931207.0, 'uranus': 5793951.0, 'neptune': 6835100.0, 'pluto': 975.5}
 
 
-def make_resid(terms, T, X, pri, wpri):
+TAU_MAX = 5e4  # s
+HV = 1e-3  # days: the step of the centred difference that gives the model's velocity
+
+
+class Obs:
+    """The rows a fit sees: times T (days from the epoch), positions X (km), velocities V (km/s), and the weight
+    tau (s) that turns a velocity error into km: 1 / the moon's mean motion, so a term at the orbital frequency
+    counts the same in both, but at most TAU_MAX (for the slow outer moons a heavier weight costs position). The velocities pin down terms the sampling folds: a term of 1.77 days and one of
+    15 days look alike every 2 or 4 days, but not in velocity. Tall: the times the model is evaluated at (T, then
+    T - HV and T + HV for the velocities)."""
+
+    def __init__(self, T, X, V, tau):
+        self.T, self.X, self.V, self.tau = T, X, V, tau
+        self.N = len(T)
+        self.Tall = np.concatenate([T, T - HV, T + HV]) if tau > 0 else T
+
+    def rows(self, Y):
+        """Residual rows (km) from the model at Tall (3 columns)."""
+        N = self.N
+        r = (Y[:N] - self.X).ravel()
+        if self.tau <= 0:
+            return r
+        v = (Y[2 * N:] - Y[N:2 * N]) / (2 * HV * 86400)
+        return np.concatenate([r, (self.tau * (v - self.V)).ravel()])
+
+    def jrows(self, J):
+        """The same for a Jacobian of the model at Tall (3 len(Tall) rows)."""
+        N = self.N
+        if self.tau <= 0:
+            return J
+        n = J.shape[1]
+        Jr = J.reshape(3 * N, 3, n)
+        Jv = (Jr[2 * N:] - Jr[N:2 * N]) * (self.tau / (2 * HV * 86400))
+        return np.concatenate([Jr[:N].reshape(3 * N, n), Jv.reshape(3 * N, n)])
+
+
+def make_resid(terms, obs, pri, wpri):
     def resid(q):
-        r = (model(q, T, terms) - X).ravel()
+        r = obs.rows(model(q, obs.Tall, terms))
         return np.concatenate([r, [(q[j] - v) / s * wpri for j, v, s in pri]])
+
+    def jac(q):
+        """Numerical for the elements and pole; through the seven channels the terms add to (each enters as its
+        cos and sin columns times the channel's derivative) for the terms' coefficients."""
+        J = jacobian(q, obs.Tall, terms, pri, wpri)
+        M = 3 * len(obs.Tall)
+        return np.vstack([obs.jrows(J[:M]), J[M:]])
+    resid.jac = jac
     return resid
+
+
+def jacobian(q, T, terms, pri, wpri, extra=0, chans=None):
+    if True:
+        q = np.asarray(q, dtype=float)
+        n = len(q) + extra
+        J = np.zeros((3 * len(T) + len(pri), n))
+        Y0 = model(q, T, terms)
+        for j in range(NP):
+            h = 1e-7 * max(abs(q[j]), 1e-3)
+            qq = q.copy()
+            qq[j] += h
+            J[:3 * len(T), j] = ((model(qq, T, terms) - Y0) / h).ravel()
+        if terms:
+            Bc, Bs, masks = basis(T, terms)
+            for w, m in masks.items():
+                h = {'l': 1e-6, 'a': 1e-8, 'b': 1e-8}.get(w, 1e-7)
+                dY = (model(q, T, terms, {w: h}) - Y0) / h  # per unit of the channel (deg for 'l')
+                if chans is not None:
+                    chans[w] = dY
+                idx = np.nonzero(m)[0]
+                for jj in idx:
+                    J[:3 * len(T), NP + 2 * jj] = (dY * Bc[:, jj][:, None]).ravel()
+                    J[:3 * len(T), NP + 2 * jj + 1] = (dY * Bs[:, jj][:, None]).ravel()
+        for r, (j, v, s) in enumerate(pri):
+            J[3 * len(T) + r, j] = wpri / s
+        return J
+
+
+def refine_periods(p, terms, obs, pri, wpri):
+    """Let every term's period move (terms of one period together), with a weak prior of one resolution element
+    (P^2 / span): periods placed from a short span, or from a neighbour's rates, are sharpened by the long one."""
+    if not terms:
+        return p, terms
+    T = obs.Tall
+    span = obs.T[-1] - obs.T[0]
+    P0 = []
+    for _, P in terms:
+        if P not in P0:
+            P0.append(P)
+    g = np.array([P0.index(P) for _, P in terms])
+    G = len(P0)
+    sig = np.array([P * P / span for P in P0])
+    m = len(p)
+
+    def eff(q):
+        dP = q[m:]
+        return [(w, P + dP[g[j]]) for j, (w, P) in enumerate(terms)]
+
+    def resid(q):
+        te = eff(q)
+        r = obs.rows(model(q[:m], T, te))
+        return np.concatenate([r, [(q[j] - v) / s * wpri for j, v, s in pri], q[m:] / sig * wpri])
+
+    def jac(q):
+        te = eff(q)
+        chans = {}
+        J0 = jacobian(q[:m], T, te, pri, wpri, extra=G, chans=chans)
+        J = np.vstack([J0, np.zeros((G, m + G))])
+        J[3 * len(T) + len(pri) + np.arange(G), m + np.arange(G)] = wpri / sig
+        for j, (w, P) in enumerate(te):
+            C, S = q[NP + 2 * j], q[NP + 2 * j + 1]
+            wt = 2 * math.pi * T / P
+            d = (C * np.sin(wt) - S * np.cos(wt)) * wt / P  # d/dP of C cos + S sin
+            J[:3 * len(T), m + g[j]] += (chans[w] * d[:, None]).ravel()
+        M = 3 * len(T)
+        return np.vstack([obs.jrows(J[:M]), J[M:]])
+
+    q0 = np.concatenate([p, np.zeros(G)])
+    sol = least_squares(resid, q0, jac=jac, x_scale='jac', max_nfev=200)
+    moved = sol.x[m:] / sig
+    print(f"  refine periods: {G} periods, largest move {np.max(np.abs(moved)):.2f} resolution elements, "
+          f"cost {0.5 * np.sum(resid(q0) ** 2):.4g} -> {sol.cost:.4g}", file=sys.stderr)
+    return sol.x[:m], eff(sol.x)
 
 
 # The planets' mean motions round the Sun, deg/day (for the Sun's terms in distant moons).
@@ -273,13 +429,27 @@ def candidates(name, planet, base):
     return out
 
 
-def peak(T, c):
+def peak(T, c, blocked=()):
+    """The strongest period in the residuals c (km) and its amplitude. Coarse search: an FFT of the rows on the
+    main grid (the step most rows keep), zero-padded; then a fine Lomb-Scargle on all rows about the best."""
     from scipy.signal import lombscargle
     step = float(np.median(np.diff(T)))
-    periods = np.exp(np.linspace(np.log(2.01 * step), np.log(3 * (T[-1] - T[0])), 40000))
-    amp = np.sqrt(4 * lombscargle(T, c - c.mean(), 2 * np.pi / periods) / len(T))
-    j = int(np.argmax(amp))
-    return periods[j], amp[j]
+    on = np.abs((T - T[0]) / step - np.round((T - T[0]) / step)) < 1e-6
+    k = np.round((T[on] - T[0]) / step).astype(int)
+    g = np.zeros(k[-1] + 1)
+    g[k] = c[on] - c[on].mean()
+    nfft = 1 << int(math.ceil(math.log2(8 * len(g))))
+    F = np.abs(np.fft.rfft(g, nfft)) * 2 / len(k)
+    f = np.fft.rfftfreq(nfft, step)
+    ok = (f > 1 / (3 * (T[-1] - T[0]))) & (f < 1 / (2.01 * step))
+    for fb in blocked:
+        ok &= np.abs(f - fb) > 0.6 / (T[-1] - T[0])
+    j = int(np.argmax(np.where(ok, F, 0)))
+    df = f[1] - f[0]
+    fine = np.linspace(max(f[j] - 2 * df, 1e-9), f[j] + 2 * df, 200)
+    af = np.sqrt(4 * lombscargle(T, c - c.mean(), 2 * np.pi * fine) / len(T))
+    m = int(np.argmax(af))
+    return 1 / fine[m], af[m]
 
 
 def components(p, T, X, terms):
@@ -301,33 +471,60 @@ def discover(name, planet, p, T, X, terms, resid_for, base):
     SPAN, FS = T[-1] - T[0], 1 / step
     cands = candidates(name, planet, base)
     tried = set()
-    for _ in range(14):
+    blocked = []
+    for _ in range(MAX_DISCOVER):
         comps = components(p, T, X, terms)
-        best = max((peak(T, c) for c in comps), key=lambda pa: pa[1])
+        best = max((peak(T, c, blocked) for c in comps), key=lambda pa: pa[1])
         Pobs, amp = best
         if amp < thr:
             break
         fobs = 1 / Pobs
-        Ptrue = None
         slow = Pobs > 6 * step
         tol = 0.15 / SPAN if slow else 0.4 / SPAN
+        have = [P for _, P in terms]
+        new_p = lambda P: all(abs(P - h) > 1e-7 * h for h in have)
+        # Placements: the lowest-order combinations that land on the peak, directly or folded by the 4-day
+        # sampling (a moon's own orbital frequencies fold onto slow-looking periods: Europa's onto ~31 days), and
+        # for a slow peak the peak itself. The 2-day rows of 2024-2031 tell most of them apart; where they cannot
+        # the lowest order is taken. Nothing quicker than 2.5 times the moon's own mean motion: between samples
+        # such a term would swing the moon about.
+        fmax = 2.5 * base[name]['n'] / 360.0
+        opts = []
         for order, f, combo in cands:
-            if abs((f if slow else alias(f, FS)) - fobs) < tol:
-                Ptrue = 1 / f
+            if f > fmax:
+                continue
+            if (abs(f - fobs) < tol or abs(alias(f, FS) - fobs) < 0.4 / SPAN) and new_p(1 / f):
+                if all(abs(1 / f - o) > 1e-7 * o for o in opts):
+                    opts.append(1 / f)
+            if len(opts) >= 3:
                 break
-        if Ptrue is None and slow:
-            Ptrue = Pobs
-        key = round(Pobs, 1)
-        if Ptrue is None or key in tried:
+        if slow and new_p(Pobs) and all(abs(Pobs - o) > 0.001 * o for o in opts):
+            opts.append(Pobs)
+        if not opts:
             print(f"  {name}: peak {Pobs:.2f} d ({amp:.0f} km) not placed", file=sys.stderr)
-            break
-        tried.add(key)
-        print(f"  {name}: peak {Pobs:.2f} d ({amp:.0f} km) -> term {Ptrue:.4f} d", file=sys.stderr)
-        new = [('l', Ptrue), ('a', Ptrue), ('b', Ptrue)]
-        terms = list(terms) + new
-        q = np.concatenate([p, np.zeros(2 * len(new))])
-        sol = least_squares(resid_for(terms), q, x_scale='jac', max_nfev=4000)
-        p = sol.x
+            blocked.append(fobs)
+            if len(blocked) > 4:
+                break
+            continue
+        c0 = 0.5 * np.sum(resid_for(terms)(p) ** 2)
+        trial = []
+        for Ptrue in opts:
+            new = [('l', Ptrue), ('a', Ptrue), ('b', Ptrue)]
+            tt = list(terms) + new
+            q = np.concatenate([p, np.zeros(2 * len(new))])
+            rf = resid_for(tt)
+            sol = least_squares(rf, q, jac=rf.jac, x_scale='jac', max_nfev=200)
+            trial.append((sol.cost, Ptrue, tt, sol.x))
+        cmin = min(t[0] for t in trial)
+        if c0 - cmin < 1e-3 * c0:
+            print(f"  {name}: peak {Pobs:.2f} d ({amp:.0f} km): no gain", file=sys.stderr)
+            blocked.append(fobs)
+            if len(blocked) > 4:
+                break
+            continue
+        # The lowest-order placement that does nearly as well as the best (the samples may not tell them apart).
+        cost, Ptrue, terms, p = next(t for t in trial if c0 - t[0] >= 0.9 * (c0 - cmin))
+        print(f"  {name}: peak {Pobs:.2f} d ({amp:.0f} km) -> term {Ptrue:.4f} d (of {len(opts)})", file=sys.stderr)
     return p, terms
 
 
@@ -342,11 +539,22 @@ def unwrap_line(T, ang):
 def fit(data_dir, name, terms=None, verbose=False, base=None):
     code, planet, a, e, w, M, i, node, Pd, Paps, Pnode, ra, dec = START[name]
     rows = read(os.path.join(data_dir, 'horizons', f'{code}.txt'))
+    full = rows
+    if LONG and os.path.exists(os.path.join(data_dir, 'horizons-long', f'{code}.txt')):
+        full = read(os.path.join(data_dir, 'horizons-long', f'{code}.txt'))
+        rows = np.concatenate([full, rows[~np.isin(rows[:, 0], full[:, 0])]])
+        rows = rows[np.argsort(rows[:, 0])]
     held = rows[rows[:, 0] >= HOLDOUT] if HOLDOUT else rows[:0]
     if HOLDOUT:
         rows = rows[rows[:, 0] < HOLDOUT]
+    if WINDOW:
+        inside = lambda r: (r[:, 0] >= WINDOW[0]) & (r[:, 0] < WINDOW[1])
+        held = full[~inside(full)]
+        rows = rows[inside(rows)]
     T = rows[:, 0] - EPOCH
     X = rows[:, 1:4]
+    tau = VEL * min(1 / (N_GOOD.get(name, 360.0 / Pd) * D / 86400), TAU_MAX)
+    obs = Obs(T, X, rows[:, 4:7], tau)
     if ra is None:
         ra, dec = POLES[planet]
     terms = TERMS.get(name, []) if terms is None else terms
@@ -381,12 +589,27 @@ def fit(data_dir, name, terms=None, verbose=False, base=None):
     pri += [(9, ra, pole_sig), (10, dec, pole_sig)]
     wpri = math.sqrt(len(T)) * p[0] * 1e-5
 
-    resid = make_resid(terms, T, X, pri, wpri)
+    resid = make_resid(terms, obs, pri, wpri)
 
-    sol = least_squares(resid, p, x_scale='jac', max_nfev=6000)
+    if SEED and name in SEED:
+        # Start from an earlier fit: its elements and its terms (true periods, found where the sampling resolved them).
+        sd = SEED[name]
+        terms = [(t[0], t[1]) for t in sd['terms']]
+        ti = math.tan(sd['i'] * D / 2)
+        p = [sd['a'], sd['e'] * math.cos(sd['peri'] * D), sd['e'] * math.sin(sd['peri'] * D), ti * math.cos(sd['node'] * D),
+             ti * math.sin(sd['node'] * D), sd['lam'], sd['n'], sd['periRate'], sd['nodeRate'], sd['pole'][0], sd['pole'][1]]
+        p += [x for t in sd['terms'] for x in (t[2], t[3])]
+        pri = [(j, v, s) for j, v, s in pri if j < 9] + [(9, sd['pole'][0], pole_sig), (10, sd['pole'][1], pole_sig)]
+        resid = make_resid(terms, obs, pri, wpri)
+    sol = least_squares(resid, p, jac=resid.jac, x_scale="jac", max_nfev=400, xtol=1e-12, ftol=1e-12)
+    print(f"  {name}: lsq nfev {sol.nfev} status {sol.status} cost {sol.cost:.4g} start {0.5*np.sum(resid(np.array(p))**2):.4g}", file=sys.stderr)
     p = sol.x
-    if base is not None and name not in NO_DISCOVER:
-        p, terms = discover(name, planet, p, T, X, terms, resid_for=lambda tt: make_resid(tt, T, X, pri, wpri), base=base)
+    if base is not None and (LONG or name not in NO_DISCOVER):
+        rf = lambda tt: make_resid(tt, obs, pri, wpri)
+        p, terms = discover(name, planet, p, T, X, terms, resid_for=rf, base=base)
+        for _ in range(REFINE):
+            p, terms = refine_periods(p, terms, obs, pri, wpri)
+            p, terms = discover(name, planet, p, T, X, terms, resid_for=rf, base=base)
     d = np.linalg.norm(model(p, T, terms) - X, axis=1)
     a, k0, h0, q0, pp0, lam0, n, wdot, odot, ra, dec = p[:NP]
     out = {
@@ -395,10 +618,20 @@ def fit(data_dir, name, terms=None, verbose=False, base=None):
         'pole': [ra % 360, dec], 'terms': [[t[0], t[1], p[NP + 2 * j], p[NP + 2 * j + 1]] for j, t in enumerate(terms)],
         'rmsKm': float(np.sqrt(np.mean(d * d))), 'maxKm': float(d.max()), 'rows': int(len(T)),
     }
+    def verr(r):
+        t = r[:, 0] - EPOCH
+        v = (model(p, t + HV, terms) - model(p, t - HV, terms)) / (2 * HV * 86400)
+        e = np.linalg.norm(v - r[:, 4:7], axis=1) * 1000
+        return float(np.sqrt(np.mean(e * e))), float(e.max())
+    out['velRmsMs'], out['velMaxMs'] = verr(rows)
     if len(held):
         dh = np.linalg.norm(model(p, held[:, 0] - EPOCH, terms) - held[:, 1:4], axis=1)
         out['heldRmsKm'], out['heldMaxKm'] = float(np.sqrt(np.mean(dh * dh))), float(dh.max())
+        out['heldVelRmsMs'], out['heldVelMaxMs'] = verr(held)
         print(f"{name:10s} held-out rows {len(held)}: rms {out['heldRmsKm']:10.1f} km  max {out['heldMaxKm']:10.1f} km", file=sys.stderr)
+    dw = np.linalg.norm(model(p, full[:, 0] - EPOCH, terms) - full[:, 1:4], axis=1)
+    out['spanRmsKm'], out['spanMaxKm'] = float(np.sqrt(np.mean(dw * dw))), float(dw.max())
+    out['span'] = [float(full[0, 0]), float(full[-1, 0])]
     if verbose:
         diag(name, p, T, X, terms)
     return out
@@ -428,13 +661,31 @@ def diag(name, p, T, X, terms):
 
 
 HOLDOUT = 0.0  # --holdout=JD: fit only to the rows before it, and report the error on the rows after
+WINDOW = None  # --window=JD1:JD2: fit only to the rows within, and report the error on the long table's rows outside
+LONG = False   # --long: horizons-long/mNNN.txt (2000-2050 every 4 days) as well as horizons/ (2024-2031 every 2 days)
+SEED = None    # --seed=moons.json: start each moon from an earlier fit (elements and terms)
+MAX_DISCOVER = 14
+VEL = 0.0      # --vel=W: fit the velocities too, weighted W / the mean motion (0: positions only, as before)
+REFINE = 0     # --refine=N: N rounds of sharpening every term's period, each followed by more discovery
 
 
 def main():
-    global HOLDOUT
+    global HOLDOUT, WINDOW, LONG, SEED, MAX_DISCOVER, REFINE, VEL
     for x in sys.argv[1:]:
         if x.startswith('--holdout='):
             HOLDOUT = float(x.split('=')[1])
+        if x.startswith('--window='):
+            WINDOW = [float(v) for v in x.split('=')[1].split(':')]
+        if x == '--long':
+            LONG = True
+        if x.startswith('--seed='):
+            SEED = json.load(open(x.split('=', 1)[1]))
+        if x.startswith('--vel='):
+            VEL = float(x.split('=')[1])
+        if x.startswith('--refine='):
+            REFINE = int(x.split('=')[1])
+        if x.startswith('--discover='):
+            MAX_DISCOVER = int(x.split('=')[1])
     args = [x for x in sys.argv[1:] if not x.startswith('--')]
     data = args[0]
     names = args[1:] or [nm for nm in START if nm not in PLANETS]
@@ -442,10 +693,10 @@ def main():
         names = PLANETS
     res = {}
     group = PLANETS if any(nm in PLANETS for nm in names) else [nm for nm in START if nm not in PLANETS]
-    base = {nm: fit(data, nm) for nm in group}
+    base = {nm: SEED[nm] for nm in group} if SEED and all(nm in SEED for nm in group) else {nm: fit(data, nm) for nm in group}
     for nm in names:
         res[nm] = fit(data, nm, verbose='--diag' in sys.argv, base=base)
-        print(f"{nm:10s} rms {res[nm]['rmsKm']:10.1f} km  max {res[nm]['maxKm']:10.1f} km", file=sys.stderr)
+        print(f"{nm:10s} rms {res[nm]['rmsKm']:10.1f} km  max {res[nm]['maxKm']:10.1f} km  whole table rms {res[nm]['spanRmsKm']:10.1f} max {res[nm]['spanMaxKm']:10.1f}  velocity rms {res[nm]['velRmsMs']:.2f} max {res[nm]['velMaxMs']:.2f} m/s", file=sys.stderr)
     print(json.dumps(res, indent=1))
 
 

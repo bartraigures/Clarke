@@ -6,6 +6,8 @@
 Every table in astrocheck.ts TABLES: the Moon 48 rows, the planets and the
 Earth-Moon barycentre 12 each, each moon 10, evenly spread over the table
 (with an odd offset, so the rows do not all fall on the fitted grid's phase).
+Then, for each moon with a table in horizons-long/ (2000-2050 every 4 days),
+4 rows from 2000-2010 and 4 from 2040-2050, spread the same way.
 """
 import os
 import sys
@@ -32,7 +34,8 @@ def main():
     d = os.path.join(sys.argv[1], 'horizons')
     print('# JPL Horizons geometric state vectors (NASA/JPL Solar System Dynamics, public domain), sampled by')
     print('# tools/astro/fixture.py from tables fetched 2026-12-13 (Moon, planets: DE441 and the satellite merges;')
-    print('# moons: mar099, jup365, jup347, sat441, ura184, nep098, plu060). Frame: ecliptic and mean equinox of J2000')
+    print('# moons: mar099, jup365, jup347, sat441, ura184, nep098, plu060; 2024-2031, then 2000-2010 and 2040-2050')
+    print('# from the long moon tables fetched 2026-12-14). Frame: ecliptic and mean equinox of J2000')
     print('# (ICRF). Time: JD TDB. Positions km: the target centre minus the centre body\'s (table: moon-geo Moon')
     print('# from the Earth; emb-helio Earth-Moon barycentre from the Sun; pN99-helio planet centre from the Sun;')
     print('# mNNN satellite from its planet\'s centre).')
@@ -44,6 +47,15 @@ def main():
         for k in range(n):
             jd, x, y, z = r[min(len(r) - 1, int(k * step + step * 0.37))]
             print(f'{t},{jd},{x},{y},{z}')
+        lp = os.path.join(sys.argv[1], 'horizons-long', t + '.txt')
+        if t.startswith('m') and os.path.exists(lp):
+            r = rows(lp)
+            for lo, hi in ((2451544.5, 2455197.5), (2466154.5, 2469807.5)):
+                part = [x for x in r if lo <= float(x[0]) < hi]
+                step = len(part) / 4
+                for k in range(4):
+                    jd, x, y, z = part[int(k * step + step * 0.37)]
+                    print(f'{t},{jd},{x},{y},{z}')
 
 
 if __name__ == '__main__':

@@ -202,11 +202,14 @@ export function planeAxes(raDeg: number, decDeg: number): Mat3 {
  * The periodic terms stand in for the resonances (Io-Europa-Ganymede,
  * Mimas-Tethys, Enceladus-Dione, Titan-Hyperion), the neighbours' pulls
  * (the Uranian moons) and the Sun's (Iapetus, Himalia, Nereid). Their
- * periods are the true ones (fitmoons.py places a peak that the 2-day
- * sampling folds onto a slower one at the moon's own frequency
- * combination). Errors against JPL over 2024-2031: astrofixture.test.ts.
- * Outside the fitted years the mean motions and rates carry on; terms of
- * period longer than the span (Mimas's 70.8-year libration) are least sure.
+ * periods are the true ones (fitmoons.py places a peak that the sampling
+ * folds onto a slower one at the moon's own frequency combination, and the
+ * velocities in the fit tell such placements apart). Fitted to 2000-2050
+ * (every 4 days, with 2024-2031 every 2 days); errors against JPL:
+ * astrofixture.test.ts, astrocompare.test.ts. Outside the fitted years the
+ * mean motions and rates carry on, but the terms do not extrapolate well:
+ * fitted to 40 of the 50 years, the 10 left out were tens to hundreds of km
+ * off for most moons, thousands for Iapetus, Hyperion and Nereid.
  */
 export interface SatFit {
   /** Semi-major axis (mean distance), km. */
