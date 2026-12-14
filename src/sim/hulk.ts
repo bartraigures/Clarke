@@ -9,8 +9,10 @@
 import { elementsFromState, stateAt, vec3, type Elements, type Vec3 } from './kepler';
 import type { Body } from './system';
 import type { Quat } from './quat';
-import { layoutForHull, soundParts, type Conditions, type PartLayout } from './damage';
+import { hitAt, layoutForHull, soundParts, type Conditions, type HitReport, type PartLayout } from './damage';
 import { NPC_CLASSES } from './npcclass';
+import { markBlow, type Mark, type MarkHolder } from './hitmarks';
+import { hullFor } from './hulls';
 
 export const HULK_PREFIX = 'hulk:';
 export const isHulkBody = (b: Body | null | undefined): boolean => !!b && b.def.kind === 'ship' && b.def.id.startsWith(HULK_PREFIX);
@@ -24,6 +26,22 @@ export interface Hulk {
   length: number;
   /** Her attitude (ship axes to system axes), fixed as she was left; set by whoever places her. */
   q?: Quat;
+  /** The marks on her hull (sim/hitmarks.ts), her axes; not saved, as she is not. */
+  marks: Mark[];
+}
+
+/** Her marks with what places them (a brig's hull spheres, her layout, her attitude). */
+export const hulkMarks = (h: Hulk): MarkHolder => ({ list: h.marks, hull: hullFor('hulk'), layout: h.layout, q: h.q ?? null });
+
+/**
+ * A blow on her (a ship rammed her, sim/shiphit.ts): `damage` of her hull on
+ * the parts nearest `at` (her axes), and its mark there, on the side facing
+ * `nSys` (her outward normal at the touch, system axes); `energy` J.
+ */
+export function strikeHulk(h: Hulk, at: Vec3, damage: number, nSys: Vec3, energy: number, t: number): HitReport {
+  const rep = hitAt(h.parts, h.layout, at, damage);
+  if (damage > 0) markBlow(hulkMarks(h), at, nSys, energy, rep.hull, t, rep);
+  return rep;
 }
 
 /** Her mass, kg: a brig's dry hull (gutted: no propellant, no cargo). */
@@ -54,7 +72,7 @@ export function makeHulk(n: number, parent: Body, r: Vec3, v: Vec3, t: number, a
     parent, children: [], orbitMu: mu, soi: 0, pos: vec3(), vel: vec3(), relPos: vec3(p.x, p.y, p.z), relVel: vec3(q.x, q.y, q.z),
   };
   placeHulk(body, t);
-  return { id, name: `Hulk ${n}`, body, parts: soundParts(), layout: layoutForHull(brig.length, brig.nose), length: brig.length };
+  return { id, name: `Hulk ${n}`, body, parts: soundParts(), layout: layoutForHull(brig.length, brig.nose), length: brig.length, marks: [] };
 }
 
 /** Her place relative to her parent at t. */

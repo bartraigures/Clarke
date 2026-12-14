@@ -258,7 +258,7 @@ export function contact(ship: Ship, station: Body, only?: Port): Contact {
     ship.v.x += k * n.x; ship.v.y += k * n.y; ship.v.z += k * n.z;
     // A port rammed too hard is damaged like any other part of the hull.
     if (into >= SCRAPE) {
-      ship.hitAt(portOf(ship).pos, (into / WRECK) ** 2);
+      ship.hitAt(portOf(ship).pos, (into / WRECK) ** 2, { n: vec3(-n.x, -n.y, -n.z), energy: 0.5 * ship.airMass * into * into }); // (her mark at her collar)
       if (ship.hull <= 1e-12) ship.wreck(station.def.name);
     }
   }

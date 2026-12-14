@@ -38,6 +38,8 @@ import {
   type Conditions, type HitReport, type PartLayout, type SubId,
 } from './damage';
 import { PACKET_HEAT, coldHeat, heatInputs, stepHeat, sunlightAt, type HeatClass, type HeatState } from './heat';
+import { addMark, blowMark, heatMarks, landingMark, packMarks, repairMarks, toShipAxes, unpackMarks, type Mark, type MarkHolder, type PackedMark } from './hitmarks';
+import { hullFor } from './hulls';
 
 /** A planned burn: a time, and a delta-v in the orbit's own frame, m/s. */
 export interface ManeuverNode {
@@ -395,7 +397,7 @@ export interface ShipSnapshot {
   /** ablKept: skin.abl is the built-in shield's own (saves from before it was tracked lack it: theirs is renewed). */
   air?: { skin: Skin; trim: AirTrim | null; shield: string | null; legsLost: boolean; ablKept?: boolean };
   /** Her parts' conditions and the lives lost (save version 7; absent in older saves: hull spread evenly). */
-  damage?: { parts: Partial<Conditions>; casualties: number };
+  damage?: { parts: Partial<Conditions>; casualties: number; marks?: PackedMark[] };
   /** Her heat store (version 7; absent: cold, radiators out). */
   heat?: HeatState;
   /** A two-tank ship's drive mode and the idle tank's propellant, kg (version 10: the tender; absent: one tank). */
@@ -623,6 +625,12 @@ export class Ship {
   parts: Conditions = soundParts();
   /** Where her parts are, ship axes (her class's: shipclass.ts fitClass). */
   partLayout: PartLayout = PACKET_LAYOUT;
+  /**
+   * The marks her hull carries (src/sim/hitmarks.ts, docs/damage-visuals.md
+   * D0): dents, holes, cuts, panels gone, heat, patches; in her axes, at most
+   * MAX_MARKS. Saved with her parts (version 15).
+   */
+  marks: Mark[] = [];
   /** Crew aboard in service (her class's), and lives lost so far (a running figure; a yard's full repair makes the crew up again). */
   crew = 12;
   casualties = 0;
@@ -1238,12 +1246,14 @@ export class Ship {
     if (td.kind === 'ground') td = { ...td, reason: `down on the floor of ${d.name}` };
     this.touchdown = { ...td, t: this.t, down: fc.down, side: fc.side, tilt: fc.tilt, rate: fc.rate };
     if (td.kind === 'crash') {
+      this.landMark('stern', this.hull, Math.hypot(fc.down, fc.side));
       this.wreck(`the floor of ${d.name}`);
       this.controls.main = 0;
       // The wreck lies where she struck, carried round with it.
       this.habLanded = { pos: toBody(d, p.x, p.y, p.z, this.t), q: attitudeInBody(d, this.q, this.t) };
       return;
     }
+    this.landMark('stern', Math.min(this.hull, td.damage), Math.hypot(fc.down, fc.side));
     this.hull = Math.max(0, this.hull - td.damage);
     // Stand her upright on her legs where her feet touched, keeping her heading.
     const nose = noseOf(this.q);
@@ -1428,6 +1438,7 @@ export class Ship {
     }
     this.touchdown = { ...td, t: this.t, down: cs.down, side: cs.side, tilt: cs.tilt, rate: cs.rate };
     if (td.kind === 'crash') {
+      this.landMark('stern', this.hull, Math.hypot(cs.down, cs.side));
       this.hull = 0;
       this.crashed = true;
       this.free = false;
@@ -1439,6 +1450,7 @@ export class Ship {
       this.version++;
       return;
     }
+    this.landMark('stern', Math.min(this.hull, td.damage), Math.hypot(cs.down, cs.side));
     this.hull = Math.max(0, this.hull - td.damage);
     const at = (td.anchored ? settleSquare : settle)(surf, this.t, this.r, this.q, ground, gear);
     const deck = deckOf(surf);
@@ -1482,6 +1494,7 @@ export class Ship {
     }
     this.touchdown = { ...td, t: this.t, down: -vn, side, tilt: 0, rate: 0 };
     if (td.kind === 'crash') {
+      this.landMark('bow', this.hull, Math.hypot(vn, side));
       this.hull = 0;
       this.crashed = true;
       this.free = false;
@@ -1515,6 +1528,7 @@ export class Ship {
     this.v.x = wr.x + tx * SLIDE + n.x * out;
     this.v.y = wr.y + ty * SLIDE + n.y * out;
     this.v.z = wr.z + tz * SLIDE + n.z * out;
+    this.landMark('stern', Math.min(this.hull, td.damage), -vn);
     this.hull = Math.max(0, this.hull - td.damage);
     this.touchdown = { ...td, t: this.t, down: -vn, side: Math.hypot(tx, ty, tz), tilt: 0, rate: 0 };
     this.controls.main = 0;
@@ -1674,8 +1688,34 @@ export class Ship {
    * `amount` of hull figure: onto the parts nearest it (damage.ts hitAt). The
    * hull falls by exactly `amount`. Lives and cargo lost are counted.
    */
-  hitAt(at: Vec3, amount: number): HitReport {
-    return this.took(hitAt(this.parts, this.partLayout, at, amount));
+  hitAt(at: Vec3, amount: number, blow?: { n: Vec3; energy?: number; shipAxes?: boolean }): HitReport {
+    const rep = this.took(hitAt(this.parts, this.partLayout, at, amount));
+    // Her mark (sim/hitmarks.ts): where it struck, its side `n` (her outward normal there; system axes unless shipAxes).
+    if (blow && amount > 0) {
+      const n = blow.shipAxes ? blow.n : toShipAxes(blow.n, this.q);
+      const energy = blow.energy ?? amount * 0.5 * this.airMass * 36; // collision.ts: hull = E / (1/2 M WRECK^2), WRECK 6 m/s
+      addMark(this.marks, blowMark(this.marksOn().hull, this.partLayout, { centre: at, n, energy, harm: rep.hull, t: this.t, rep }));
+    }
+    return rep;
+  }
+
+  /** Her marks with what places them: her hull spheres, her layout, her attitude. */
+  marksOn(): MarkHolder {
+    return { list: this.marks, hull: this.hullSpheres ?? hullFor('packet'), layout: this.partLayout, q: this.q };
+  }
+
+  /**
+   * A yard's repairs (or any mending) since `before` (her parts then): the
+   * marks on mended parts become patches (hitmarks.ts repairMarks).
+   */
+  repairMarks(before: Conditions): void {
+    repairMarks(this.marks, before, this.parts, this.t);
+  }
+
+  /** A landing that cost hull (hard, or a crash): a dent where she came down (her stern, or her bow set down nose-first). */
+  private landMark(end: 'stern' | 'bow', harm: number, speed: number): void {
+    if (!(harm > 0)) return;
+    landingMark(this.marksOn(), end, 0.5 * this.airMass * speed * speed, harm, this.t, this.marks.length);
   }
 
   /** A blow to one part: it loses `amount` of its condition (damage.ts hitPart). */
@@ -1972,6 +2012,11 @@ export class Ship {
     const s1 = sampleAt(ctx, c.att, c.push, this.r, this.v, airS1);
     if (c.att.trim) this.q = quatOf(s1.nose, s1.z);
     const d = skinStepAll(ctx, this.skin, s0, s1, dt);
+    // Her faces over their limits leave heat marks (sim/hitmarks.ts), each its share of what the hull lost.
+    if (d.heat > 0) {
+      const lost = Math.min(this.hull, d.heat + d.load) * (d.heat / (d.heat + d.load));
+      for (const f of FACES) { const x = d.perFace[f]; if (x) heatMarks(this.marksOn(), f, (lost * x) / d.heat, this.skin.T[f], this.t); }
+    }
     this.hull = Math.max(0, this.hull - d.heat - d.load);
     const hot = Math.max(s1.heat.tail, s1.heat.nose, s1.heat.belly, s1.heat.side);
     this.airPeak.q = Math.max(this.airPeak.q, s1.q);
@@ -2040,6 +2085,7 @@ export class Ship {
       // Torn off at their roots: some hull goes with them (a yard's full repair fits new ones).
       this.legsLost = true;
       this.gear = false;
+      this.landMark('stern', Math.min(this.hull, 0.05), 0); // (a scuff at her stern where they were torn away)
       this.hull = Math.max(0, this.hull - 0.05);
       this.airLosses.push({ what: 'legs', t: this.t });
     }
@@ -2498,7 +2544,7 @@ export class Ship {
         skin: { T: { ...this.skin.T }, Q: { ...this.skin.Q }, abl: this.skin.abl, t: this.skin.t },
         trim: this.airTrim ? { ...this.airTrim } : null, shield: this.shield?.id ?? null, legsLost: this.legsLost, ablKept: true,
       },
-      damage: { parts: { ...this.parts }, casualties: this.casualties },
+      damage: { parts: { ...this.parts }, casualties: this.casualties, ...(this.marks.length ? { marks: packMarks(this.marks) } : {}) },
       heat: { ...this.heat },
       ...(this.dual ? { dual: { mode: this.dual.mode, idleKg: this.dual.idleKg } } : {}),
       ...(this.grappleDeployed > 0 || this.grappleWant ? { grapple: { out: this.grappleDeployed, want: this.grappleWant } } : {}),
@@ -2523,6 +2569,8 @@ export class Ship {
     // Her parts (save version 7); an older save's hull figure spread evenly over them (sound if it was sound).
     this.setParts(s.damage?.parts, s.hull);
     this.casualties = Math.max(0, s.damage?.casualties ?? 0);
+    // Her marks (version 15; older saves: none).
+    this.marks = unpackMarks(s.damage?.marks);
     this.cargoSpill = 0;
     // Her heat store (version 7); older saves: cold, radiators out.
     this.heat = s.heat && Number.isFinite(s.heat.H) ? { H: Math.max(0, s.heat.H), extended: s.heat.extended !== false, t: Number.isFinite(s.heat.t) ? s.heat.t : s.t } : coldHeat(s.t);

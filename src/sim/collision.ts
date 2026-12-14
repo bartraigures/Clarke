@@ -247,7 +247,8 @@ export function collide(ship: Ship, station: Body): Hit | null {
   const speed = into + 0.2 * slide;
   const damage = speed < SCRAPE ? 0 : damageFromEnergy(0.5 * speed * speed, 1); // (speed / WRECK)^2
   // Onto the parts nearest the hull sphere that struck (sim/damage.ts): the hull falls by the same amount as ever.
-  const part = damage > 0 ? ship.hitAt(hit.sphere, damage) : null;
+  // Her mark (sim/hitmarks.ts): on the sphere that struck, on its side toward the station (against the station's outward normal).
+  const part = damage > 0 ? ship.hitAt(hit.sphere, damage, { n: vec3(-n.x, -n.y, -n.z), energy: 0.5 * ship.airMass * speed * speed }) : null;
   const wrecked = ship.hull <= 1e-12;
   if (wrecked) ship.wreck(station.def.name);
   return { speed, damage, wrecked, parts: part?.lost, sphere: hit.sphere };

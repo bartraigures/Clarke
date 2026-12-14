@@ -11,6 +11,9 @@ import { addSites, createEconomy } from './trade';
 import { Traffic, solPorts, type NpcShip } from './traffic';
 import { isNpcBody, npcGoal, npcSegAt, npcStateIn } from './npcmeet';
 import { FLEE_BURN, LooseShips, npcDriveShare, npcLayout } from './npcloose';
+import { hullFor } from './hulls';
+import { packMarks } from './hitmarks';
+import { qrotate } from './quat';
 import { NPC_CLASSES } from './npcclass';
 import { NearField } from './nearfield';
 import { Fight, presentedSize, type CombatTarget, type HeatPort } from './combat';
@@ -150,6 +153,29 @@ describe('a ship fired on', () => {
     expect(l2.parts.drive).toBeCloseTo(0.3, 12);
     expect(l2.parts.sensors).toBeCloseTo(0.5, 12);
     expect(gap(l2.stateAt(t + 900).r, ls.stateAt(t + 900).r)).toBe(0);
+  });
+
+  it('rammed, she carries the mark on her hull, on her side toward the rammer; it comes back from a save (docs/damage-visuals.md D0)', () => {
+    const one = world();
+    const { s, t } = coasting(one.traffic);
+    const seg = npcSegAt(one.traffic, s, t)!;
+    const { r, v } = npcStateIn(seg, t);
+    const hull = hullFor(s.cls);
+    const res = one.loose.ram(s, t, seg.frame, r, v, vec3(0, 1, 0), hull[0].at, 0.1, 40e6);
+    const m = res.ship.marks;
+    expect(m.length).toBe(1);
+    expect(m[0].kind).toBe('dent');
+    // Her outward normal there, in system axes, is toward the rammer (-y): turned back from her axes.
+    const q = res.ship.attitude(t).q;
+    const nSys = qrotate(q, m[0].n, vec3());
+    expect(nSys.y).toBeLessThan(-0.5);
+    expect(m[0].harm).toBeCloseTo(0.1, 9);
+    const snap = JSON.parse(JSON.stringify({ ...one.traffic.snapshot(), loose: one.loose.snapshot() }));
+    const two = world(t);
+    two.loose.load(snap.loose);
+    two.traffic.load(snap, t);
+    const l2 = two.loose.get(two.traffic.byId(s.id)!)!;
+    expect(packMarks(l2.marks)).toEqual(packMarks(m));
   });
 
   it('under fire in the near field: she is promoted, flees with her drive lit, and her parts take the hits', () => {

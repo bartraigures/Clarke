@@ -48,6 +48,7 @@
 // has room (heatAllows('weapon')).
 import { vec3, type Vec3 } from './kepler';
 import { applyShares, nearestParts, SUB_NAMES, WEIGHTS, type Conditions, type HitReport, type PartLayout, type SubId } from './damage';
+import { toShipAxes, weaponMarks, type MarkHolder, type WeaponHit } from './hitmarks';
 import { armById, type Fitted } from './arms';
 
 export const C_LIGHT = 299_792_458;
@@ -269,6 +270,8 @@ export interface CombatTarget {
   onFire?(t: number, from: Vec3, at: Vec3): void;
   /** After every hit. */
   onHit?(t: number, part: SubId, rep: HitReport, by: WeaponKind): void;
+  /** Her marks (sim/hitmarks.ts) at t, if she keeps them: every hit leaves one (a cut, a hole, pits, panels gone). */
+  marks?(t: number): MarkHolder | null;
   /**
    * What has become of her at t (stage P3): 'disabled' (her drive or radiators
    * gone), 'struck' (she has struck her colours: drive cut, port open), or
@@ -286,6 +289,10 @@ export interface Shooter {
   parts?: Conditions;
   layout?: PartLayout;
   size?: number;
+  /** Her marks (sim/hitmarks.ts) at t: a drone that strikes her leaves its pits. */
+  marks?(t: number): MarkHolder | null;
+  /** Her length, m (the parts' spans for marks; 100 if not given). */
+  length?: number;
 }
 
 export interface Slug { id: number; t0: number; t1: number; from: Vec3; vel: Vec3; aim: Vec3; target: string; part: SubId; done: boolean; hit: boolean | null }
@@ -614,11 +621,31 @@ export class Fight {
     // and when each port could have seen it (t + distance / c). sim/law.ts takes it from onFire's caller (main.ts combatIncident).
   }
 
-  private hit(tg: CombatTarget, part: SubId, loss: number, by: WeaponKind, t: number, at: Vec3): HitReport {
+  private hit(tg: CombatTarget, part: SubId, loss: number, by: WeaponKind, t: number, at: Vec3, energy = 0, key = this.k): HitReport {
+    const before = tg.parts[part];
     const rep = strike(tg.parts, part, loss);
+    this.markHit(tg.marks?.(t) ?? null, tg.length, part, before, tg.parts[part], rep.hull, energy, by, t, at, key);
     tg.onHit?.(t, part, rep, by);
     this.flashes.push({ at: vec3(at.x, at.y, at.z), t, what: by });
     return rep;
+  }
+
+  /**
+   * A hit's marks on her (sim/hitmarks.ts): on the side facing the shooter
+   * (her place `at` to the shooter's at t, in her axes), seeded by the fight's
+   * seed and the shot's key, so the same fight leaves the same marks.
+   */
+  private markHit(h: MarkHolder | null, length: number, part: SubId, before: number, after: number, harm: number, energy: number, by: WeaponKind | 'splash', t: number, at: Vec3, key: number, from?: Vec3): void {
+    if (!h || !(harm > 0 || after < before)) return;
+    let face: Vec3 | null = null;
+    if (h.q) {
+      const S = from ?? (this.shooter.state(t, this.sp, this.sv), this.sp);
+      const d = vec3(S.x - at.x, S.y - at.y, S.z - at.z), m = Math.hypot(d.x, d.y, d.z);
+      if (m > 0) face = toShipAxes(vec3(d.x / m, d.y / m, d.z / m), h.q);
+    }
+    const a = ARMOUR[part];
+    const w: WeaponHit = { by, part, before, after, harm, energy, t, face, seed: this.seed, key, cells: a.cells, span: a.size * length };
+    weaponMarks(h, w);
   }
 
   /** One tick at time tk (its start). */
@@ -657,7 +684,7 @@ export class Fight {
           const kill = laserKillTime(part, R, nL);
           if (Number.isFinite(kill)) loss = TICK / kill;
           else if (part === 'sensors' && I > DAZZLE) loss = nL * DAZZLE_RATE * TICK * Math.min(1, I / 1e6);
-          if (loss > 0) this.hit(tg, part, loss, 'laser', tk, nowP);
+          if (loss > 0) this.hit(tg, part, loss, 'laser', tk, nowP, nL * LASER.beam * TICK);
           this.beams.push({ from: S, to: nowP, t: tk, n: nL });
           this.heldRun = 0;
         } else if (on) this.held(tk);
@@ -711,7 +738,7 @@ export class Fight {
         const E = 0.5 * SLUG.mass * vr * vr;
         const sigma = Math.min(t2.size, Math.sqrt(jinkMiss(t2.jink(s.t0), T) ** 2 + (SLUG.dispersion * R) ** 2 + err * err) / 2 + 1);
         const part = landsOn(t2.layout, s.part, sigma, gauss(this.seed, s.id, 13));
-        this.hit(t2, part, E / ARMOUR[part].joules, 'coilgun', s.t1, P);
+        this.hit(t2, part, E / ARMOUR[part].joules, 'coilgun', s.t1, P, E, s.id);
         this.log(s.t1, `Slug hit ${t2.name}: ${part} (${(E / 1e6).toFixed(0)} MJ)`);
       } else this.log(s.t1, `Slug missed ${t2.name} (odds ${(odds * 100).toFixed(odds < 0.1 ? 2 : 0)}%)`);
     }
@@ -793,11 +820,23 @@ export class Fight {
         if (tg) {
           this.stats.droneHits++;
           const part = landsOn(tg.layout, d.part, 3 + miss / 2, gauss(this.seed, d.id, 17));
-          this.hit(tg, part, DRONE.warhead, 'drone', d.tEnd, at);
-          if (part !== 'structure') for (const q of nearestParts(tg.layout, tg.layout[part]).slice(1, 3)) strike(tg.parts, q, DRONE.splash);
+          this.hit(tg, part, DRONE.warhead, 'drone', d.tEnd, at, 0, d.id);
+          if (part !== 'structure') {
+            for (const q of nearestParts(tg.layout, tg.layout[part]).slice(1, 3)) {
+              const was = tg.parts[q];
+              const rep = strike(tg.parts, q, DRONE.splash);
+              this.markHit(tg.marks?.(d.tEnd) ?? null, tg.length, q, was, tg.parts[q], rep.hull, 0, 'splash', d.tEnd, at, d.id);
+            }
+          }
           this.log(d.tEnd, `Drone struck ${tg.name}: ${part}`);
         } else {
-          if (this.shooter.parts) strike(this.shooter.parts, 'radiators', DRONE.warhead);
+          if (this.shooter.parts) {
+            const was = this.shooter.parts.radiators;
+            const rep = strike(this.shooter.parts, 'radiators', DRONE.warhead);
+            // Her own marks: on the side facing the drone as it came (its velocity reversed, from her place).
+            const from = vec3(at.x - d.vel.x, at.y - d.vel.y, at.z - d.vel.z);
+            this.markHit(this.shooter.marks?.(d.tEnd) ?? null, this.shooter.length ?? 100, 'radiators', was, this.shooter.parts.radiators, rep.hull, 0, 'drone', d.tEnd, at, d.id, from);
+          }
           this.flashes.push({ at, t: d.tEnd, what: 'drone' });
           this.log(d.tEnd, 'A drone struck you');
         }

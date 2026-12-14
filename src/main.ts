@@ -79,7 +79,7 @@ import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
 import { climbCheck, collapseHeight, giantReadout, heightOfBar, stillAir } from './sim/giant';
 import { GOODS, REACTION_MAX, addSites, dvSpentAt, sell as tradeSell, type GoodId, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { ARMS, armById, armsOf, armsSoldAt, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
-import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hitAt, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo } from './sim/damage';
+import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo } from './sim/damage';
 import { HEAT_SHOWN, WEAPON_LIMIT, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
 import { setArms } from './render/ships/raiderkit';
 import { buildPacketArms } from './render/ships/packetarms';
@@ -172,7 +172,8 @@ import { Boarding, CLAMP_ON, HAIL_EVERY, boardersFrom, boardingOdds, judgeClampO
 import { cargoAboard, courtRuling, courtValue, crewRefusal, fullComplement, planSail, sailState, type PrizeInfo } from './sim/prize';
 import { ClampPilot, chooseSpot, clampFace, contactNow, intoHer, type ClampMount, type Obstacle, type PilotOpts, type PoseFn } from './sim/clamppilot';
 import type { BoardView } from './ui/combat';
-import { HULK_MASS, HULK_PREFIX, hulkState, knockHulk, makeHulk, placeHulk, type Hulk } from './sim/hulk';
+import { HULK_MASS, HULK_PREFIX, hulkMarks, hulkState, knockHulk, makeHulk, placeHulk, strikeHulk, type Hulk } from './sim/hulk';
+import { MARK_KINDS, glowAt, ringMarks, testMark, weathered, type MarkKind } from './sim/hitmarks';
 // Winged flight (docs/wings.md W0-W2): a test craft for the console, space.wings, before the gig is a class.
 import { createWingTest } from './wingtest';
 import { createGig, spot as gigSpot } from './gigflight';
@@ -5426,13 +5427,39 @@ const damageApi = {
     if (ship.hull <= 1e-12 && !ship.crashed) ship.wreck('broke up from her damage');
     return `${SUB_NAMES[part]} ${Math.round(ship.parts[part] * 100)}%; hull ${(ship.hull * 100).toFixed(1)}% (lost ${(r.hull * 100).toFixed(1)}%)`;
   },
+  /**
+   * Her hull's marks (sim/hitmarks.ts, docs/damage-visuals.md D0), or a hulk's or an NPC's ('hulk:1', 'n12'):
+   * kind, part, where (her axes, m), size, energy, age, glow now, weathering.
+   */
+  marks: (id?: string) => {
+    const hk = id ? hulks.find((x) => x.h.id === id)?.h : null, npc = id && !hk ? npcOf(id) : null;
+    const list = hk ? hk.marks : npc ? loose.get(npc)?.marks ?? [] : ship.marks;
+    const f = (x: number, d = 2) => +x.toFixed(d);
+    return list.map((m) => ({
+      kind: m.kind, part: m.part, at: [f(m.at.x), f(m.at.y), f(m.at.z)], n: [f(m.n.x, 3), f(m.n.y, 3), f(m.n.z, 3)], size: f(m.size), energyMJ: f(m.energy / 1e6, 3),
+      harm: f(m.harm, 5), age: fmtDuration(Math.max(0, state.t - m.t)), glowK: Math.round(glowAt(m, state.t)), ...(m.kind === 'patch' ? { weathered: f(weathered(m, state.t), 3), was: m.was } : {}),
+      ...(m.to ? { to: [f(m.to.x), f(m.to.y), f(m.to.z)] } : {}), ...(m.depth !== undefined ? { depth: f(m.depth, 3) } : {}), ...(m.cell !== undefined ? { cell: m.cell } : {}),
+      ...(m.face ? { face: m.face } : {}), ...((m.hits ?? 1) > 1 ? { hits: m.hits } : {}),
+    }));
+  },
+  /** Test hook: a mark of `kind` on `part` (seeded place), no damage done. */
+  mark: (kind: string, part = 'structure') => {
+    if (!(MARK_KINDS as readonly string[]).includes(kind)) return `No kind ${kind} (${MARK_KINDS.join(', ')})`;
+    if (!isSubId(part)) return `No part ${part} (${SUBSYSTEMS.join(', ')})`;
+    const m = testMark(ship.marksOn(), kind as MarkKind, part, state.t);
+    return `${m.kind} on ${m.part} at ${m.at.x.toFixed(1)}, ${m.at.y.toFixed(1)}, ${m.at.z.toFixed(1)}; ${ship.marks.length} marks`;
+  },
+  /** Test hook: clear her marks. */
+  clearMarks: () => { ship.marks.length = 0; return 'marks cleared'; },
   /** Repair a part (or everything) at the yard she is docked at, paying for it. */
   repair: (part?: string) => {
     const st = ship.docked?.station;
     if (!st) return 'Dock at a station with a yard first';
     if (part === undefined) return tradeUi.repairAll();
     if (!isSubId(part)) return `No part ${part} (${SUBSYSTEMS.join(', ')})`;
+    const before = { ...ship.parts };
     const q = buyPartRepair(econ, st.def.id, state.t, ship.parts, part);
+    ship.repairMarks(before);
     return q.ok ? (q.cost > 0 ? `${SUB_NAMES[part]} repaired for ${fmtCr(q.cost)}; hull ${(ship.hull * 100).toFixed(1)}%` : `${SUB_NAMES[part]} is sound`) : q.reason ?? 'Not possible';
   },
   /** What repairing a part would cost here. */
@@ -5528,7 +5555,7 @@ function ensureFight(): Fight {
   fightKey = key;
   const nC = Object.values(arms).filter((x) => x === 'coilgun').length, nD = Object.values(arms).filter((x) => x === 'drone').length;
   fight = new Fight({
-    t: state.t, seed: (Math.floor(state.t) ^ 0x5eed) >>> 0, shooter: { state: shooterState, heat: weaponHeatPort, arms, parts: ship.parts, layout: ship.partLayout, size: presentedSize(SHIP_CLASSES[fleet.current.cls].length) },
+    t: state.t, seed: (Math.floor(state.t) ^ 0x5eed) >>> 0, shooter: { state: shooterState, heat: weaponHeatPort, arms, parts: ship.parts, layout: ship.partLayout, size: presentedSize(SHIP_CLASSES[fleet.current.cls].length), marks: () => ship.marksOn(), length: SHIP_CLASSES[fleet.current.cls].length },
     gravity: fightGravity, slugs: nC ? Math.max(0, SLUG.magazine - combatAmmo.slugsUsed) : 0, drones: Math.max(0, nD - combatAmmo.dronesUsed),
   });
   if (old) { fight.aim = old.aim; fight.autoMin = old.autoMin; }
@@ -5547,6 +5574,7 @@ function combatTarget(id: string): CombatTarget | null {
       id, name: hk.name, parts: hk.parts, layout: hk.layout, length: hk.length, size: presentedSize(hk.length), pd: 0, jink: () => 0,
       state: (t, p, v) => { hulkState(hk, t, p, v); inParent(hk.body.parent!, p, v, t); },
       onHit: () => undefined,
+      marks: () => hulkMarks(hk),
     };
     f.add(tg);
     return tg;
@@ -5576,6 +5604,7 @@ function combatTarget(id: string): CombatTarget | null {
       inParent(w.frame, p, v, t);
     },
     status: (t) => { const l = loose.get(s); return !l ? null : l.struck(t) ? 'struck' : l.rec.disabled ? 'disabled' : null; },
+    marks: (t) => loose.get(s)?.marksOn(t) ?? null,
     onFire: (t, from, at) => {
       if (loose.get(s)) {
         // Off her timetable already (she refused a hail, or was rammed): the first shot at her is the incident.
@@ -11527,7 +11556,7 @@ function hitMe(c: ShipContact): { blow: ShipBlow; worst: string } | null {
   ship.v.x += blow.dvA.x; ship.v.y += blow.dvA.y; ship.v.z += blow.dvA.z;
   let worst = '';
   if (blow.damageA > 0) {
-    const rep = ship.hitAt(c.atA, blow.damageA);
+    const rep = ship.hitAt(c.atA, blow.damageA, { n: c.n, energy: blow.energyA }); // (her mark: on her side toward the other ship)
     const w = Object.entries(rep.lost).filter(([p]) => p !== 'structure').sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))[0];
     if (w && isSubId(w[0])) worst = `${SUB_NAMES[w[0]].toLowerCase()} ${Math.round(ship.parts[w[0]] * 100)}%`;
     if (ship.hull <= 1e-12) ship.wreck('another ship');
@@ -11565,7 +11594,7 @@ function strikeNpc(s: NpcShip, r: Vec3, v: Vec3, c: ShipContact, blow: ShipBlow)
   if (blow.damageB <= 0) return '';
   const P = ship.parent;
   // Away from her rammer: from the touch towards her.
-  const res = loose.ram(s, ship.t, P, r, v, c.n, c.atB, blow.damageB);
+  const res = loose.ram(s, ship.t, P, r, v, c.n, c.atB, blow.damageB, blow.energyB);
   const tg = fight?.targets.get(s.id);
   if (tg) { tg.parts = res.ship.parts; tg.layout = res.ship.layout; }
   combatIncident(ship.t, s, vec3(ship.r.x + c.point.x, ship.r.y + c.point.y, ship.r.z + c.point.z));
@@ -11598,7 +11627,7 @@ function hitHulk(h: Hulk, c: ShipContact): void {
   hulkState(h, ship.t, r, v);
   knocked(r, v, res.blow.dvB, c);
   knockHulk(h, ship.t, r, v);
-  if (res.blow.damageB > 0) hitAt(h.parts, h.layout, c.atB, res.blow.damageB);
+  if (res.blow.damageB > 0) strikeHulk(h, c.atB, res.blow.damageB, vec3(-c.n.x, -c.n.y, -c.n.z), res.blow.energyB, ship.t);
   hitNote(h.name, res.blow, res.worst, res.blow.damageB > 0 ? `her hull ${Math.round(hullOf(h.parts) * 100)}%` : '');
 }
 function hitFleet(fs: FleetShip, c: ShipContact): void {
@@ -11613,7 +11642,7 @@ function hitFleet(fs: FleetShip, c: ShipContact): void {
     if (!wasFree) s.setFree(false); // back on rails, on her new orbit
   }
   if (res.blow.damageB > 0) {
-    s.hitAt(c.atB, res.blow.damageB);
+    s.hitAt(c.atB, res.blow.damageB, { n: vec3(-c.n.x, -c.n.y, -c.n.z), energy: res.blow.energyB });
     if (s.hull <= 1e-12) s.wreck(`a collision with ${fleet.current.name}`);
   }
   hitNote(fs.name, res.blow, res.worst, res.blow.damageB > 0 ? (s.crashed ? 'she is wrecked' : `her hull ${Math.round(s.hull * 100)}%`) : '');
@@ -11648,6 +11677,7 @@ function ringHitTick(pre: ReturnType<typeof ringSnap>): void {
   const res = w.hitter.sweep(path, ship.q, t0, t1, ship.airMass, hullFor(flownClass().id));
   for (const id of res.knocked) w.record.add(id, 'knocked', state.t);
   if (!(res.energy > 0)) return;
+  ringMarks(ship.marksOn(), res, ship.t); // (her marks: dents where pieces struck, pits where the fine ice did)
   ship.hull = Math.max(0, ship.hull - res.damage);
   const R = rings.get('saturn')!;
   const B = w.hitter.B, rho = Math.hypot(r1.x * B.x.x + r1.y * B.x.y + r1.z * B.x.z, r1.x * B.y.x + r1.y * B.y.y + r1.z * B.y.z);
