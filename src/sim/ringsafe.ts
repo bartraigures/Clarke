@@ -191,12 +191,15 @@ export function patchCrossings(p: Patch, H: RingHazard): RingCrossing[] {
     if (n < 2 || !(span >= VEL_BASE)) return out;
     const dt = span / (n - 1), h = Math.max(1, Math.ceil(VEL_BASE / (2 * dt))), Z = H.B.z;
     const zAt = (i: number) => path[3 * i] * Z.x + path[3 * i + 1] * Z.y + path[3 * i + 2] * Z.z;
+    // The velocity on the stretch from point i to i + 1: a difference centred on its middle (i + 1/2), over at
+    // least VEL_BASE s where the path allows. (One centred on point i points along the path at i, which on a
+    // coarsely sampled orbit is turned from the way she goes mid-stretch: at orbital speed, tens of m/s across
+    // the ice that are not there.)
     const at = (i: number, s: number) => {
-      const a = Math.max(0, i - h), b = Math.min(n - 1, i + h);
+      const k = Math.max(0, Math.min(h - 1, i, n - 2 - i)), a = i - k, b = i + 1 + k, T = (b - a) * dt;
       r.x = path[3 * i] + s * (path[3 * i + 3] - path[3 * i]);
       r.y = path[3 * i + 1] + s * (path[3 * i + 4] - path[3 * i + 1]);
       r.z = path[3 * i + 2] + s * (path[3 * i + 5] - path[3 * i + 2]);
-      const T = (b - a) * dt;
       v.x = (path[3 * b] - path[3 * a]) / T;
       v.y = (path[3 * b + 1] - path[3 * a + 1]) / T;
       v.z = (path[3 * b + 2] - path[3 * a + 2]) / T;

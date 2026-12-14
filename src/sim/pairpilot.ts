@@ -34,6 +34,28 @@
 // rock let go of rides its rails and is not carried across (ship.ts
 // advanceClamped carries only a clamped pair).
 //
+// Choosing a grip (2026-12-14, after a sweep of start dates showed the pilot
+// failing on about half of them). A rock is lumpy: near its poles few faces
+// are square enough to clamp on, so gripPoint weighs every candidate in a band
+// of latitudes on three things in common units: how far the push asked lies
+// outside what the grip can reach over the window's range, how far the window
+// it needs is from the mode's, and (when the push has a time) how far round
+// the rock must turn to bring the window to that time. Where no face near the
+// latitude wanted is square enough, she may clamp with her nose along the
+// face's normal instead (line 'normal'), if her line of thrust then still
+// passes near enough the rock's centre for her thrusters to hold the turn.
+// A push that would sweep out of its time (arm: the window's opening judged
+// against the push as really trimmed and spread over whole windows) changes
+// grip for one whose window comes round on time. alignPush keeps the mode's
+// window where the exact one is ill-conditioned (pushes square to the spin
+// axis from near the equator, where a few hundredths of a degree swing the
+// exact window from 60 to 10 deg and spread the push over many turns).
+//
+// From among a world's rings (outOfLayer): first a nudge of 0.8 m/s out of
+// their plane, a few hours before the push, so that the pulsed push does not
+// sweep through the ring's layer; and every push is checked as it will really
+// be flown, against worlds and against rings, before it is made.
+//
 // How fast. The pair's push along the way asked is the drive's acceleration
 // times the share of the time it fires (theta / pi) times the share of its
 // thrust going that way (about sin theta / theta): for a hoy and a 1,000 t
@@ -53,7 +75,9 @@
 // Corrections. A push is flown in pulses round a turning rock, so it never
 // lands exactly where the impulsive plan said. After the departure the pilot
 // aims again at the planet until the pass is within 3% (at least 50 km) of
-// the height asked, at most five times; then it coasts in and captures. With
+// the height asked, at most five times; then it coasts in and captures (only
+// to a pass about when the transfer said: one a lap or more later is aimed
+// again, not waited for). With
 // the pass in sight: Newton's method on the miss vector at the sphere's edge
 // (nudge), on the side that brings her round the way the station (or the
 // planet) goes; else Lambert's problem to the point beside the planet that
@@ -76,13 +100,13 @@
 // pieces of the ship's own clock, so the trip does not depend on the frames
 // it is flown in.
 import { apoapsis, elementsFromState, periapsis, stateAt, timeAtRadius, vec3, type Elements, type Vec3 } from './kepler';
-import { ringHazard } from './ringsafe';
+import { LAYER, ringDip, ringDipText, ringHazard } from './ringsafe';
 import { lambert } from './lambert';
-import { parkingRadius, planLeg, type Arrival, type PlanMode } from './autopilot';
+import { RING_GUARD, parkingRadius, planLeg, type Arrival, type PlanMode } from './autopilot';
 import { reachOf } from './carrier';
 import { DELIVER } from './capture';
 import {
-  PUSH_AXIS, PUSH_WINDOW, polePoint, pushBudget, pushGate, pushPhase, pushRule, pushWindow, rockMass,
+  PACKET_AXIS, PACKET_RCS_FORCE, PACKET_THRUST, PUSH_AXIS, PUSH_WINDOW, grapplePush, polePoint, pushBudget, pushGate, pushPhase, pushRule, pushWindow, rockMass,
 } from './grapple';
 import { Ship, enterFrame, findEvent, ignitionTime, nodeDeltaV, nodeMagnitude, predictFrom, predictPair, type ManeuverNode, type Patch } from './ship';
 import { airMargin, patchLowest } from './airsafe';
@@ -262,16 +286,43 @@ export function alignPush(ship: Ship, D0: Vec3, window0: number): Alignment {
       // atan2(rho s, nk) = atan2(dp, dk): s = nk dp / (rho dk).
       const den = rho * dk;
       const exact = Math.abs(den) < 1e-12 ? (nk * dp > 0 ? Infinity : nk * dp < 0 ? -Infinity : sinc(window0)) : (nk * dp) / den;
+      const errOf = (w: number) => Math.abs(Math.atan2(rho * sinc(w), nk) - Math.atan2(dp, dk));
       window = windowOf(exact > 0 ? exact : -Infinity);
-      err = Math.abs(Math.atan2(rho * sinc(window), nk) - Math.atan2(dp, dk));
+      err = errOf(window);
+      // Where the window hardly matters (a push nearly square to the axis from a grip near the equator: there the
+      // exact window is ill-conditioned, its sign flipping with a hundredth of a degree of latitude), keep as near
+      // the mode's window as costs no more than WINDOW_SLACK of direction: a narrow window on a slowly turning rock
+      // can stretch an hour's push over many turns.
+      if (errOf(window0) <= err + WINDOW_SLACK) window = window0;
+      else {
+        let lo = window, hi = window0;
+        for (let i = 0; i < 40; i++) {
+          const mid = 0.5 * (lo + hi);
+          if (errOf(mid) <= err + WINDOW_SLACK) lo = mid;
+          else hi = mid;
+        }
+        window = lo;
+      }
+      err = errOf(window);
     }
   }
   const g = pushGate(rock, L, t, Du, window);
   return { ok: g.ok, window: g.window >= Math.PI ? window : window, err, share: g.duty * g.efficiency, reason: g.reason };
 }
 
+/** Direction a push may give up to keep its window near the mode's, rad (a tenth of what arm() lets a big push be off by). */
+const WINDOW_SLACK = 0.0004;
+
 /** A face this near square to the radial line will do to clamp on, rad (as grapple.ts equatorPoint). */
 const GRIP_FACE = 7.5 * D;
+/** The least square face gripPoint will choose, rad: within the grapple's bite (15 deg) with room for her approach. */
+const GRIP_FACE_MAX = 12.5 * D;
+/** What gripPoint aims for by default: the push's direction within this (rad), its window's timing within this (deg of turn). */
+const GRIP_TOL = { dir: 0.004, lon: 3.6 };
+/** Of pushRule's missMax, how far from the rock's centre gripPoint lets her line of thrust pass (nose square to a face). */
+const GRIP_MISS = 0.6;
+/** A window this far from the mode's counts in gripPoint as much as a push at the edge of its tolerance, rad. */
+const WINDOW_OFF = 20 * D;
 
 /**
  * Where to clamp on for a push along D (unit, system axes) with the mode's
@@ -284,7 +335,8 @@ const GRIP_FACE = 7.5 * D;
  */
 export function gripPoint(
   rock: Body, ground: Ground, t: number, D0: Vec3, window0: number, nearLon = 0, phaseAt?: number,
-): { lat: number; lon: number; line: 'radial' | 'axis' } {
+  tol: { dir: number; lon: number } = GRIP_TOL,
+): { lat: number; lon: number; line: 'radial' | 'axis' | 'normal'; score: number } {
   const f = bodyFrame(rock, t), Du = unit(D0);
   let lat0: number, lon0 = nearLon;
   if (phaseAt !== undefined && Math.abs(spinRate(rock, t)) > 1e-12) {
@@ -301,39 +353,86 @@ export function gripPoint(
     const dk = dot(Du, f.z), alpha = Math.acos(Math.max(-1, Math.min(1, dk)));
     if (Math.sin(alpha) < Math.sin(PUSH_AXIS)) {
       const p = polePoint(rock, ground, dk > 0 ? -1 : 1);
-      return { lat: p.lat, lon: p.lon, line: 'axis' };
+      return { lat: p.lat, lon: p.lon, line: 'axis', score: 0 };
     }
     const c = Math.atan2(Math.sin(alpha), Math.cos(alpha) * sinc(window0));
     lat0 = c / D - 90;
     if (Math.abs(lat0) > 84) {
       const p = polePoint(rock, ground, lat0 > 0 ? 1 : -1);
-      return { lat: p.lat, lon: p.lon, line: 'axis' };
+      return { lat: p.lat, lon: p.lon, line: 'axis', score: 0 };
     }
   }
-  const lonWeight = (lon: number) => Math.abs(((((lon - lon0) % 360) + 540) % 360) - 180);
-  // The faces round the latitude band that are square enough to clamp on. Where the longitude matters (her window
-  // must come round at a set time, phaseAt: on a slowly turning rock, a ring piece turning once an orbit, there is
-  // one window in many hours) the band is wider (the window, set by alignPush, takes up a few degrees of latitude)
-  // and a face near that longitude is worth a few degrees of latitude.
-  const band = phaseAt !== undefined ? [0, 0.5, -0.5, 1, -1, 1.5, -1.5, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 8, -8, 10, -10] : [0, 0.5, -0.5, 1, -1, 1.5, -1.5, 2, -2, 3, -3];
+  const spins = Math.abs(spinRate(rock, t)) > 1e-12;
+  const lonOff = (lon: number) => Math.abs(((((lon - lon0) % 360) + 540) % 360) - 180);
+  // How far the push from a grip at this latitude would be off the way asked, rad, once the window (within its
+  // range, alignPush) has taken out what it can: her cone at latitude lat has half-angle c = 90 deg + lat, and its
+  // mean thrust lies at atan2(sin c sinc(theta), cos c) from the axis.
+  const alphaWant = spins ? Math.acos(Math.max(-1, Math.min(1, dot(Du, f.z)))) : 0;
+  const u0 = fixedDir(lat0, lon0);
+  const dirErr = (lat: number, lon: number): number => {
+    if (!spins) return angle(fixedDir(lat, lon), u0);
+    const c = (90 + lat) * D;
+    const a1 = Math.atan2(Math.sin(c) * sinc(PUSH_WINDOW.min), Math.cos(c)), a2 = Math.atan2(Math.sin(c) * sinc(PUSH_WINDOW.max), Math.cos(c));
+    const lo = Math.min(a1, a2), hi = Math.max(a1, a2);
+    return alphaWant < lo ? lo - alphaWant : alphaWant > hi ? alphaWant - hi : 0;
+  };
+  // And the window that takes it out, against the mode's: a narrow one stretches the push over more turns (on a
+  // ring piece, turning once an orbit, a push of hours becomes one of days), a wide one wastes thrust sideways.
+  const windowOff = (lat: number): number => {
+    if (!spins) return 0;
+    const c = (90 + lat) * D, sc = Math.sin(c), cc = Math.cos(c);
+    if (Math.abs(sc) < 1e-9 || Math.abs(Math.sin(alphaWant)) < 1e-9) return 0;
+    const want = (cc * Math.tan(alphaWant)) / sc;
+    return Math.abs(windowOf(want > 0 ? want : -Infinity) - window0);
+  };
+  // Each grip is scored by what it costs the push: its direction against what the push may be off by (tol.dir),
+  // and, where her window must come round at a set time (phaseAt: on a slowly turning rock, a ring piece turning once
+  // an orbit, there is one window in many hours), its longitude against the time that may be lost (tol.lon, deg of
+  // turn); otherwise the hop from where she is counts a little. Two ways to stand at each point: nose in along the
+  // radial line (through the centre), on a face square to it within GRIP_FACE (or, counted dearer, GRIP_FACE_MAX,
+  // still within the grapple's bite, grapple.ts GRIP.angle); or nose square to the face itself, where its line of
+  // thrust passes near enough the centre for her thrusters to hold the turn (grapple.ts pushRule's missMax, with a
+  // margin). Her cone is then the one about her nose, which is what counts: where the radial faces are few (a lumpy
+  // piece of ice has few square faces near its poles) the faces' own normals fill the gaps.
+  const phased = phaseAt !== undefined && spins;
+  const reachOk = (Rg: number) => (GRIP_MISS * PACKET_RCS_FORCE * (Rg + PACKET_AXIS.tail)) / Math.min(PACKET_THRUST, grapplePush());
+  const scoreDir = (e: Vec3): number => {
+    const ll = latLon(e);
+    return dirErr(ll.lat, ll.lon) / tol.dir + windowOff(ll.lat) / WINDOW_OFF + (phased ? lonOff(ll.lon) / tol.lon : 0);
+  };
+  type Grip = { lat: number; lon: number; s: number; line: 'radial' | 'normal' };
+  let best: Grip | null = null;
+  const tryAt = (lat: number, lon: number) => {
+    lat = Math.max(-88, Math.min(88, lat));
+    const nrm = groundNormal(ground, lat, lon), u = fixedDir(lat, lon);
+    const a = Math.acos(Math.max(-1, Math.min(1, dot(nrm, u))));
+    const hop = phased ? 0 : (0.3 * Math.abs(((((lon - nearLon) % 360) + 540) % 360) - 180)) / 180;
+    if (a <= GRIP_FACE_MAX) {
+      const face = a > GRIP_FACE ? 1 + (a - GRIP_FACE) / (GRIP_FACE_MAX - GRIP_FACE) : 0;
+      const sc = scoreDir(u) + face + hop;
+      if (sc < (best?.s ?? Infinity)) best = { lat, lon, s: sc, line: 'radial' };
+    }
+    if (spins && a > 0.5 * D && ground(lat, lon) * Math.sin(a) <= reachOk(ground(lat, lon))) {
+      const sc = scoreDir(nrm) + 0.25 + hop;
+      if (sc < (best?.s ?? Infinity)) best = { lat, lon, s: sc, line: 'normal' };
+    }
+  };
+  // Coarse (1 deg of latitude, 2 deg of longitude), then finer round the best.
+  for (let dl = -16; dl <= 16; dl++) for (let i = 0; i < 180; i++) tryAt(lat0 + dl, i * 2 - 180);
+  const b0 = best as Grip | null;
+  if (b0) for (let i = -4; i <= 4; i++) for (let j = -4; j <= 4; j++) tryAt(b0.lat + i * 0.25, b0.lon + j * 0.5);
+  const b1 = best as Grip | null;
+  if (b1) return { lat: b1.lat, lon: ((((b1.lon + 180) % 360) + 360) % 360) - 180, line: b1.line, score: b1.s };
+  // Nothing within the grapple's bite near that latitude: the squarest face in the band.
   let squarest = { lat: lat0, lon: lon0, angle: Infinity };
-  let best: { lat: number; lon: number; w: number } | null = null;
-  for (const dl of band) {
+  for (let dl = -12; dl <= 12; dl++) {
     const lat = Math.max(-88, Math.min(88, lat0 + dl));
-    for (let i = 0; i < 120; i++) {
-      const lon = i * 3 - 180;
-      const nrm = groundNormal(ground, lat, lon), u = fixedDir(lat, lon);
-      const a = Math.acos(Math.max(-1, Math.min(1, dot(nrm, u))));
+    for (let i = 0; i < 180; i++) {
+      const lon = i * 2 - 180, a = angle(groundNormal(ground, lat, lon), fixedDir(lat, lon));
       if (a < squarest.angle) squarest = { lat, lon, angle: a };
-      if (a > GRIP_FACE) continue;
-      const w = lonWeight(lon) + (phaseAt !== undefined ? 3 * Math.abs(dl) : 0);
-      if (!best || w < best.w) best = { lat, lon, w };
     }
-    // (Without a time to meet, the first latitude with a square face will do, as before.)
-    if (best && phaseAt === undefined) break;
   }
-  if (best) return { lat: best.lat, lon: best.lon, line: 'radial' };
-  return { lat: squarest.lat, lon: squarest.lon, line: 'radial' };
+  return { lat: squarest.lat, lon: squarest.lon, line: 'radial', score: Infinity };
 }
 
 // ------------------------------------------------------------------ the course
@@ -358,6 +457,10 @@ const SIDE_OK = 3;
 const CAP_K = 1.5, CAP_MAX = 4;
 /** A world is aimed at no lower than where the capture takes at most this many times r / v (CAP_K's cut then needs no more passes than a few). */
 const CAP_FEASIBLE = 1.2;
+/** Out of a ring's layer (Course.outOfLayer): the nudge, m/s (under ringhit.ts RING_SAFE), and how long before the push, s. */
+const LAYER_NUDGE = 0.8, LAYER_LEAD = 3.5 * 3600;
+/** A rescue (Course.rescue) asks about the grips for this many of its cheapest pushes before taking the cheapest. */
+const RESCUE_GRIPS = 12;
 
 const impactParameter = (rp: number, vinf: number, mu: number) => rp * Math.sqrt(1 + (2 * mu) / (rp * vinf * vinf));
 const apsisSpeed = (mu: number, r: number, x: number) => Math.sqrt((2 * mu * x) / (r * (r + x)));
@@ -377,9 +480,16 @@ export function pairStandoff(station: Body): number {
 class Course {
   /** The leg's burns still to come, each with the frame it was planned to be flown in and the leg's words. */
   private pending: { node: ManeuverNode; parent: Body; label: string }[] = [];
+  /** The first burn of the leg last planned (outOfLayer keeps it in hand). */
+  private legFirst: { node: ManeuverNode; parent: Body; label: string } | null = null;
   private transfer: { to: Body; from: Body; t2: number; corrections: number } | null = null;
   /** The pair's mean push along the way, m/s2 (set at each decision). */
   private aEff = 1;
+  /**
+   * How well she could make a push from the grips the rock offers (PairPilot: gripPoint's score, 1 at the edge of
+   * what a push may be off by in way and time); unset in the dry run, which flies the mean push.
+   */
+  gripCost?: (dir: Vec3, centre: number, mag: number) => number;
   constructor(readonly target: Body, readonly mode: PairMode, readonly arrival: Arrival | undefined, readonly rock: Body) {}
 
   /** The body the target is at that is a child of P (the next sphere to enter), or null. */
@@ -500,7 +610,8 @@ class Course {
     const w = Math.abs(spinRate(this.rock, t));
     const half = w > 0 ? Math.min(3 * 3600, PUSH_WINDOW.max / w) : 0;
     const first = t + Math.min(REGRIP.time + 600 + half, 0.5 * (end - t));
-    let best: { dv: Vec3; t: number; tc: number; mag: number } | null = null;
+    // The push each centre needs (along her orbit, across the radial line), least first.
+    const cands: { tc: number; need: number; along: Vec3 }[] = [];
     const r = vec3(), v = vec3();
     const N = 48;
     for (let i = 0; i <= N; i++) {
@@ -519,20 +630,36 @@ class Course {
         else hi = mid;
       }
       const need = hi - vt;
-      if (!(need > 0)) continue;
+      if (need > 0) cands.push({ tc, need, along });
+    }
+    cands.sort((x, y) => x.need - y.need);
+    // The least that keeps the pair clear flown as a push; and where the pilot can say how well she could make it
+    // from the grips the rock offers (gripCost: none of its faces may square with the way or the time asked), the
+    // least of those she can make well, among the next few.
+    type Push = { dv: Vec3; t: number; tc: number; mag: number };
+    let best: Push | null = null, fallback: Push | null = null, asked = 0;
+    for (const c of cands) {
+      let found: Push | null = null as Push | null;
       for (const k of [1, 1.1, 1.25, 1.5, 2]) {
-        const mag = need * k;
-        if (best && mag >= best.mag) break;
-        const t0 = tc - mag / aEff / 2;
+        const mag = c.need * k;
+        const t0 = c.tc - mag / aEff / 2;
         if (t0 < t + 60) break;
-        const dv = mul(along, mag);
+        const dv = mul(c.along, mag);
         const node: ManeuverNode = { t: t0, prograde: 0, normal: 0, radial: 0, inertial: dv };
         const d = pathDip(predictFrom({ parent: P, el: o.el, t }, [node], aEff, 6, undefined, this.rock));
         if (d && d.body === P) continue;
-        best = { dv, t: t0, tc, mag };
+        found = { dv, t: t0, tc: c.tc, mag };
         break;
       }
+      if (!found) continue;
+      fallback ??= found;
+      if (!this.gripCost || this.gripCost(unit(found.dv), found.tc, found.mag) <= 1) {
+        best = found;
+        break;
+      }
+      if (++asked >= RESCUE_GRIPS) break;
     }
+    best ??= fallback;
     const hrs = (s: number) => (s < 2 * 3600 ? `${Math.max(1, Math.round(s / 60))} min` : s < 2 * DAY ? `${(s / 3600).toFixed(1)} h` : `${(s / DAY).toFixed(1)} days`);
     if (!best) {
       return {
@@ -583,11 +710,14 @@ class Course {
       const want = this.rpWant(G, enc ? Math.sqrt(Math.max(0, G.def.mu / -enc.el.a)) : this.approach(o, tr.t2, G));
       const tol = Math.max(50e3, 0.03 * want);
       const safe = enc && enc.rp > Math.max(G.def.radius * 1.02 + 30e3, pairFloor(G.def));
-      if (enc && safe && Math.abs(enc.rp - want) <= tol) {
+      // The meeting aimed for, not one on a later lap round the Sun (a departure a little off can miss the planned
+      // one and still pass G years later: that pass is no reason to coast, but one to aim again for the planned one).
+      const onTime = !!enc && ch!.t <= tr.t2 + Math.max(10 * DAY, 0.03 * (tr.t2 - t));
+      if (enc && safe && onTime && Math.abs(enc.rp - want) <= tol) {
         return { kind: 'wait', until: ch!.t + CROSSED, label: `coasting to ${G.def.name}: closest approach ${Math.round((enc.rp - G.def.radius) / 1e3).toLocaleString('en-GB')} km up` };
       }
       if (tr.corrections < MAX_CORRECTIONS) {
-        const c = this.correction(o, t, G, want, enc);
+        const c = this.correction(o, t, G, want, onTime ? enc : null);
         if (c && (c.kind !== 'burn' || !this.unsafe(c, o, t, aEff))) {
           tr.corrections++;
           return c;
@@ -611,10 +741,49 @@ class Course {
         const near = (x: number) => Math.abs(x - a) <= Math.max(30e3, 0.02 * a);
         if (near(periapsis(o.el)) && near(apoapsis(o.el))) this.phase = 'meet';
       }
-      if (this.phase !== 'meet') return this.leg(o, t, aEff, P, { altitude: a - R, apoapsis: a - R, timeCost: PAIR_MODES[this.mode].timeCost }, null);
+      if (this.phase !== 'meet') return this.outOfLayer(o, t, this.leg(o, t, aEff, P, { altitude: a - R, apoapsis: a - R, timeCost: PAIR_MODES[this.mode].timeCost }, null));
     }
     if (!(st.soi > 0) && st.parent === P && st.def.elements) return this.meet(o, t, aEff);
-    return this.leg(o, t, aEff, this.target, this.planArrival(), at);
+    return this.outOfLayer(o, t, this.leg(o, t, aEff, this.target, this.planArrival(), at));
+  }
+
+  /**
+   * Leaving from among a world's rings, moving with the ice (a ring piece where it was found): a push begun in
+   * the ring's layer, a few hundred metres thick, is flown in pulses as the rock turns, and between and before
+   * them the pair sits in the layer gaining speed against the ice (ringsafe.ts: wrecked at tens of m/s). So
+   * first, LAYER_LEAD before the push, a nudge of 0.8 m/s straight out of the plane (under ringhit.ts
+   * RING_SAFE: harmless where it crosses the plane again), to the side the push goes: a few km clear by then,
+   * still climbing, and the push carries her on away from it. (autopilot.ts ringLeave climbs clear of the rings
+   * by a burn along her orbit at her highest, which must be true to a few hundredths of a degree: more than a
+   * pushed rock can be.)
+   */
+  /** Among a world's rings, in their layer and moving with the ice? (Her state there in ring axes, if so.) */
+  private inLayer(o: Orbit, t: number): { rho: number; z: number; w: number; wz: number } | null {
+    const H = ringHazard(o.parent.def);
+    if (!H || !(H.outer > 0)) return null;
+    const r = vec3(), v = vec3();
+    stateAt(o.el, o.parent.def.mu, t, r, v);
+    const st = H.ringState(r, v);
+    return H.inBand(st.rho) && Math.abs(st.z) < 2 * LAYER && st.w < 20 && Math.abs(st.wz) < 0.4 ? st : null;
+  }
+
+  private outOfLayer(o: Orbit, t: number, act: Act): Act {
+    if (act.kind !== 'burn') return act;
+    const P = o.parent, H = ringHazard(P.def), st = this.inLayer(o, t);
+    if (!H || !st) return act;
+    const tB = act.centre ?? act.t, sz = Math.sign(dot(act.dv, H.B.z)) || 1;
+    if (tB - t > LAYER_LEAD + 600) {
+      // (Planned afresh then.)
+      this.reset();
+      return { kind: 'wait', until: tB - LAYER_LEAD, label: `in the ${H.nameAt(st.rho)} of ${P.def.name}: leaving its layer ${(LAYER_LEAD / 3600).toFixed(1)} h before the push (${act.label})` };
+    }
+    // The push itself kept in hand, as planned: planned again from a few km off the plane it can come hours later
+    // or earlier, where she is no longer high over the plane (and crosses it, pushing, among the ice).
+    if (this.legFirst) this.pending.unshift(this.legFirst);
+    return {
+      kind: 'burn', dv: mul(H.B.z, sz * LAYER_NUDGE - st.wz), t: t + 60, centre: null, loose: true,
+      label: `leaving the layer of the ${H.nameAt(st.rho)} of ${P.def.name}: a nudge of ${LAYER_NUDGE} m/s ${sz > 0 ? 'north' : 'south'} out of its plane, ahead of the push (${act.label})`,
+    };
   }
 
   /** Coasting on a phasing orbit until then. */
@@ -748,6 +917,7 @@ class Course {
   /** The next leg by autopilot.ts planLeg on a stand-in with the pair's push, its first burn now and the rest in hand. */
   private leg(o: Orbit, t: number, aEff: number, target: Body, arrival: Arrival, at: { gap: number; speed: number } | null): Act {
     const P = o.parent, G = this.toward(P);
+    this.legFirst = null;
     // Planned from a little ahead (on the rails), so that a change of grip fits in before the first push;
     // failing that (the search can miss), from other starts.
     const ch = this.change(o, t);
@@ -760,6 +930,19 @@ class Course {
       proxy.exhaustVelocity = 1e12;
       proxy.dvCapacity = 1e9;
       leg = planLeg(proxy, target, this.mode === 'fast' ? 'now' : this.mode, arrival);
+      if (leg.status === 'planned' && leg.prelude && this.inLayer(o, t)) {
+        // In a ring's layer autopilot.ts ringGuard leaves first by a burn along her orbit that must be true to a few
+        // hundredths of a degree (ringLeave): more than a pushed rock can be. The pair leaves its own way
+        // (outOfLayer): the leg itself, its push checked as it will really be flown (arm) against the rings.
+        const was = RING_GUARD.on;
+        RING_GUARD.on = false;
+        try {
+          const direct = planLeg(proxy, target, this.mode === 'fast' ? 'now' : this.mode, arrival);
+          if (direct.status === 'planned' && !direct.prelude) leg = direct;
+        } finally {
+          RING_GUARD.on = was;
+        }
+      }
       if (leg.status !== 'planned') {
         if (leg.status === 'failed') continue;
         break;
@@ -798,6 +981,7 @@ class Course {
       const G2 = this.toward(P.parent);
       if (G2 && G2.soi > 0) this.transfer = { to: G2, from: P.parent, t2: nodes[nodes.length - 1].t, corrections: 0 };
     }
+    this.legFirst = { node: nodes[0], parent: P, label: leg.message };
     const act = first.act;
     // A departure on a transfer is timed to the minute: its arrival hangs on it.
     if (act.kind === 'burn' && this.transfer) act.loose = false;
@@ -1236,6 +1420,12 @@ export class PairPilot {
     this.window = PAIR_MODES[this.mode].window;
     this.aEff = ship.accel * nominalShare(this.rock, ship.t, this.window).share;
     this.course = new Course(target, this.mode, opts.arrival, this.rock);
+    this.course.gripCost = (dir, centre, mag) => {
+      const ground = ship.groundOf(this.rock);
+      if (!ground || !ship.landed) return 0;
+      const { errOk, lon } = this.tolerance(mag, false);
+      return gripPoint(this.rock, ground, ship.t, dir, this.window, ship.landed.lon, centre, { dir: errOk, lon }).score;
+    };
     this.next = ship.t;
     this.status = `${PAIR_MODES[this.mode].label} to ${target.def.name}: plotting`;
   }
@@ -1335,12 +1525,18 @@ export class PairPilot {
     // Centred on its node at the push she really gets from this grip (pushBudget: whole windows), and started as a
     // window opens. The windows come round once a turn: a push that cannot start near enough the time asked is
     // made from a grip turned to bring its window round then (gripPoint's phase).
-    const span = al.ok ? pushBudget(this.rock, ship.landed!, ship.t, dir, al.window, mag, ship.accel).span : mag / this.aEff;
-    const want = Math.max(a.centre !== null ? a.centre - span / 2 : a.t, ship.t + 1);
+    const bud = al.ok ? pushBudget(this.rock, ship.landed!, ship.t, dir, al.window, mag, ship.accel) : null;
+    const span = bud ? bud.span : mag / this.aEff;
+    // Where the push is centred, from the opening of its first window: half a window on (a push within one window is
+    // trimmed about its middle: ship.ts shapePush), and half the turns between its first window and its last.
+    const spinW = Math.abs(spinRate(this.rock, ship.t));
+    const inWindows = !!bud && bud.windows > 0 && spinW > 0;
+    const offset = inWindows ? pushWindow(al.window) / spinW + (bud!.windows > 1 ? ((bud!.windows - 1) * bud!.turn) / 2 : 0) : span / 2;
+    const centreWanted = a.centre !== null ? a.centre : a.t + span / 2;
+    const want = Math.max(centreWanted - offset, ship.t + 1);
     const t0 = al.ok ? this.windowNear(dir, al.window, want) : want;
-    const o = ship.flightOrbit();
-    const T = o.el.e < 1 ? 2 * Math.PI * Math.sqrt(o.el.a ** 3 / o.parent.def.mu) : Infinity;
-    const timely = Math.abs(t0 - want) <= Math.max(120, (a.loose ? 0.04 : 0.01) * T);
+    const { lateOk } = this.tolerance(mag, !!a.loose);
+    const timely = Math.abs(t0 - want) <= lateOk;
     if ((!good || !timely) && !this.gripped) {
       // Not within six hours of a crossing: a rock let go of is not carried across.
       const ev = findEvent(this.rock.parent!, this.rock.def.elements!, ship.t, false, this.rock);
@@ -1349,7 +1545,10 @@ export class PairPilot {
         this.status = `${this.head()}: waiting to cross into ${ev.body?.def.name}'s sphere before changing grip`;
         return;
       }
-      this.gripPhase = want + span / 2;
+      this.gripPhase = centreWanted;
+      // Aimed with half of what the push may be off by, in direction and in time (as degrees of the rock's turn).
+      const tl = this.tolerance(mag, !!a.loose);
+      this.gripTol = { dir: 0.5 * tl.errOk, lon: Math.max(0.5, 0.5 * tl.lon) };
       this.startGripFor(dir);
       if (this.grip) {
         this.held = a;
@@ -1368,18 +1567,30 @@ export class PairPilot {
     // hours from the time the course asked: ship.ts predictPair flies it window by window) must keep the pair clear
     // of every world too. If not, it is not made: the course is planned afresh a little later (a few times at most).
     const P = ship.flightOrbit().parent;
-    const dip = pathDip(predictPair(ship, 8));
-    if (dip && (dip.body === P || dip.t < t0 + span + 2 * DAY)) {
+    const path = predictPair(ship, 8);
+    const dip = pathDip(path);
+    // And clear of every world's rings: a push flown from the grip she has (a few degrees or minutes off the one
+    // planned) can leave the pair on an orbit through them, as the planned one (autopilot.ts ringGuard) would not.
+    // (Only rings it would not meet anyway: a pair already on a path through them is not held back from pushing.)
+    const rc = { massKg: ship.airMass, hull: ship.hullSpheres, after: ship.t };
+    let ring = dip ? null : ringDip(path, rc);
+    if (ring) {
+      const o0 = ship.flightOrbit();
+      const anyway = ringDip(predictFrom({ parent: o0.parent, el: o0.el, t: ship.t }, [], this.aEff, 4, undefined, this.rock), { ...rc, plannedOnly: false });
+      if (anyway && anyway.t <= ring.t + 600) ring = null;
+    }
+    const bad = dip && (dip.body === P || dip.t < t0 + span + 2 * DAY) ? dipText(dip) : ring && (ring.body === P || ring.t < t0 + span + 2 * DAY) ? `across ${ringDipText(ring).replace(/^the path crosses /, '')}` : '';
+    if (bad) {
       ship.nodes = [];
       ship.armed = false;
       this.course.reset();
       if (++this.refused > 6) {
-        this.fail(`Stopped before a push (${a.label}) that, flown when its firing window comes round, would take ${this.rock.def.name} ${dipText(dip)}`);
+        this.fail(`Stopped before a push (${a.label}) that, flown when its firing window comes round, would take ${this.rock.def.name} ${bad}`);
         return;
       }
       const w = Math.abs(spinRate(this.rock, ship.t));
       this.next = ship.t + Math.min(6 * 3600, w > 0 ? Math.PI / 4 / w : 3600);
-      this.status = `${this.head()}: not pushing (${a.label}): flown as its firing window allows, it would take the pair ${dipText(dip)}; planning again shortly`;
+      this.status = `${this.head()}: not pushing (${a.label}): flown as its firing window allows, it would take the pair ${bad}; planning again shortly`;
       return;
     }
     this.refused = 0;
@@ -1388,6 +1599,19 @@ export class PairPilot {
     this.status = `${this.head()}: ${a.label}: push ${mag < 1000 ? `${mag.toFixed(1)} m/s` : `${(mag / 1000).toFixed(2)} km/s`}`;
   }
 
+
+  /**
+   * What a push of `mag` may be off by and still be flown from the grip she has: in direction (rad; a few m/s
+   * sideways, or 0.4%, 2% for a loose one), in time (s: 1% of the orbit, 4% loose, at least two minutes) and that
+   * time as degrees of the rock's turn.
+   */
+  private tolerance(mag: number, loose: boolean): { errOk: number; lateOk: number; lon: number } {
+    const o = this.ship.flightOrbit();
+    const T = o.el.e < 1 ? 2 * Math.PI * Math.sqrt(o.el.a ** 3 / o.parent.def.mu) : Infinity;
+    const lateOk = Math.max(120, (loose ? 0.04 : 0.01) * T), errOk = Math.max(SIDE_OK / Math.max(mag, 1e-9), loose ? 0.02 : 0.004);
+    const w = Math.abs(spinRate(this.rock, this.ship.t));
+    return { errOk, lateOk, lon: w > 0 ? Math.min(360, (lateOk * w) / D) : 360 };
+  }
 
   /** The opening of a firing window nearest time `want` (not before now): the turning rock's windows come round once a turn. */
   private windowNear(d: Vec3, window: number, want: number): number {
@@ -1408,6 +1632,8 @@ export class PairPilot {
 
 
   private gripDir: Vec3 | null = null;
+  /** What the next grip aims for (gripPoint's tol). */
+  private gripTol = GRIP_TOL;
   /** When the push the next grip is for is centred: the grip's longitude brings its window round then. */
   private gripPhase: number | null = null;
   /** The push a change of grip is for: armed once clamped on again. */
@@ -1421,7 +1647,7 @@ export class PairPilot {
   private startGrip(): void {
     const ship = this.ship, rock = this.rock, ground = ship.groundOf(rock);
     if (!ground || !this.gripDir) return;
-    const at = gripPoint(rock, ground, ship.t, this.gripDir, this.window, ship.landed?.lon ?? 0, this.gripPhase ?? undefined);
+    const at = gripPoint(rock, ground, ship.t, this.gripDir, this.window, ship.landed?.lon ?? 0, this.gripPhase ?? undefined, this.gripTol);
     if (ship.landed?.clamped) ship.release();
     try {
       this.grip = SurfacePilot.clamp(ship, rock, { lat: at.lat, lon: at.lon }, at.line);
