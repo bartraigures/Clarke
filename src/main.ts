@@ -63,7 +63,7 @@ import { PLAN_LOSS, registerRings, ringDip, ringLossText, type RingDip } from '.
 import { disposeSurface, paintSurface, surfaceFor, surfaceTextures, type SurfaceImages, type SurfaceSpec, type SurfaceTextures } from './render/planettex';
 import { createStarUi } from './ui/stars';
 import { createStarMap } from './render/starmap';
-import { qrotate } from './sim/quat';
+import { qmul, qrotate, type Quat } from './sim/quat';
 import { isCarrier } from './sim/carrier';
 import { C, G0 } from './sim/voyage';
 import { Starship, type Goal } from './sim/starflight';
@@ -77,7 +77,7 @@ import { LIGHT_YEAR, PARSEC, starLabel, starTemperature, temperatureColour, type
 import { loadCatalogue } from './sim/stars';
 import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
 import { climbCheck, collapseHeight, giantReadout, heightOfBar, stillAir } from './sim/giant';
-import { GOODS, REACTION_MAX, addSites, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
+import { GOODS, REACTION_MAX, addSites, dvSpentAt, sell as tradeSell, type GoodId, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { ARMS, armById, armsOf, armsSoldAt, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
 import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hitAt, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo } from './sim/damage';
 import { HEAT_SHOWN, WEAPON_LIMIT, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
@@ -105,6 +105,7 @@ import {
 } from './sim/rover';
 import { buildRover, poseRover, roverModelClass, roverWheels, setRoverDetail } from './render/ships/rover';
 import { SHIP_CLASSES, classFigures, isClassId, type ClassId } from './sim/shipclass';
+import { isMerchantId } from './sim/merchants';
 import { buildCradle, buildShipModel } from './render/ships/fleetmodels';
 import { torchKeepOut } from './sim/tender';
 import { GiantPilot, lowPortRadius, type GiantPilotSnap } from './sim/giantpilot';
@@ -159,10 +160,14 @@ import { createControlsUi } from './ui/controls';
 import { createCredits } from './ui/credits';
 import { detectTouch, type ControlContext } from './ui/controlsdata';
 import { createTouchUi } from './ui/touch';
-import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, arrivalWhy, isNpcBody, npcGoal, npcIdOf, npcStandoff, type NpcGoal } from './sim/npcmeet';
+import { ARRIVE_BEFORE, BESIDE_PORT, NPC_BODY_PREFIX, arrivalWhy, isNpcBody, npcGoal, npcIdOf, npcSegAt, npcStandoff, npcStateIn, type NpcGoal } from './sim/npcmeet';
 // Weapons (docs/privateer.md stage P2): the fight, ships off their timetables, the practice hulk, the panel and the effects.
 import { C_LIGHT, DRONE, Fight, LASER, SLUG, TICK, presentedSize, type CombatTarget, type HeatPort, type StateFn } from './sim/combat';
-import { LooseShips, lookAlong, npcLayout, type LooseShip } from './sim/npcloose';
+import { LooseShips, lookAlong, npcDriveShare, npcLayout, type LooseShip } from './sim/npcloose';
+import { Boarding, CLAMP_ON, HAIL_EVERY, boardersFrom, boardingOdds, judgeClampOn, judgeShipDock, minCrew, prizeCargo, strikesAtHail, strikesWhenDisabled, surrenderOdds, type BoardingSnap, type ClampSpot } from './sim/boarding';
+import { cargoAboard, courtRuling, courtValue, crewRefusal, fullComplement, planSail, sailState, type PrizeInfo } from './sim/prize';
+import { ClampPilot, chooseSpot, clampFace, contactNow, intoHer, type ClampMount, type PoseFn } from './sim/clamppilot';
+import type { BoardView } from './ui/combat';
 import { HULK_MASS, HULK_PREFIX, hulkState, knockHulk, makeHulk, placeHulk, type Hulk } from './sim/hulk';
 // Winged flight (docs/wings.md W0-W2): a test craft for the console, space.wings, before the gig is a class.
 import { createWingTest } from './wingtest';
@@ -1768,6 +1773,7 @@ function flyToNpc(id: string, mode: PlanMode = 'now'): string {
   const name = npcLabel(s);
   if (!inSol()) return say('Other ships are known only in Sol'), 'Not in Sol';
   if (ship.clampedTo) return say('Clamped to a rock: let go first (u)'), 'Clamped';
+  if (clampHold || clampPilot) return say('The boarding clamp is in use: Release first (u)'), 'Clamped';
   if (ship.burn) return say('Burning: wait for the burn to finish'), 'Burning';
   if (ship.landed) {
     const m = climbToOrbit();
@@ -3278,7 +3284,11 @@ function pressKey(rawKey: string, shiftKey = false, repeat = false): unknown {
     // A pinnace within a few km of a free cradle of the fleet docks on it (before any station's port).
     const cr = ridesCradle() && !ship.docked && !ship.landed ? fleet.cradleApproach(CRADLE_REACH) : null;
     if (cr) return void startCradleDocking(cr.host);
+    if (shipDockPilot) return void dockWithShip();
     const ap = nearStation();
+    // Ship to ship: a ship within 5 km nearer than any station's port (stage P3).
+    const sd = !ship.docked && !ship.landed && !clampHold ? shipDockCandidates()[0] : undefined;
+    if (sd && (!ap || sd.range < ap.range)) return void dockWithShip(sd.id);
     if (!ap || ap.range > 20e3) return say('No station within 20 km');
     return startDocking(ap.station);
   }
@@ -4055,6 +4065,7 @@ function surfaceKey(key: string, shift: boolean): boolean {
     return true;
   }
   if (key === 'u' && ship.clampedTo) return void releaseRock(), true;
+  if (key === 'u' && (clampHold || clampPilot || shipDockPilot || fleet.towed(fleet.current).length)) return void release(), true; // the boarding clamp lets go
   if (key === 'u' && ship.landed) return liftOffByHand(), true;
   if (key === '5' && shift) return void grappleToggle(), true; // run the grapple out, or stow it
   if (key === '5') {
@@ -5089,6 +5100,16 @@ const surfaceApi = {
 const cargoChanged = () => fleet.reload(fleet.current); // (src/sim/fleet.ts: the hold, any fitted gear, a lander on her cradle; and a rock she is clamped to)
 const tradeUi = createTradeUi({
   shipServices: () => !under.below,
+  // The prize court (stage P3): prizes lying at this station.
+  court: () => {
+    const st = ship.docked?.station;
+    if (!st) return [];
+    return prizesAt(st).map(({ i, fs }) => ({
+      i, cargo: fs.stores.hold.length > 0, value: courtValue(SHIP_CLASSES[fs.cls].price, fs.ship.hull),
+      line: `${fs.name}, ${SHIP_CLASSES[fs.cls].name.toLowerCase()} (prize, taken ${fmtDuration(Math.max(0, state.t - fs.prize!.t))} ago${fs.prize!.struck ? ', struck' : ''}): hull ${Math.round(fs.ship.hull * 100)}%, ${fs.stores.hold.length ? fs.stores.hold.map((x) => `${x.units} ${goodById(x.good)?.name ?? x.good}`).join(', ') : 'hold empty'}; ${fleet.handsOf(fs)} prize crew, ${fs.prize!.prisoners} prisoners`,
+    }));
+  },
+  courtAct: (i, act) => courtAct(i, act),
   econ: () => econ,
   now: () => state.t,
   ship,
@@ -5333,7 +5354,9 @@ const combatView = createCombatView(scene);
 const hulks: { h: Hulk; view: View }[] = [];
 let hulkN = 0;
 /** TODO P4 (law, sim/law.ts): every shot at another ship is an incident: who fired on whom, where, when, and when each port could know. */
-interface Incident { t: number; by: string; at: string; name: string; pos: Vec3; seen: { port: string; t: number }[] }
+interface Incident { t: number; by: string; at: string; name: string; pos: Vec3; seen: { port: string; t: number }[]; kind?: IncidentKind; struck?: boolean }
+/** Stage P3: what happened: fired on (first shot), fired on after she struck (a deliberate new order), taken, boarders repelled, she scuttled. */
+type IncidentKind = 'fired-on' | 'fired-on-struck' | 'capture' | 'repelled' | 'scuttled';
 const incidents: Incident[] = [];
 
 const weaponHeatPort: HeatPort = {
@@ -5419,8 +5442,13 @@ function combatTarget(id: string): CombatTarget | null {
       v.x = v.y = v.z = 0;
       inParent(w.frame, p, v, t);
     },
+    status: (t) => { const l = loose.get(s); return !l ? null : l.struck(t) ? 'struck' : l.rec.disabled ? 'disabled' : null; },
     onFire: (t, from, at) => {
-      if (loose.get(s)) return;
+      if (loose.get(s)) {
+        // Off her timetable already (she refused a hail, or was rammed): the first shot at her is the incident.
+        if (!firedOn.has(s.id)) combatIncident(t, s, at);
+        return;
+      }
       // She flees: straight away from you, at full acceleration, off her timetable for good.
       const p = vec3(), v = vec3();
       tg.state(t, p, v);
@@ -5432,8 +5460,12 @@ function combatTarget(id: string): CombatTarget | null {
     },
     onHit: (t) => {
       if (loose.damaged(s, t)) {
+        const l = loose.get(s)!;
         f.log(t, `${npcLabel(s)} disabled: drifting`);
-        say(`${npcLabel(s)} is disabled: her ${loose.get(s)!.parts.radiators < 0.1 ? 'radiators are' : 'drive is'} gone, and she drifts. (Boarding comes later)`, 9000);
+        // Helpless: half of them strike by themselves (seeded); the rest strike when hailed (sim/boarding.ts).
+        const strikes = !l.struck(t) && strikesWhenDisabled(traffic.seed, s.idx);
+        if (strikes) { loose.heaveTo(s, t, ship.parent, vec3(), vec3(), 'disabled'); f.log(t, `${npcLabel(s)} strikes`); }
+        say(`${npcLabel(s)} is disabled: her ${l.parts.radiators < 0.1 ? 'radiators are' : 'drive is'} gone, and she drifts. ${strikes || l.struck(t) ? 'She has struck: clamp on and board her (9)' : 'Hail her: she cannot run, she will strike'}`, 9000);
       }
     },
   };
@@ -5444,12 +5476,13 @@ function combatTarget(id: string): CombatTarget | null {
  * The incident, for stage P4 (law): who fired on whom, where, when, and when each port could have seen it (light-time).
  * TODO P4: hand this to sim/law.ts (warrants, reputation, the bond) instead of only keeping it.
  */
-function combatIncident(t: number, s: NpcShip, at: Vec3): void {
+function combatIncident(t: number, s: NpcShip, at: Vec3, kind: IncidentKind = 'fired-on', struck = loose.get(s)?.struck(t) ?? false): void {
+  firedOn.add(s.id);
   const P = ship.parent;
   const pos = vec3(P.pos.x + at.x, P.pos.y + at.y, P.pos.z + at.z);
   const seen = traffic.ports.filter((p) => p.kind === 'station').map((p) => ({ port: p.name, t: t + Math.hypot(p.body.pos.x - pos.x, p.body.pos.y - pos.y, p.body.pos.z - pos.z) / C_LIGHT }))
     .sort((a, b) => a.t - b.t).slice(0, 5);
-  incidents.push({ t, by: fleet.current.name, at: s.id, name: npcLabel(s), pos, seen });
+  incidents.push({ t, by: fleet.current.name, at: s.id, name: npcLabel(s), pos, seen, kind, struck });
 }
 /** What can be fired on from here: the hulks round her body and the ships near her (promoted, or off their timetables nearby). */
 function combatTargets(): { id: string; name: string; range: number; closing: number; what: string }[] {
@@ -5494,6 +5527,14 @@ function cycleTarget(dir: 1 | -1): string {
   const i = list.findIndex((x) => x.id === f.target);
   return selectTarget(list[(i + dir + list.length) % list.length].id);
 }
+/** Firing on a ship that has struck takes a second order within 10 s (it is an incident). */
+let struckAsk: { id: string; t: number } | null = null;
+function confirmStruck(s: NpcShip): boolean {
+  const now = performance.now();
+  if (struckAsk && struckAsk.id === s.id && now - struckAsk.t < 10000) { struckAsk = null; return true; }
+  struckAsk = { id: s.id, t: now };
+  return false;
+}
 /** Start firing (the lasers and the gun held on); warp drops to x1. */
 function fireWeapons(kind?: 'laser' | 'coilgun' | 'drone'): string {
   if (!armedNow()) return 'No weapons fitted';
@@ -5501,10 +5542,17 @@ function fireWeapons(kind?: 'laser' | 'coilgun' | 'drone'): string {
   const f = ensureFight();
   if (!f.target) { const m = cycleTarget(1); if (!f.target) return m; }
   state.warp = 0;
+  const tg = f.targets.get(f.target!);
+  const s = npcOf(f.target!);
+  const struck = !!s && !!loose.get(s)?.struck(state.t);
+  if (struck && !confirmStruck(s!)) return `${tg?.name} has struck: firing on her is an incident (the law will hear of it, stage P4). Fire again within 10 s to fire anyway`;
+  if (struck) { combatIncident(state.t, s!, (() => { const p = vec3(), v = vec3(); tg!.state(state.t, p, v); return p; })(), 'fired-on-struck', true); say(`Firing on ${tg?.name}, who has struck: an incident`, 6000); }
   if (kind === 'drone') return f.launch(f.t);
-  if (!kind || kind === 'laser') f.firing.laser = f.count('laser') > 0;
-  if (!kind || kind === 'coilgun') f.firing.coilgun = f.count('coilgun') > 0;
-  return `Firing at ${f.targets.get(f.target!)?.name}: ${SUB_NAMES[f.aim].toLowerCase()}`;
+  const o: { laser?: boolean; coilgun?: boolean } = {};
+  if (!kind || kind === 'laser') o.laser = f.count('laser') > 0;
+  if (!kind || kind === 'coilgun') o.coilgun = f.count('coilgun') > 0;
+  f.order(o, state.t);
+  return `Firing at ${tg?.name}: ${SUB_NAMES[f.aim].toLowerCase()}`;
 }
 /** Each frame, before her own step: restock at a yard; the fight up to now; its heat into her store. */
 function combatTick(): void {
@@ -5538,6 +5586,8 @@ function combatTick(): void {
   }
   if (f.engaged) f.advance(state.t);
   else f.k = Math.max(f.k, Math.floor((state.t - f.t0) / TICK)); // idle: nothing to work out
+  // The automatic cease-fire's news (sim/combat.ts autoCease and the heat note): each said once.
+  while (f.notices.length) { const n = f.notices.shift()!; combatNote = n.text; say(n.text, n.why === 'heat' ? 6000 : 7000); }
   combatAmmo.slugsUsed = (f.count('coilgun') ? SLUG.magazine : 0) - f.slugsLeft;
   combatAmmo.dronesUsed = f.count('drone') - f.dronesLeft;
   // The weapons' heat over this frame goes into her store as a load through her next step (heat.ts, exact at any frame).
@@ -5613,15 +5663,20 @@ const combatPanel = createCombatPanel({
       seen: tg && geo ? estimateParts(tg.parts, geo.range, ship.parts.sensors) : null,
       firing: !!f && (f.firing.laser || f.firing.coilgun), auto: !!f?.auto, engaged: !!f?.engaged,
       log: f ? f.logLines.slice(-5).map((l) => `${fmtDuration(Math.max(0, state.t - l.t))} ago: ${l.text}`) : [], note: combatNote,
+      board: boardView(),
     };
   },
+  hail: () => (combatNote = hailShip()),
+  clamp: () => (combatNote = clampOn()),
+  board: () => (combatNote = boardShip()),
+  release: () => (combatNote = release()),
   cycle: (d) => void (combatNote = cycleTarget(d)),
   select: (id) => void (combatNote = selectTarget(id)),
   aim: (p) => { ensureFight().aim = p; },
   fire: () => void (combatNote = fireWeapons()),
-  hold: () => { const f = ensureFight(); f.firing.laser = f.firing.coilgun = false; combatNote = 'Holding fire (Auto stays as set)'; },
+  hold: () => { ensureFight().order({ laser: false, coilgun: false }, state.t); combatNote = 'Holding fire (Auto stays as set)'; },
   cease: () => { ensureFight().cease(); combatNote = 'Cease fire'; },
-  auto: (on) => { if (!armedNow()) return; const f = ensureFight(); f.auto = on; if (on) { if (!f.target) cycleTarget(1); state.warp = 0; } combatNote = on ? `Auto: firing while the odds are ${Math.round(f.autoMin * 100)}% or better` : 'Auto off'; },
+  auto: (on) => { if (!armedNow()) return; const f = ensureFight(); if (on && !f.target) cycleTarget(1); f.order({ auto: on }, state.t); if (on) state.warp = 0; combatNote = on ? `Auto: firing while the odds are ${Math.round(f.autoMin * 100)}% or better` : 'Auto off'; },
   drone: () => (combatNote = fireWeapons('drone')),
   goTo: (id) => (combatNote = traffic.byId(id) ? flyToNpc(id) : 'The autopilot goes only to ships (a practice hulk: fly to her by hand)'),
 });
@@ -5637,10 +5692,10 @@ const combatApi = {
   aim: (part: string) => { if (!isSubId(part)) return `No part ${part} (${SUBSYSTEMS.join(', ')})`; ensureFight().aim = part; return `Aiming at her ${SUB_NAMES[part].toLowerCase()}`; },
   /** Fire: everything (lasers and the gun held on), or 'laser', 'coilgun', or 'drone' (one launched). */
   fire: (weapon?: 'laser' | 'coilgun' | 'drone') => fireWeapons(weapon),
-  hold: () => { const f = ensureFight(); f.firing.laser = f.firing.coilgun = false; return 'Holding fire'; },
+  hold: () => { ensureFight().order({ laser: false, coilgun: false }, state.t); return 'Holding fire'; },
   cease: () => { ensureFight().cease(); return 'Cease fire'; },
   /** Keep firing at the chosen part while the odds are at least `min` (0..1). */
-  auto: (on = true, min?: number) => { if (!armedNow()) return 'No weapons fitted'; const f = ensureFight(); if (min !== undefined) f.autoMin = min; f.auto = on; if (on) { if (!f.target) cycleTarget(1); state.warp = 0; } return on ? `Auto at ${Math.round(f.autoMin * 100)}%` : 'Auto off'; },
+  auto: (on = true, min?: number) => { if (!armedNow()) return 'No weapons fitted'; const f = ensureFight(); if (min !== undefined) f.autoMin = min; if (on && !f.target) cycleTarget(1); f.order({ auto: on }, state.t); if (on) state.warp = 0; return on ? `Auto at ${Math.round(f.autoMin * 100)}%` : 'Auto off'; },
   /** The fight: target, range, weapons, her parts, heat, ammunition, totals. */
   state: () => {
     const f = fight;
@@ -5649,7 +5704,7 @@ const combatApi = {
     const C = ship.heatClass.structure + ship.heatSink;
     const s = tg ? npcOf(tg.id) : null, l = s ? loose.get(s) : null;
     return {
-      armed: armedNow(), engaged: !!f?.engaged, target: tg ? { id: tg.id, name: tg.name, km: geo ? +(geo.range / 1e3).toFixed(3) : null, closing: geo ? +geo.closing.toFixed(2) : null, hull: +hullOf(tg.parts).toFixed(4), parts: Object.fromEntries(SUBSYSTEMS.map((p) => [p, +tg.parts[p].toFixed(4)])), fled: !!l, disabled: !!l?.rec.disabled } : null,
+      armed: armedNow(), engaged: !!f?.engaged, target: tg ? { id: tg.id, name: tg.name, km: geo ? +(geo.range / 1e3).toFixed(3) : null, closing: geo ? +geo.closing.toFixed(2) : null, hull: +hullOf(tg.parts).toFixed(4), parts: Object.fromEntries(SUBSYSTEMS.map((p) => [p, +tg.parts[p].toFixed(4)])), fled: !!l, disabled: !!l?.rec.disabled, struck: !!l?.struck(state.t) } : null,
       aim: f?.aim ?? null, firing: f ? { ...f.firing, auto: f.auto, autoMin: f.autoMin } : null,
       weapons: f ? f.weapons().map((w) => ({ ...w, odds: +w.odds.toPrecision(3), time: Number.isFinite(w.time) ? +w.time.toFixed(1) : null })) : [],
       heat: { fill: C > 0 ? +((ship.heat.H + weaponHeat) / C).toFixed(4) : 0, allowed: weaponHeatPort.allows(state.t) },
@@ -5666,6 +5721,606 @@ const combatApi = {
   loose: () => [...loose.map.values()].map((l) => ({ id: l.ship.id, name: npcLabel(l.ship), disabled: l.rec.disabled, burning: l.burning(state.t), struck: fmtDuration(Math.max(0, state.t - l.rec.t0)) + ' ago', hull: +hullOf(l.parts).toFixed(3) })),
   panel: () => combatPanel.toggle(),
   fight: () => fight,
+  /** The automatic cease-fire's news so far (newest last). */
+  notices: () => (fight ? fight.logLines.filter((l) => /cease fire|held .* by the heat/i.test(l.text)).map((l) => l.text) : []),
+};
+// ---------- boarding and prizes ----------
+// docs/privateer.md stage P3 (sim/boarding.ts, sim/prize.ts, sim/clamppilot.ts): hail a ship (she strikes, or runs),
+// clamp on (the autopilot, or by hand under the same rule), board her (real time, seeded), and take her as a prize:
+// a fleet ship marked as a prize, towed on the clamp or sailed by a prize crew to a station, where the prize court
+// condemns and sells her and her cargo (or she is kept). Every capture is lawful until P4 (prize.ts courtRuling).
+/** Your clamp holding a ship not yet taken: you ride her (her centre r, attitude q; your origin and attitude in her axes). */
+interface ClampHold { id: string; spot: ClampSpot; pos: [number, number, number]; q: Quat; port?: boolean; willing?: boolean }
+let clampHold: ClampHold | null = null;
+let clampPilot: { id: string; p: ClampPilot } | null = null;
+let boardingNow: { id: string; b: Boarding } | null = null;
+/** The last contact judged by hand (for the panel), and the last refusal said (said once). */
+let clampSeen: { id: string; text: string } | null = null;
+let clampSaid = '';
+/** NPCs whose first shot has been recorded as an incident (one per ship; a struck ship's is recorded per order). */
+const firedOn = new Set<string>();
+const clampFitted = () => Object.values(armsOf(econ.account)).includes('clamp');
+/** Her clamp: the flown class's port (its face, and axis: her +x). */
+const clampMount = (): ClampMount => ({ pos: flownClass().port.pos, axis: flownClass().port.axis });
+/** The NPC the fight is aimed at (not a hulk), or the one named. */
+function boardNpc(id?: string): NpcShip | null {
+  const k = id ?? fight?.target ?? clampHold?.id ?? null;
+  return k ? npcOf(k) : null;
+}
+/** Her centre, velocity (the flown ship's parent's frame) and attitude at t; null if she is not off her timetable. */
+function herPose(s: NpcShip, t: number): { r: Vec3; v: Vec3; q: Quat } | null {
+  const l = loose.get(s);
+  if (!l) return clampHold?.id === s.id && clampHold.willing || shipDockPilot?.id === s.id ? coastingPose(s, t) : null;
+  const { r, v } = l.stateAt(t);
+  inParent(l.frame, r, v, t);
+  return { r, v, q: l.attitude(t).q };
+}
+/**
+ * A willing ship on her timetable, coasting (not burning, not in port): her place on her passage's arc and her
+ * attitude nose along her motion (parent frame); null if she is burning, in port, or not under way.
+ */
+function coastingPose(s: NpcShip, t: number): { r: Vec3; v: Vec3; q: Quat } | null {
+  if (loose.get(s) || !traffic.present(s, t)) return null;
+  const seg = npcSegAt(traffic, s, t);
+  if (!seg || seg.k !== 'arc') return null;
+  const { r, v } = npcStateIn(seg, t);
+  const q = lookAlong(v);
+  inParent(seg.frame, r, v, t);
+  return { r, v, q };
+}
+/** Where she is now and moving (parent frame), loose or still on her timetable (via the fight's target). */
+function npcNow(s: NpcShip): { p: Vec3; v: Vec3 } {
+  const p = vec3(), v = vec3();
+  const tg = armedNow() ? combatTarget(s.id) : null;
+  if (tg) tg.state(state.t, p, v);
+  else {
+    const w = traffic.where(s, state.t);
+    Object.assign(p, w.r);
+    inParent(w.frame, p, v, state.t);
+  }
+  return { p, v };
+}
+const herState = (s: NpcShip, t = state.t): 'struck' | 'disabled' | 'scuttled' | 'running' | 'on her timetable' => {
+  const l = loose.get(s);
+  if (!l) return 'on her timetable';
+  if (l.rec.scuttled) return 'scuttled';
+  if (l.struck(t)) return 'struck';
+  return l.rec.disabled ? 'disabled' : 'running';
+};
+/** The surrender rule (sim/boarding.ts) for her now. */
+function oddsFor(s: NpcShip, range: number) {
+  const l = loose.get(s);
+  return surrenderOdds({
+    parts: l?.parts ?? soundParts(), driveShare: l ? (l.rec.disabled ? 0 : npcDriveShare(l.parts)) : 1, herAccel: NPC_CLASSES[s.cls].accel,
+    arms: armsOf(econ.account), accel: ship.accelNow, range,
+  });
+}
+/** A note in the fight's log (when there is a fight) and on screen. */
+function boardSay(text: string, ms = 7000): string {
+  if (fight) fight.log(state.t, text);
+  combatNote = text;
+  say(text, ms);
+  return text;
+}
+/** Hail her: she strikes (the rule's odds, a seeded roll per hail), or refuses and runs. */
+function hailShip(id?: string): string {
+  const s = boardNpc(id);
+  if (!s) return 'Target a ship first (9: weapons)';
+  const name = npcLabel(s), t = state.t;
+  if (!traffic.present(s, t)) return `${name} is no longer there`;
+  const l = loose.get(s);
+  if (l?.rec.scuttled) return `${name} is a hulk: no one aboard answers`;
+  if (l?.struck(t)) return `${name} has struck already: clamp on and board her`;
+  if (l?.rec.lastHail !== undefined && t - l.rec.lastHail < HAIL_EVERY) return `${name} gave her answer ${fmtDuration(t - l.rec.lastHail)} ago: hail again in ${Math.ceil(HAIL_EVERY - (t - l.rec.lastHail))} s`;
+  const { p, v } = npcNow(s);
+  const range = Math.hypot(p.x - ship.r.x, p.y - ship.r.y, p.z - ship.r.z);
+  if (!(range <= LASER.range)) return `${name} is ${fmtDist(range)} off: no threat she can see (within ${fmtDist(LASER.range)})`;
+  const o = oddsFor(s, range);
+  const n = l?.rec.hails ?? 0;
+  const yes = o.helpless || strikesAtHail(traffic.seed, s.idx, n, o.odds);
+  let ls: LooseShip;
+  let text: string;
+  if (yes) {
+    ls = loose.heaveTo(s, t, ship.parent, p, v, 'hailed by the player');
+    text = `${name} strikes: she cuts her drive and opens her port (${o.helpless ? 'she could not run' : `odds ${Math.round(o.odds * 100)}%`}). Clamp on and board her`;
+  } else {
+    const away = vec3(p.x - ship.r.x, p.y - ship.r.y, p.z - ship.r.z);
+    ls = l ?? loose.strike(s, t, ship.parent, p, v, away, 'hailed by the player, refused');
+    text = `${name} refuses (odds were ${Math.round(o.odds * 100)}%: ${o.reasons.join('; ') || 'nothing to fear'})${l ? '' : ': she runs, burning straight away from you'}`;
+  }
+  const tg = fight?.targets.get(s.id);
+  if (tg) { tg.parts = ls.parts; tg.layout = ls.layout; }
+  ls.rec.hails = n + 1;
+  ls.rec.lastHail = t;
+  return boardSay(text);
+}
+/** Why she cannot be clamped now, or null. */
+function boardClampRefusal(s: NpcShip): string | null {
+  if (!clampFitted()) return 'No boarding clamp fitted (a yard that fits arms fits one: 15,000 cr)';
+  if (fleet.towed(fleet.current).length) return `${fleet.towed(fleet.current)[0].name} is on the clamp already: hand her over or let her go`;
+  const st = herState(s);
+  if (st === 'on her timetable' || st === 'running') return `${npcLabel(s)} is under way: disable her or make her strike first (hail)`;
+  if (st === 'scuttled') return `${npcLabel(s)} is a scuttled hulk: nothing to take`;
+  if (ship.docked || ship.landed || ship.crashed) return 'Undock or lift off first';
+  return null;
+}
+/** The spot for her: her port if she has struck and it is sound, else her hull nearest your clamp now. */
+function spotFor(s: NpcShip, pose: { r: Vec3; q: Quat }): ClampSpot {
+  const l = loose.get(s)!;
+  const tip = clampFace(ship, clampMount()).tip;
+  return chooseSpot(NPC_CLASSES[s.cls].length, l.struck(state.t), l.parts.port >= 0.4, intoHer(tip, pose.r, pose.q));
+}
+/** Clamp on: the autopilot brings the clamp onto her (within 5 km); again to stop it. */
+function clampOn(id?: string): string {
+  if (clampPilot) { clampPilot.p.letGo(); clampPilot = null; setFlight(true); return boardSay('Clamping autopilot off: you have control', 4000); }
+  const s = boardNpc(id);
+  if (!s) return 'Target a ship first (9: weapons)';
+  if (clampHold) return clampHold.id === s.id ? `Clamped onto ${npcLabel(s)} already: Board` : 'Your clamp holds another ship: Release first';
+  const no = boardClampRefusal(s);
+  if (no) return boardSay(no, 6000);
+  const pose = herPose(s, state.t)!;
+  const range = Math.hypot(pose.r.x - ship.r.x, pose.r.y - ship.r.y, pose.r.z - ship.r.z);
+  if (range > 5000) return boardSay(`${npcLabel(s)} is ${fmtDist(range)} off: go to her first (the autopilot holds a few hundred metres off), then Clamp on`, 7000);
+  stopDocking();
+  stopSurface();
+  flight.on = false;
+  auto.target = null;
+  ship.nodes = [];
+  ship.armed = false;
+  const spot = spotFor(s, pose);
+  clampPilot = { id: s.id, p: new ClampPilot(ship, npcLabel(s), NPC_CLASSES[s.cls].length, (t) => herPose(s, t)!, clampMount(), spot) };
+  state.warp = 0;
+  return boardSay(`Clamping onto ${npcLabel(s)}'s ${spot.kind === 'port' ? 'port' : 'hull'}: the autopilot has her (Clamp on again: stop)`, 6000);
+}
+/** Latched: from now you ride her (her drive is cut and her attitude held). */
+function latch(s: NpcShip, spot: ClampSpot): void {
+  const pose = herPose(s, ship.t)!;
+  const inv: Quat = [-pose.q[0], -pose.q[1], -pose.q[2], pose.q[3]];
+  const o = qrotate(inv, vec3(ship.r.x - pose.r.x, ship.r.y - pose.r.y, ship.r.z - pose.r.z), vec3());
+  clampHold = { id: s.id, spot, pos: [o.x, o.y, o.z], q: qmul(inv, ship.q) };
+  const c = ship.controls;
+  c.thrust.x = c.thrust.y = c.thrust.z = 0;
+  c.torque.x = c.torque.y = c.torque.z = 0;
+  c.main = 0;
+  flight.on = false;
+  state.warp = 0;
+  boardSay(`Clamped onto ${npcLabel(s)}'s ${spot.kind === 'port' ? 'port' : 'hull (the tube cuts a way in)'}: Board, or Release (u)`);
+}
+/** In the main chain, in place of her own step: the clamp's autopilot flies her, or she rides the ship she holds. */
+function clampTick(): void {
+  if (shipDockPilot) {
+    const sd = shipDockPilot;
+    if (sd.p.flyTo(state.t)) { shipDockPilot = null; shipDocked(sd.kind, sd.id); }
+    else if (sd.p.stuck) { boardSay(sd.p.stuck, 8000); shipDockPilot = null; setFlight(true); }
+    return;
+  }
+  if (clampPilot) {
+    const s = npcOf(clampPilot.id);
+    if (!s || !loose.get(s) || boardClampRefusal(s)) { clampPilot.p.letGo(); clampPilot = null; setFlight(true); return; }
+    if (clampPilot.p.flyTo(state.t)) { const sp = clampPilot.p.spot; clampPilot = null; latch(s, sp); }
+    else if (clampPilot.p.stuck) { boardSay(clampPilot.p.stuck, 8000); clampPilot = null; setFlight(true); }
+    return;
+  }
+  if (!clampHold) return;
+  const s = npcOf(clampHold.id);
+  const pose = s ? herPose(s, state.t) : null;
+  if (!s || !pose) {
+    if (s && clampHold.willing) say(`${npcLabel(s)} is getting under way: she casts you off`, 7000);
+    clampHold = null; boardingNow = null; setFlight(true); return;
+  }
+  const d = qrotate(pose.q, vec3(...clampHold.pos), vec3());
+  ship.place(ship.parent, vec3(pose.r.x + d.x, pose.r.y + d.y, pose.r.z + d.z), { ...pose.v }, state.t);
+  ship.q = qmul(pose.q, clampHold.q);
+  ship.w.x = ship.w.y = ship.w.z = 0;
+  flight.on = false;
+}
+/**
+ * The hull sweep (sim/shiphit.ts) leaves alone a ship your clamp holds, and one that has struck or lies disabled
+ * met slower than CLAMP_ON.hard with a clamp fitted: the clamp's own rule judges that contact. Faster is a collision.
+ */
+function clampGrace(s: NpcShip, rel: number): boolean {
+  if (clampHold?.id === s.id || clampPilot?.id === s.id || (shipDockPilot?.id === s.id && rel < CLAMP_ON.hard)) return true;
+  const l = loose.get(s);
+  return !!l && clampFitted() && (l.struck(state.t) || l.rec.disabled) && !l.rec.scuttled && rel < CLAMP_ON.hard;
+}
+/** After her step: a hand approach judged under the clamp's rule, and the boarding fight. */
+function boardTick(): void {
+  if (!clampPilot && !clampHold && clampFitted() && !ship.docked && !ship.landed && !ship.crashed && inSol() && loose.map.size) {
+    // By hand: the same rule, against the nearest ship that has struck or lies disabled within 300 m.
+    clampSeen = null;
+    for (const l of loose.map.values()) {
+      if (l.rec.scuttled || !(l.struck(ship.t) || l.rec.disabled)) continue;
+      const pose = herPose(l.ship, ship.t)!;
+      if (Math.hypot(pose.r.x - ship.r.x, pose.r.y - ship.r.y, pose.r.z - ship.r.z) > 300) continue;
+      const spot = spotFor(l.ship, pose);
+      const c = contactNow(ship, clampMount(), (t) => herPose(l.ship, t)!, spot);
+      const j = judgeClampOn(c, spot.kind);
+      clampSeen = { id: l.ship.id, text: `${spot.kind === 'port' ? 'her port' : 'her hull'}: ${c.gap.toFixed(1)} m, ${c.off.toFixed(1)} m off, closing ${c.closing.toFixed(2)} m/s, ${c.angle.toFixed(0)} deg off square${j.reason ? ` (${j.reason})` : ''}` };
+      if (j.result === 'latched' && !boardClampRefusal(l.ship)) { latch(l.ship, spot); break; }
+      if (j.result === 'refused' && j.reason !== clampSaid) { clampSaid = j.reason ?? ''; say(`Clamp: ${j.reason}`, 3000); }
+      break;
+    }
+  }
+  // Ship to ship by hand: her port onto another ship's under the docking latches' rule.
+  if (!clampHold && !clampPilot && !shipDockPilot && !fleet.towed(fleet.current).length && !ship.docked && !ship.landed && !ship.crashed && !docking) {
+    for (const c of shipDockCandidates(300)) {
+      const fs = c.kind === 'fleet' ? fleet.byId(c.id)! : null, n = c.kind === 'npc' ? npcOf(c.id)! : null;
+      const pose: PoseFn = fs ? (t) => fleetPose(fs, t) : (t) => herPose(n!, t) ?? coastingPose(n!, t)!;
+      const cls = fs ? fs.cls : (n!.cls as ClassId);
+      const j = judgeShipDock(contactNow(ship, clampMount(), pose, portOf2(cls)));
+      if (j.result === 'latched') { shipDocked(c.kind, c.id); break; }
+      if (j.result === 'refused' && j.reason !== clampSaid) { clampSaid = j.reason ?? ''; say(`Port: ${j.reason}`, 3000); }
+    }
+  }
+  if (boardingNow) {
+    const s = npcOf(boardingNow.id), b = boardingNow.b;
+    const was = b.log.length;
+    const r = b.advance(state.t);
+    for (const line of b.log.slice(was)) boardSay(line.text, 8000);
+    if (r !== 'fighting' && s) {
+      boardingNow = null;
+      ship.casualties = Math.min(fullComplement(flownClass()), ship.casualties + b.lost);
+      const l = loose.get(s);
+      if (l) l.rec.casualties = Math.min(NPC_CLASSES[s.cls].crew, l.rec.casualties + b.herLost);
+      if (r === 'taken') takePrize(s, b);
+      else if (r === 'scuttled') { loose.scuttle(s, state.t); combatIncident(state.t, s, { ...ship.r }, 'scuttled'); release(0.3, true); }
+      else combatIncident(state.t, s, { ...ship.r }, 'repelled');
+    }
+  }
+}
+// Ship to ship, port to port (the owner, 2026-12-14: "dock ship to ship straight on to docking ports"): g within
+// 5 km of a ship that holds still (one that has struck, or lies disabled, or one of your own lying free) or coasts on
+// her timetable (a willing ship). The docking latches' rule (sim/boarding.ts judgeShipDock: CAPTURE's 1.2 m, 0.4 m/s,
+// 6 deg), her port's pose from her class (sim/shipclass.ts port), moving with her. Docked with an NPC you ride her
+// (as the clamp: a struck ship is then taken without a fight by Board); one of your own rides you (the pair flies as
+// one: sim/fleet.ts tow). u undocks. A willing ship getting under way casts you off.
+let shipDockPilot: { kind: 'npc' | 'fleet'; id: string; p: ClampPilot } | null = null;
+/** Her port as the spot (her axes). */
+const portOf2 = (cls: ClassId): ClampSpot => ({ kind: 'port', pos: { ...SHIP_CLASSES[cls].port.pos }, n: { ...SHIP_CLASSES[cls].port.axis } });
+/** The pose of one of your ships, parent frame (she lies on her rails, her attitude held). */
+function fleetPose(fs: FleetShip, t: number): { r: Vec3; v: Vec3; q: Quat } {
+  const r = vec3(), v = vec3();
+  if (fs.ship.free || fs.ship.burn) { Object.assign(r, fs.ship.r); Object.assign(v, fs.ship.v); }
+  else stateAt(fs.ship.el, fs.ship.parent.def.mu, t, r, v);
+  inParent(fs.ship.parent, r, v, t);
+  return { r, v, q: fs.ship.q };
+}
+/** Ships she could dock with within 5 km: nearest first. */
+function shipDockCandidates(reach = 5000): { kind: 'npc' | 'fleet'; id: string; name: string; range: number }[] {
+  const out: { kind: 'npc' | 'fleet'; id: string; name: string; range: number }[] = [];
+  const t = state.t;
+  const dist = (r: Vec3) => Math.hypot(r.x - ship.r.x, r.y - ship.r.y, r.z - ship.r.z);
+  for (const fs of fleet.ships) {
+    const o = fs.ship;
+    if (fs === fleet.current || fs.carriedBy || fs.tow || fs.sail || o.docked || o.landed || o.crashed || o.habitat || o.parent !== ship.parent) continue;
+    const d = dist(fleetPose(fs, t).r);
+    if (d <= reach) out.push({ kind: 'fleet', id: fs.id, name: fs.name, range: d });
+  }
+  if (inSol()) {
+    for (const l of loose.map.values()) {
+      if (l.rec.scuttled || !(l.struck(t) || l.rec.disabled) || l.parts.port < 0.4) continue;
+      const p = herPose(l.ship, t);
+      if (p && dist(p.r) <= reach) out.push({ kind: 'npc', id: l.ship.id, name: npcLabel(l.ship), range: dist(p.r) });
+    }
+    const me = shipTarget.pos;
+    for (const n of nearField.ships()) {
+      if (Math.hypot(n.pos.x - me.x, n.pos.y - me.y, n.pos.z - me.z) > reach + 1000) continue;
+      const p = loose.get(n.ship) ? null : coastingPose(n.ship, t);
+      if (p && dist(p.r) <= reach) out.push({ kind: 'npc', id: n.id, name: npcLabel(n.ship), range: dist(p.r) });
+    }
+  }
+  return out.sort((a, b) => a.range - b.range);
+}
+/** Start docking with a ship (by id: an NPC 'n12' or one of yours 's3'; default the nearest within 5 km). */
+function dockWithShip(id?: string): string {
+  if (shipDockPilot) { shipDockPilot.p.letGo(); shipDockPilot = null; setFlight(true); return boardSay('Docking cancelled: you have control', 4000); }
+  if (clampHold || fleet.towed(fleet.current).length) return 'Docked or clamped already: u lets go';
+  if (ship.docked || ship.landed || ship.crashed) return 'Undock or lift off first';
+  const list = shipDockCandidates();
+  const c = id ? list.find((x) => x.id === id) : list[0];
+  if (!c) return id ? `${id} is not a ship you can dock with within 5 km (she must hold still, have struck, or coast on her passage)` : 'No ship to dock with within 5 km';
+  const mount = clampMount();
+  let pose: PoseFn, cls: ClassId, name: string;
+  if (c.kind === 'fleet') {
+    const fs = fleet.byId(c.id)!;
+    pose = (t) => fleetPose(fs, t);
+    cls = fs.cls;
+    name = fs.name;
+  } else {
+    const s = npcOf(c.id)!;
+    pose = (t) => herPose(s, t) ?? coastingPose(s, t)!;
+    cls = s.cls as ClassId;
+    name = npcLabel(s);
+  }
+  stopDocking();
+  stopSurface();
+  flight.on = false;
+  auto.target = null;
+  ship.nodes = [];
+  ship.armed = false;
+  shipDockPilot = { kind: c.kind, id: c.id, p: new ClampPilot(ship, name, SHIP_CLASSES[cls].length, pose, mount, portOf2(cls), 'dock') };
+  state.warp = 0;
+  return boardSay(`Docking with ${name}'s port: the autopilot has her (g: cancel)`, 6000);
+}
+/** Docked port to port: an NPC (you ride her), or one of yours (she rides you). */
+function shipDocked(kind: 'npc' | 'fleet', id: string): void {
+  if (kind === 'fleet') {
+    const fs = fleet.byId(id)!;
+    const her = fleetPose(fs, ship.t);
+    const inv: Quat = [-ship.q[0], -ship.q[1], -ship.q[2], ship.q[3]];
+    const o = qrotate(inv, vec3(her.r.x - ship.r.x, her.r.y - ship.r.y, her.r.z - ship.r.z), vec3());
+    fleet.attachTow(fs, fleet.current, o, qmul(inv, her.q), Math.hypot(o.y, o.z), true);
+    setFlight(true);
+    boardSay(`Docked with ${fs.name}: the two fly as one (u: undock)`, 6000);
+    return;
+  }
+  const s = npcOf(id)!;
+  const willing = !loose.get(s);
+  const pose = herPose(s, ship.t) ?? coastingPose(s, ship.t)!;
+  const inv: Quat = [-pose.q[0], -pose.q[1], -pose.q[2], pose.q[3]];
+  const o = qrotate(inv, vec3(ship.r.x - pose.r.x, ship.r.y - pose.r.y, ship.r.z - pose.r.z), vec3());
+  clampHold = { id, spot: portOf2(s.cls as ClassId), pos: [o.x, o.y, o.z], q: qmul(inv, ship.q), port: true, willing };
+  const c = ship.controls;
+  c.thrust.x = c.thrust.y = c.thrust.z = 0;
+  c.torque.x = c.torque.y = c.torque.z = 0;
+  c.main = 0;
+  flight.on = false;
+  state.warp = 0;
+  boardSay(willing
+    ? `Docked with ${npcLabel(s)}: a guest at her port while she coasts (u: undock; she casts you off before her next burn)`
+    : `Docked at ${npcLabel(s)}'s port: Board (she has ${loose.get(s)!.struck(state.t) ? 'struck: taken without a fight' : 'not struck: her crew will fight'}), or u to undock`, 8000);
+}
+/** Board her: your boarders (your hands less a watch) against her crew; a struck ship is taken without a fight. */
+function boardShip(): string {
+  if (!clampHold) return 'Clamp on first';
+  if (boardingNow) return 'The boarders are aboard her already';
+  if (clampHold.willing) return 'She is a willing ship, not your prize: you are docked as a guest';
+  const s = npcOf(clampHold.id), l = s ? loose.get(s) : null;
+  if (!s || !l) return 'She is gone';
+  const aboard = fleet.handsOf(fleet.current);
+  const struck = l.struck(state.t);
+  const defenders = Math.max(0, Math.floor(NPC_CLASSES[s.cls].crew - l.rec.casualties));
+  boardingNow = { id: s.id, b: new Boarding({ t0: state.t, seed: (traffic.seed ^ Math.floor(state.t)) >>> 0, idx: s.idx, boarders: boardersFrom(aboard), defenders, struck, hull: hullOf(l.parts) }) };
+  return boardSay(boardingNow.b.log[0].text);
+}
+/** The forecast before going in. */
+function boardForecast(s: NpcShip) {
+  const l = loose.get(s);
+  if (!l) return null;
+  const boarders = boardersFrom(fleet.handsOf(fleet.current)), defenders = Math.max(0, Math.floor(NPC_CLASSES[s.cls].crew - l.rec.casualties));
+  const key = `${s.id}|${boarders}|${defenders}|${l.struck(state.t)}|${hullOf(l.parts).toFixed(2)}`;
+  if (forecastCache.key !== key) forecastCache = { key, v: { ...boardingOdds({ idx: s.idx, boarders, defenders, struck: l.struck(state.t), hull: hullOf(l.parts) }, 200), boarders, defenders } };
+  return forecastCache.v;
+}
+let forecastCache: { key: string; v: ReturnType<typeof boardingOdds> & { boarders: number; defenders: number } } = { key: '', v: { taken: 0, repelled: 0, scuttled: 0, lost: 0, boarders: 0, defenders: 0 } };
+/** Let go: of the ship you hold (not yet taken), or of a prize in tow. */
+function release(back = 0.3, quiet = false): string {
+  if (clampPilot) { clampPilot.p.letGo(); clampPilot = null; }
+  if (boardingNow && !quiet) return 'The boarders are aboard her: wait for it to be decided';
+  if (shipDockPilot) { shipDockPilot.p.letGo(); shipDockPilot = null; }
+  if (clampHold) {
+    const s = npcOf(clampHold.id), port = !!clampHold.port;
+    clampHold = null;
+    const ax = qrotate(ship.q, vec3(-1, 0, 0), vec3());
+    ship.place(ship.parent, { ...ship.r }, vec3(ship.v.x + ax.x * back, ship.v.y + ax.y * back, ship.v.z + ax.z * back), ship.t);
+    setFlight(true);
+    return quiet ? '' : boardSay(`${port ? 'Undocked from' : 'Let go of'} ${s ? npcLabel(s) : 'her'}: backing off at ${back} m/s`, 5000);
+  }
+  const tw = fleet.towed(fleet.current)[0];
+  if (tw?.tow?.port) { fleet.releaseTow(tw, back); return boardSay(`Undocked from ${tw.name}: backing apart at ${back} m/s`, 5000); }
+  if (tw) { fleet.releaseTow(tw, back); return boardSay(`Let go of ${tw.name}: she drifts on her own orbit (go back and clamp her again, or send a prize crew to sail her)`, 6000); }
+  return 'Nothing on the clamp';
+}
+/** She is taken: a fleet ship, a prize, in tow on your clamp; out of the traffic for good. */
+function takePrize(s: NpcShip, b: Boarding): void {
+  const t = state.t, l = loose.get(s)!;
+  const pose = herPose(s, t)!;
+  const cls = s.cls as ClassId;
+  const C = SHIP_CLASSES[cls];
+  const cargo = prizeCargo(cargoAboard(traffic, s, l.rec.t0), l.parts.hold).filter((x) => goodById(x.good as GoodId));
+  // Within her hold (the traffic's cargo is in units of the market's goods).
+  let room = C.holdTonnes;
+  const hold = cargo.map((x) => { const g = goodById(x.good as GoodId)!; const u = Math.max(0, Math.min(x.units, Math.floor(room / g.unitMass))); room -= u * g.unitMass; return { good: x.good as GoodId, units: u, paid: 0 }; }).filter((x) => x.units > 0);
+  const ps = new Ship(ship.parent, { ...ship.el }, t);
+  ps.place(ship.parent, pose.r, pose.v, t);
+  ps.q = pose.q;
+  const info: PrizeInfo = { npc: s.id, was: npcLabel(s), line: LINE_NAMES[s.line], seed: s.idx + 1, t, where: ship.parent.def.name, struck: b.o.struck, prisoners: b.def, crewFrom: fleet.current.id };
+  const fs = fleet.addPrize(cls, ps, s.name, info, hold);
+  ps.setParts({ ...l.parts });
+  ps.casualties = 0;
+  ps.dvSpent = dvSpentAt(ps, Math.max(0.05, 0.6 * l.parts.tanks));
+  fleet.reload(fs);
+  // A prize crew from your ship: enough to sail her, as far as yours can spare.
+  const want = minCrew(C.crew), mine = fleet.handsOf(fleet.current), spare = Math.max(0, mine - minCrew(flownClass().crew));
+  const n = Math.min(want, spare);
+  if (n > 0) fleet.sendCrew(fleet.current, fs, n);
+  // On your clamp from now: she rides you.
+  const inv: Quat = [-ship.q[0], -ship.q[1], -ship.q[2], ship.q[3]];
+  const o = qrotate(inv, vec3(pose.r.x - ship.r.x, pose.r.y - ship.r.y, pose.r.z - ship.r.z), vec3());
+  clampHold = null;
+  ship.place(ship.parent, { ...ship.r }, { ...ship.v }, ship.t);
+  fleet.attachTow(fs, fleet.current, o, qmul(inv, pose.q), Math.hypot(o.y, o.z));
+  // Out of the world for the traffic: her timetable, her berths.
+  loose.take(s, t);
+  nearField.harbours.release(s, t);
+  fight?.remove(s.id, 'is taken');
+  combatIncident(t, s, pose.r, 'capture', b.o.struck);
+  setFlight(true);
+  const tons = hold.reduce((m, x) => m + x.units * goodById(x.good)!.unitMass, 0);
+  boardSay(`${fs.name} is yours: a prize, in tow on your clamp. ${n} hands put aboard her (${n >= want ? 'enough to sail her' : `she needs ${want} to sail`}); ${b.def} of her crew held as prisoners. Cargo ${Math.round(tons)} t. Take her to a station's prize court (6: fleet; station services)`, 12000);
+}
+/** Hand over prizes in tow at a station within 5 km and 5 m/s (or docked there): berthed at free ports. */
+function handOver(): string {
+  const tw = fleet.towed(fleet.current);
+  if (!tw.length) return 'Nothing in tow';
+  const near = ship.docked ? { station: ship.docked.station, range: 0, speed: 0 } : nearStation();
+  if (!near || near.range > 5000 || near.speed > 5) return 'Bring her within 5 km of a station, at under 5 m/s, to hand her over';
+  const out: string[] = [];
+  for (const fs of tw) {
+    const no = fleet.berthAt(fs, near.station, lyingAt(near.station));
+    out.push(no ?? `${fs.name} berthed at ${near.station.def.name}`);
+  }
+  return boardSay(out.join('; '), 7000);
+}
+/** A prize crew sails prize i to a station (by id; default the nearest with a market) on her own tanks. */
+function sailPrize(i: number, stationId?: string): string {
+  const fs = fleet.ships[i];
+  if (!fs || fs === fleet.current) return 'Choose another ship of yours';
+  if (fs.tow) return `${fs.name} is in tow: let go of her first`;
+  if (fs.carriedBy || fs.ship.landed || fs.ship.crashed) return `${fs.name} cannot sail from where she is`;
+  const few = crewRefusal(fs.name, fleet.handsOf(fs), SHIP_CLASSES[fs.cls]);
+  if (few) return few;
+  const ports = traffic.ports.filter((p) => p.kind === 'station' && p.market);
+  const here = fs.ship.docked?.station;
+  const to = stationId ? ports.find((p) => p.body.def.id === stationId) : ports.filter((p) => p.body !== here).sort((a, b) => Fleet.distance(fs, a.body) - Fleet.distance(fs, b.body))[0];
+  if (!to) return `No station ${stationId ?? ''} with a market in Sol`;
+  if (to.body === here) return `${fs.name} is at ${to.name} already`;
+  const s = fs.ship;
+  if (s.docked) undock(s);
+  const r = planSail({ id: fs.id, name: fs.name, frame: s.parent, r: s.r, v: s.v, t: state.t, accel: s.accelNow, dvLeft: s.dvLeft, to });
+  if ('reason' in r) return r.reason;
+  fs.sail = r.order;
+  return boardSay(`${fs.name} sails for ${to.name} under her prize crew: ${fmtDuration(r.order.timing.arrive - state.t)}, ${(r.order.timing.dv / 1e3).toFixed(0)} km/s`, 8000);
+}
+/** Each frame (after the fleet moves): sailing prizes where their voyage has them, or berthed on arrival; tows handed over on docking. */
+function prizeTick(): void {
+  for (const fs of fleet.ships) {
+    if (!fs.sail) continue;
+    const to = traffic.ports.find((p) => p.kind === 'station' && p.body.def.id === fs.sail!.to);
+    if (!to) { fs.sail = null; continue; }
+    const at = sailState(fs.sail, to, state.t, (id) => sys.get(id));
+    if (at) { fs.ship.place(at.frame, at.r, at.v, state.t); continue; }
+    const dv = fs.sail.timing.dv;
+    fs.ship.dvSpent += dv;
+    const no = fleet.berthAt(fs, to.body, lyingAt(to.body));
+    fleet.reload(fs);
+    say(no ?? `${fs.name} has come in to ${to.name} under her prize crew`, 8000);
+  }
+  if (ship.docked && fleet.towed(fleet.current).length) {
+    for (const fs of fleet.towed(fleet.current)) {
+      const no = fleet.berthAt(fs, ship.docked.station, lyingAt(ship.docked.station));
+      say(no ?? `${fs.name} handed to ${ship.docked.station.def.name}'s harbour tugs: berthed`, 7000);
+      if (no) fleet.releaseTow(fs, 0.5);
+    }
+  }
+}
+/** Prizes lying at a station: docked there, or in tow of the flown ship docked there. */
+function prizesAt(station: Body): { i: number; fs: FleetShip }[] {
+  return fleet.prizes().filter(({ fs }) => fs.ship.docked?.station === station || (fs.tow?.by === fleet.current.id && ship.docked?.station === station));
+}
+/** The prize court's actions (station services). */
+function courtAct(i: number, act: 'cargo' | 'sell' | 'keep'): string {
+  const st = ship.docked?.station, fs = fleet.ships[i];
+  if (!st || !fs?.prize) return 'Not a prize here';
+  const ruling = courtRuling(fs.prize);
+  if (act === 'keep') { const no = fleet.keepPrize(i); return no ?? boardSay(`${fs.name} is yours to keep: ${ruling.note}`, 6000); }
+  if (act === 'cargo') {
+    let got = 0;
+    const sold: string[] = [];
+    const tmp = { ...econ, account: { ...econ.account, credits: 0, hold: fs.stores.hold } };
+    for (const lot of [...fs.stores.hold]) {
+      const r = tradeSell(tmp, st.def.id, lot.good, lot.units, state.t);
+      if (r.ok) { got += r.credits; sold.push(`${lot.units} ${goodById(lot.good)!.name}`); }
+    }
+    econ.account.credits += got;
+    fleet.reload(fs);
+    return boardSay(sold.length ? `Her cargo sold here: ${sold.join(', ')} for ${fmtCr(got)}${fs.stores.hold.length ? ` (${fs.stores.hold.length} lot${fs.stores.hold.length > 1 ? 's' : ''} not traded here)` : ''}` : 'Nothing of hers is traded here', 8000);
+  }
+  if (fs.stores.hold.length && act === 'sell') {
+    // Whatever is still in her hold (goods this market does not trade) is condemned with her: sell it first elsewhere to keep its value.
+    fs.stores.hold = [];
+  }
+  const r = fleet.sellPrize(i, st, true);
+  if (!r.ok) return r.reason ?? 'Not possible';
+  return boardSay(`${fs.name} condemned and sold: ${fmtCr(r.credits)}. ${ruling.note}`, 8000);
+}
+// Saved: a clamp holding, a boarding under way, the incidents (for P4).
+registerSaveSection('prizes', {
+  save: () => ({ clamp: clampHold, boarding: boardingNow ? { id: boardingNow.id, snap: boardingNow.b.snapshot() } : null, incidents }),
+  load: (d) => {
+    const x = d as { clamp?: ClampHold | null; boarding?: { id: string; snap: BoardingSnap } | null; incidents?: Incident[] } | null;
+    clampHold = x?.clamp && typeof x.clamp.id === 'string' && Array.isArray(x.clamp.pos) ? x.clamp : null;
+    boardingNow = x?.boarding?.snap ? { id: x.boarding.id, b: Boarding.from(x.boarding.snap) } : null;
+    clampPilot = null;
+    incidents.length = 0;
+    if (Array.isArray(x?.incidents)) incidents.push(...x.incidents);
+  },
+  reset: () => { clampHold = null; boardingNow = null; clampPilot = null; incidents.length = 0; },
+});
+/** The boarding lines of the weapons panel. */
+function boardView(): BoardView | null {
+  const s = boardNpc();
+  if (!s || !traffic.present(s, state.t)) return null;
+  const { p } = npcNow(s);
+  const range = Math.hypot(p.x - ship.r.x, p.y - ship.r.y, p.z - ship.r.z);
+  const o = oddsFor(s, range), l = loose.get(s);
+  const st = herState(s);
+  const latched = clampHold?.id === s.id;
+  const spot = st === 'struck' && (l?.parts.port ?? 0) >= 0.4 ? 'her port' : 'her hull';
+  const clamp = latched ? 'you ride her: Board, or Release' : clampPilot?.id === s.id ? clampPilot.p.status : clampSeen?.id === s.id ? clampSeen.text : st === 'struck' || st === 'disabled' ? 'Clamp on (within 5 km: the autopilot), or bring the clamp onto her by hand' : 'she must strike or be disabled first';
+  const b = boardingNow?.id === s.id ? boardingNow.b : null;
+  return {
+    state: st, odds: o.odds, reasons: o.reasons, hailIn: l?.rec.lastHail !== undefined ? Math.max(0, HAIL_EVERY - (state.t - l.rec.lastHail)) : 0, hails: l?.rec.hails ?? 0,
+    clampFitted: clampFitted(), spot, clamp, latched,
+    forecast: latched && !b ? boardForecast(s) : null,
+    fight: b ? { att: b.att, def: b.def, left: b.ends - state.t, line: b.log[b.log.length - 1]?.text ?? '' } : null,
+  };
+}
+/** window.space.board: for the console and test scripts. */
+const boardApi = {
+  /** Hail her (the target, or by id): she strikes, or refuses and runs. */
+  hail: (id?: string) => hailShip(id),
+  /** The surrender odds now, and why. */
+  odds: (id?: string) => { const s = boardNpc(id); if (!s) return null; const { p } = npcNow(s); return oddsFor(s, Math.hypot(p.x - ship.r.x, p.y - ship.r.y, p.z - ship.r.z)); },
+  /** Clamp on (the autopilot; again: stop). */
+  clamp: (id?: string) => clampOn(id),
+  board: () => boardShip(),
+  release: (back = 0.3) => release(back),
+  /** Prizes in tow: berthed at the station within 5 km. */
+  handOver: () => handOver(),
+  /** Ship to ship: dock with a ship's port (id 'n12' or one of yours 's3'; default the nearest within 5 km); again: cancel. */
+  dock: (id?: string) => dockWithShip(id),
+  /** Ships she could dock with now. */
+  dockable: () => shipDockCandidates().map((x) => ({ ...x, km: +(x.range / 1e3).toFixed(3) })),
+  /** Undock from a ship (as u). */
+  undock: () => release(),
+  state: () => ({
+    target: boardNpc()?.id ?? null, view: boardView(), clamp: clampHold, dockPilot: shipDockPilot ? { id: shipDockPilot.id, phase: shipDockPilot.p.phase, status: shipDockPilot.p.status, last: shipDockPilot.p.last } : null, pilot: clampPilot ? { id: clampPilot.id, phase: clampPilot.p.phase, status: clampPilot.p.status, bumps: clampPilot.p.bumps } : null,
+    boarding: boardingNow ? { id: boardingNow.id, result: boardingNow.b.result, att: boardingNow.b.att, def: boardingNow.b.def, lost: boardingNow.b.lost, herLost: boardingNow.b.herLost, log: boardingNow.b.log.map((x) => x.text) } : null,
+    hands: fleet.handsOf(fleet.current), tow: fleet.towed(fleet.current).map((x) => x.name),
+  }),
+  /** Your prizes: index, name, class, where, hands (and the fewest to sail), hull, cargo, court value. */
+  prizes: () => fleet.prizes().map(({ i, fs }) => ({ i, name: fs.name, cls: fs.cls, where: fleet.where(fs), hands: fleet.handsOf(fs), needs: minCrew(SHIP_CLASSES[fs.cls].crew), hull: +fs.ship.hull.toFixed(3), cargo: fs.stores.hold.map((x) => `${x.units} ${x.good}`), value: courtValue(SHIP_CLASSES[fs.cls].price, fs.ship.hull), prize: { ...fs.prize } })),
+  /** Set prize i's hands to n, moving them from or to the flown ship. */
+  crew: (i: number, n: number) => {
+    const fs = fleet.ships[i];
+    if (!fs || fs === fleet.current) return 'Choose another ship of yours';
+    const d = Math.floor(n) - fleet.handsOf(fs);
+    const no = d > 0 ? fleet.sendCrew(fleet.current, fs, d) : d < 0 ? fleet.sendCrew(fs, fleet.current, -d) : null;
+    return no ?? `${fs.name}: ${fleet.handsOf(fs)} hands; ${fleet.current.name}: ${fleet.handsOf(fleet.current)}`;
+  },
+  sail: (i: number, stationId?: string) => sailPrize(i, stationId),
+  /** Tow: take prize i (lying free within 150 m, under 0.6 m/s) back on your clamp as she lies; no argument: what is in tow. */
+  tow: (i?: number) => {
+    if (i === undefined) return fleet.towed(fleet.current).map((x) => x.name);
+    const fs = fleet.ships[i];
+    if (!fs || fs === fleet.current || fs.tow || fs.sail || fs.ship.docked || fs.ship.landed || fs.carriedBy) return 'Choose a ship of yours lying free';
+    if (!clampFitted()) return 'No boarding clamp fitted';
+    if (clampHold || fleet.towed(fleet.current).length) return 'Your clamp is in use';
+    const o = fs.ship;
+    if (o.parent !== ship.parent) return `${fs.name} is not near`;
+    const d = vec3(o.r.x - ship.r.x, o.r.y - ship.r.y, o.r.z - ship.r.z);
+    const dv = Math.hypot(o.v.x - ship.v.x, o.v.y - ship.v.y, o.v.z - ship.v.z);
+    if (Math.hypot(d.x, d.y, d.z) > 150 || dv > 0.6) return `Bring the clamp to her: ${fmtDist(Math.hypot(d.x, d.y, d.z))} off, ${dv.toFixed(2)} m/s (within 150 m and 0.6 m/s)`;
+    const inv: Quat = [-ship.q[0], -ship.q[1], -ship.q[2], ship.q[3]];
+    const pos = qrotate(inv, d, vec3());
+    fleet.attachTow(fs, fleet.current, pos, qmul(inv, o.q), Math.hypot(pos.y, pos.z));
+    return boardSay(`${fs.name} on your clamp: in tow`, 5000);
+  },
+  sell: (i: number) => courtAct(i, 'sell'),
+  sellCargo: (i: number) => courtAct(i, 'cargo'),
+  keep: (i: number) => courtAct(i, 'keep'),
+  incidents: () => incidents.map((x) => ({ ...x, seen: x.seen.map((s) => `${s.port} +${(s.t - x.t).toFixed(1)} s`) })),
 };
 // ---------- mining ----------
 // Digging ore while landed, with mining gear fitted (src/sim/mining.ts; the
@@ -6807,7 +7462,7 @@ function fleetView(fs: FleetShip): FleetView {
     fv.view.object.visible = true;
   } else {
     const target: Target = { name: fs.name, kind: 'ship', radius: SHIP_CLASSES[fs.cls].radius, pos: vec3(), body: null };
-    const object = buildShipModel(fs.cls);
+    const object = buildShipModel(fs.cls, fs.prize?.seed ?? 1);
     scene.add(object);
     const label = makeLabel(fs.name, 'ship');
     label.addEventListener('click', () => setFocus(target));
@@ -6887,7 +7542,7 @@ function dressActive(dt: number): void {
         shipView.object.add(model);
         const puffs = buildRcs(modelNozzles(model)); // her thruster quads' puffs, from the nozzles her model marks
         model.add(puffs.group);
-        a = { model, plume: attachExhaust(model, cls === 'hoy' ? 'tug' : cls === 'barque' || cls === 'privateer' || cls === 'lugger' ? 'packet' : 'lander'), rcs: puffs };
+        a = { model, plume: attachExhaust(model, cls === 'hoy' ? 'tug' : cls === 'barque' || cls === 'privateer' || cls === 'lugger' || isMerchantId(cls) ? 'packet' : 'lander'), rcs: puffs };
         altModels.set(cls, a);
       }
       a.model.visible = true;
@@ -7208,7 +7863,10 @@ function fleetRows(): FleetRow[] {
     const best = h ? haulBuyers(econ, stations.map((b) => b.def.id), h)[0] : undefined;
     const where = h ? `${r.where} (${Math.round(h.kg / 1000).toLocaleString('en-GB')} t ${HAUL_ROCK_NAME[h.rock]}${best ? `, ~${best.credits.toLocaleString('en-GB')} cr` : ''})` : r.where;
     const cradles = r.cradles ? `${where}; cradles ${r.cradles}` : where;
-    return { ...r, where: cradles, launch: !!r.carried, refuel: !!host && SHIP_CLASSES[fleet.ships[r.i].cls].tank.exhaustVelocity <= REACTION_MAX, stow: !!host?.ship.docked };
+    const fs = fleet.ships[r.i];
+    const towed = fs.tow?.by === fleet.current.id;
+    return { ...r, where: cradles, launch: !!r.carried, refuel: !!host && SHIP_CLASSES[fs.cls].tank.exhaustVelocity <= REACTION_MAX, stow: !!host?.ship.docked,
+      towed, sail: !!fs.prize && !fs.tow && !fs.sail && !r.active && !fs.carriedBy && !fs.ship.crashed && r.hands >= r.needs };
   });
 }
 /** Refuel the pinnace on the flown ship's cradle (or ship i) from the water in her host's hold, up to `tonnes`. */
@@ -7335,7 +7993,7 @@ function yardView(): YardView | null {
   }
   return {
     station: st.def.name,
-    buy: (Object.keys(SHIP_CLASSES) as ClassId[]).map((cls) => {
+    buy: (Object.keys(SHIP_CLASSES) as ClassId[]).filter((cls) => !SHIP_CLASSES[cls].prizeOnly).map((cls) => {
       const c = SHIP_CLASSES[cls], q = fleet.buy(cls, st, state.t, true, false);
       return { cls, name: c.name, price: c.price, blurb: c.blurb, ok: q.ok, reason: q.reason, crew: c.crew, prizeCrew: c.prizeCrew };
     }),
@@ -7367,6 +8025,15 @@ function fleetAct(act: string, i: number, cls: string): string {
   if (act === 'launch') return launchLander(i);
   if (act === 'refuel') return refuelFromHost(i);
   if (act === 'stow') return stowLander(i);
+  // Prizes (stage P3).
+  if (act === 'crew+' || act === 'crew-') {
+    const fs = fleet.ships[i];
+    if (!fs || fs === fleet.current) return 'Choose another ship of yours';
+    return fleet.sendCrew(act === 'crew+' ? fleet.current : fs, act === 'crew+' ? fs : fleet.current, 1) ?? `${fs.name}: ${fleet.handsOf(fs)} hands; ${fleet.current.name}: ${fleet.handsOf(fleet.current)}`;
+  }
+  if (act === 'handover') return handOver();
+  if (act === 'letgo') return release();
+  if (act === 'sail') return sailPrize(i);
   if (act === 'buy' && cls === 'gig' && !yardHere()) return buyGig();
   if (act === 'hire' && cls === 'gig' && !yardHere()) return buyGig(true);
   if (act === 'sell' && !yardHere() && fleet.ships[i] && SHIP_CLASSES[fleet.ships[i].cls].wings) return sellGig(i);
@@ -9828,6 +10495,8 @@ renderer.setAnimationLoop(() => {
     }
   } else if (gig.flying()) {
     gig.tick(); // a gig under way (src/gigflight.ts): her own flight on her own grid; the cockpit follows her
+  } else if (clampPilot || clampHold || shipDockPilot) {
+    clampTick(); // the boarding clamp: its autopilot, or riding the ship she holds (stage P3)
   } else {
     fly();
     ship.advance(state.t);
@@ -9835,7 +10504,9 @@ renderer.setAnimationLoop(() => {
   airTick(); // fittings the air has torn off
   keepOutTick(); // a tender inside a station's torch keep-out flies wet
   grappleTick(); // a rock clamped or let go, or pushed: drive, tanks and the rock's orbit
+  boardTick(); // the boarding clamp by hand, and a boarding under way
   fleetTick(); // the other ships move on; a pinnace may meet a cradle
+  prizeTick(); // prizes sailing under prize crews; tows handed over on docking
   roverTick(); // rovers out on the ground: the driven one by her controls, the rest by their own drive-to or parked
   wingTest.tick(); // a winged test craft (space.wings), on her own grid
   damageTick(); // cargo spilled by hits; heat news
@@ -10596,6 +11267,7 @@ function shipHitTick(): void {
           hv1.x = pr.vx - hitLastP.vel.x; hv1.y = pr.vy - hitLastP.vel.y; hv1.z = pr.vz - hitLastP.vel.z;
           hitStart(hv0, hv1);
         } else hitStatic();
+        if (clampGrace(n.ship, Math.hypot(hm.v1.x, hm.v1.y, hm.v1.z))) continue;
         youHit.q = n.q; youHit.hull = hull; youHit.mass = npcMassKg(n.cls);
         youHit.fixed = n.still && n.phase === 'docked';
         const c = sweepShips(meHit, youHit, hm);
@@ -10609,6 +11281,7 @@ function shipHitTick(): void {
       const hull = hullFor(l.ship.cls);
       l.stateAt(t1, hv0, hv1);
       if (!hitEnd(l.frame, hv0, hv1, myReach + hullReach(hull))) continue;
+      if (clampGrace(l.ship, Math.hypot(hm.v1.x, hm.v1.y, hm.v1.z))) continue;
       l.stateAt(hitPre.t, hv0, hv1);
       inParent(l.frame, hv0, hv1, hitPre.t, P);
       hitStart(hv0, hv1);
@@ -10635,9 +11308,10 @@ function shipHitTick(): void {
     for (const fs of fleet.ships) {
       if (ship.crashed) break;
       const s = fs.ship;
-      if (fs === fleet.current || fs.carriedBy || s.crashed || s.habitat) continue;
+      if (fs === fleet.current || fs.carriedBy || fs.tow || fs.sail || s.crashed || s.habitat) continue;
       // A lander coming in to a free cradle, or just launched from one: the cradle's own rules.
       if (cradleGrace(fleet.current, fs) || cradleGrace(fs, fleet.current)) continue;
+      if (shipDockPilot?.id === fs.id && Math.hypot(s.v.x - ship.v.x, s.v.y - ship.v.y, s.v.z - ship.v.z) < CLAMP_ON.hard) continue; // her port's own rule
       hm.t0 = hitPre.t; hm.t1 = t1;
       const hull = fleet.hullOf(fs);
       if (!hitEnd(s.parent, s.r, s.v, myReach + hullReach(hull))) continue;
@@ -10890,7 +11564,7 @@ function ringLoad(list: unknown): void {
 }
 
 // For poking at from the console.
-Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, ocean: { ...oceanApi, play: underApi }, life: lifeApi, npc: npcApi, combat: combatApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
+Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, ocean: { ...oceanApi, play: underApi }, life: lifeApi, npc: npcApi, combat: combatApi, board: boardApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 /** window.space.shiphit: ship against ship (sim/shiphit.ts), for the console and test scripts. */
 (window as unknown as { space: Record<string, unknown> }).space.shiphit = {
   /**

@@ -35,6 +35,9 @@ import { CRADLE, slotOrigin, slotsOf, type CradleSlot } from './cradles';
 import { hullFor, hullWithRiders, type HullSphere } from './hulls';
 import { portClear, type Lying } from './shiphit';
 import { isAirWreck } from './aero';
+import { cleanPrize, cleanSail, cleanTow, courtValue, crewRefusal, fullComplement, handsAboard, type PrizeInfo, type SailOrder, type TowAttach } from './prize';
+import { towPush } from './boarding';
+import type { Quat } from './quat';
 
 export { CRADLE, type CradleSlot } from './cradles';
 
@@ -70,6 +73,14 @@ export interface FleetShip {
   hire: Hire | null;
   /** Water in her lander tanks, tonnes (her class's landerWater is the most; 0 for a class with none). Real mass, like cargo. */
   water: number;
+  /** Stage P3 (sim/prize.ts): set while she is a prize not yet condemned or kept. */
+  prize?: PrizeInfo | null;
+  /** Hands aboard (unset: her full complement, her class's crew and prize-crew berths). */
+  hands?: number | null;
+  /** In tow: riding the bow of another fleet ship (the boarding clamp). */
+  tow?: TowAttach | null;
+  /** Sailing by herself to a station under a prize crew. */
+  sail?: SailOrder | null;
 }
 
 export interface FleetShipSnap {
@@ -86,6 +97,11 @@ export interface FleetShipSnap {
   hire: Hire | null;
   /** Water in her lander tanks, tonnes. Version 8 on; older saves have none (empty tanks). */
   water?: number;
+  /** Version 14 (stage P3): a prize's record, hands aboard if set, a tow, a prize crew's voyage. Older saves have none. */
+  prize?: PrizeInfo | null;
+  hands?: number | null;
+  tow?: TowAttach | null;
+  sail?: SailOrder | null;
 }
 
 export interface FleetSnap {
@@ -293,13 +309,15 @@ export class Fleet {
     const st = this.storesOf(fs);
     fs.ship.grapple = SHIP_CLASSES[fs.cls].fits.grapple ? grappleById(st.grapple) : null;
     fs.ship.heatSink = armsState(fs.cls, st.arms ?? {}).sink; // a heat sink fitted (sim/heat.ts)
-    applyClassLoad(fs.ship, SHIP_CLASSES[fs.cls], this.loadOf(fs), Fleet.rockKg(fs.ship));
+    const tow = this.towFigures(fs);
+    applyClassLoad(fs.ship, SHIP_CLASSES[fs.cls], this.loadOf(fs), Fleet.rockKg(fs.ship) + tow.kg, tow.cap);
   }
 
   /** Just restored (dvSpent saved with this load): her build and figures, converting nothing. */
   refit(fs: FleetShip): void {
     const st = this.storesOf(fs);
-    fitClass(fs.ship, SHIP_CLASSES[fs.cls], this.loadOf(fs), Fleet.rockKg(fs.ship));
+    const tow = this.towFigures(fs);
+    fitClass(fs.ship, SHIP_CLASSES[fs.cls], this.loadOf(fs), Fleet.rockKg(fs.ship) + tow.kg, tow.cap);
     fs.ship.grapple = SHIP_CLASSES[fs.cls].fits.grapple ? grappleById(st.grapple) : null;
     fs.ship.heatSink = armsState(fs.cls, st.arms ?? {}).sink;
   }
@@ -313,7 +331,8 @@ export class Fleet {
    * it off (tearOff); returns the news of that, if any.
    */
   advance(t: number): string[] {
-    for (const fs of this.ships) if (fs !== this.current && !fs.carriedBy) fs.ship.advance(t);
+    for (const fs of this.ships) if (fs !== this.current && !fs.carriedBy && !fs.tow && !fs.sail) fs.ship.advance(t);
+    for (const fs of this.ships) if (fs.tow) this.rideTow(fs);
     const news: string[] = [];
     for (const fs of this.ships) {
       if (!fs.carriedBy) continue;
@@ -380,6 +399,14 @@ export class Fleet {
     const to = this.ships[i];
     if (!to) return 'No such ship';
     if (i === this.active) return null;
+    if (to.tow) return to.tow.port
+      ? `${to.name} is docked with ${this.byId(to.tow.by)?.name ?? 'another ship'}: undock first (u)`
+      : `${to.name} is in tow of ${this.byId(to.tow.by)?.name ?? 'another ship'}: hand her over at a station, or let go of her first`;
+    if (to.sail) return `${to.name} is sailing for ${to.sail.toName} under her prize crew`;
+    if (!to.ship.crashed) {
+      const few = crewRefusal(to.name, this.handsOf(to), SHIP_CLASSES[to.cls]);
+      if (few) return few;
+    }
     if (to.carriedBy) {
       // Riding a sound host: launch her first. Riding a wreck: she is taken off it (launched, or stowed at the wreck's station) and flown.
       const host = this.byId(to.carriedBy);
@@ -538,6 +565,7 @@ export class Fleet {
   /** Why a yard at this station does not build ships of class cls, or null. */
   static yardRefusal(cls: ClassId, station: Body): string | null {
     const c = SHIP_CLASSES[cls], min = c.yardMinRadius;
+    if (c.prizeOnly) return c.prizeOnly;
     if (min && station.def.radius < min) return `${station.def.name}'s yard is too small to build a ${c.name.toLowerCase()}: only stations ${min / 1e3} km across and more do`;
     if (c.yards && !c.yards.includes(station.def.id)) return `${station.def.name}'s yard does not build them: ${c.yardNote ?? `${c.name}s are built elsewhere`}`;
     return null;
@@ -676,6 +704,7 @@ export class Fleet {
     if (i === this.active) return no('Switch to another ship first: you cannot sell the one you are aboard');
     if (this.stationOf(fs) !== station) return no(`${fs.name} is not here`);
     if (this.carried(fs).length) return no(`${fs.name} has a ship on her cradle`);
+    if (fs.prize) return no(`${fs.name} is a prize: the prize court condemns and sells her (station services), or keep her first`);
     if (fs.stores.hold.length) return no(`${fs.name} has cargo aboard: fly her and sell it first`);
     let credits: number;
     if (fs.hire) credits = -Fleet.hireBill(fs.hire, t);
@@ -1173,11 +1202,173 @@ export class Fleet {
     return news;
   }
 
+  // ------------------------------------------------------------ prizes (stage P3, sim/prize.ts)
+
+  /** Hands aboard her now (her set number or full complement, less lives lost). */
+  handsOf(fs: FleetShip): number {
+    return handsAboard(fs.hands, SHIP_CLASSES[fs.cls], fs.ship.casualties);
+  }
+
+  /** The prizes not yet condemned or kept, with their indexes. */
+  prizes(): { i: number; fs: FleetShip }[] {
+    return this.ships.flatMap((fs, i) => (fs.prize ? [{ i, fs }] : []));
+  }
+
+  /** Add a ship taken as a prize (her Ship already where she is, class fitted): no hands of her own. Returns her entry. */
+  addPrize(cls: ClassId, ship: Ship, name: string, prize: PrizeInfo, hold: Stores['hold'] = []): FleetShip {
+    const cockpit = this.cockpit;
+    ship.groundOf = cockpit.groundOf;
+    ship.frameOf = cockpit.frameOf;
+    ship.obstacle = cockpit.obstacle;
+    ship.judge = cockpit.judge;
+    do this.seq++; while (this.byId(`s${this.seq}`));
+    const st = emptyStores(cls);
+    st.hold = hold.map((l) => ({ ...l }));
+    const fs: FleetShip = { id: `s${this.seq}`, name, cls, ship, stores: st, carriedBy: null, slot: null, hire: null, water: 0, prize, hands: 0, tow: null, sail: null };
+    this.ships.push(fs);
+    this.refit(fs);
+    return fs;
+  }
+
+  /** The ships in tow of this one. */
+  towed(host: FleetShip): FleetShip[] {
+    return this.ships.filter((c) => c.tow?.by === host.id);
+  }
+
+  /**
+   * The tow's figures for a host: the mass of the ships in her tow, kg
+   * (propellant aboard included), and the push her clamp and thrusters
+   * allow (sim/boarding.ts towPush), N; none in tow: 0 and no cap.
+   */
+  towFigures(host: FleetShip): { kg: number; cap: number | undefined } {
+    const tw = this.towed(host);
+    if (!tw.length) return { kg: 0, cap: undefined };
+    const c = SHIP_CLASSES[host.cls];
+    let kg = 0, lateral = 0;
+    for (const t of tw) {
+      const st = accountOf(this.storesOf(t));
+      const m = massNow(SHIP_CLASSES[t.cls], cargoMass(st) + fittedMass(st), t.ship.propellant) * 1000;
+      kg += m;
+      lateral += m * t.tow!.lateral;
+    }
+    lateral /= kg;
+    const shipKg = massNow(c, this.loadOf(host), host.ship.propellant) * 1000;
+    const thrust = c.accel * (c.dryTonnes + propellantOf(c)) * 1000;
+    const p = towPush({ thrust, shipKg, prizeKg: kg, lateral, rcsForce: c.rcsAccel * shipKg, lever: c.length / 2 });
+    return { kg, cap: p.push };
+  }
+
+  /** Put a towed ship where her tower's bow has her now (a rigid pair). */
+  rideTow(fs: FleetShip): void {
+    const host = fs.tow ? this.byId(fs.tow.by)?.ship : undefined;
+    if (!host) return;
+    const s = fs.ship, o = vec3(...fs.tow!.pos);
+    const d = qrotate(host.q, o, vec3());
+    const spin = qrotate(host.q, cross(host.w, o), vec3());
+    s.parent = host.parent;
+    s.t = host.t;
+    s.r.x = host.r.x + d.x; s.r.y = host.r.y + d.y; s.r.z = host.r.z + d.z;
+    s.v.x = host.v.x + spin.x; s.v.y = host.v.y + spin.y; s.v.z = host.v.z + spin.z;
+    s.q = qmul(host.q, fs.tow!.q);
+    s.w.x = s.w.y = s.w.z = 0;
+    s.docked = null;
+    s.landed = null;
+    s.free = false;
+    s.burn = null;
+    s.armed = false;
+    s.el = elementsFromState(s.r, s.v, s.parent.def.mu, s.t);
+  }
+
+  /** Take ship fs in tow of host, at `pos`/`q` in the host's axes (her centre `lateral` m off the host's axis). */
+  attachTow(fs: FleetShip, host: FleetShip, pos: Vec3, q: Quat, lateral: number, port = false): void {
+    fs.tow = { by: host.id, pos: [pos.x, pos.y, pos.z], q, lateral, ...(port ? { port: true } : {}) };
+    fs.sail = null;
+    this.rideTow(fs);
+    this.reload(host);
+  }
+
+  /** Let go of a towed ship: she goes on her own rails from where she is, drifting off at `back` m/s along the tower's axis. */
+  releaseTow(fs: FleetShip, back = 0.2): void {
+    const host = fs.tow ? this.byId(fs.tow.by) : undefined;
+    if (!fs.tow) return;
+    this.rideTow(fs);
+    fs.tow = null;
+    if (host) {
+      const ax = qrotate(host.ship.q, vec3(1, 0, 0), vec3());
+      fs.ship.v.x += ax.x * back; fs.ship.v.y += ax.y * back; fs.ship.v.z += ax.z * back;
+    }
+    fs.ship.place(fs.ship.parent, { ...fs.ship.r }, { ...fs.ship.v }, fs.ship.t);
+    if (host) this.reload(host);
+  }
+
+  /** Berth ship fs at a free port of a station (a prize handed over, or arrived under her prize crew). Returns why not, or null. */
+  berthAt(fs: FleetShip, station: Body, others: readonly Lying[] = []): string | null {
+    const port = this.freePort(station, !!SHIP_CLASSES[fs.cls].greatBerth, this.hullOf(fs) ? { hull: this.hullOf(fs), port: SHIP_CLASSES[fs.cls].port.pos } : undefined, others);
+    if (!port) return `No free berth at ${station.def.name} for a ${SHIP_CLASSES[fs.cls].name.toLowerCase()}`;
+    const host = fs.tow ? this.byId(fs.tow.by) : undefined;
+    fs.tow = null;
+    fs.sail = null;
+    Fleet.dockAt(fs.ship, station, port);
+    if (host) this.reload(host);
+    return null;
+  }
+
+  /** Send n hands from one ship to another (a prize crew aboard a prize, or back). Returns why not, or null. */
+  sendCrew(from: FleetShip, to: FleetShip, n: number): string | null {
+    n = Math.floor(n);
+    if (!(n > 0)) return 'Choose a number of hands, one at least';
+    const have = this.handsOf(from), cf = SHIP_CLASSES[from.cls], ct = SHIP_CLASSES[to.cls];
+    const keep = from.prize ? 0 : Math.max(1, Math.ceil(0.4 * cf.crew));
+    if (have - n < keep) return `${from.name} has ${have} hands and must keep ${keep} to sail: ${Math.max(0, have - keep)} can go`;
+    const room = fullComplement(ct) - this.handsOf(to);
+    if (n > room) return `${to.name} has berths for ${Math.max(0, room)} more`;
+    from.hands = (from.hands ?? fullComplement(cf)) - n;
+    to.hands = (to.hands ?? fullComplement(ct)) + n;
+    if (to.prize && !from.prize) to.prize.crewFrom = from.id;
+    return null;
+  }
+
+  /**
+   * The prize court at a station (commit false: just quote): prize i lying
+   * there (docked, or in tow of a ship docked or holding there) is condemned
+   * and sold at her court value (sim/prize.ts courtValue). Her hold must be
+   * empty (her cargo is sold through the market first); her prize crew go
+   * back to the ship that sent them.
+   */
+  sellPrize(i: number, station: Body, here: boolean, commit = true): Deal {
+    const fs = this.ships[i];
+    const no = (reason: string): Deal => ({ ok: false, reason, credits: 0 });
+    if (!fs?.prize) return no('No such prize');
+    if (i === this.active) return no('Switch to another ship first: you are aboard her');
+    if (!here) return no(`${fs.name} is not at ${station.def.name}: berth her there (hand her over from the tow, or sail her in)`);
+    if (fs.stores.hold.length) return no(`${fs.name} has cargo aboard: sell it first`);
+    const credits = courtValue(SHIP_CLASSES[fs.cls].price, fs.ship.hull);
+    if (!commit) return { ok: true, credits };
+    this.account().credits += credits;
+    const home = fs.prize.crewFrom ? this.byId(fs.prize.crewFrom) : undefined;
+    const back = this.handsOf(fs);
+    if (home && back > 0) home.hands = Math.min(fullComplement(SHIP_CLASSES[home.cls]), (home.hands ?? fullComplement(SHIP_CLASSES[home.cls])) + back);
+    const host = fs.tow ? this.byId(fs.tow.by) : undefined;
+    this.remove(i);
+    if (host) this.reload(host);
+    return { ok: true, credits };
+  }
+
+  /** Keep prize i: no longer a prize, an ordinary ship of the fleet (stage P4 may make the court's say needed). */
+  keepPrize(i: number): string | null {
+    const fs = this.ships[i];
+    if (!fs?.prize) return 'No such prize';
+    fs.prize = null;
+    return null;
+  }
+
   // ------------------------------------------------------------ describing
 
   /** Where she is, in words. */
   where(fs: FleetShip): string {
     const s = fs.ship;
+    if (fs.tow) return `${fs.tow.port ? 'docked with' : 'in tow of'} ${this.byId(fs.tow.by)?.name ?? 'a ship'}`;
+    if (fs.sail) return `sailing for ${fs.sail.toName} under a prize crew`;
     if (fs.carriedBy) {
       const host = this.byId(fs.carriedBy);
       const many = host && Fleet.slots(host).length > 1;
@@ -1198,7 +1389,7 @@ export class Fleet {
   }
 
   /** One line of figures for each ship. */
-  list(): { i: number; id: string; name: string; cls: string; where: string; fuel: number; cargo: number; hold: number; hull: number; active: boolean; carried: string | null; slot: number | null; cradles: string; water: number; waterCap: number; hired: boolean; wreck: boolean; owed: number | null }[] {
+  list(): { i: number; id: string; name: string; cls: string; where: string; fuel: number; cargo: number; hold: number; hull: number; active: boolean; carried: string | null; slot: number | null; cradles: string; water: number; waterCap: number; hired: boolean; wreck: boolean; owed: number | null; prize: boolean; hands: number; needs: number }[] {
     return this.ships.map((fs, i) => {
       const st = this.storesOf(fs), cap = Fleet.waterCapacity(fs), water = fs.water ?? 0;
       const tanks = cap > 0 ? `water ${Math.round(water).toLocaleString('en-GB')}/${cap.toLocaleString('en-GB')} t` : '';
@@ -1208,6 +1399,7 @@ export class Fleet {
         fuel: fs.ship.propellant, cargo: cargoMass(accountOf(st)), hold: st.holdCapacity, hull: fs.ship.hull,
         active: i === this.active, carried: fs.carriedBy, slot: fs.carriedBy ? fs.slot ?? 0 : null, cradles, water, waterCap: cap, hired: !!fs.hire,
         wreck: fs.ship.crashed, owed: this.owed(fs),
+        prize: !!fs.prize, hands: this.handsOf(fs), needs: Math.max(1, Math.ceil(0.4 * SHIP_CLASSES[fs.cls].crew)),
       };
     });
   }
@@ -1226,6 +1418,10 @@ export class Fleet {
         slot: fs.carriedBy ? fs.slot ?? 0 : null,
         hire: fs.hire ? { ...fs.hire } : null,
         water: fs.water ?? 0,
+        ...(fs.prize ? { prize: { ...fs.prize } } : {}),
+        ...(fs.hands != null ? { hands: fs.hands } : {}),
+        ...(fs.tow ? { tow: { ...fs.tow, pos: [...fs.tow.pos] as [number, number, number], q: [...fs.tow.q] as Quat } } : {}),
+        ...(fs.sail ? { sail: { ...fs.sail, el: { ...fs.sail.el }, timing: { ...fs.sail.timing } } } : {}),
       })),
     };
   }
@@ -1253,14 +1449,18 @@ export class Fleet {
       stores.hold = stores.hold.filter((l) => goodById(l.good as GoodId) && l.units > 0);
       stores.arms = cleanArms(f.cls, stores.arms);
       const cap = SHIP_CLASSES[f.cls].landerWater, w = Number(f.water ?? 0);
+      const hands = typeof f.hands === 'number' && Number.isFinite(f.hands) ? Math.max(0, f.hands) : null;
       ships.push({ id: f.id, name: f.name, cls: f.cls, ship, stores, carriedBy: f.carriedBy, slot: f.carriedBy ? f.slot ?? null : null, hire: f.hire ? { ...f.hire } : null,
-        water: Number.isFinite(w) ? Math.max(0, Math.min(cap, w)) : 0 });
+        water: Number.isFinite(w) ? Math.max(0, Math.min(cap, w)) : 0,
+        prize: cleanPrize(f.prize), hands, tow: i === snap.active ? null : cleanTow(f.tow), sail: i === snap.active ? null : cleanSail(f.sail) });
     });
     this.ships = ships;
     this.active = snap.active;
     this.seq = snap.seq;
     this.settleSlots();
+    for (const fs of this.ships) if (fs.tow && (!this.byId(fs.tow.by) || fs.tow.by === fs.id || this.byId(fs.tow.by)!.tow)) fs.tow = null;
     for (const fs of this.ships) if (fs.carriedBy) this.ride(fs);
+    for (const fs of this.ships) if (fs.tow) this.rideTow(fs);
     // An older save may have a host standing on the ground with a ship on her cradle: set that ship down beside her, upright and sound.
     for (const fs of this.ships) {
       const host = fs.carriedBy ? this.byId(fs.carriedBy) : undefined;

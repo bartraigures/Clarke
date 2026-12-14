@@ -15,6 +15,7 @@
 // aboard for months; working craft are small.
 import { SHIP_CLASSES, type ClassId } from './shipclass';
 import { fullPropellant, type Tank } from './trade';
+import { MERCHANTS, type MerchantId } from './merchants';
 
 /** What a ship does in the traffic (docs/npcs.md "Who is out there"). */
 export type NpcRole =
@@ -35,7 +36,9 @@ export type NpcRole =
 
 // (No NPC barques yet: the player's exploration ship only. No NPC privateers or luggers until stage P5, docs/privateer.md.)
 // (NPC tenders come with the giants' traffic: docs/jupiter.md J7.)
-export type NpcClassId = Exclude<ClassId, 'barque' | 'privateer' | 'lugger' | 'tender' | 'gig'> | 'brig' | 'transport' | 'sloop' | 'cutter';
+/** The player's classes the traffic also sails. */
+type SharedId = 'packet' | 'hoy' | 'lander' | 'lighter';
+export type NpcClassId = SharedId | MerchantId;
 
 export interface NpcClass {
   id: NpcClassId;
@@ -63,17 +66,19 @@ export interface NpcClass {
   foot: number;
   /** The model drawn for her (stage N2): her own class's (render/ships/npcmodels.ts), or the nearest until hers is built. */
   model: NpcClassId;
+  /** Her crew, as a number (stage P3: boarding, sim/boarding.ts). */
+  crew: number;
 }
 
 /** Torch tanks sized for `dv` (m/s) on the empty hull. */
 const torch = (dv: number): Tank => ({ dvCapacity: dv, dvSpent: 0, exhaustVelocity: 1e7 });
 
 /** From the player's table: the same figures, so an NPC Packet is a Packet. */
-function fromShipClass(id: Exclude<ClassId, 'barque' | 'privateer' | 'lugger' | 'tender' | 'gig'>, roles: NpcRole[], lands: number): NpcClass {
+function fromShipClass(id: SharedId & ClassId, roles: NpcRole[], lands: number): NpcClass {
   const c = SHIP_CLASSES[id];
   return {
     id, name: c.name, blurb: c.blurb, length: c.length, dryTonnes: c.dryTonnes, holdTonnes: c.holdTonnes,
-    tank: { ...c.tank }, accel: c.accel, lands, roles, model: id,
+    tank: { ...c.tank }, accel: c.accel, lands, roles, model: id, crew: c.crew,
     rcsAccel: c.rcsAccel, nose: c.port?.pos.x ?? c.noseTip, foot: c.legs?.foot ?? c.belly.foot,
   };
 }
@@ -91,31 +96,19 @@ function fromShipClass(id: Exclude<ClassId, 'barque' | 'privateer' | 'lugger' | 
  *  - Cutter: the revenue service's patrol ship, 58 m, small hold, 2 g on
  *    deep tanks.
  */
-const NPC_ONLY: Record<'brig' | 'transport' | 'sloop' | 'cutter', NpcClass> = {
-  brig: {
-    id: 'brig', name: 'Brig',
-    blurb: 'General trader of the inner system: 170 m, 2,600 t dry, two holds of 2,000 t in all. 0.5 g; coasts between ports, and sets down on small airless worlds.',
-    length: 170, dryTonnes: 2600, holdTonnes: 2000, tank: torch(6e6), accel: 0.5 * 9.81, lands: 1.5,
-    roles: ['liner', 'tramp'], model: 'brig', rcsAccel: 0.25, nose: 85, foot: 85,
-  },
-  transport: {
-    id: 'transport', name: 'Transport',
-    blurb: 'Bulk freighter: 280 m of truss and cargo frames, 6,000 t dry, 8,000 t of hold. 0.25 g; station to station on slow, cheap transfers.',
-    length: 280, dryTonnes: 6000, holdTonnes: 8000, tank: torch(4e6), accel: 0.25 * 9.81, lands: 0,
-    roles: ['liner'], model: 'transport', rcsAccel: 0.2, nose: 140, foot: 140,
-  },
-  sloop: {
-    id: 'sloop', name: 'Sloop',
-    blurb: 'Small fast trader and ferry: 64 m, 420 t dry, a 150 t hold, 1.2 g. Lands on airless worlds up to the Moon.',
-    length: 64, dryTonnes: 420, holdTonnes: 150, tank: torch(8e6), accel: 1.2 * 9.81, lands: 1.7,
-    roles: ['tramp', 'ferry'], model: 'sloop', rcsAccel: 0.5, nose: 32, foot: 32,
-  },
-  cutter: {
-    id: 'cutter', name: 'Cutter',
-    blurb: 'Revenue cutter: 58 m, 380 t dry, 2 g on deep tanks. Patrols the approaches and answers distress calls.',
-    length: 58, dryTonnes: 380, holdTonnes: 20, tank: torch(1.2e7), accel: 2 * 9.81, lands: 1.7,
-    roles: ['cutter'], model: 'cutter', rcsAccel: 0.6, nose: 29, foot: 29,
-  },
+/** From the merchants' table (sim/merchants.ts), which the player's prize classes read too. */
+function merchant(id: MerchantId, roles: NpcRole[]): NpcClass {
+  const m = MERCHANTS[id];
+  return {
+    id, name: m.name, blurb: m.blurb, length: m.length, dryTonnes: m.dryTonnes, holdTonnes: m.holdTonnes, tank: torch(m.dv), accel: m.accel,
+    lands: m.lands, roles, model: id, rcsAccel: m.rcsAccel, nose: m.length / 2, foot: m.length / 2, crew: m.crew,
+  };
+}
+const NPC_ONLY: Record<MerchantId, NpcClass> = {
+  brig: merchant('brig', ['liner', 'tramp']),
+  transport: merchant('transport', ['liner']),
+  sloop: merchant('sloop', ['tramp', 'ferry']),
+  cutter: merchant('cutter', ['cutter']),
 };
 
 export const NPC_CLASSES: Record<NpcClassId, NpcClass> = {

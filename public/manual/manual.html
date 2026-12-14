@@ -57,7 +57,7 @@
         <ol><li><a href="#carriers">Carriers</a></li><li><a href="#relativity">Relativity</a></li><li><a href="#alone">Flying alone</a></li></ol>
       </li>
       <li><a href="#others">12. Other ships</a>
-        <ol><li><a href="#weapons">Weapons</a></li></ol>
+        <ol><li><a href="#weapons">Weapons</a></li><li><a href="#boarding">Boarding and prizes</a></li><li><a href="#shipdock">Docking with another ship</a></li></ol>
       </li>
       <li><a href="#saving">13. Saving and loading</a></li>
       <li><a href="#settings">14. Settings and performance</a></li>
@@ -427,7 +427,7 @@ Only a lander built for thick air can come here: take a <b>Lighter</b>. Torch-dr
 <p>Press <kbd>;</kbd> to switch the drive (not during a burn). <b>Within 30 km of any station</b> (in orbit or floating) the torch may not be lit: she flies wet there, and the autopilot switches her over for you and back again outside. The fuel line on the HUD shows both tanks and what each mode has left.</p>
 <p><b>Jove Roads</b> is Jupiter's low port, 3,248 km above the cloud tops on a 3.2-hour orbit. Packets dock there; tenders are built and sold there (dock, <kbd>6</kbd>, buy).</p>
 <ul>
-  <li>Undock (<kbd>u</kbd>) and open the autopilot panel. In orbit round Jupiter in a tender, a <b>Clouds</b> row appears: a pressure (1.2 bar is where a cloud station would float), <b>on the torch</b> or <b>aero entry</b>, and <b>Descend</b>.</li>
+  <li>Undock (<kbd>U</kbd>) and open the autopilot panel. In orbit round Jupiter in a tender, a <b>Clouds</b> row appears: a pressure (1.2 bar is where a cloud station would float), <b>on the torch</b> or <b>aero entry</b>, and <b>Descend</b>.</li>
   <li>She first backs away from the port on her thrusters, then on wet to 32 km, before the torch is lit (about 11 minutes). Then down: about 61 km/s and 4.5 t of water from the low port, some 35 minutes, never more than 3.6 g.</li>
   <li><b>Aero entry</b> lets the air do the braking on her lift and ablative base: under half a tonne of water, some ablator, loads up to about 6 g, about two hours.</li>
   <li>At the level she <b>hovers</b>, riding the wind (Jupiter's air at 1.2 bar blows about 100 m/s east). The drive holds her up the whole time, so water burns all the while: about 1.3 km/s of Δv a minute. Don't linger.</li>
@@ -742,6 +742,9 @@ Near you, they are drawn and flown along real port tracks.</p>
   <li>The panel shows each weapon's state, its odds of landing on the part, how long the lasers need to cut it away, and the ammunition left.
     Below that are your heat bar and her damage, as well as your sensors can make it out.</li>
   <li>When you open fire, time drops to x1 and stays there while the weapons are busy.</li>
+  <li>The guns <b>stop by themselves</b>, with a message and a log line, when the part you aimed at is destroyed (choose another part, or fire again on it),
+    when she is disabled, when she strikes, or when she is gone. Firing on after that is a new order: press Fire again.
+    If the heat holds the guns for more than a few seconds, the panel says so; the orders stand and the guns fire again as she cools.</li>
 </ul>
 <div class="physics">
   <p><b>Lasers</b> work at light speed, so a target cannot dodge them. But the beam spreads with distance. Close in, two lasers cut a ship's radiators away in a few seconds. At 1,000 km it takes about a minute and a half. Beyond about 2,900 km the beam only heats and dazzles.</p>
@@ -752,7 +755,37 @@ Near you, they are drawn and flown along real port tracks.</p>
 <p><b>Disabling.</b> A ship under fire runs: she burns straight away from you at full power and never returns to her timetable, so her cargo never arrives.
 Cut her drive or her radiators and she is <b>disabled</b>. She stops burning and drifts on her orbit as a derelict. The autopilot can take you to her: <b>go to her</b> on the weapons panel's target line, the contacts panel, or click her label and press <b>Go to</b>.
 The coilgun and drones are restocked, at a price, whenever you dock at a yard that fits arms.</p>
-<div class="limits"><p>Other ships do not fight back yet, and there is no law yet: nobody minds what you shoot. Boarding a disabled ship and taking her as a prize come later.</p></div>
+<div class="limits"><p>Other ships do not fight back yet, and there is no law yet: nobody minds what you shoot. Every shot at a ship, and every capture, is written down for the law to come.</p></div>
+
+<h3 id="boarding">Boarding and prizes</h3>
+<p>With a <b>boarding clamp</b> fitted (at a yard that fits arms) you can take another ship. The weapons panel (<kbd>9</kbd>) has a <b>boarding</b> row: <b>Hail</b>, <b>Clamp on</b>, <b>Board</b> and <b>Release</b>, and lines showing her state, the odds she strikes, and the clamp.</p>
+<ul>
+  <li><b>Hail</b> tells her to strike. She either strikes (cuts her drive and opens her port) or refuses and runs. The panel shows the odds and why:
+    your lasers in cutting range, a coilgun close enough to be sure of her, a ship twice as quick as hers, her damage, her radiators cut. A ship whose drive is gone always strikes when hailed, and half of them strike by themselves when disabled.
+    One hail a minute.</li>
+  <li><b>Clamp on</b> (within 5 km of a ship that has struck or lies disabled) lets the autopilot bring your clamp onto her: her port if she has struck, otherwise her hull, where the clamp cuts a way in. You can also fly the clamp onto her by hand (<kbd>R</kbd>).
+    The clamp takes hold within 2.5 m of her skin (1 m off her port's axis, or 3 m off a spot on her hull), closing at no more than 0.6 m/s, sideways no more than 0.5 m/s, square to her within 12°, and with her turning no more than 1° a second. Faster than 2 m/s is a collision.
+    While you hold her, you ride her.</li>
+  <li><b>Board</b> sends your boarders: your crew less a watch. A ship that has struck is taken in 30 seconds without a fight. Otherwise there is a fight in rounds of 10 seconds, for up to 3 minutes: numbers count, and her damage takes the fight out of her crew.
+    It ends with her <b>taken</b>, your boarders <b>repelled</b>, or, rarely, her own crew <b>scuttling</b> her (blowing her drive: she is lost to you both). Lives lost come off your crew. Before you go in, the panel shows the odds and your likely losses.</li>
+  <li><b>Release</b> (or <kbd>U</kbd>) lets go.</li>
+</ul>
+<p><b>Prizes.</b> A ship you take joins your fleet, marked as a prize, with her damage and the cargo she carried, and she stays on your clamp in tow: the two fly as one, slower for her mass.
+A <b>prize crew</b> is put aboard from your own crew (the fleet panel's <b>+hand</b> and <b>−hand</b> change it). A ship sails only with at least 40% of her crew aboard. With enough hands she can <b>sail</b> by herself to the nearest station with a market (fleet panel), on her own tanks; or you can fly her yourself (<b>fly</b>).
+In tow, take her to a station: within 5 km, at under 5 m/s, <b>hand over</b> berths her there; docking yourself hands her over too.</p>
+<p>At the station, the services panel has a <b>prize court</b>: <b>Sell cargo</b> sells her cargo on that market; <b>Condemn and sell</b> sells the ship for 60% of what one of her class costs new, times her hull; <b>Keep her</b> makes her an ordinary ship of your fleet. Brigs, transports, sloops and cutters can only be had this way: no yard sells them.
+Her prize crew go back to the ship that sent them when she is sold.</p>
+<div class="limits"><p>For now every prize is lawful. A taken ship never returns to the timetable, and her cargo never arrives where it was going.</p></div>
+
+<h3 id="shipdock">Docking with another ship</h3>
+<p>Any ship's docking port takes another ship's, as at a station: within 1.2 m, at no more than 0.4 m/s, and with the two ports' axes within 6°.
+Within 5 km of a ship that holds still (one that has struck, lies disabled, or one of your own lying free) or that is coasting on her passage, <kbd>G</kbd> lets the autopilot dock you with her port when she is nearer than any station. Press <kbd>G</kbd> again to stop. You can also fly in by hand.</p>
+<ul>
+  <li>Docked with a ship that has struck, <b>Board</b> takes her without a fight.</li>
+  <li>Docked with a willing ship, you are her guest while she coasts. She casts you off before her next burn.</li>
+  <li>Docked with one of your own ships, the two fly as one; she rides on your port.</li>
+  <li><kbd>U</kbd> undocks.</li>
+</ul>
 
 <!-- ============================================================ 13 -->
 <h2 id="saving">13. Saving and loading</h2>
@@ -853,8 +886,8 @@ Full details: <a href="../textures/CREDITS.md">textures/CREDITS.md</a> and <a hr
   <tr><td class="k"><kbd>N</kbd></td><td>new manoeuvre node (while clamped: a push along her axis)</td></tr>
 
   <tr class="grp"><th colspan="2">DOCKING AND STATIONS</th></tr>
-  <tr><td class="k"><kbd>G</kbd></td><td>dock automatically (within 20 km; a pinnace: her cradle first); again to cancel</td></tr>
-  <tr><td class="k"><kbd>U</kbd></td><td>undock</td></tr>
+  <tr><td class="k"><kbd>G</kbd></td><td>dock automatically (within 20 km; a pinnace: her cradle first; a ship within 5 km nearer than any station: her port); again to cancel</td></tr>
+  <tr><td class="k"><kbd>U</kbd></td><td>undock (from a station, or from another ship)</td></tr>
   <tr><td class="k"><kbd>B</kbd></td><td>station services: market, fuel, repairs, yard (docked or on a pad)</td></tr>
 
   <tr class="grp"><th colspan="2">HAND FLYING</th></tr>
@@ -927,13 +960,13 @@ Full details: <a href="../textures/CREDITS.md">textures/CREDITS.md</a> and <a hr
   <tr><td class="k"><kbd>4</kbd></td><td>dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away</td></tr>
   <tr><td class="k"><kbd>5</kbd></td><td>clamp nose-first at the nearer pole of a small rock (grapple fitted: it runs out first); ring pieces: take one; again to cancel</td></tr>
   <tr><td class="k"><kbd>Shift+5</kbd></td><td>run the grapple out, or stow it along her shoulders (10 s; she docks only with it stowed)</td></tr>
-  <tr><td class="k"><kbd>U</kbd></td><td>let go of a clamped rock (the grapple then stows)</td></tr>
+  <tr><td class="k"><kbd>U</kbd></td><td>let go of a clamped rock (the grapple then stows), or of a ship on the boarding clamp</td></tr>
   <tr><td class="k"><kbd>8</kbd></td><td>deliver a clamped rock to the station beside it (within 5 km and 5 m/s)</td></tr>
 
   <tr class="grp"><th colspan="2">FLEET, CONTACTS AND WEAPONS</th></tr>
   <tr><td class="k"><kbd>6</kbd></td><td>fleet panel: switch ship, buy, sell, hire, launch; rovers</td></tr>
   <tr><td class="k"><kbd>7</kbd></td><td>contacts: other ships, as seen at light speed</td></tr>
-  <tr><td class="k"><kbd>9</kbd></td><td>weapons: target, part to aim at, fire (arms fitted)</td></tr>
+  <tr><td class="k"><kbd>9</kbd></td><td>weapons: target, part to aim at, fire (arms fitted); hail, clamp on, board</td></tr>
 
   <tr class="grp"><th colspan="2">SAVING</th></tr>
   <tr><td class="k"><kbd>P</kbd></td><td>quick-save</td></tr>

@@ -60,8 +60,8 @@ export const CONTROL_GROUPS: ControlGroup[] = [
     id: 'dock',
     title: 'Docking and stations',
     entries: [
-      { keys: ['g'], text: 'dock automatically (within 20 km; a pinnace: her cradle first); again to cancel' },
-      { keys: ['u'], text: 'undock' },
+      { keys: ['g'], text: 'dock automatically (within 20 km; a pinnace: her cradle first; a ship within 5 km nearer than any station: her port); again to cancel' },
+      { keys: ['u'], text: 'undock (from a station, or from another ship)' },
       { keys: ['b'], text: 'station services: market, fuel, repairs, yard (docked or on a pad)' },
     ],
   },
@@ -158,7 +158,7 @@ export const CONTROL_GROUPS: ControlGroup[] = [
       { keys: ['4'], text: 'dig ore (landed, mining gear fitted); again to stop. A boulder: mine it away' },
       { keys: ['5'], text: 'clamp nose-first at the nearer pole of a small rock (grapple fitted: it runs out first); ring pieces: take one; again to cancel' },
       { keys: ['5'], caps: ['Shift+5'], text: 'run the grapple out, or stow it along her shoulders (10 s; she docks only with it stowed)' },
-      { keys: ['u'], text: 'let go of a clamped rock (the grapple then stows)' },
+      { keys: ['u'], text: 'let go of a clamped rock (the grapple then stows), or of a ship on the boarding clamp' },
       { keys: ['8'], text: 'deliver a clamped rock to the station beside it (within 5 km and 5 m/s)' },
     ],
   },
@@ -168,7 +168,7 @@ export const CONTROL_GROUPS: ControlGroup[] = [
     entries: [
       { keys: ['6'], text: 'fleet panel: switch ship, buy, sell, hire, launch; rovers' },
       { keys: ['7'], text: 'contacts: other ships, as seen at light speed' },
-      { keys: ['9'], text: 'weapons: target, part to aim at, fire (arms fitted)' },
+      { keys: ['9'], text: 'weapons: target, part to aim at, fire (arms fitted); hail, clamp on, board' },
     ],
   },
   {

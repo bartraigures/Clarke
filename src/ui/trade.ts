@@ -73,6 +73,14 @@ export interface TradeHooks {
   winged?(): { caloricG: number } | null;
   /** False while the player is away from her ship (under the ice): the ship's services are hidden. */
   shipServices?(): boolean;
+  /**
+   * The prize court (stage P3): the prizes lying here, one row each (index,
+   * plain-text line, whether her cargo can be sold, her court value), and the
+   * court's actions on prize i: 'cargo' (sell her cargo on this market),
+   * 'sell' (condemn and sell her), 'keep'. Each returns what it says.
+   */
+  court?(): { i: number; line: string; cargo: boolean; value: number }[];
+  courtAct?(i: number, act: 'cargo' | 'sell' | 'keep'): string;
 }
 
 type Side = 'buy' | 'sell';
@@ -122,11 +130,14 @@ export function createTradeUi(hooks: TradeHooks) {
     <div id="trade-perf" class="out"></div>
     <div id="trade-carrier" class="out"></div>
     </div>
+    <div id="trade-court-box" style="display: none"><div class="sub">PRIZE COURT</div><div id="trade-court"></div><div id="trade-court-out" class="out"></div></div>
     <div class="sub">HINTS</div>
     <div id="trade-hints" class="out"></div>
     <div class="sub">TRAFFIC</div>
     <div id="trade-traffic" class="out"></div>`;
   document.body.append(el);
+  const courtBox = el.querySelector('#trade-court-box') as HTMLDivElement, courtList = el.querySelector('#trade-court') as HTMLDivElement;
+  const courtOut = el.querySelector('#trade-court-out') as HTMLDivElement;
 
   // Popup tips (src/ui/tips.ts); their wording is in src/ui/tradetips.ts.
   for (const [id, key] of Object.entries(TRADE_TIP_IDS)) el.querySelector(`#${id}`)?.setAttribute('data-tip', key);
@@ -456,6 +467,10 @@ export function createTradeUi(hooks: TradeHooks) {
     account.innerHTML = `Credits <b>${fmtCr(sum.credits)}</b>   Hold <b>${fmtTonnes(sum.holdUsed)} / ${fmtTonnes(sum.holdCapacity)} t</b> (${fmtTonnes(sum.holdFree)} t free)` +
       (sum.lots.length ? `   cargo would fetch ${fmtCr(sum.cargoValue ?? 0)} here` : '');
 
+    const prizes = hooks.court?.() ?? [];
+    courtBox.style.display = prizes.length ? '' : 'none';
+    const courtHtml = prizes.map((p) => `<div class="row"><span class="grow">${esc(p.line)}</span>${p.cargo ? `<button data-court="cargo" data-i="${p.i}">Sell cargo</button>` : ''}<button data-court="sell" data-i="${p.i}">Condemn and sell ${fmtCr(p.value)}</button><button data-court="keep" data-i="${p.i}">Keep her</button></div>`).join('');
+    if (courtList.innerHTML !== courtHtml) courtList.innerHTML = courtHtml;
     const traffic = hooks.traffic?.(at.id) ?? [];
     trafficOut.innerHTML = traffic.length ? traffic.map(esc).join('<br>') : 'No other ships due.';
 
@@ -583,6 +598,10 @@ export function createTradeUi(hooks: TradeHooks) {
     }
     b.blur(); // hand the keyboard back to the game
     const d = b.dataset;
+    if (d.court && hooks.courtAct) {
+      courtOut.textContent = hooks.courtAct(Number(d.i), d.court as 'cargo' | 'sell' | 'keep');
+      return refresh();
+    }
     if (b.id === 'trade-close') return setOpen(false);
     if (b.id === 'trade-board-close') {
       boardGood = null;

@@ -417,6 +417,30 @@ export class Harbour {
     return (st.spot >= 0 && st.spotUntil > t && hit(st.spot)) || (st.rest >= 0 && hit(st.rest));
   }
 
+  /**
+   * She is taken out of the world at t (a prize, stage P3): stays of hers
+   * from t on go, with every port, mooring and pad they held; a stay she is
+   * in now ends at t (its berth is free from then). Returns how many changed.
+   */
+  drop(s: NpcShip, t: number): number {
+    const l = this.byShip.get(s.idx);
+    if (!l) return 0;
+    let n = 0;
+    for (const st of [...l]) {
+      if (st.D <= t) continue;
+      n++;
+      if (st.A >= t) {
+        this.release(st);
+        this.stays = this.stays.filter((x) => x !== st);
+        l.splice(l.indexOf(st), 1);
+        continue;
+      }
+      st.D = t;
+      for (const u of [...this.uses, ...this.moorings]) if (u) for (const x of u) if (x.stay === st && x.t1 > t) x.t1 = t;
+    }
+    return n;
+  }
+
   /** Take back everything a stay holds. */
   private release(st: Stay): void {
     for (const l of [...this.uses, ...this.moorings]) if (l) for (let i = l.length - 1; i >= 0; i--) if (l[i].stay === st) l.splice(i, 1);
@@ -665,6 +689,17 @@ export class Harbours {
       else h.advance(t);
     }
     this.t = t;
+  }
+
+  /**
+   * She is off her timetable for good from t (taken as a prize, stage P3): her
+   * stays from t on are dropped and a stay she is in ends at t, in every
+   * harbour known, so her berth is free for others from now.
+   */
+  release(s: NpcShip, t: number): number {
+    let n = 0;
+    for (const h of this.map.values()) n += h.drop(s, t);
+    return n;
   }
 
   private activeAt(p: Port | null): Harbour | null {
