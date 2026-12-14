@@ -343,7 +343,7 @@ Total about 5,750 lines in 7 agent jobs and about 11 browser passes.
 
 ## 8. Owner's decisions (2026-12-14)
 
-The owner agreed every recommendation below, except 7, which is changed: an occasional floating body may be seen near a ship that has broken apart or been holed (rare, small, at a distance, never graphic). Concept renders (12) are approved.
+The owner agreed every recommendation below, except 7, which is changed: an occasional floating body may be seen near a ship that has broken apart or been holed (rare, small, at a distance, never graphic). Concept renders (12) are approved; the three renders were made on 2026-12-14 (`art/concepts/damage-hull.png`, `damage-breakup-space.png`, `damage-breakup-air.png`) and the owner liked them ("Great damage images"): D1, D4 and D6 must match them.
 
 
 1. **Does caloric explode?** (a) It is inert outside the drive's heater: a ship killed cold comes apart quietly, and only a lit drive gives a flash (about 1 kt for a Packet at full thrust). (b) The tanks go off too: 26 gigatons a Packet, which would wipe out any station nearby and make every crash a catastrophe. **Recommended: (a)**, and the live inventory is 20 ms of full-thrust burn.
