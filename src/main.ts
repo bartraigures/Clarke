@@ -2763,7 +2763,7 @@ const plan = createPlanPanel(ship, {
   // The landing buttons: from any orbit low enough for the descent autopilot (600 km, sim/surfacepilot.ts), not only
   // once the surface readout comes on at 100 km. If the orbit is too lopsided, the pilot says what it needs.
   nearSurface: () => nearGround(),
-  landing: (what) => void (what === 'pad' ? landAtPad() : what === 'here' ? landHere() : climbToOrbit()),
+  landing: (what, at) => void (what === 'pad' ? landAtPad() : what === 'here' ? landHere() : what === 'point' ? landAtChosen(at) : climbToOrbit()),
   grapple: () => {
     if (ship.clampedTo) return 'release';
     const rock = rockAtHand(); // a boulder beside her, or the body she is round
@@ -3974,6 +3974,16 @@ function landHere(): string {
   if (no) return no;
   const target = landHereTarget(ship, ship.parent);
   return seaRefusal(ship.parent, target) ?? startSurface(() => SurfacePilot.land(ship, ship.parent, target, linedUpOver(ship.parent)));
+}
+/** The plan panel's Land at point: the place chosen under Pass over, on the world she is round now. */
+function landAtChosen(at?: { index: number; lat: number; lon: number; name: string }): string {
+  if (!at) return say('Choose a place under Pass over first'), 'No place';
+  const b = destinations[at.index];
+  if (b && b !== ship.parent && b !== surfOf(ship.parent)) {
+    const m = `${at.name} is on ${b.def.name}: get into orbit round ${b.def.name} first`;
+    return say(m, 6000), m;
+  }
+  return landAt(at.lat, at.lon);
 }
 function landAt(lat: number, lon: number): string {
   const no = noGround();

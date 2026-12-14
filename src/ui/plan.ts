@@ -177,7 +177,7 @@ export interface PlanPanelHooks {
   /** Low over a body with known ground, or standing on it: show the landing buttons. */
   nearSurface?: () => boolean;
   /** Landing autopilot: down on the nearest free pad, down below (on the ground track), or back up to orbit. */
-  landing?: (what: 'pad' | 'here' | 'climb') => void;
+  landing?: (what: 'pad' | 'here' | 'climb' | 'point', at?: { index: number; lat: number; lon: number; name: string }) => void;
   /** At a giant (deep air, no ground), in a ship built for it: offer the way down ('down', from orbit), the way up ('up', in its air), or both. Null: neither. */
   giant?: () => { down: boolean; up: boolean; station: string | null } | null;
   /** The free-air autopilot (src/sim/giantpilot.ts): down to `bar` on the torch or by aero entry, onto the giant's cloud station's deck, or back up to orbit. */
@@ -252,6 +252,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     <div class="row" data-for="landing"><label>Surface</label>
       <button data-act="landpad" id="plan-land-pad" title="Land on the nearest free pad of a base on this body (1)">Land at pad</button>
       <button data-act="landhere" id="plan-land-here" title="Land on the ground track ahead, or below if hovering (2)">Land here</button>
+      <button data-act="landpoint" id="plan-land-point" title="Land on the point chosen under Pass over (a base or latitude and longitude), timed from the line-up when she has one">Land at point</button>
       <button data-act="climb" id="plan-climb" title="Lift off and climb to a round orbit above the peaks (3)">Climb to orbit</button>
     </div>
     <div class="row" data-for="giant"><label>Clouds</label>
@@ -393,6 +394,7 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     }
     show('overpt', on && overSel.value === 'here');
     show('overland', on && !!overSel.value);
+    el.querySelector<HTMLElement>('#plan-land-point')!.style.display = on && overSel.value ? '' : 'none';
     syncOverNote(true);
   };
   for (const x of [overSel, overIncl, overPick, overLand]) x.addEventListener('change', () => syncOver(false));
@@ -556,6 +558,10 @@ export function createPlanPanel(ship: Ship, hooks: PlanPanelHooks) {
     if (d.act === 'giantdown' || d.act === 'giantup' || d.act === 'giantstation') {
       const bar = Math.max(0.05, Number(el.querySelector<HTMLInputElement>('#plan-giantbar')!.value) || 1.2);
       return hooks.giantAct?.(d.act === 'giantdown' ? 'down' : d.act === 'giantup' ? 'up' : 'station', bar, el.querySelector<HTMLSelectElement>('#plan-giantway')!.value as 'torch' | 'aero');
+    }
+    if (d.act === 'landpoint') {
+      const o = overflyChoice();
+      return o && hooks.landing?.('point', { index: Number(dest.value), lat: o.lat, lon: o.lon, name: o.name });
     }
     if (d.act === 'landpad' || d.act === 'landhere' || d.act === 'climb') {
       return hooks.landing?.(d.act === 'landpad' ? 'pad' : d.act === 'landhere' ? 'here' : 'climb');
