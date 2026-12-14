@@ -14,6 +14,9 @@ import { inPort, inPortLong, inPortShort, type InPort } from './inport';
 import { mooredPoint, npcGoal, npcReach, NPC_STANDOFF } from './npcmeet';
 import { ClearWalk, HOP_LEAD, STATION_MARGIN, besideStation, clearHoldPoint, planHop, stationState } from './nearhop';
 import { stationClearance } from './collision';
+import { stationPorts } from './docking';
+import { Ship } from './ship';
+import { RoadsMeet } from './roadsmeet';
 import { elementsFromState, stateAt, vec3, type Vec3 } from './kepler';
 
 const DAY = 86400, YEAR = 365.25 * DAY;
@@ -233,4 +236,62 @@ describe('clear of stations (sim/nearhop.ts)', () => {
     }
     expect(done).toBeGreaterThan(0);
   });
+});
+
+describe('meeting a moored ship as the game flies it (sim/roadsmeet.ts, frame by frame)', () => {
+  /** Undocked off High Dock's first port, meet the first ship found lying at a mooring; frames of `frame` s of game time. */
+  function run(frame: number) {
+    const w = world(), P = w.sys.get('earth');
+    for (let t = T0; t < T0 + 2 * DAY; t += 1800) for (const s of w.traffic.ships) {
+      w.nf.harbours.setActive(['highdock'], t);
+      const ip0 = inPort(w.traffic, w.nf.harbours, s, t);
+      if (ip0?.kind !== 'moored' || ip0.port.id !== 'highdock') continue;
+      const g = npcGoal(w.traffic, s, t, P);
+      if (g.kind !== 'moored' || g.spell.t1 > t + 1.5 * DAY) continue;
+      const S = stationState(w.hd, t);
+      const port = stationPorts(w.hd)[0];
+      const r0 = vec3(S.r.x + port.pos.x + 60 * port.axis.x, S.r.y + port.pos.y + 60 * port.axis.y, S.r.z + port.pos.z + 60 * port.axis.z);
+      const ship = new Ship(P, elementsFromState(r0, vec3(S.v.x + 0.2 * port.axis.x, S.v.y + 0.2 * port.axis.y, S.v.z + 0.2 * port.axis.z), P.def.mu, t), t);
+      const meet = RoadsMeet.plan(ship, g, t)!;
+      if (!meet) { const why: string[] = []; planHop({ P, r0, v0: vec3(ship.v.x, ship.v.y, ship.v.z), t0: t, accel: 9.81, station: w.hd, goal: (tt) => { const p = mooredPoint(g, tt); return { r: p.r, v: p.v }; }, by: g.spell.t1 - 300, why }); const gp = mooredPoint(g, t + 600), S6 = stationState(w.hd, t + 600); throw new Error(`goal from station ${gap(gp.r, S6.r)} her ${gap(gp.her, S6.r)} r0 from S ${gap(r0, S.r)} ${s.id} ${g.at.phase} mooring ${g.at.mooring} stays ${g.at.harbour!.stays.length} A ${g.at.stay!.A - t} D ${g.at.stay!.D - t}\n` + why.slice(0, 3).join('\n')); }
+      meet.start(ship);
+      const prop0 = ship.propellant;
+      let now = t, held = 0, least = Infinity, ended: string | null = null;
+      const end = Math.min(g.spell.t1 + 3600, t + 2 * DAY);
+      while (now < end) {
+        // (Small frames through the hop and the first hour beside her, then a warp of 10 min a frame.)
+        now += now < meet.hop.t2 + 3600 ? frame : Math.max(frame, 600);
+        w.nf.harbours.setActive(['highdock'], now);
+        const r = meet.tick(w.traffic, w.nf.harbours, ship, now, s.name, fmt);
+        if (r.end) { ended = r.why!; break; }
+        // The frame flown in slices, to watch the clearance on the way (the game checks each frame's end).
+        for (let k = 1; k <= 4; k++) {
+          ship.advance(now - frame + (frame * k) / 4);
+          const Sk = stationState(w.hd, ship.t);
+          least = Math.min(least, stationClearance(w.hd, ship.r.x - Sk.r.x, ship.r.y - Sk.r.y, ship.r.z - Sk.r.z, ship.t));
+        }
+        if (meet.stage === 'hold') {
+          const ip = inPort(w.traffic, w.nf.harbours, s, now);
+          if (ip?.kind === 'moored') {
+            const p = mooredPoint(g, now);
+            expect(gap(vec3(ship.r.x, ship.r.y, ship.r.z), p.r)).toBeLessThan(5);
+            held++;
+          }
+        }
+      }
+      return { held, least, ended, spent: prop0 - ship.propellant, hop: meet.hop, s };
+    }
+    throw new Error('no ship moored for under a day and a half');
+  }
+
+  for (const frame of [1, 30, 1667]) {
+    it(`hops over and holds beside her at ${frame} s a frame, clear of the station, and lets go when she moves`, () => {
+      const r = run(frame);
+      if (!(r.held > 0)) throw new Error(`${r.ended} least ${r.least} hop t2 ${r.hop.t2} nodes ${r.hop.nodes.length}`);
+      // Leaving the port she starts 60 m off it; she never comes back in nearer than that.
+      expect(r.least).toBeGreaterThan(30);
+      expect(r.spent).toBeLessThan(0.01);
+      expect(r.ended).toMatch(/is moving: .*Holding beside her ends/);
+    });
+  }
 });
