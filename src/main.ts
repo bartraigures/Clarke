@@ -39,8 +39,8 @@ import { lowestOrbit, lowestOrbitKm, ringCrossing } from './sim/loworbit';
 import { createSky } from './render/sky';
 import { createSkyVeil } from './render/skyveil';
 import { buildStation, spinStation } from './render/station';
-import { createDockingDisplay } from './ui/docking';
-import { SHIP_PORT, approach, contact, portOf, stationPorts, undock, type Approach } from './sim/docking';
+import { createDockingDisplay, type PortLabel } from './ui/docking';
+import { SHIP_PORT, approach, contact, portOf, stationPorts, undock, type Approach, type Port } from './sim/docking';
 import { qFromAxes, qslerp } from './sim/quat';
 import { DockPilot, canDock } from './sim/dockpilot';
 import { CradlePilot, cradleApproachView } from './sim/cradlepilot';
@@ -152,6 +152,8 @@ import { siteGroundJob as heritageGroundJob, siteHardwareJob, type SiteGround, t
 import { LINES as LINE_NAMES, Traffic, solPorts, type NpcShip } from './sim/traffic';
 import { createTrafficView, npcLabel } from './render/traffic';
 import { NPC_CLASSES, npcMassKg } from './sim/npcclass';
+import { bookingKept, dockPortFor, findPort, nearestFree, portRowText, portRows, type PortRow } from './sim/portchoice';
+import type { PortMenu } from './ui/plan';
 import { CAP as NEAR_CAP, NearField, STILL_CAP as NEAR_STILL_CAP, nearCaps, type NearShip } from './sim/nearfield';
 import { contactList, sensorRange, type ContactFilter, type Observer } from './sim/contacts';
 import { stateIn } from './sim/legestimate';
@@ -1754,7 +1756,7 @@ function nearTick() {
   const dt = state.t - nearT;
   nearT = state.t;
   nearField.on = inSol();
-  if (!(docking instanceof DockPilot)) nearField.releasePilot();
+  if (!(docking instanceof DockPilot) && !portChoice) nearField.releasePilot(); // (a port booked from the Port menu is held)
   // Her pad at a base: held for her from the landing's start until she lifts off (no NPC is given it meanwhile).
   nearField.setPadClaim(inSol() ? playerPadClaim() : null, state.t);
   if (!nearField.on) return nearField.update(state.t, dt, { pos: shipTarget.pos, vel: vec3(), parent: ship.parent, docked: null, landed: false }, null);
@@ -2932,6 +2934,12 @@ function listDestinations() {
   visitors = destinations.filter(isVisitor);
   plan.setDestinations(destinationList());
 }
+/**
+ * The port booked from the Port menu (sim/portchoice.ts): held for her through the harbour (NearField.bookPort) so no NPC
+ * is given it; the docking autopilot and the Go to arrival fly to it. Null: nearest free (auto). Not saved: a loaded game
+ * docks at the nearest free port again.
+ */
+let portChoice: { station: Body; port: number } | null = null;
 const plan = createPlanPanel(ship, {
   now: () => state.t,
   warpToBurn: () => (state.warp = WARPS.length - 1),
@@ -2941,6 +2949,8 @@ const plan = createPlanPanel(ship, {
     if (held) { auto.status = held; return void say(held, 10000); }
     const short = crewHold(); // short of hands in port: sign on more first
     if (short) return void say(short, 9000);
+    // A port booked elsewhere (or here, but not docking on arrival) is let go: another destination releases the booking.
+    if (portChoice && !bookingKept(portChoice.station, { kind: 'destination', to: destinations[index] ?? null, dock: !!arrival.dock })) releasePortChoice(`Port ${portName(portChoice)} at ${portChoice.station.def.name} released`);
     // Stars, and orders for a carrier: Fast is flat out; the others hold to half light speed.
     const sites = landingSites(); // surface sites come after the bodies
     const nShips = destinations.length + sites.length + starOrders.length; // then your own ships
@@ -2997,6 +3007,14 @@ const plan = createPlanPanel(ship, {
   starAdvice,
   status: () => (cross.ship ? cross.status : surface ? surface.status : pairPilot ? pairPilot.status : ringPilot ? ringPilot.status : giantPilot ? giantLine(giantPilot) : auto.target ? auto.status : overflyLine(auto.status)),
   overflyPreview: (index, a) => overflyPreview(index, a),
+  ports: (index) => {
+    const st = index < destinations.length ? destinations[index] : null;
+    return st && portChoosable(st) ? portMenu(st) : null;
+  },
+  choosePort: (index, value) => {
+    const st = index < destinations.length ? destinations[index] : null;
+    if (st) say(choosePort(st, value === 'auto' ? 'auto' : Number(value)), 7000);
+  },
   // The landing buttons: from any orbit low enough for the descent autopilot (600 km, sim/surfacepilot.ts), not only
   // once the surface readout comes on at 100 km. If the orbit is too lopsided, the pilot says what it needs.
   nearSurface: () => nearGround(),
@@ -3362,6 +3380,7 @@ const flight = { on: false, note: '', noteUntil: 0, portView: false, portAuto: f
 const held = new Set<string>();
 const FLIGHT_KEYS = new Set(['w', 'a', 's', 'd', 'q', 'e', 'i', 'j', 'k', 'l', 'h', 'n']);
 const dockDisplay = createDockingDisplay();
+let dockMenuAt = 0;
 const fmtLy = (m: number) => (m < 0.01 * LIGHT_YEAR ? `${(m / AU).toFixed(m < 100 * AU ? 2 : 0)} AU` : `${(m / LIGHT_YEAR).toFixed(3)} ly`);
 const say = (text: string, ms = 4000) => {
   flight.note = text;
@@ -3383,9 +3402,129 @@ function startDocking(station: Body) {
   flight.on = false;
   held.clear();
   flight.lights = true;
-  // A port no other ship holds (sim/harbour.ts), the nearest; held for her while she docks.
-  const free = inSol() && station.def.kind === 'station' ? nearField.portForPlayer(station.def.id, shipTarget.pos, state.t, lyingAt(station, false)) : null; // (the NPCs' own ports: the harbour's)
+  // The port booked from the Port menu (sim/portchoice.ts), if it is at this station and still good; else a port no other
+  // ship holds (sim/harbour.ts), the nearest, held for her while she docks.
+  if (portChoice && portChoice.station !== station) releasePortChoice(`Port ${portName(portChoice)} at ${portChoice.station.def.name} released: docking at ${station.def.name}`);
+  if (portChoice) checkPortChoice(false);
+  const free = dockPortFor(portChoice, station, () => inSol() && station.def.kind === 'station' ? nearField.portForPlayer(station.def.id, shipTarget.pos, state.t, lyingAt(station, false)) : null); // (the NPCs' own ports: the harbour's)
   docking = new DockPilot(ship, station, free);
+}
+
+// ---------- choosing a docking port (sim/portchoice.ts) ----------
+/** A station or carrier whose ports can be chosen (not a visitor: its ports turn with it). */
+const portChoosable = (st: Body) => canDock(st) && !isVisitor(st);
+const portName = (c: { station: Body; port: number }) => stationPorts(c.station)[c.port]?.name ?? String(c.port + 1);
+/** Your own ships lying docked at a station: port index to name (her port nearest the station's). */
+function ownAtPorts(station: Body): Map<number, string> {
+  const out = new Map<number, string>();
+  const ports = stationPorts(station);
+  for (const fs of fleet.ships) {
+    const d = fs.ship.docked;
+    if (!d || d.station !== station || d.q || fs === fleet.current) continue;
+    const sp = qrotate(fs.ship.q, portOf(fs.ship).pos, vec3());
+    const x = d.offset.x + sp.x, y = d.offset.y + sp.y, z = d.offset.z + sp.z;
+    let best = -1, bd = 30;
+    ports.forEach((p, k) => { const dd = Math.hypot(x - p.pos.x, y - p.pos.y, z - p.pos.z); if (dd < bd) { bd = dd; best = k; } });
+    if (best >= 0) out.set(best, fs.name);
+  }
+  return out;
+}
+/** Every port of a station, with how it stands for her now. */
+function portList(station: Body): PortRow[] {
+  const states = inSol() && station.def.kind === 'station' ? nearField.portStates(station.def.id, state.t) : null;
+  const d = ship.docked?.station === station ? stationPorts(station).indexOf(approach(ship, station).port) : null;
+  return portRows({
+    station, rel: vec3(shipTarget.pos.x - station.pos.x, shipTarget.pos.y - station.pos.y, shipTarget.pos.z - station.pos.z),
+    states, own: ownAtPorts(station), greatOnly: ship.greatBerth && isCarrier(station),
+    booked: portChoice?.station === station ? portChoice.port : null, docked: d,
+  });
+}
+/** The Port menu for a station (autopilot panel and docking display). */
+function portMenu(station: Body): PortMenu {
+  const rows = portList(station);
+  const near = nearestFree(rows);
+  return {
+    auto: `Nearest free (auto)${near ? `: now port ${near.name}` : ''}`,
+    rows: rows.map((r) => ({ value: String(r.index), text: portRowText(r, state.t), ok: r.ok })),
+    chosen: portChoice?.station === station ? String(portChoice.port) : 'auto',
+  };
+}
+/** Let go of the booked port (back to auto); `why` is said if given. */
+function releasePortChoice(why?: string): void {
+  if (!portChoice) return;
+  portChoice = null;
+  if (docking instanceof DockPilot) return void (why && say(why, 7000)); // (the docking autopilot's own hold stays until it stops)
+  nearField.releasePilot();
+  if (why) say(why, 7000);
+}
+/** A docking autopilot flying to that station is turned to the port now chosen (or to the nearest free). */
+function redock(station: Body): void {
+  if (docking instanceof DockPilot && docking.station === station && !ship.docked) { stopDocking(); startDocking(station); }
+}
+/**
+ * Book port `v` (index, or 'auto') of a station for her: through the harbour where it has one, so NPC traffic is not
+ * given it. A docking autopilot already flying to that station is turned to the new port. Returns what to tell her.
+ */
+function choosePort(station: Body, v: number | 'auto'): string {
+  if (v === 'auto') {
+    const had = portChoice?.station === station;
+    releasePortChoice();
+    if (had) redock(station);
+    return `Port at ${station.def.name}: nearest free (auto)`;
+  }
+  if (!portChoosable(station)) return `${station.def.name} has no ports to choose`;
+  if (ship.docked?.station === station) return `Docked at ${station.def.name}: undock first to choose another port`;
+  const rows = portList(station), r = rows[v];
+  const fail = (why: string) => {
+    const had = portChoice?.station === station;
+    releasePortChoice();
+    if (had) redock(station);
+    return `Port ${r?.name ?? v} at ${station.def.name} not booked: ${why}. Docking will use the nearest free port (auto)`;
+  };
+  if (!r) return fail('no such port');
+  if (!r.fits) return fail(`too small for her ${SHIP_CLASSES[fleet.current.cls].name.toLowerCase()} (great berths only)`);
+  if (r.state === 'yours') return fail(`your ${r.by} is docked there`);
+  if (r.state === 'taken' || r.state === 'reserved' || r.state === 'cramped') return fail(portRowText(r, state.t).replace(/^port [^:]+: /, '').split(', ')[0]);
+  if (inSol() && station.def.kind === 'station' && nearField.portStates(station.def.id, state.t)) {
+    const why = nearField.bookPort(station.def.id, v, state.t, lyingAt(station, false));
+    if (why) return fail(why);
+  } else if (portChoice) releasePortChoice();
+  portChoice = { station, port: v };
+  redock(station);
+  return `Port ${r.name} at ${station.def.name} booked for you (${r.where}, ${r.side === 'side-on' ? 'side-on' : `${r.side} side`})`;
+}
+let portCheckAt = 0;
+/** Is the booked port still good? A port taken after all (or a ship of yours there, or the station gone) falls back to auto, with a message. */
+function checkPortChoice(redirect = true): void {
+  const c = portChoice;
+  if (!c) return;
+  if (!sys.bodies.includes(c.station)) return releasePortChoice(`Port ${portName(c)} released: ${c.station.def.name} is not in this system`);
+  if (ship.docked && !bookingKept(c.station, { kind: 'docked', at: ship.docked.station })) { portChoice = null; return; } // docked there: the booking has done its work
+  const r = portList(c.station)[c.port];
+  let why: string | null = !r ? 'no such port' : r.state === 'yours' ? `your ${r.by} is docked there` : null;
+  if (!why && r && r.state !== 'booked' && inSol() && c.station.def.kind === 'station' && nearField.portStates(c.station.def.id, state.t)) {
+    // Held through the harbour; if the hold was lost (an NPC at it after all), book it again or give up.
+    why = nearField.bookPort(c.station.def.id, c.port, state.t, lyingAt(c.station, false));
+  }
+  if (!why) return;
+  releasePortChoice(`Port ${portName(c)} at ${c.station.def.name} is no longer yours (${why}): docking will use the nearest free port (auto)`);
+  if (redirect) redock(c.station);
+}
+/** Each frame: check the booking about once a second; undocking from the station a booking is at lets it go. */
+let portDockedAt: Body | null = null;
+function portChoiceTick(now: number): void {
+  const at = ship.docked?.station ?? null;
+  if (portDockedAt && !at && portChoice && !bookingKept(portChoice.station, { kind: 'undock', from: portDockedAt })) releasePortChoice();
+  portDockedAt = at;
+  if (now - portCheckAt < 1000) return;
+  portCheckAt = now;
+  checkPortChoice();
+}
+/** The port the docking display reads off: the docking autopilot's, else the booked one at that station, else none (the nearest). */
+function targetPort(station: Body): { port: Port; label: PortLabel } | null {
+  if (docking instanceof DockPilot && docking.station === station) return { port: docking.port, label: portChoice?.station === station ? 'booked' : 'autopilot' };
+  if (portChoice?.station === station) { const p = stationPorts(station)[portChoice.port]; if (p) return { port: p, label: 'booked' }; }
+  return null;
 }
 
 function dockedNote(): string {
@@ -11438,7 +11577,10 @@ renderer.setAnimationLoop(() => {
   }
   shipHitTick(); // other ships' hulls: NPCs, hulks, her own fleet (sim/shiphit.ts)
   ringHitTick(ringPre); // Saturn's ring pieces: what she swept and struck this frame (sim/ringhit.ts)
-  const near = ship.free || ship.docked ? nearStation() : null;
+  // (the docking display reads off the port she is bound for or has booked, not whichever is nearest: sim/portchoice.ts)
+  const near0 = ship.free || ship.docked ? nearStation() : null;
+  const nearPort = near0 && !ship.docked ? targetPort(near0.station) : null;
+  const near = nearPort ? approach(ship, near0!.station, nearPort.port) : near0;
   if (near && ship.free && !docking && near.range < 50) {
     const hit = contact(ship, near.station);
     const pads = grappleDockRefusal(ship);
@@ -11484,6 +11626,7 @@ renderer.setAnimationLoop(() => {
   contactsPanel.update();
   combatPanel.update();
   controlsTick(performance.now());
+  portChoiceTick(performance.now());
   underPanel.tick(performance.now()); // the under-the-ice panel (ui/undersea.ts)
   // When a flight plan is finished (arrived, given up, or the last burn done), drop back to real time.
   const flying = ship.nodes.length > 0 || !!ship.burn || !!auto.target || !!surface;
@@ -11794,7 +11937,14 @@ renderer.setAnimationLoop(() => {
     dockDisplay.draw(dockAp!, {
       fine: ship.controls.fine, hold: ship.controls.hold, docked: !!ship.docked, matchRoll: !!ship.matchSpin,
       note: performance.now() < flight.noteUntil ? flight.note : '',
+      portLabel: dockAp === near && nearPort ? nearPort.label : 'nearest',
     });
+  }
+  // The Port menu under it, at a station (not a cradle) she is not docked at: a few times a second.
+  if (performance.now() - dockMenuAt > 300) {
+    dockMenuAt = performance.now();
+    const st = showDock && dockAp === near && !ship.docked && near && portChoosable(near.station) ? near.station : null;
+    dockDisplay.ports(st ? portMenu(st) : null, (v) => st && say(choosePort(st, v === 'auto' ? 'auto' : Number(v)), 7000));
   }
   const showLand = drawLanding(showDock); // the landing display, low over known ground
   drawMining(dt); // the mining panel, while landed
@@ -12494,6 +12644,42 @@ function ringLoad(list: unknown): void {
 // For poking at from the console.
 Object.assign(window, { space: { ensureSystem, listDestinations, cross, orderCarrier, catalogue, sys, ship, state, renderer, targets, AU, scene, flight, lamps, saves, snapshotGame, trade: { econ: () => econ, ui: tradeUi, cargoChanged }, surface: surfaceApi, mining: miningApi, grapple: grappleApi, arms: armsApi, damage: damageApi, air: airApi, giant: giantApi, tender: tenderApi, boulders: boulderApi, fleet: fleetApi, rover: roverApi, ocean: { ...oceanApi, play: underApi }, life: lifeApi, npc: npcApi, combat: combatApi, board: boardApi, apollo: apolloApi, rama: ramaApi, comet: cometApi, controls: { toggle: () => controlsUi.toggle(), open: () => controlsUi.open, context: controlContext, touch: touchOn, press: pressKey } } });
 /** window.space.shiphit: ship against ship (sim/shiphit.ts), for the console and test scripts. */
+/**
+ * window.space.dock: choosing a docking port (sim/portchoice.ts), for the console and test scripts. The station is the
+ * one given (id or name), else the autopilot's destination if it has ports, else the nearest station round her world,
+ * else the one a port is booked at.
+ */
+(window as unknown as { space: Record<string, unknown> }).space.dock = (() => {
+  const stationFor = (id?: string): Body | null => {
+    if (id) return sys.bodies.find((b) => (b.def.id === id || b.def.name.toLowerCase() === id.toLowerCase()) && portChoosable(b)) ?? null;
+    if (auto.target && portChoosable(auto.target)) return auto.target;
+    const n = nearStation();
+    if (n && portChoosable(n.station)) return n.station;
+    return portChoice?.station ?? null;
+  };
+  return {
+    /** Every port with its state (free, taken by whom, reserved, booked, ...), face or end, near or far side, distance, fit. */
+    ports: (stationId?: string) => {
+      const st = stationFor(stationId);
+      if (!st) return 'No station with ports to choose';
+      return portList(st).map((r) => ({ port: r.name, index: r.index, state: r.state, by: r.by, where: r.where, side: r.side, km: +(r.range / 1e3).toFixed(2), fits: r.fits, ok: r.ok, text: portRowText(r, state.t) }));
+    },
+    /** Book a port by name ("07", "G25") or number (7), or 'auto' for the nearest free. */
+    choose: (v: string | number, stationId?: string) => {
+      const st = stationFor(stationId);
+      if (!st) return 'No station with ports to choose';
+      if (v === 'auto') return choosePort(st, 'auto');
+      const k = findPort(st, v);
+      return k === null ? `${st.def.name} has no port ${v}` : choosePort(st, k);
+    },
+    /** The booked port (null: auto), and the port the docking autopilot flies to. */
+    booked: () => ({
+      booked: portChoice ? { station: portChoice.station.def.id, port: portName(portChoice) } : null,
+      autopilot: docking instanceof DockPilot ? { station: docking.station.def.id, port: docking.port.name ?? null } : null,
+      harbour: nearField.pilotPort,
+    }),
+  };
+})();
 (window as unknown as { space: Record<string, unknown> }).space.shiphit = {
   /**
    * Put her `m` metres from a ship, coming straight at her at `speed` m/s, `off` metres abeam of her centre: `id` an NPC
