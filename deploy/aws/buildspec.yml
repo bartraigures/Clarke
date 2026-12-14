@@ -1,0 +1,30 @@
+# CodeBuild: build the game and publish dist/ to the site bucket (deploy/aws/site.yaml).
+# SITE_BUCKET and DISTRIBUTION_ID come from the CodeBuild project.
+version: 0.2
+
+env:
+  variables:
+    NODE_OPTIONS: --max-old-space-size=2560
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 22
+  pre_build:
+    commands:
+      - npm ci --no-audit --no-fund
+  build:
+    commands:
+      - npm run build
+  post_build:
+    commands:
+      # Hashed bundles never change under one name: cached for a year.
+      - aws s3 sync dist/assets "s3://$SITE_BUCKET/assets" --delete --only-show-errors --cache-control "public,max-age=31536000,immutable"
+      # Maps, data and the rest: a day (each publish also clears CloudFront below).
+      - aws s3 sync dist "s3://$SITE_BUCKET" --delete --only-show-errors --exclude "assets/*" --exclude "*.html" --exclude "*.webmanifest" --exclude "*.wasm" --exclude "*.ktx2" --cache-control "public,max-age=86400"
+      - aws s3 sync dist "s3://$SITE_BUCKET" --only-show-errors --exclude "*" --include "*.wasm" --content-type application/wasm --cache-control "public,max-age=86400"
+      - aws s3 sync dist "s3://$SITE_BUCKET" --only-show-errors --exclude "*" --include "*.ktx2" --content-type image/ktx2 --cache-control "public,max-age=86400"
+      # Pages: always checked, so a new version shows at once.
+      - aws s3 sync dist "s3://$SITE_BUCKET" --only-show-errors --exclude "*" --include "*.html" --include "*.webmanifest" --cache-control "no-cache"
+      # One wildcard path: within CloudFront's free 1,000 paths a month.
+      - aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*" --query Invalidation.Id --output text
