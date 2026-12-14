@@ -154,6 +154,10 @@ export interface PairOptions {
 export const PAIR_DONE = { gap: DELIVER.range - 300, speed: DELIVER.speed - 0.4 };
 /** A change of grip: about this long and this much of the pair's delta-v (thrusters), for the dry run's figures. */
 export const REGRIP = { time: 3600, dv: 15 };
+/** A change of grip is begun this long before the push it is for, s (none sooner: she keeps the rock till then). */
+export const GRIP_AHEAD = 2 * REGRIP.time;
+const fmtDv = (m: number) => (m < 1000 ? `${m.toFixed(1)} m/s` : `${(m / 1000).toFixed(2)} km/s`);
+const fmtWait = (s: number) => (s >= 2 * DAY ? `${(s / DAY).toFixed(1)} d` : `${(s / 3600).toFixed(1)} h`);
 
 /** A push's share of the drive along the way asked, for the mode's window: duty (theta / pi) x sin theta / theta. Full on a rock that does not turn. */
 export function nominalShare(rock: Body, t: number, window: number): { share: number; duty: number; eff: number } {
@@ -1486,6 +1490,15 @@ export class PairPilot {
         ship.advance(Math.min(t, this.next));
         continue;
       }
+      // A push put off until nearer its time (arm: the change of grip it needs is made shortly before it), if the
+      // pair is still in the sphere it was planned in (else planned afresh).
+      const later = this.later;
+      this.later = null;
+      if (later && later.parent === ship.flightOrbit().parent) {
+        this.arm(later.act);
+        continue;
+      }
+      if (later) this.course.reset();
       const a = hidingRock(this.rock, () => this.course.decide(ship.flightOrbit(), ship.t, this.aEff));
       if (a.kind === 'done') {
         this.done = true;
@@ -1543,6 +1556,14 @@ export class PairPilot {
       if ((ev.kind === 'enter' || ev.kind === 'exit') && ev.t < ship.t + 6 * 3600) {
         this.next = ev.t + CROSSED;
         this.status = `${this.head()}: waiting to cross into ${ev.body?.def.name}'s sphere before changing grip`;
+        return;
+      }
+      // A push far off: she keeps the grip she has (and the rock) until shortly before it, and changes grip then
+      // (owner, 2026-12-14: committing a trip let go of the rock at once, for a push 500 days away).
+      if (want - ship.t > GRIP_AHEAD + 600) {
+        this.later = { act: a, parent: ship.flightOrbit().parent };
+        this.next = want - GRIP_AHEAD;
+        this.status = `${this.head()}: ${a.label}: push ${fmtDv(mag)} in ${fmtWait(want - ship.t)}; she changes grip about ${Math.round(GRIP_AHEAD / 3600)} h before it, clamped till then`;
         return;
       }
       this.gripPhase = centreWanted;
@@ -1638,6 +1659,8 @@ export class PairPilot {
   private gripPhase: number | null = null;
   /** The push a change of grip is for: armed once clamped on again. */
   private held: Extract<Act, { kind: 'burn' }> | null = null;
+  /** A push that needs a change of grip, put off until GRIP_AHEAD before it (arm), and the sphere it was planned in. */
+  private later: { act: Extract<Act, { kind: 'burn' }>; parent: Body } | null = null;
   /** Let go and clamp on again where a push along dir can be made (null: for the same way as last asked). */
   private startGripFor(dir: Vec3 | null): void {
     if (dir) this.gripDir = dir;
@@ -1650,7 +1673,7 @@ export class PairPilot {
     const at = gripPoint(rock, ground, ship.t, this.gripDir, this.window, ship.landed?.lon ?? 0, this.gripPhase ?? undefined, this.gripTol);
     if (ship.landed?.clamped) ship.release();
     try {
-      this.grip = SurfacePilot.clamp(ship, rock, { lat: at.lat, lon: at.lon }, at.line);
+      this.grip = SurfacePilot.clamp(ship, rock, { lat: at.lat, lon: at.lon }, at.line, true); // a short hop round the rock (clampPlan hop)
       this.status = `${this.head()}: changing grip to ${at.lat.toFixed(0)}°, ${at.lon.toFixed(0)}° for the next push`;
     } catch (e) {
       this.grip = null;
@@ -1662,6 +1685,7 @@ export class PairPilot {
   cancel(): void {
     this.grip?.letGo();
     this.grip = null;
+    this.later = null;
     if (this.ship.clampedTo) {
       this.ship.nodes = [];
       this.ship.armed = false;
@@ -1671,11 +1695,16 @@ export class PairPilot {
     this.status = `${this.head()}: cancelled`;
   }
 
+  /** Changing grip now: let go of the rock for a short hop round it, to clamp on again. */
+  get changingGrip(): boolean {
+    return !!this.grip;
+  }
+
   /** For the hooks and the HUD. */
   state(): Record<string, unknown> {
     return {
       target: this.target.def.id, mode: this.mode, status: this.status, done: this.done, failed: this.failed,
-      pushes: this.pushes, regrips: this.regrips, flown: this.flown, burn: this.burn, gripping: !!this.grip,
+      pushes: this.pushes, regrips: this.regrips, flown: this.flown, burn: this.burn, gripping: !!this.grip, gripLater: !!this.later,
       next: this.next, plan: { ...this.plan, burns: this.plan.burns.length },
     };
   }
