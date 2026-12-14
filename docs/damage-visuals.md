@@ -341,7 +341,10 @@ The model comes apart along its parts. The same machinery serves D5 and D6.
 
 Total about 5,750 lines in 7 agent jobs and about 11 browser passes.
 
-## 8. Open questions for the owner
+## 8. Owner's decisions (2026-12-14)
+
+The owner agreed every recommendation below, except 7, which is changed: an occasional floating body may be seen near a ship that has broken apart or been holed (rare, small, at a distance, never graphic). Concept renders (12) are approved.
+
 
 1. **Does caloric explode?** (a) It is inert outside the drive's heater: a ship killed cold comes apart quietly, and only a lit drive gives a flash (about 1 kt for a Packet at full thrust). (b) The tanks go off too: 26 gigatons a Packet, which would wipe out any station nearby and make every crash a catastrophe. **Recommended: (a)**, and the live inventory is 20 ms of full-thrust burn.
 2. **How long do wreck fields last?** **Recommended:** forever, as real debris would. The fields shear around the orbit over weeks, the big chunks stay salvageable, and the save keeps the last 30 events.
@@ -349,7 +352,7 @@ Total about 5,750 lines in 7 agent jobs and about 11 browser passes.
 4. **Are craters permanent?** **Recommended:** yes on every world: the hole stays and its fresh colour fades with the world's weather (surfacegfx S3). Cap at 200 in the save. Crashes into sea make splashes, not craters (D7).
 5. **Can stations show damage?** **Recommended:** cosmetic scrape and dent marks where a ship struck, with no effect in the sim, mended by the station's crews after about 10 days.
 6. **Does venting push the ship?** **Recommended:** yes. It is real momentum but tiny (a Packet with her tanks shot through drifts about 1 m/s a day). Apply it as small impulses each game hour, so the rails stay Kepler.
-7. **People?** **Recommended:** never shown. Crew losses stay numbers, as today.
+7. **People?** **Decided (owner):** crew losses stay numbers, but you might get the occasional floating dead one: rarely, a single body drifts among the debris of a ship holed or broken apart (from her crew losses; seeded; small and seen at a distance, never graphic).
 8. **Forgiveness:** `AIR_RULES.wreck` can already keep a ship at a sliver of hull. **Recommended:** the visuals follow whatever the rules decide; no separate setting.
 9. **Repaired look:** **Recommended:** repaired spots show fresh plates and fasteners that weather back over months, so a ship's history shows.
 10. **Camera shake:** **Recommended:** only from the ship's real jolt, only in port view, hand control and close orbit view, with a setting to turn it off.
