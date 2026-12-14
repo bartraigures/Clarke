@@ -49,7 +49,7 @@ import { ringAngle } from './sim/barque';
 import { SHIP_STANDOFF, isShipBody, shipBody, shipGoal, shipIdOf, shipsToMeet, type ShipGoal } from './sim/rendezvous';
 import { HabPilot } from './sim/habpilot';
 import { ENTER, EYE_IN, HAB_WARP, axial, habReadout, hoverState, within } from './sim/spinhab';
-import { HULL, collide } from './sim/collision';
+import { HULL, SCRAPE, collide, damageFromEnergy, stationClearance } from './sim/collision';
 import { buildRock, isRock } from './render/rocks';
 import { rockMake } from './sim/rockshape';
 import { buildRingDisc, loadRings, ringedGlobeMaterial } from './render/rings';
@@ -79,7 +79,7 @@ import { fmtDist, fmtDuration, fmtSpeed } from './ui/format';
 import { climbCheck, collapseHeight, giantReadout, heightOfBar, stillAir } from './sim/giant';
 import { GOODS, REACTION_MAX, addSites, dvSpentAt, sell as tradeSell, type GoodId, buyPartRepair, carrierPassage, cargoMass, createEconomy, goodById, partRepairQuote, restore as restoreEconomy, sitesFromDefs, snapshot as snapshotEconomy, type StationSite } from './sim/trade';
 import { ARMS, armById, armsOf, armsSoldAt, armsState, cleanArms, fitArm, hardpointsOf, removeArm } from './sim/arms';
-import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo } from './sim/damage';
+import { SUBSYSTEMS, SUB_NAMES, WEIGHTS, dockRefusal, driveFactor, hullOf, isSubId, partLines, sensorFactor, soundParts, spillCargo, type Conditions, type PartLayout } from './sim/damage';
 import { HEAT_SHOWN, WEAPON_LIMIT, fullRejection, heatAllows, perSquareMetre, timeToFull } from './sim/heat';
 import { setArms } from './render/ships/raiderkit';
 import { buildPacketArms } from './render/ships/packetarms';
@@ -174,8 +174,11 @@ import { ClampPilot, chooseSpot, clampFace, contactNow, intoHer, type ClampMount
 import { CLAMP_REACH, PORT_SOUND, latchOwn, letGoText, ownClampCandidates, ownClampRefusal } from './sim/reclamp';
 import type { BoardView } from './ui/combat';
 import { HULK_MASS, HULK_PREFIX, hulkMarks, hulkState, knockHulk, makeHulk, placeHulk, strikeHulk, type Hulk } from './sim/hulk';
-import { MARK_KINDS, glowAt, ringMarks, testMark, toShipAxes, weathered, type MarkKind } from './sim/hitmarks';
-import { showMarks } from './render/damageshow';
+import { GLOW, MARK_KINDS, addMark, coolRate, glowAt, markRoll, ringMarks, testMark, toShipAxes, weathered, type Mark, type MarkKind } from './sim/hitmarks';
+import { flankPoint, showMarks } from './render/damageshow';
+import { createDamageFx, FX_LOOK, FX_ON, type FxAnchor, type JetDraw, type StationMarkDraw } from './render/damagefx';
+import { DEBRIS, MarkWatch, deckAir, deckPressure, crewBreaches, flakes as flakePieces, groundPieces, piecesFor, shards as shardPieces, sparks as sparkPieces, sunSeen, ventImpulse, ventJets, type FxShip, type Piece, type SparkKind } from './sim/debris';
+import { SHAKE, crushTime, joltOf, shakeAt, type Jolt } from './render/shake';
 import { damageStats, flushDamage, setDamage, tuneDamage } from './render/damageskin';
 import { DAMAGE_LOOK } from './render/damagelook';
 // Winged flight (docs/wings.md W0-W2): a test craft for the console, space.wings, before the gig is a class.
@@ -186,7 +189,7 @@ import { buildStrip } from './render/strip';
 import { WING_CLASSES, wingEnvelope } from './sim/wing';
 import { onStrip, stripFor, wingSiteRefusal, lineUp, type Strip } from './sim/strips';
 import { aimAt, resolveShips, sweepShips, type HullBody, type Lying, type RelMotion, type ShipBlow, type ShipContact } from './sim/shiphit';
-import { hullReach } from './sim/hulls';
+import { hullReach, type HullSphere } from './sim/hulls';
 import { playerAtPort } from './sim/harbour';
 import { buildHulkModel, createCombatView, type CombatDraw } from './render/combat';
 import { createCombatPanel, estimateParts } from './ui/combat';
@@ -1672,7 +1675,12 @@ const wells = new Map<string, Well>();
 const traffic = new Traffic({ sys, ports: solPorts(sys, knownSites()), econ: () => econ, t: state.t });
 const trafficView = createTrafficView({
   traffic, scene, layer: labelLayer, pick: (s) => focusNpc(s), near: () => nearField.ships(),
-  damage: (s) => { const l = loose.get(s); return l ? { marks: l.marks, parts: l.parts } : null; }, // a struck ship's marks on her model (render/damageskin.ts)
+  damage: (s, model) => { // a struck ship's marks on her model (render/damageskin.ts), and her pieces and venting (render/damagefx.ts)
+    const l = loose.get(s);
+    if (!l) return null;
+    if (model) npcFxSeen.push({ s, model });
+    return { marks: l.marks, parts: l.parts };
+  },
 });
 // Stage N2 (sim/nearfield.ts): ships within a few hundred km fly real port tracks, at real ports and pads;
 // traffic.where places them there. The models read nearField.ships() (position, attitude, drive).
@@ -5452,6 +5460,192 @@ function hullLookTick(): void {
   for (const { h, view } of hulks) setDamage(view.object, { marks: h.marks, parts: h.parts }, t);
   flushDamage();
 }
+// ---------- pieces off, venting, sparks, crunching (docs/damage-visuals.md D2, D3; sim/debris.ts, render/damagefx.ts) ----------
+/** The pools (instanced; halved on phones). */
+const damageFx = createDamageFx(scene, SMALL_DEVICE);
+/** One watcher for every ship's marks (by the marks themselves): what is new, and each panel thrown once. */
+const markWatch = new MarkWatch();
+/** A ship drawn this frame whose marks may throw pieces or vent. */
+interface FxHolder {
+  root: THREE.Object3D;
+  marks: Mark[];
+  parts: Conditions;
+  layout: PartLayout;
+  hull: readonly HullSphere[];
+  crew: number;
+  propKg: number;
+  mass: number;
+  /** Her parent and her state relative to it now (an exact coasting anchor), or null: pieces follow her place. */
+  parent: Body | null;
+  r?: Vec3;
+  v?: Vec3;
+  /** On the ground: gravity's pull there, m/s^2, and up (system axes). */
+  ground?: { g: number; up: Vec3 } | null;
+  seed: number;
+}
+/** NPC ships drawn this frame with damage (render/traffic.ts hands their models over). */
+const npcFxSeen: { s: NpcShip; model: THREE.Object3D }[] = [];
+/** The last real jolt (a collision), for the eye's shake. */
+let lastJolt: Jolt | null = null;
+/** Scrapes and dents she has left on stations' hubs: cosmetic, mended by the station's crews in about ten days (docs Q5). */
+const STATION_MEND = 10 * 86400;
+const stationMarks: { station: Body; rel: Vec3; n: Vec3; slide: Vec3; kind: 'scrape' | 'dent'; len: number; wid: number; t: number; seed: number }[] = [];
+/** Test hook queue: radiator panels to cut away one by one (space.damage.panels). */
+const panelQueue: { t: number; cell: number }[] = [];
+let ventHour: number | null = null;
+const _fxP = new THREE.Vector3(), _fxQ = new THREE.Quaternion(), _fxS = new THREE.Vector3();
+
+/** The flown ship as an effects holder. */
+function shipFx(s: typeof ship, root: THREE.Object3D, seed: number): FxHolder {
+  const h = s.marksOn();
+  const landed = !!s.landed;
+  const rl = Math.hypot(s.r.x, s.r.y, s.r.z) || 1;
+  return {
+    root, marks: s.marks, parts: s.parts, layout: h.layout, hull: h.hull, crew: s.crew, propKg: s.activeKg, mass: s.dragMass + s.loadKg,
+    parent: landed ? null : s.parent, r: landed ? undefined : { ...s.r }, v: landed ? undefined : { ...s.v },
+    ground: landed ? { g: s.parent.def.mu / (rl * rl), up: vec3(s.r.x / rl, s.r.y / rl, s.r.z / rl) } : null, seed,
+  };
+}
+
+/** Her anchor: an exact coasting path from her state now (or her place now, landed or unknown), absolute. */
+function fxAnchor(h: FxHolder, cam: Vec3): FxAnchor {
+  if (h.parent && h.r && h.v) {
+    const P = h.parent, el = elementsFromState(h.r, h.v, P.def.mu, state.t), tmp = vec3();
+    return (t, out) => { stateAt(el, P.def.mu, t, tmp); out.x = P.pos.x + tmp.x; out.y = P.pos.y + tmp.y; out.z = P.pos.z + tmp.z; };
+  }
+  const root = h.root;
+  return (_t, out) => { out.x = camPos.x + root.position.x; out.y = camPos.y + root.position.y; out.z = camPos.z + root.position.z; void cam; };
+}
+
+/** How much of her star she sees (eclipses by her parent and its parent). */
+function sunAt(abs: Vec3): number {
+  const H = here();
+  const star = H.root;
+  const occ: { pos: Vec3; radius: number }[] = [];
+  for (let b: Body | null | undefined = ship.parent; b && b !== star; b = b.parent) occ.push({ pos: b.pos, radius: b.def.radius });
+  return sunSeen(abs, star.pos, star.def.radius, occ);
+}
+
+/** Every frame before the render (her model placed): new marks throw their pieces; breaches vent; station scrapes drawn. */
+function damageFxTick(cam: Vec3): void {
+  const t = state.t;
+  // Test hook: panels cut away one at a time on her sunlit flank.
+  while (panelQueue.length && panelQueue[0].t <= t) {
+    const q = panelQueue.shift()!;
+    const h = ship.marksOn(), F = (damageFlank ??= sunFlank());
+    const p = flankPoint(h.hull, 0, F, 0);
+    addMark(h.list, { kind: 'gone', part: 'radiators', at: p.at, n: p.n, size: 1, cell: q.cell, t: q.t, energy: 0, harm: 0.01, hits: 1, glow: GLOW.cut, cool: coolRate(1.5) });
+  }
+  const holders: FxHolder[] = [];
+  if (!cross.ship) {
+    if (shipView.object.visible) holders.push(shipFx(ship, shipView.object, 1));
+    for (const [id, fv] of fleetViews) {
+      const fs = fleet.byId(id);
+      if (fs && fv.view.object.visible) holders.push(shipFx(fs.ship, fv.view.object, 2 + id.length));
+    }
+    for (const { h, view } of hulks) {
+      if (!view.object.visible || !h.body.parent) continue;
+      const r = vec3(), v = vec3();
+      hulkState(h, t, r, v);
+      const hm = hulkMarks(h);
+      holders.push({ root: view.object, marks: h.marks, parts: h.parts, layout: h.layout, hull: hm.hull, crew: 0, propKg: 0, mass: HULK_MASS, parent: h.body.parent, r, v, seed: 3 });
+    }
+    for (const { s, model } of npcFxSeen) {
+      const l = loose.get(s);
+      if (!l || !model.visible) continue;
+      const cls = NPC_CLASSES[s.cls];
+      holders.push({
+        root: model, marks: l.marks, parts: l.parts, layout: l.layout, hull: hullFor(s.cls), crew: cls?.crew ?? 10,
+        propKg: (cls?.dryTonnes ?? 500) * 1000 * 0.5, mass: (cls?.dryTonnes ?? 500) * 1000 * 1.5, parent: null, seed: 5,
+      });
+    }
+  }
+  npcFxSeen.length = 0;
+  const jets: JetDraw[] = [];
+  for (const h of holders) {
+    h.root.updateWorldMatrix(true, false);
+    h.root.matrixWorld.decompose(_fxP, _fxQ, _fxS);
+    const q: [number, number, number, number] = [_fxQ.x, _fxQ.y, _fxQ.z, _fxQ.w];
+    const abs = vec3(cam.x + _fxP.x, cam.y + _fxP.y, cam.z + _fxP.z);
+    // New and grown marks: what they throw, from her place now on her coasting path.
+    const ev = h.marks.length ? markWatch.look(h.marks, t) : [];
+    if (ev.length) {
+      const rad = damageStats(h.root).radiators;
+      const fs: FxShip = { q, rad: rad ? { x0: rad.x0, x1: rad.x1, cells: rad.cells, h: rad.h ?? 3, mid: rad.mid ?? 6 } : null, mass: h.mass };
+      let pieces: Piece[] = [];
+      for (const e of ev) {
+        const m = e.mark;
+        const seed = Math.floor(markRoll(Math.floor(m.t * 1000), Math.floor(m.at.x * 100), Math.floor(m.at.y * 100) + 7 * (m.hits ?? 1), h.seed) * 2 ** 31);
+        pieces = pieces.concat(piecesFor(e, fs, markWatch, seed));
+      }
+      if (h.ground) pieces = groundPieces(pieces, h.ground.up, h.ground.g);
+      if (pieces.length) damageFx.spawn(fxAnchor(h, cam), pieces);
+    }
+    // Venting: the tanks' leak and the crew deck's air, lit only by the Sun.
+    if (FX_ON.vent && (h.marks.length || h.parts.tanks < 0.5)) {
+      const js = ventJets({ marks: h.marks, parts: h.parts, layout: h.layout, hull: h.hull, crew: h.crew, propellantKg: h.propKg, t, seed: h.seed });
+      if (js.length) {
+        const sun = sunAt(abs);
+        for (const j of js) {
+          _fxS.set(j.at.x, j.at.y, j.at.z).applyQuaternion(_fxQ);
+          const n = new THREE.Vector3(j.n.x, j.n.y, j.n.z).applyQuaternion(_fxQ);
+          jets.push({ kind: j.kind, at: vec3(_fxP.x + _fxS.x, _fxP.y + _fxS.y, _fxP.z + _fxS.z), n: vec3(n.x, n.y, n.z), mdot: j.mdot, sun, seed: Math.floor(j.at.x * 13 + j.at.y * 7) });
+        }
+      }
+    }
+  }
+  // Station scrapes: mended after ten days; drawn where the station is.
+  for (let i = stationMarks.length - 1; i >= 0; i--) if (t - stationMarks[i].t > STATION_MEND || t < stationMarks[i].t - 1) stationMarks.splice(i, 1);
+  const marks: StationMarkDraw[] = [];
+  for (const m of stationMarks) {
+    const p = m.station.pos, x = p.x + m.rel.x - cam.x, y = p.y + m.rel.y - cam.y, z = p.z + m.rel.z - cam.z;
+    if (Math.hypot(x, y, z) > 30e3) continue;
+    const age = t - m.t;
+    marks.push({ at: vec3(x, y, z), n: m.n, slide: m.slide, kind: m.kind, len: m.len, wid: m.wid, fade: Math.max(0, Math.min(1, (STATION_MEND - age) / 86400)), seed: m.seed });
+  }
+  const pxAngle = (2 * Math.tan((camera.fov * Math.PI) / 360)) / Math.max(1, innerHeight);
+  damageFx.update(t, cam, pxAngle, cross.ship ? 1 : sunAt(cam), jets, marks);
+}
+
+/** A real jolt (a collision): her change of velocity, the closing speed and the blow's energy. Shakes the eye if felt. */
+function joltFrom(dv: number, closing: number, energy: number): void {
+  const a = joltOf(dv, closing, energy);
+  if (a > 0) lastJolt = { t: state.t, a, seed: (state.t * 7.13) % 97, dur: crushTime(energy, closing) };
+}
+
+/** The eye shakes from a jolt only in port view, hand control, or the orbit camera close on her (docs Q10). */
+function shakeWanted(): boolean {
+  return FX_ON.shake && !!lastJolt && (flight.portView || flight.on || (state.focus === shipTarget && state.dist < 200));
+}
+
+/** A station struck: her jolt, and a cosmetic scrape or dent on its hub (not on a turning ring). */
+function stationStruck(st: Body, hit: NonNullable<ReturnType<typeof collide>>): void {
+  joltFrom(hit.dv ?? 0, hit.speed, hit.energy ?? 0);
+  if (hit.speed < SCRAPE || hit.turns || !hit.point || !hit.normal) return;
+  const sl = hit.slideV ?? vec3();
+  const slide = Math.hypot(sl.x, sl.y, sl.z);
+  const dent = hit.speed > 2;
+  const len = dent ? Math.max(1, Math.min(5, 1 + hit.speed * 0.6)) : Math.max(1.2, Math.min(14, 1.2 + slide * 2.5));
+  const wid = dent ? len : Math.max(0.6, Math.min(4, 0.5 + hit.speed * 0.6));
+  stationMarks.push({ station: st, rel: { ...hit.point }, n: { ...hit.normal }, slide: slide > 1e-3 ? { ...sl } : vec3(1, 0, 0), kind: dent ? 'dent' : 'scrape', len, wid, t: state.t, seed: Math.floor(state.t) % 997 });
+  while (stationMarks.length > damageFx.caps.stationMarks) stationMarks.shift();
+}
+
+/** Each game hour her venting pushes her (docs Q6): a small kick, closed form over the hours crossed, so rails stay Kepler. */
+function ventTick(): void {
+  const hr = Math.floor(state.t / 3600);
+  if (ventHour === null || hr < ventHour) { ventHour = hr; return; }
+  if (hr === ventHour) return;
+  const t0 = ventHour * 3600, t1 = hr * 3600;
+  ventHour = hr;
+  if (!FX_ON.ventThrust || ship.docked || ship.landed || ship.crashed || ship.habLanded) return;
+  if (!ship.marks.length && ship.parts.tanks >= 0.5) return;
+  const h = ship.marksOn();
+  const dv = ventImpulse({ marks: ship.marks, parts: ship.parts, layout: h.layout, hull: h.hull, crew: ship.crew, propellantKg: ship.activeKg, seed: 1 }, t0, t1, ship.dragMass + ship.loadKg);
+  if (Math.hypot(dv.x, dv.y, dv.z) < 1e-7) return;
+  ship.kick(qrotate(ship.q, dv, vec3()));
+}
+
 /** Her sunlit flank, in her axes (unit, across her): where space.damage.show puts its marks and view looks. */
 let damageFlank: Vec3 | null = null;
 function sunFlank(): Vec3 {
@@ -5467,6 +5661,7 @@ function showDamage(kind: string, count: number): string {
   const h = ship.marksOn(), F = (damageFlank = sunFlank());
   const made = showMarks(h, kind, count, F, state.t, SHIP_CLASSES[fleet.current.cls].length);
   if (typeof made === 'string') return made;
+  markWatch.look(ship.marks, state.t); // (shown marks are a still picture: they throw no pieces)
   return `${made.length} marks on her sunlit flank (${h.list.length} in all); space.damage.view() to look`;
 }
 /** Test hook body: the camera close on her flank (the one show() marked, else the sunlit one), the Sun behind the eye. */
@@ -5485,6 +5680,77 @@ function viewDamage(dist?: number): string {
   state.yaw = Math.atan2(y, x);
   state.pitch = Math.asin(Math.max(-1, Math.min(1, z)));
   return `looking at her flank from ${state.dist.toFixed(0)} m`;
+}
+/** Test hook body: pieces thrown from her sunlit flank's middle, as from a blow there now. */
+function fxBurst(make: (b: { at: Vec3; n: Vec3; t: number; energy: number; seed: number; closing?: number }) => Piece[]): string {
+  if (cross.ship) return 'Not between stars';
+  const h = ship.marksOn(), F = (damageFlank ??= sunFlank());
+  const p = flankPoint(h.hull, 0, F, 0);
+  const at = qrotate(ship.q, p.at, vec3()), n = qrotate(ship.q, p.n, vec3());
+  const holder = shipFx(ship, shipView.object, 1);
+  let pieces = make({ at, n, t: state.t, energy: 1e8, seed: Math.floor(state.t * 1000) % 1e9 });
+  if (holder.ground) pieces = groundPieces(pieces, holder.ground.up, holder.ground.g);
+  damageFx.spawn(fxAnchor(holder, camPos), pieces);
+  return `${pieces.length} ${pieces[0]?.kind ?? 'piece'}s off her sunlit flank; space.damage.view() to look`;
+}
+/** Test hook body (space.damage.crunch). */
+function crunchTest(speed: number, into: 'hull' | 'station' | 'hulk'): string {
+  const v = Math.max(0, speed);
+  if (into === 'hull') {
+    if (ship.crashed) return 'She is wrecked';
+    const h = ship.marksOn(), F = (damageFlank ??= sunFlank());
+    const span = h.hull.map((x) => x.at.x);
+    const x = Math.min(...span) + 0.75 * (Math.max(...span) - Math.min(...span));
+    const p = flankPoint(h.hull, x, F, 0);
+    const energy = 0.5 * (ship.dragMass + ship.loadKg) * v * v;
+    joltFrom(1.3 * v, v, energy);
+    if (v < SCRAPE) return `A scrape at ${v} m/s: nothing done, no jolt`;
+    const centre = h.hull.reduce((b, s) => (Math.abs(s.at.x - x) < Math.abs(b.at.x - x) ? s : b), h.hull[0]).at;
+    ship.hitAt(centre, damageFromEnergy(0.5 * v * v, 1), { n: p.n, energy, shipAxes: true });
+    if (ship.hull <= 1e-12 && !ship.crashed) ship.wreck('a crunch (test)');
+    return `Crunch at ${v} m/s: ${(energy / 1e6).toFixed(1)} MJ, dent ${(energy / 20e6).toFixed(2)} m; hull ${(ship.hull * 100).toFixed(0)}%; space.damage.view() to look`;
+  }
+  if (ship.docked || ship.landed || ship.crashed) return 'Undock (or lift off) first';
+  const t = state.t, R = SHIP_CLASSES[fleet.current.cls].length / 2;
+  if (into === 'station') {
+    let best: Body | null = null, bd = Infinity;
+    for (const st of stations) {
+      if (st.parent !== ship.parent) continue;
+      const d = Math.hypot(st.pos.x - shipTarget.pos.x, st.pos.y - shipTarget.pos.y, st.pos.z - shipTarget.pos.z);
+      if (d < bd) { bd = d; best = st; }
+    }
+    if (!best || bd > 50e3) return 'Go within 50 km of a station first';
+    const sr = vec3(), sv = vec3();
+    stateAt(best.def.elements!, best.orbitMu, t, sr, sv);
+    const rel = vec3(ship.r.x - sr.x, ship.r.y - sr.y, ship.r.z - sr.z), L = Math.hypot(rel.x, rel.y, rel.z) || 1;
+    const d = vec3(-rel.x / L, -rel.y / L, -rel.z / L);
+    // Along the line to its middle until the structure is near: her place, R + 25 m off it.
+    let at: Vec3 | null = null;
+    for (let s = 0; s < L; s += 2) {
+      const p = vec3(rel.x + d.x * s, rel.y + d.y * s, rel.z + d.z * s);
+      if (stationClearance(best, p.x, p.y, p.z, t) < R + 25) { at = p; break; }
+    }
+    if (!at) return `No structure found toward ${best.def.name}'s middle`;
+    auto.target = null;
+    stopDocking();
+    ship.setFree(true);
+    ship.r.x = sr.x + at.x; ship.r.y = sr.y + at.y; ship.r.z = sr.z + at.z;
+    ship.v.x = sv.x + d.x * v; ship.v.y = sv.y + d.y * v; ship.v.z = sv.z + d.z * v;
+    if (!flight.on) setFlight(true);
+    return `Set at ${best.def.name}'s structure, closing at ${v} m/s: contact in about ${(25 / Math.max(0.01, v)).toFixed(0)} s`;
+  }
+  const hk = hulks.find((x) => x.h.body.parent === ship.parent);
+  if (!hk) return 'No hulk here: space.combat.hulk(5) first';
+  const hr = vec3(), hv = vec3();
+  hulkState(hk.h, t, hr, hv);
+  const rel = vec3(ship.r.x - hr.x, ship.r.y - hr.y, ship.r.z - hr.z), L = Math.hypot(rel.x, rel.y, rel.z) || 1;
+  const d = vec3(-rel.x / L, -rel.y / L, -rel.z / L), off = R + hk.h.length / 2 + 25;
+  auto.target = null;
+  ship.setFree(true);
+  ship.r.x = hr.x - d.x * off; ship.r.y = hr.y - d.y * off; ship.r.z = hr.z - d.z * off;
+  ship.v.x = hv.x + d.x * v; ship.v.y = hv.y + d.y * v; ship.v.z = hv.z + d.z * v;
+  if (!flight.on) setFlight(true);
+  return `Set ${off.toFixed(0)} m off ${hk.h.name}, closing at ${v} m/s`;
 }
 /** window.space.damage: her parts and heat, for the console and test scripts. */
 const damageApi = {
@@ -5549,6 +5815,89 @@ const damageApi = {
   tune: (set: Parameters<typeof tuneDamage>[0] = {}) => tuneDamage(set),
   /** Damage drawing: atlas rows in use, her row, her radiator panels' span (for the cells shown missing). */
   look: () => ({ ...damageStats(shipView.object), defaults: Object.keys(DAMAGE_LOOK).length }),
+  // ---- D2 and D3 (docs/damage-visuals.md; sim/debris.ts, render/damagefx.ts, render/shake.ts) ----
+  /**
+   * Each effect on or off, live: fx({ sparks: false }). panels (cells cut out, and thrown), shards, sparks, flakes,
+   * vent (jets drawn), ventThrust (their push, each game hour), stationMarks, crumple (the vertex push), shake.
+   */
+  fx: (set: Partial<typeof FX_ON> = {}) => {
+    for (const [k, v] of Object.entries(set)) if (k in FX_ON && typeof v === 'boolean') (FX_ON as Record<string, boolean>)[k] = v;
+    tuneDamage({ panelsCut: FX_ON.panels ? 1 : 0, crumpleGain: FX_ON.crumple ? (DAMAGE_LOOK.crumpleGain || 1) : 0 });
+    if (!FX_ON.shards || !FX_ON.sparks || !FX_ON.flakes || !FX_ON.panels) damageFx.clear();
+    return { ...FX_ON };
+  },
+  /** The pieces', jets' and shake's tunables (sim/debris.ts DEBRIS, render/damagefx.ts FX_LOOK, render/shake.ts SHAKE), live. */
+  fxTune: (set: Record<string, unknown> = {}) => {
+    for (const tab of [DEBRIS, FX_LOOK, SHAKE] as Record<string, unknown>[]) {
+      for (const [k, v] of Object.entries(set)) {
+        if (!(k in tab)) continue;
+        if (typeof tab[k] === 'number' && typeof v === 'number' && Number.isFinite(v)) tab[k] = v;
+        else if (Array.isArray(tab[k]) && Array.isArray(v)) tab[k] = [...v];
+      }
+    }
+    return { debris: { ...DEBRIS }, look: { ...FX_LOOK }, shake: { ...SHAKE } };
+  },
+  /** What is drawn now: pieces by kind, jets, station marks, the last jolt and whether the eye shakes, the frame's CPU ms. */
+  fxState: () => {
+    const h = ship.marksOn(), br = crewBreaches(ship.marks);
+    return {
+      ...damageFx.counts(),
+      jolt: lastJolt ? { g: +(lastJolt.a / 9.80665).toFixed(3), ago: +(state.t - lastJolt.t).toFixed(2), shaking: shakeWanted() && state.t - lastJolt.t < (lastJolt.dur ?? 0) + 8 * SHAKE.decay } : null,
+      deckPressure: br.length ? +deckPressure(br, deckAir(ship.crew), state.t).toFixed(4) : 1,
+      jets: ventJets({ marks: ship.marks, parts: ship.parts, layout: h.layout, hull: h.hull, crew: ship.crew, propellantKg: ship.activeKg, t: state.t, seed: 1 })
+        .map((j) => ({ kind: j.kind, kgPerS: +j.mdot.toFixed(4), thrustN: +j.thrust.toFixed(2), at: [+j.at.x.toFixed(1), +j.at.y.toFixed(1), +j.at.z.toFixed(1)] })),
+      stationMarks: stationMarks.map((m) => ({ station: m.station.def.name, kind: m.kind, len: +m.len.toFixed(1), age: fmtDuration(Math.max(0, state.t - m.t)) })),
+    };
+  },
+  /**
+   * Test hook (D2): a breach on her sunlit flank that vents. 'tanks': her tanks to `condition` (default 0.1,
+   * leaking) and a slug hole there; 'crew': a hole `cm` across (default 10) in her crew deck. Damage is done.
+   * Then space.damage.view() and space.damage.fxState().jets.
+   */
+  vent: (part = 'tanks', amount?: number) => {
+    if (part !== 'tanks' && part !== 'crew') return 'vent("tanks", condition) or vent("crew", cm)';
+    const h = ship.marksOn(), F = (damageFlank ??= sunFlank());
+    const x = h.layout[part].x;
+    const p = flankPoint(h.hull, x, F, 0.1);
+    if (part === 'tanks') {
+      const c = Math.max(0, Math.min(0.49, amount ?? 0.1));
+      ship.parts.tanks = Math.min(ship.parts.tanks, c);
+      ship.hull = hullOf(ship.parts);
+    }
+    const size = part === 'crew' ? Math.max(0.02, (amount ?? 10) / 100) : 0.35;
+    addMark(h.list, { kind: 'hole', part, at: p.at, n: p.n, size, t: state.t, energy: 1.25e8, harm: 0.01, hits: 1, glow: GLOW.hole, cool: coolRate(10) });
+    const js = ventJets({ marks: ship.marks, parts: ship.parts, layout: h.layout, hull: h.hull, crew: ship.crew, propellantKg: ship.activeKg, t: state.t, seed: 1 });
+    return `${part} breached on her sunlit flank: ${js.map((j) => `${j.kind} ${j.mdot.toFixed(2)} kg/s (${j.thrust.toFixed(0)} N)`).join(', ') || 'nothing to vent'}; space.damage.view() to look`;
+  },
+  /** Test hook (D2): sparks on her sunlit flank: 'grind' (a collision's), 'slug' (a hit's molten spray), 'laser', 'coolant'; `n` of them. */
+  sparks: (kind = 'slug', n?: number) => fxBurst((b) => sparkPieces(kind as SparkKind, b, n)),
+  /** Test hook (D2): `n` shards off her sunlit flank, as a collision at `closing` m/s throws them (or a slug's petals: slug = true). */
+  shards: (n = 12, closing = 3, slug = false) => fxBurst((b) => shardPieces({ ...b, closing }, { count: n, slug })),
+  /** Test hook (D3): a puff of `n` paint flakes off her sunlit flank. */
+  flakes: (n = 20) => fxBurst((b) => flakePieces(b, n)),
+  /**
+   * Test hook (D2): `n` radiator panels cut away from her sunlit side one at a time, `every` s of game time
+   * apart (no damage done; marks as a laser walking along the wing leaves). Each drops off as it goes.
+   */
+  panels: (n = 4, every = 1.5) => {
+    const used = new Set(ship.marks.filter((m) => m.kind === 'gone' && m.part === 'radiators').map((m) => m.cell));
+    let c = 3;
+    for (let k = 0; k < Math.max(1, Math.min(16, n)); k++) {
+      while (used.has(c)) c++;
+      used.add(c);
+      panelQueue.push({ t: state.t + k * every, cell: c });
+    }
+    panelQueue.sort((a, b) => a.t - b.t);
+    return `${n} panels to go, ${every} s apart, from cell 3 on her sunlit side; space.damage.view() to watch`;
+  },
+  /**
+   * Test hook (D3): a crunch at `speed` m/s. 'hull' (default): a blow on her bow quarter as a station would give it
+   * (damage, dent, shards, sparks, flakes, the jolt) wherever she is. 'station': she is set moving at the nearest
+   * station's hub at that speed (within 50 km, undocked): the real collision does the rest. 'hulk': at the nearest hulk.
+   */
+  crunch: (speed = 3, into: 'hull' | 'station' | 'hulk' = 'hull') => crunchTest(speed, into),
+  /** Test hook (D3): the eye's shake for a jolt of `g` (only for checking the shake itself: real shakes come from collisions). */
+  jolt: (g = 1) => { lastJolt = { t: state.t, a: g * 9.80665, seed: 11 }; return shakeWanted() ? `shaking for a ${g} g jolt` : 'jolt set; the eye shakes only in port view, hand control (r), or within 200 m of her'; },
   /** Repair a part (or everything) at the yard she is docked at, paying for it. */
   repair: (part?: string) => {
     const st = ship.docked?.station;
@@ -10901,12 +11250,14 @@ renderer.setAnimationLoop(() => {
   roverTick(); // rovers out on the ground: the driven one by her controls, the rest by their own drive-to or parked
   wingTest.tick(); // a winged test craft (space.wings), on her own grid
   damageTick(); // cargo spilled by hits; heat news
+  ventTick(); // her venting's push, each game hour (sim/debris.ts ventImpulse)
   shipHullTick(); // her hull as stations and ships meet it: her class's, with any ships on her cradles
   // Structure is solid: check the ship against any station it shares an orbit with.
   if (!ship.docked && !ship.crashed && !ship.landed && !ship.habLanded && !docking) {
     for (const st of visitors.length ? [...stations, ...visitors] : stations) {
       const hit = st.parent === ship.parent ? collide(ship, st) : null;
       if (!hit) continue;
+      stationStruck(st, hit); // her jolt; a scrape or dent on the hub (render/damagefx.ts)
       if (hit.wrecked) say(`WRECKED on ${st.def.name}`);
       else if (hit.damage > 0) {
         const worst = Object.entries(hit.parts ?? {}).filter(([p]) => p !== 'structure').sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))[0];
@@ -11133,6 +11484,15 @@ renderer.setAnimationLoop(() => {
     }
     camera.lookAt(f.pos.x - cx, f.pos.y - cy, f.pos.z - cz);
   }
+  // A real jolt shakes the eye (docs/damage-visuals.md D3): port view, hand control, or close on her.
+  if (shakeWanted()) {
+    const sh = shakeAt(lastJolt, state.t);
+    if (sh.dx || sh.dy || sh.dz || sh.pitch || sh.yaw || sh.roll) {
+      _fxS.set(sh.dx, sh.dy, sh.dz).applyQuaternion(camera.quaternion);
+      cx += _fxS.x; cy += _fxS.y; cz += _fxS.z;
+      camera.rotateX(sh.pitch); camera.rotateY(sh.yaw); camera.rotateZ(sh.roll);
+    }
+  }
   camera.updateMatrixWorld();
   camPos.x = cx; camPos.y = cy; camPos.z = cz; // (the rovers' level of detail, next frame)
   /** The eye is in a well's water, shaft or hall: the underwater scene is drawn instead (render/underwater.ts). */
@@ -11277,6 +11637,7 @@ renderer.setAnimationLoop(() => {
   dressActive(dt); // the flown ship's model, if she is not a Packet
   reentry.update(reentryInput(), camera); // re-entry glow from her heat rates and skin (render/reentry.ts)
   hullLookTick(); // hull damage on every ship drawn (render/damageskin.ts)
+  damageFxTick({ x: cx, y: cy, z: cz }); // pieces off, sparks, venting, station scrapes (render/damagefx.ts; after the look: its panels' span)
   if (starMap.open) {
     fx.plain();
     starMap.render(dt);
@@ -11758,6 +12119,7 @@ function hitMe(c: ShipContact): { blow: ShipBlow; worst: string } | null {
   if (!blow) return backOnRails(), null;
   ship.r.x += blow.dvA.x * after; ship.r.y += blow.dvA.y * after; ship.r.z += blow.dvA.z * after;
   ship.v.x += blow.dvA.x; ship.v.y += blow.dvA.y; ship.v.z += blow.dvA.z;
+  joltFrom(Math.hypot(blow.dvA.x, blow.dvA.y, blow.dvA.z), blow.closing, blow.energyA); // the eye's shake (render/shake.ts)
   let worst = '';
   if (blow.damageA > 0) {
     const rep = ship.hitAt(c.atA, blow.damageA, { n: c.n, energy: blow.energyA }); // (her mark: on her side toward the other ship)

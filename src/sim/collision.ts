@@ -151,6 +151,17 @@ export interface Hit {
   parts?: HitReport['lost'];
   /** The hull sphere that struck: its centre in ship axes. */
   sphere?: Vec3;
+  /**
+   * Where it struck, from the station's centre (system axes, m), the station's outward normal there, the
+   * sliding velocity along it (m/s), whether that part of the station turns (a ring), her change of velocity
+   * (m/s) and the blow's energy (J): for the look (docs/damage-visuals.md D3: a jolt, a scrape on the hub).
+   */
+  point?: Vec3;
+  normal?: Vec3;
+  slideV?: Vec3;
+  turns?: boolean;
+  dv?: number;
+  energy?: number;
 }
 
 const sr = vec3(), sv = vec3(), p = vec3();
@@ -248,10 +259,15 @@ export function collide(ship: Ship, station: Body): Hit | null {
   const damage = speed < SCRAPE ? 0 : damageFromEnergy(0.5 * speed * speed, 1); // (speed / WRECK)^2
   // Onto the parts nearest the hull sphere that struck (sim/damage.ts): the hull falls by the same amount as ever.
   // Her mark (sim/hitmarks.ts): on the sphere that struck, on its side toward the station (against the station's outward normal).
-  const part = damage > 0 ? ship.hitAt(hit.sphere, damage, { n: vec3(-n.x, -n.y, -n.z), energy: 0.5 * ship.airMass * speed * speed }) : null;
+  const energy = 0.5 * ship.airMass * speed * speed;
+  const part = damage > 0 ? ship.hitAt(hit.sphere, damage, { n: vec3(-n.x, -n.y, -n.z), energy }) : null;
   const wrecked = ship.hull <= 1e-12;
   if (wrecked) ship.wreck(station.def.name);
-  return { speed, damage, wrecked, parts: part?.lost, sphere: hit.sphere };
+  const sl = vec3(vx + into * n.x, vy + into * n.y, vz + into * n.z);
+  return {
+    speed, damage, wrecked, parts: part?.lost, sphere: hit.sphere,
+    point: vec3(a.x, a.y, a.z), normal: vec3(n.x, n.y, n.z), slideV: sl, turns: om !== 0 || isVisitor(station), dv: Math.hypot(k * n.x - 0.2 * sl.x, k * n.y - 0.2 * sl.y, k * n.z - 0.2 * sl.z), energy,
+  };
 }
 
 const clamp01 = (x: number) => Math.min(1, Math.max(0, x));

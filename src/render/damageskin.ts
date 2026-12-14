@@ -69,6 +69,8 @@ interface Skin {
   sig: number;
   hot: boolean;
   patches: boolean;
+  /** Dents deep enough to crumple (D3): the vertex push runs only then. */
+  deep: number;
   packedAt: number;
   touched: number;
   rad: RadiatorSpan | null;
@@ -110,6 +112,13 @@ const uToShip = uniform(new THREE.Matrix4()).onObjectUpdate((f: Frame) => {
   const s = f.object ? skinOf(f.object) : null;
   if (!s || s.row < 0) return undefined;
   return toShipM.multiplyMatrices(s.inv, f.object!.matrixWorld);
+});
+const fromShipM = new THREE.Matrix4();
+/** Her axes (metres) back to the mesh's own frame: per object, only for a ship with a crumpled dent (D3's vertex push). */
+const uFromShip = uniform(new THREE.Matrix4()).onObjectUpdate((f: Frame) => {
+  const s = f.object ? skinOf(f.object) : null;
+  if (!s || s.row < 0 || !s.deep) return undefined;
+  return fromShipM.multiplyMatrices(s.inv, f.object!.matrixWorld).invert();
 });
 /** Her turn in the (camera-relative) world: per object. */
 const uShipRot = uniform(new THREE.Matrix4()).onObjectUpdate((f: Frame) => {
@@ -201,7 +210,7 @@ function blisterField(o: { w: any; amt: any; pu: any; pv: any; idx: any; t1v: an
 }
 
 /** One mark (its four texels, its index) on this fragment: into the P_ properties. */
-function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx: any; radOn: any; isRad: boolean }) {
+function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx: any; radOn: any; isRad: boolean; sc: any }) {
   const { P, Ns, t0, t1, t2, t3, idx } = o;
   const at = t0.xyz, size = t0.w, n = normalize(t1.xyz), kp = t1.w;
   const part = floor(kp.div(16).add(0.01));
@@ -287,6 +296,20 @@ function markLook(o: { P: any; Ns: any; t0: any; t1: any; t2: any; t3: any; idx:
         const chip = smoothstep(0.15, 0.4, mx_noise_float(P.mul(float(9).div(max(R, 0.3))).add(idx)))
           .mul(float(1).sub(smoothstep(0.08, 0.32, x))).mul(clamp(ext.div(0.06), 0, 1));
         smax(P_.bare, w.mul(chip).mul(u('dentChips')));
+        // D3: round a crumpled dent (deeper than crumpleFrom) on a failing structure, the plating peels in strips
+        // along her frames: dark gaps between, torn bright edges lifted (in the shading). Off for every lesser dent.
+        If(ext.greaterThan(u('crumpleFrom')).and(o.sc.lessThan(u('peelBelow'))), () => {
+          const sw = u('peelStrip');
+          const g = pv.div(sw);
+          const f = fract(g);
+          const lifted = step(0.45, hash(vec2(floor(g), idx), float(3.1))).toVar();
+          const ring = smoothstep(0.3, 0.55, x).mul(float(1).sub(smoothstep(1.05, 1.35, r.div(Re)))).mul(lifted).mul(w).toVar();
+          const gap = float(1).sub(smoothstep(0.04, 0.1, f));
+          const edge = smoothstep(0.08, 0.12, f).mul(float(1).sub(smoothstep(0.12, 0.3, f)));
+          smax(P_.hole, ring.mul(gap).mul(0.9));
+          smax(P_.bare, ring.mul(edge));
+          P_.grad.addAssign(t2v.mul(ring.mul(edge).mul(-1.2)));
+        });
       })
       // hole: a slug's, petalled.
       .ElseIf(isK(2), () => holeLook({ w, r, R: R.mul(u('holeScale')), ang, ph, qh, th, P, T, petals: 6 }))
@@ -392,7 +415,7 @@ function makeRun(isRad: boolean) {
           const t1 = textureLoad(atlas, ivec2(base.add(1), row)).toVar();
           const t2 = textureLoad(atlas, ivec2(base.add(2), row)).toVar();
           const t3 = textureLoad(atlas, ivec2(base.add(3), row)).toVar();
-          markLook({ P, Ns, t0, t1, t2, t3, idx, radOn: rx.w, isRad });
+          markLook({ P, Ns, t0, t1, t2, t3, idx, radOn: rx.w, isRad, sc: ex.w });
         });
       });
       // The structure below oilStart: plating wavy between its frames (oil-canning), seams opening.
@@ -410,6 +433,95 @@ function makeRun(isRad: boolean) {
     return P_.soot;
   });
 }
+
+/**
+ * D2: radiator panels cut away. A 'gone' radiator mark's cell (moved onto the model's panels by packDamageRow)
+ * is discarded on her side: the panel is really missing (render/damagefx.ts throws its loose copy). The same
+ * test as markLook's black strip (damagelook.ts panelCut is its CPU mirror). Off (panelsCut 0): the D1 strip.
+ */
+const panelMask = Fn(() => {
+  const keep = float(1).toVar();
+  If(uRow.greaterThanEqual(0).and(u('panelsCut').greaterThan(0.5)), () => {
+    const row = int(uRow).toVar();
+    const rx = textureLoad(atlas, ivec2(int(EXTRA_COL + 1), row)).toVar();
+    If(rx.w.greaterThan(0.5), () => {
+      const P = vec3(vShipPos).toVar();
+      const ex = textureLoad(atlas, ivec2(int(EXTRA_COL), row)).toVar();
+      const b = int(clamp(floor(P.x.sub(ex.y).mul(ex.z)), 0, BUCKETS - 1)).toVar();
+      Loop(SLOTS, ({ i }: { i: any }) => {
+        const q4 = i.div(4);
+        const comp = i.sub(q4.mul(4));
+        const bt = textureLoad(atlas, ivec2(int(BUCKET_COL).add(b.mul(SLOTS / 4)).add(q4), row)).toVar();
+        const idx = select(comp.equal(0), bt.x, select(comp.equal(1), bt.y, select(comp.equal(2), bt.z, bt.w))).toVar();
+        If(idx.greaterThanEqual(0), () => {
+          const base = int(idx).mul(4).toVar();
+          const t1 = textureLoad(atlas, ivec2(base.add(1), row)).toVar();
+          const part = floor(t1.w.div(16).add(0.01));
+          const kind = t1.w.sub(part.mul(16));
+          If(kind.greaterThan(5.5).and(kind.lessThan(6.5)).and(part.greaterThan(RADIATORS - 0.5)).and(part.lessThan(RADIATORS + 0.5)), () => {
+            const t0 = textureLoad(atlas, ivec2(base, row)).toVar();
+            const R = max(t0.w.mul(0.5), 0.005);
+            const dx = abs(P.x.sub(t0.x));
+            const ayz = vec2(t0.y, t0.z), pyz = vec2(P.y, P.z);
+            const side = select(length(ayz).lessThan(0.01), float(1), smoothstep(-0.2, 0.2, dot(normalize(ayz), pyz.div(max(length(pyz), 1e-3)))));
+            If(side.mul(float(1).sub(smoothstep(R.mul(0.9), R, dx))).greaterThan(0.5), () => { keep.assign(0); });
+          });
+        });
+      });
+    });
+  });
+  return keep.greaterThan(0.5);
+});
+
+/**
+ * D3: crumpling. Round each dent deeper than crumpleFrom the hull's vertices are pushed in along the blow
+ * (a smooth bowl, folds across it), in her axes, then back into the mesh's frame. Runs only for a ship whose
+ * row holds such a dent (a count in the row's extras): one uniform test and one texel otherwise.
+ */
+const crumplePosition = Fn(() => {
+  const push = vec3(0).toVar();
+  If(uRow.greaterThanEqual(0).and(u('crumpleGain').greaterThan(0)), () => {
+    const row = int(uRow).toVar();
+    const ex2 = textureLoad(atlas, ivec2(int(EXTRA_COL + 2), row)).toVar();
+    If(ex2.x.greaterThan(0.5), () => {
+      const P = uToShip.mul(vec4(positionLocal, 1)).xyz.toVar();
+      const Ns = normalize(uToShip.mul(vec4(normalLocal, 0)).xyz).toVar();
+      const ex = textureLoad(atlas, ivec2(int(EXTRA_COL), row)).toVar();
+      const b = int(clamp(floor(P.x.sub(ex.y).mul(ex.z)), 0, BUCKETS - 1)).toVar();
+      Loop(SLOTS, ({ i }: { i: any }) => {
+        const q4 = i.div(4);
+        const comp = i.sub(q4.mul(4));
+        const bt = textureLoad(atlas, ivec2(int(BUCKET_COL).add(b.mul(SLOTS / 4)).add(q4), row)).toVar();
+        const idx = select(comp.equal(0), bt.x, select(comp.equal(1), bt.y, select(comp.equal(2), bt.z, bt.w))).toVar();
+        If(idx.greaterThanEqual(0), () => {
+          const base = int(idx).mul(4).toVar();
+          const t1 = textureLoad(atlas, ivec2(base.add(1), row)).toVar();
+          const t2 = textureLoad(atlas, ivec2(base.add(2), row)).toVar();
+          const part = floor(t1.w.div(16).add(0.01));
+          const kind = t1.w.sub(part.mul(16));
+          If(kind.greaterThan(0.5).and(kind.lessThan(1.5)).and(t2.w.greaterThan(u('crumpleFrom'))), () => {
+            const t0 = textureLoad(atlas, ivec2(base, row)).toVar();
+            const n = normalize(t1.xyz).toVar();
+            const rel = P.sub(t0.xyz).toVar();
+            const along = dot(rel, n);
+            const q = rel.sub(n.mul(along)).toVar();
+            const R = max(t0.w.mul(0.5), 0.3).mul(u('crumpleReach')).toVar();
+            const x = length(q).div(R).toVar();
+            // As the shader's gates: facing it, within the projection's depth (damagelook.ts markGate).
+            const facing = smoothstep(u('facing'), u('facing').add(0.25), dot(Ns, n));
+            const depthW = smoothstep(u('projectDepth').negate(), u('projectDepth').mul(-0.7), along).mul(float(1).sub(smoothstep(u('projectUp').mul(0.6), u('projectUp'), along)));
+            const bowl = float(1).sub(x.mul(x)).max(0).pow(2);
+            // Folds across her length (t: along her where it can be), wandering with the mark.
+            const tv = normalize(select(abs(n.x).lessThan(0.9), cross(n, vec3(1, 0, 0)), cross(n, vec3(0, 1, 0))));
+            const fold = sin(dot(q, cross(n, tv)).div(R).mul(u('crumpleFolds')).mul(3.1416).add(idx.mul(1.7))).mul(u('crumpleFold')).add(1);
+            push.subAssign(n.mul(t2.w.mul(u('crumpleGain')).mul(bowl).mul(fold).mul(facing).mul(depthW)));
+          });
+        });
+      });
+    });
+  });
+  return positionLocal.add(uFromShip.mul(vec4(push, 0)).xyz);
+});
 
 const runs = new Map<boolean, any>();
 
@@ -447,6 +559,10 @@ export function damageLook(isRadiator: boolean) {
     /** The (view-space) normal bent by the marks' slopes. */
     normal: (nView: any) => normalize(vec3(nView).sub(cameraViewMatrix.mul(uShipRot.mul(vec4(P_.grad, 0))).xyz)),
     emissive: (base: any) => vec3(base ?? materialEmissive).add(P_.glow),
+    /** D2: the radiator panels' mask (cells gone are discarded): for radiator surfaces only. */
+    mask: () => panelMask(),
+    /** D3: the vertex position, pushed in round crumpled dents. */
+    position: () => crumplePosition(),
   };
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
@@ -458,7 +574,7 @@ const _box = new THREE.Box3(), _m = new THREE.Matrix4();
 
 /** Her radiator panels' span along her axis, from the visible radiator surfaces under root (null: none). */
 function radiatorSpan(s: Skin): RadiatorSpan | null {
-  let x0 = Infinity, x1 = -Infinity;
+  let x0 = Infinity, x1 = -Infinity, rlo = Infinity, rhi = 0;
   s.root.traverseVisible((o) => {
     const mesh = o as THREE.Mesh;
     if (!mesh.isMesh) return;
@@ -467,8 +583,14 @@ function radiatorSpan(s: Skin): RadiatorSpan | null {
     _box.copy(mesh.geometry.boundingBox).applyMatrix4(_m.multiplyMatrices(s.inv, mesh.matrixWorld));
     x0 = Math.min(x0, _box.min.x);
     x1 = Math.max(x1, _box.max.x);
+    // Out from her axis (D2: the size and place of a loose panel): the box's nearest and farthest in her YZ.
+    const ny = _box.min.y > 0 ? _box.min.y : _box.max.y < 0 ? -_box.max.y : 0, nz = _box.min.z > 0 ? _box.min.z : _box.max.z < 0 ? -_box.max.z : 0;
+    rlo = Math.min(rlo, Math.hypot(ny, nz));
+    rhi = Math.max(rhi, Math.hypot(Math.max(Math.abs(_box.min.y), Math.abs(_box.max.y)), Math.max(Math.abs(_box.min.z), Math.abs(_box.max.z))));
   });
-  return x1 > x0 ? { x0, x1, cells: ARMOUR.radiators.cells } : null;
+  if (!(x1 > x0)) return null;
+  const lo = Number.isFinite(rlo) ? rlo : 0, h = Math.max(0.5, Math.min(25, rhi - lo));
+  return { x0, x1, cells: ARMOUR.radiators.cells, h, mid: lo + h / 2 };
 }
 
 function freeRow(s: Skin): void {
@@ -487,7 +609,7 @@ function freeRow(s: Skin): void {
 export function setDamage(root: THREE.Object3D, src: DamageSource | null, now: number, key: unknown = null): void {
   let s = skins.get(root);
   if (!s) {
-    s = { root, row: -1, sig: NaN, hot: false, patches: false, packedAt: -Infinity, touched: 0, rad: null, radKey: undefined, inv: new THREE.Matrix4(), rot: new THREE.Matrix4() };
+    s = { root, row: -1, sig: NaN, hot: false, patches: false, deep: 0, packedAt: -Infinity, touched: 0, rad: null, radKey: undefined, inv: new THREE.Matrix4(), rot: new THREE.Matrix4() };
     skins.set(root, s);
   }
   s.touched = frameNo;
@@ -516,6 +638,7 @@ export function setDamage(root: THREE.Object3D, src: DamageSource | null, now: n
   s.sig = sig;
   s.hot = r.hot;
   s.patches = r.patches;
+  s.deep = r.deep;
   s.packedAt = now;
   dirty = true;
 }
