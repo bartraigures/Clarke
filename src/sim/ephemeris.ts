@@ -29,6 +29,7 @@ import { stateAtAnomaly, solveKepler, wrapPi, type Elements, type Ephemeris, typ
 import { MOON_MASS_FRACTION, moonGeocentric, moonMeanElements } from './lunar';
 import { apply3, EQ_TO_ECL, mul3, rotX, rotZ, type Mat3 } from './astro';
 import { gameTimeOfTT, ttCenturies, ttDays } from './timescale';
+import { PLANET_CORR } from './moonfits';
 
 const D = Math.PI / 180;
 const AU = 1.495978707e11;
@@ -98,10 +99,14 @@ export function jplPlanet(row: PlanetRow, corr?: PlanetCorr): Ephemeris {
   };
 }
 
-// PLANET_CORR.emb (22" -> 7") is fitted but not applied yet: moving the Earth by its few thousand km flips the
-// outcome of pairsafe.test.ts's Saturn-to-Earth pair flight (the pair autopilot is that sensitive to the start;
-// at T0 +/- a day or two it fails either way). Turn it on with the pair autopilot looked at.
-const emb = jplPlanet(JPL_TABLE1.emb);
+/** PLANET_CORR.emb on the Earth-Moon barycentre (22" -> 7"): on. A switch for tests comparing the two. */
+export const EMB_CORR = { on: true };
+const embPlain = jplPlanet(JPL_TABLE1.emb), embFit = jplPlanet(JPL_TABLE1.emb, PLANET_CORR.emb);
+const emb: Ephemeris = {
+  state: (t, pos, vel) => (EMB_CORR.on ? embFit : embPlain).state(t, pos, vel),
+  mean: embPlain.mean,
+  refresh: embPlain.refresh,
+};
 const mB = { x: 0, y: 0, z: 0 }, mBv = { x: 0, y: 0, z: 0 };
 
 /** The Earth: the barycentre's JPL elements less the Moon's share of the pair. */

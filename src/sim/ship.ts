@@ -2757,14 +2757,21 @@ export function predictPair(ship: Ship, maxPatches = 12): Patch[] {
     if (t0 > t) patches.push({ parent: home, el, t0: t, t1: t0, end: 'node', next: null, planned });
     stateAt(el, mu, t0, r, v);
     const total = Math.min(dv / gate.share, fuel / (gate.duty * k)) / accel, every = total / 240, pts = [r.x, r.y, r.z];
+    // Points every `every` s exactly (steps are cut to land on them, and the push's end is followed to the next
+    // one on its rails): ringsafe.ts patchCrossings takes them as evenly spaced, and a point a hundredth of a step
+    // off reads, at orbital speed, as a speed against the ring's ice of hundreds of m/s.
     let tt = t0, mark = t0;
+    const sample = () => {
+      if (tt >= mark + every - 1e-6 * every) (pts.push(r.x, r.y, r.z), (mark += every));
+    };
     for (let guard = 0; b.remaining > 1e-9 && fuel > 1e-9 && guard < 100000; guard++) {
-      let h = Math.max(thrustDt(mu, Math.hypot(r.x, r.y, r.z)), total / 2000);
+      let h = Math.min(Math.max(thrustDt(mu, Math.hypot(r.x, r.y, r.z)), total / 2000), mark + every - tt);
       const wait = shapePush(rock, L, tt, b, accel);
       if (wait > tt) {
         h = Math.min(h, wait - tt);
         thrustStep(mu, r, v, mean, 0, h);
         tt += h;
+        sample();
         if (pairDown(home.def, r)) break;
         continue;
       }
@@ -2788,8 +2795,18 @@ export function predictPair(ship: Ship, maxPatches = 12): Patch[] {
       tt += h;
       b.remaining -= f.along;
       fuel -= f.spent;
-      if (tt - mark >= every || b.remaining <= 1e-9 || fuel <= 1e-9) (pts.push(r.x, r.y, r.z), (mark = tt));
+      sample();
       if (pairDown(home.def, r)) break;
+    }
+    if (!pairDown(home.def, r) && tt > mark + 1e-6 * every) {
+      // On to the next point, coasting.
+      const to = mark + every;
+      while (tt < to) {
+        const h = Math.min(thrustDt(mu, Math.hypot(r.x, r.y, r.z)), to - tt);
+        thrustStep(mu, r, v, mean, 0, h);
+        tt = to - tt - h < 1e-9 * every ? to : tt + h;
+      }
+      sample();
     }
     el = elementsFromState(r, v, mu, tt);
     if (pairDown(home.def, r)) {

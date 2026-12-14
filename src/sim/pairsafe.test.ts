@@ -5,8 +5,9 @@
 // times without harm, and the autopilot vanished without a word.
 // @ts-expect-error Node's own module; the project does not otherwise need Node's type definitions.
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { airTopRadius } from './aero';
+import { EMB_CORR } from './ephemeris';
 import { elementsFromState, periapsis, timeAtRadius, vec3, type Vec3 } from './kepler';
 import { GRAPPLE, moveRock, polePoint, rockMass } from './grapple';
 import { generatedGround } from './landings';
@@ -26,11 +27,11 @@ registerRings('saturn', ringsFromFile(JSON.parse(readFileSync('public/data/rings
 const PACKET = SHIP_CLASSES.packet;
 /** Porous ring ice, kg/m3 (ringpieces.ts ICE_DENSITY). */
 const ICE = 500;
-/** About the owner's game date (December 2026), a month on: the Fast plan from here is about the owner's 1,151 days. */
-const T0 = 850369708 + 30 * 86400;
+/** About the owner's game date (December 2026), a month on. */
+const T0_OWNER = 850369708 + 30 * 86400;
 
 /** A Packet clamped at the pole of a `tonnes` ring-ice piece on a circular A-ring orbit at `km` round Saturn (as ringpieces.ts makes them). */
-function ringPair(km = 130000, tonnes = 541): { sys: System; ship: Ship; rock: Body; sat: Body } {
+function ringPair(km = 130000, tonnes = 541, T0 = T0_OWNER): { sys: System; ship: Ship; rock: Body; sat: Body } {
   const sys = new System(SOL);
   sys.update(T0);
   const sat = sys.get('saturn');
@@ -114,57 +115,67 @@ describe('a clamped pair meets the worlds it goes round', () => {
   });
 });
 
-describe('the pair autopilot keeps clear of worlds', () => {
-  it('Fast to Earth from the A ring: never into Saturn, and into the 2,000 km orbit asked at Earth', () => {
-    const { sys, ship, sat } = ringPair();
-    // Her drive a half again as strong as at full load (lighter tanks or hold): at 2.2 m/s2 with the rock the
-    // planner finds no transfer from here ("Could not converge"); the owner's Packet found one of 1,151 days.
-    ship.accel *= 1.5;
-    const earth = sys.get('earth');
-    const pilot = new PairPilot(ship, earth, { mode: 'fast', arrival: { altitude: 2000e3 } });
-    expect(pilot.plan.ok, pilot.plan.reason).toBe(true);
-    // No push of the plan leaves a pair in Saturn's sphere with its low point below Saturn's floor.
-    const end = ship.t + 6 * 365 * 86400;
-    let lowest = Infinity;
-    while (!pilot.done && ship.t < end) {
-      pilot.flyTo(ship.t + 3600);
-      const o = ship.flightOrbit();
-      if (o.parent === sat && ship.landed?.clamped && !ship.burn) lowest = Math.min(lowest, periapsis(o.el));
-    }
-    expect(pilot.failed).toBe('');
-    expect(ship.crashed).toBe(false);
-    expect(lowest).toBeGreaterThan(pairFloor(sat.def));
+/**
+ * Fast to Earth from the A ring, flown: never into Saturn, into the 2,000 km orbit asked at Earth, and about
+ * when the dry run said.
+ */
+function fastToEarth(T0 = T0_OWNER): void {
+  const { sys, ship, sat } = ringPair(130000, 541, T0);
+  // Her drive a half again as strong as at full load (lighter tanks or hold): at 2.2 m/s2 with the rock the
+  // planner finds no transfer from here ("Could not converge").
+  ship.accel *= 1.5;
+  const earth = sys.get('earth');
+  const pilot = new PairPilot(ship, earth, { mode: 'fast', arrival: { altitude: 2000e3 } });
+  expect(pilot.plan.ok, pilot.plan.reason).toBe(true);
+  // No push of the plan leaves a pair in Saturn's sphere with its low point below Saturn's floor.
+  const end = ship.t + 6 * 365 * 86400;
+  let lowest = Infinity;
+  while (!pilot.done && ship.t < end) {
+    pilot.flyTo(ship.t + 3600);
     const o = ship.flightOrbit();
-    expect(o.parent).toBe(earth);
-    const R = earth.def.radius;
-    expect(Math.abs(periapsis(o.el) - R - 2000e3)).toBeLessThan(300e3);
-    // As planned, near enough (the plan is flown again from the real pushes).
-    expect(Math.abs((ship.t - pilot.plan.arrive) / 86400)).toBeLessThan(60);
-  }, 120000);
+    if (o.parent === sat && ship.landed?.clamped && !ship.burn) lowest = Math.min(lowest, periapsis(o.el));
+  }
+  expect(pilot.failed).toBe('');
+  expect(pilot.done).toBe(true);
+  expect(ship.crashed).toBe(false);
+  expect(lowest).toBeGreaterThan(pairFloor(sat.def));
+  const o = ship.flightOrbit();
+  expect(o.parent).toBe(earth);
+  const R = earth.def.radius;
+  expect(Math.abs(periapsis(o.el) - R - 2000e3)).toBeLessThan(300e3);
+  // No later than planned, near enough (the plan is flown again from the real pushes, and a replan can find a sooner way).
+  expect((ship.t - pilot.plan.arrive) / 86400).toBeLessThan(60);
+}
 
-  it('from a path into Saturn, plans first a push that keeps the pair clear, flies it, and goes on', () => {
-    const { sys, ship, rock, sat } = ringPair();
-    ship.accel *= 1.5;
-    deadly(ship, rock, sat, 70000);
-    const earth = sys.get('earth');
-    const plan = planPair(ship, earth, { mode: 'fast', arrival: { altitude: 2000e3 } });
-    expect(plan.ok, plan.reason).toBe(true);
-    expect(plan.burns[0].label).toMatch(/^keeping clear of Saturn \(its path was into Saturn in [\d.]+ h\): low point up to [\d,]+ km from its centre, outside its rings/);
-    const pilot = new PairPilot(ship, earth, { mode: 'fast', arrival: { altitude: 2000e3 } }, plan);
-    const t0 = ship.t;
-    while (!pilot.done && pilot.pushes < 1 && ship.t < t0 + 86400) pilot.flyTo(ship.t + 600);
-    // The push made (as a real push, from a new grip): the low point is outside the rings now.
-    expect(pilot.failed).toBe('');
-    expect(pilot.pushes).toBe(1);
-    // (The rock's orbit: she may be changing grip already, off it for an hour.)
-    expect(rock.parent).toBe(sat);
-    expect(periapsis(rock.def.elements!)).toBeGreaterThan(ringHazard(sat.def)!.clear);
-    // And on: three days later, well past the periapsis it would have struck at, the pair is on its way.
-    while (!pilot.done && ship.t < t0 + 3 * 86400) pilot.flyTo(ship.t + 600);
-    expect(pilot.failed).toBe('');
-    expect(ship.crashed).toBe(false);
-    expect(ship.landed?.clamped).toBe(true);
-  }, 60000);
+/** From a path into Saturn (through its rings' plane): first a push that keeps the pair clear, flown, and on. */
+function rescueFromDive(T0 = T0_OWNER): void {
+  const { sys, ship, rock, sat } = ringPair(130000, 541, T0);
+  ship.accel *= 1.5;
+  deadly(ship, rock, sat, 70000);
+  const earth = sys.get('earth');
+  const plan = planPair(ship, earth, { mode: 'fast', arrival: { altitude: 2000e3 } });
+  expect(plan.ok, plan.reason).toBe(true);
+  expect(plan.burns[0].label).toMatch(/^keeping clear of Saturn \(its path was into Saturn in [\d.]+ h\): low point up to [\d,]+ km from its centre, outside its rings/);
+  const pilot = new PairPilot(ship, earth, { mode: 'fast', arrival: { altitude: 2000e3 } }, plan);
+  const t0 = ship.t;
+  while (!pilot.done && pilot.pushes < 1 && ship.t < t0 + 86400) pilot.flyTo(ship.t + 600);
+  // The push made (as a real push, from a new grip): the low point is outside the rings now.
+  expect(pilot.failed).toBe('');
+  expect(pilot.pushes).toBe(1);
+  // (The rock's orbit: she may be changing grip already, off it for an hour.)
+  expect(rock.parent).toBe(sat);
+  expect(periapsis(rock.def.elements!)).toBeGreaterThan(ringHazard(sat.def)!.clear);
+  // And on: three days later, well past the periapsis it would have struck at, the pair is on its way.
+  while (!pilot.done && ship.t < t0 + 3 * 86400) pilot.flyTo(ship.t + 600);
+  expect(pilot.failed).toBe('');
+  expect(ship.crashed).toBe(false);
+  expect(ship.landed?.clamped).toBe(true);
+}
+
+describe('the pair autopilot keeps clear of worlds', () => {
+  it('Fast to Earth from the A ring: never into Saturn, and into the 2,000 km orbit asked at Earth', () => fastToEarth(), 120000);
+
+  it('from a path into Saturn, plans first a push that keeps the pair clear, flies it, and goes on', () => rescueFromDive(), 60000);
 
   it('says what to do when no push can keep the pair clear in time (and the pilot stops with that message)', () => {
     const { sys, ship, rock, sat } = ringPair();
@@ -192,4 +203,31 @@ describe('the pair autopilot keeps clear of worlds', () => {
     expect(st.failed).toBe(pilot.failed);
     expect(String(st.status)).toMatch(/^Fast to Earth: /);
   });
+});
+
+// Start dates (2026-12-14): the pilot was far too sensitive to them. A sweep over 47 dates (a few days either side
+// of T0_OWNER and every 27 days for three years) found Fast to Earth failing on about half of them, and the rescue
+// from a dive on two thirds, for causes in the planner (pairpilot.ts header, "Choosing a grip"): a correction to
+// Earth's place of 15" was enough to turn the owner's trip into "Refused: crosses the B ring". A few of those
+// dates run every time; the whole sweep with PAIR_SWEEP=1 (about an hour on two workers).
+const DAY_S = 86400;
+const SWEEP_DAYS = [-3, -2, -1, 0, 1, 2, 3, ...Array.from({ length: 40 }, (_, i) => -360 + 27 * i)];
+
+describe('the pair autopilot does not hang on the start date', () => {
+  // Dates the planner failed on before (Fast to Earth: d +1 crossing the A ring after a grip 50 deg off; d -306 a
+  // departure swept through the ring's layer. Rescue: d -144, +1 and +45, short of time from a ten-degree window).
+  it.each([1, -306])('Fast to Earth from the A ring, %i days from the owner\'s date', (d) => fastToEarth(T0_OWNER + d * DAY_S), 240000);
+  it.each([-144, 1, 45])('the rescue from a dive into Saturn, %i days from the owner\'s date', (d) => rescueFromDive(T0_OWNER + d * DAY_S), 120000);
+});
+
+describe.skipIf(!(globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env.PAIR_SWEEP)('the pair autopilot over three years of start dates (PAIR_SWEEP=1)', () => {
+  for (const emb of [true, false]) {
+    describe(`Earth-Moon barycentre correction ${emb ? 'on' : 'off'}`, () => {
+      const was = EMB_CORR.on;
+      beforeAll(() => void (EMB_CORR.on = emb));
+      afterAll(() => void (EMB_CORR.on = was));
+      it.each(SWEEP_DAYS)('Fast to Earth, %i days on', (d) => fastToEarth(T0_OWNER + d * DAY_S), 600000);
+      it.each(SWEEP_DAYS)('rescue from a dive, %i days on', (d) => rescueFromDive(T0_OWNER + d * DAY_S), 300000);
+    });
+  }
 });

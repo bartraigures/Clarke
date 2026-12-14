@@ -203,7 +203,7 @@ export interface SurfacePilotSnap {
   /** clamp: coming down nose first to clamp on with the rock grapple (src/sim/grapple.ts). */
   mode: 'land' | 'ascend' | 'clamp';
   /** For a clamp: the line she comes down along (rockpilot.ts HoverPlan.line). */
-  line?: 'radial' | 'axis';
+  line?: 'radial' | 'axis' | 'normal';
   body: string;
   phase: SurfacePhase;
   tf: number | null;
@@ -469,7 +469,7 @@ export class SurfacePilot {
   /** A hover path (Aim.side: in under a floating station's deck, or out from it). */
   private path: HoverPath | null = null;
   /** For a clamp: the line she comes down along. */
-  private line: 'radial' | 'axis' = 'radial';
+  private line: 'radial' | 'axis' | 'normal' = 'radial';
   /** A landing through air (entry.ts): trim angle, bank guidance, deorbit planned yet, airbrake arrival time. */
   /** k: the density filter, measured over modelled (her accelerometers read the air's push; the predictions scale by it). */
   /** glide: deep air, slow: the trim angle flown now (entry.ts glideSteer), rad. */
@@ -701,9 +701,11 @@ export class SurfacePilot {
    * Come down nose first on a small rock and clamp on with the grapple
    * (src/sim/grapple.ts), at (lat, lon): along the radial line through it, or
    * along the rock's spin axis (line 'axis': for a clamp at a pole, so the
-   * push will pass through the centre along the axis).
+   * push will pass through the centre along the axis), or square to the face
+   * there (line 'normal': the pair autopilot's choice where that line passes
+   * near enough the centre, pairpilot.ts gripPoint).
    */
-  static clamp(ship: Ship, body: Body, target: { lat: number; lon: number }, line: 'radial' | 'axis' = 'radial'): SurfacePilot {
+  static clamp(ship: Ship, body: Body, target: { lat: number; lon: number }, line: 'radial' | 'axis' | 'normal' = 'radial'): SurfacePilot {
     if (ship.crashed) throw new Error('Ship lost');
     if (ship.parent !== baseOf(body)) throw new Error(`Not near ${body.def.name}`);
     if (ship.landed?.clamped) throw new Error('Already clamped on: let go first (u)');
@@ -1636,7 +1638,7 @@ function hoverPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, climbing: b
  * The clamp plan: as the small-rock landing, but nose down, her grapple's pads
  * (Ship.noseReach forward of her origin) brought down to the aim along `line`.
  */
-function clampPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, line: 'radial' | 'axis'): HoverPlan {
+function clampPlan(ship: Ship, body: Body, aim: Aim, ground: Ground, line: 'radial' | 'axis' | 'normal'): HoverPlan {
   const p = hoverPlan(ship, body, aim, ground, false);
   return { ...p, gear: { foot: ship.grappleReach, span: ship.grapple?.padRadius ?? ship.landingGear.span }, noseDown: true, line };
 }

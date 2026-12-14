@@ -126,6 +126,8 @@ let standoff = 2000;
 let latest = Infinity;
 /** Arrival.timeCost for the plan in hand: m/s an hour of waiting and flying is charged in choosing a transfer. */
 let timeCost = 1;
+/** Arrival.timeCost was asked for (a pushed rock): transfers between worlds are then charged for their flight time too. */
+let timeAsked = false;
 
 /** The stand-off the autopilot keeps from b when asked for `asked`: never under 200 m, nor under 5 km from a visitor's spinning hull. */
 export const standoffFor = (b: Body, asked = 2000) => Math.max(isVisitor(b) ? VISITOR_STANDOFF : 200, asked);
@@ -599,9 +601,13 @@ function planViaParent(ship: Ship, G: Body, mode: PlanMode): LegPlan {
       const L = lambert(p.r, g.r, tof, muA, hP);
       if (!L) continue;
       const vinfD = sub(L.v1, p.v), vinfA = sub(L.v2, g.v);
+      // Asked to (a pushed rock: Arrival.timeCost), the flight time is charged too. Without it, candidates of near
+      // the same delta-v but years apart in length are ranked by a hair, and which comes first (or first closes)
+      // turns on the smallest change in where she starts.
       const cost =
         departureCost(hShip, r0, P.def.mu, vinfD) +
-        (G.soi > 0 ? captureCost(len(vinfA), G.def.mu, rpWant) : len(vinfA));
+        (G.soi > 0 ? captureCost(len(vinfA), G.def.mu, rpWant) : len(vinfA)) +
+        (timeAsked ? ((t1 - tMin + tof) / 3600) * timeCost : 0);
       found.push({ i, j, t1, tof, vinfD, vinfA, cost });
     }
   }
@@ -619,8 +625,8 @@ function planViaParent(ship: Ship, G: Body, mode: PlanMode): LegPlan {
     const t2 = c.t1 + c.tof;
     const guess = escapeBurnGuess(ship, c.t1, c.vinfD);
     const nodes = aimedTransfer(start, ship.accel, guess.tNode, guess.dv, t2, G, c.vinfA, escapeTo(P, t2), 2e4);
-    // (Chosen on delta-v alone, as the candidates are ranked here.)
-    if (nodes && kept.add(nodes, 0, `To ${G.def.name}: burn in ${fmtT(nodes[0].t - ship.t)}, ${fmtT(c.tof)} flight, ${fmtV(nodes.reduce((s, n) => s + nodeMagnitude(n), 0))}`)) break;
+    // (Chosen on delta-v alone, as the candidates are ranked here, unless the time was asked to be charged.)
+    if (nodes && kept.add(nodes, timeAsked ? t2 - tMin : 0, `To ${G.def.name}: burn in ${fmtT(nodes[0].t - ship.t)}, ${fmtT(c.tof)} flight, ${fmtV(nodes.reduce((s, n) => s + nodeMagnitude(n), 0))}`)) break;
   }
   if (kept.best) return kept.best;
   if (mode === 'now') {
@@ -1274,6 +1280,7 @@ function planLegRaw(ship: Ship, target: Body, mode: PlanMode, arrival?: Arrival)
   standoff = standoffFor(target, arrival?.standoff);
   latest = arrival?.by ?? Infinity;
   timeCost = arrival?.timeCost ?? 1;
+  timeAsked = arrival?.timeCost !== undefined;
   if (arrival?.altitude !== undefined && target.soi > 0) {
     const R = target.def.radius;
     // Keep the whole orbit above the peaks and the air (loworbit.ts lowestOrbit: the plan
@@ -1316,6 +1323,7 @@ function planLegRaw(ship: Ship, target: Body, mode: PlanMode, arrival?: Arrival)
     berthSide = 1;
     latest = Infinity;
     timeCost = 1;
+    timeAsked = false;
   }
 }
 
