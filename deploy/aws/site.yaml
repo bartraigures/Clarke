@@ -228,6 +228,14 @@ Resources:
       ArtifactStore:
         Type: S3
         Location: !Ref ArtifactBucket
+      # A V2 pipeline starts on a push only through an explicit trigger.
+      Triggers:
+        - ProviderType: CodeStarSourceConnection
+          GitConfiguration:
+            SourceActionName: GitHub
+            Push:
+              - Branches:
+                  Includes: [!Ref Branch]
       Stages:
         - Name: Source
           Actions:
